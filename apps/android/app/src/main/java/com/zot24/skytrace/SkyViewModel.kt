@@ -24,10 +24,15 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.util.Locale
 import java.util.concurrent.TimeUnit
+import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.cos
 import kotlin.math.floor
+import kotlin.math.hypot
 import kotlin.math.max
+import kotlin.math.pow
 import kotlin.math.roundToInt
+import kotlin.math.sin
 
 const val DEFAULT_BASE = "https://api.adsb.lol"
 const val USER_AGENT = "skytrace-android (github.com/zot24/skytrace)"
@@ -60,6 +65,8 @@ data class FramePicture(
     val inView: Int = planes.size,
     val pinsInView: Int = 0,
     val pinsDrawn: Int = 0,
+    /** Great-circle segments of the selected flight's scheduled route. Empty when the route is unknown. */
+    val route: List<List<Pair<Double, Double>>> = emptyList(),
 )
 
 data class PickerRow(val hex: String, val callsign: String, val type: String, val altitude: String)
@@ -79,6 +86,8 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
     var routeLookedUp by mutableStateOf(false)
     private var routeCallsign: String? = null
     private var routeResult: RouteResult? = null
+    private var routeLineKey: List<String>? = null
+    private var routeLineCache: List<List<Pair<Double, Double>>> = emptyList()
     private var airportGrid = AirportGrid(emptyList())
     private val airportsByIcao by lazy { airports.associateBy { it.icao } }
     var baseUrl by mutableStateOf(DEFAULT_BASE)
@@ -251,6 +260,11 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
         setChips(next, save = true)
     }
 
+    fun clearChips() {
+        if (typeChips.value.isEmpty()) return
+        setChips(emptySet(), save = true)
+    }
+
     private fun setChips(chips: Set<TypeChip>, save: Boolean) {
         typeChips.value = chips
         applyLayerFilter()
@@ -372,13 +386,17 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
         val hex = selected
         val padded = padView(view)
         val favourites = favouriteAircraft.value
-        val pins = HashSet<String>(favourites.size + 2)
-        hex?.let { pins += it }
-        followHex?.let { pins += it }
+        val held = HashSet<String>(2)
+        hex?.let { held += it }
+        followHex?.let { held += it }
+        val pins = HashSet<String>(favourites.size + held.size)
         pins.addAll(favourites)
+        pins.addAll(held)
         val inView = fleet.visible(now, padded.south, padded.north, padded.west, padded.east, hex ?: followHex)
-        val kept = planesForFrame(inView, typeChips.value, typeFocus, pins, favourites)
-        val planes = declutter(kept, padded, zoom, pins, airportGrid)
+        val chips = typeChips.value
+        val kept = planesForFrame(inView, chips, typeFocus, held, favourites)
+        val showGround = typeFocus == null && TypeChip.GROUND in chips
+        val planes = spreadGround(declutter(kept, padded, zoom, pins, airportGrid, showGround), zoom)
         val trails = if (hex == null) {
             emptyList()
         } else {
@@ -396,6 +414,7 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
             inView = inView.size,
             pinsInView = inView.count { it.hex in pins },
             pinsDrawn = planes.count { it.hex in pins },
+            route = selectedRoute(),
         )
     }
 
@@ -564,6 +583,22 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
         routeResult?.let { route = describeRoute(it, airportsByIcao, plane, onGround, System.currentTimeMillis()) }
     }
 
+    /** The selected flight's scheduled airports, drawn only when every stop is in the airport list. */
+    private fun selectedRoute(): List<List<Pair<Double, Double>>> {
+        if (selected == null || airports.isEmpty()) return emptyList()
+        val codes = routeResult?.airports
+        if (codes == null || codes.size < 2) return emptyList()
+        if (codes == routeLineKey) return routeLineCache
+        val stops = ArrayList<Pair<Double, Double>>(codes.size)
+        for (code in codes) {
+            val airport = airportsByIcao[code] ?: return emptyList()
+            stops.add(airport.lat to airport.lon)
+        }
+        routeLineKey = codes
+        routeLineCache = routeLine(stops)
+        return routeLineCache
+    }
+
     /** Favourites are written every [FAVOURITE_SIGHTING_EVERY_MS], and at once when they go quiet. */
     private suspend fun recordFavourites(now: Long, force: Set<String> = emptySet()) {
         val seen = lastSeen.value
@@ -707,17 +742,22 @@ private fun parseCamera(raw: String?): CameraJump? {
     return CameraJump(lat, lon, zoom)
 }
 
-/** A type query replaces the chips. Pins stay visible either way. */
+/**
+ * A type query replaces the chips. The open flight and a flight being followed stay on the map.
+ * A favourite stays only when no type filter is on, or the Favourites choice is on, or it matches the type.
+ */
 internal fun planesForFrame(
     inView: List<VisiblePlane>,
     chips: Set<TypeChip>,
     focus: TypeMatch?,
-    pins: Set<String>,
+    held: Set<String>,
     favourites: Set<String>,
 ): List<VisiblePlane> = when {
-    focus != null -> inView.filter { it.hex in pins || planeMatchesType(it, focus) }
+    focus != null -> inView.filter { it.hex in held || planeMatchesType(it, focus) }
     chips.isEmpty() -> inView
-    else -> inView.filter { it.hex in pins || keepsPlane(chips, it.silhouette, it.hex in favourites) }
+    else -> inView.filter {
+        it.hex in held || keepsPlane(chips, it.silhouette, it.hex in favourites, isParked(it.altFt, it.gsKt))
+    }
 }
 
 private fun padView(view: ViewBox): ViewBox {
@@ -741,12 +781,13 @@ private fun wrapLon(lon: Double): Double {
 
 /**
  * Below [GROUND_ZOOM], slow low traffic is hidden unless it is near an airport, where it is arrivals and departures.
+ * The On ground chip turns that hiding off, so aircraft waiting on the ground stay on the map.
  * Helicopters and aircraft that have stopped emitting stay visible: a helicopter is low and slow away from big airports,
  * and a resting fix is the place the flight shut down.
  * Below [PLANE_CULL_ZOOM], a crowded view keeps one plane per grid cell. Pinned planes and helicopters always stay.
  */
-fun declutter(planes: List<VisiblePlane>, view: ViewBox, zoom: Double, pins: Set<String>, airports: AirportGrid): List<VisiblePlane> {
-    val shown = if (zoom < GROUND_ZOOM) {
+fun declutter(planes: List<VisiblePlane>, view: ViewBox, zoom: Double, pins: Set<String>, airports: AirportGrid, showGround: Boolean = false): List<VisiblePlane> {
+    val shown = if (zoom < GROUND_ZOOM && !showGround) {
         planes.filter { it.hex in pins || it.resting || isHelicopter(it.silhouette) || !isParked(it.altFt, it.gsKt) || airports.near(it.lat, it.lon, AIRPORT_TRAFFIC_NM) }
     } else {
         planes
@@ -791,6 +832,42 @@ private fun thin(planes: List<VisiblePlane>, view: ViewBox, pins: Set<String>): 
     out.addAll(cells.values)
     out.addAll(pinned)
     return out
+}
+
+/**
+ * Parked planes closer than [GROUND_SPREAD_DP] on screen are fanned out on a small ring around their centre,
+ * so a busy apron shows separate icons instead of one blob. Zoomed out, they stay on the real position.
+ */
+fun spreadGround(planes: List<VisiblePlane>, zoom: Double): List<VisiblePlane> {
+    if (zoom < GROUND_ZOOM) return planes
+    val parked = planes.filter { isParked(it.altFt, it.gsKt) }.sortedBy { it.hex }
+    if (parked.size < 2) return planes
+    val gapM = GROUND_SPREAD_DP * 40_075_016.686 * cos(Math.toRadians(parked[0].lat)) / (512.0 * 2.0.pow(zoom))
+    val groups = ArrayList<MutableList<VisiblePlane>>()
+    for (plane in parked) {
+        val group = groups.firstOrNull { metres(it[0], plane) < gapM }
+        if (group == null) groups += mutableListOf(plane) else group += plane
+    }
+    val moved = HashMap<String, VisiblePlane>()
+    for (group in groups) {
+        if (group.size < 2) continue
+        val lat = group.sumOf { it.lat } / group.size
+        val lon = group.sumOf { it.lon } / group.size
+        val radiusM = gapM / (2 * sin(PI / group.size))
+        group.forEachIndexed { i, plane ->
+            val angle = 2 * PI * i / group.size
+            val dLat = radiusM * cos(angle) / 111_320.0
+            val dLon = radiusM * sin(angle) / (111_320.0 * cos(Math.toRadians(lat)).coerceAtLeast(0.2))
+            moved[plane.hex] = plane.copy(lat = lat + dLat, lon = lon + dLon)
+        }
+    }
+    return if (moved.isEmpty()) planes else planes.map { moved[it.hex] ?: it }
+}
+
+private fun metres(a: VisiblePlane, b: VisiblePlane): Double {
+    val dy = (a.lat - b.lat) * 111_320.0
+    val dx = (a.lon - b.lon) * 111_320.0 * cos(Math.toRadians(a.lat))
+    return hypot(dx, dy)
 }
 
 internal fun distanceNm(lat1: Double, lon1: Double, lat2: Double, lon2: Double): Double {

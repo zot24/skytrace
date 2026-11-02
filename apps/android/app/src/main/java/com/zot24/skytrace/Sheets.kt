@@ -14,9 +14,12 @@ import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
@@ -34,6 +37,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.delay
@@ -106,39 +110,27 @@ fun FlightSheet(vm: SkyViewModel, detail: PlaneDetail, favourite: Boolean) {
         onExpand = { vm.detailExpanded = true }.takeUnless { expanded },
     ) {
         SheetTitle(detail.title, favourite, { vm.toggleAircraft(detail.hex) }, { vm.closeDetail() })
-        Spacer(Modifier.height(6.dp))
-        val route = vm.route
-        if (!expanded) {
-            Text(route?.label ?: if (vm.routeLookedUp) "Route unknown" else "Looking up route…", color = if (route == null) SheetMuted else SheetPaper, fontSize = 13.sp, maxLines = 1)
-            SheetFact("Altitude", when {
-                detail.resting -> "Resting"
-                detail.onGround -> "On ground"
-                else -> detail.altitude
-            })
-            SheetFact("Ground speed", detail.speed)
-            if (detail.seen.isNotEmpty()) SheetFact("Position", detail.seen)
-            return@SwipeSheet
+        flightSubtitle(detail.title, detail.type, detail.reg)?.let { line ->
+            Text(line, color = SheetPaper, fontSize = 13.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
         }
-        if (route == null) {
-            Text(if (vm.routeLookedUp) "Route unknown" else "Looking up route…", color = SheetMuted, fontSize = 12.sp, modifier = Modifier.padding(bottom = 4.dp))
-        } else {
-            SheetFact("Scheduled route", route.label)
-            route.progress?.let { SheetFact("Progress", it) }
-            route.eta?.let { SheetFact("ETA", it) }
-            route.note?.let { Text(it, color = SheetMuted, fontSize = 11.sp) }
-            Text(route.credit.line, color = SheetMuted, fontSize = 10.sp, modifier = Modifier.padding(bottom = 4.dp))
+        Spacer(Modifier.height(8.dp))
+        RouteCard(vm.route, vm.routeLookedUp, detail.title)
+        Spacer(Modifier.height(10.dp))
+        FlightNumbers(detail)
+        if (detail.seen.isNotEmpty()) {
+            Text(detail.seen, color = SheetMuted, fontSize = 12.sp, modifier = Modifier.padding(top = 6.dp))
         }
-        SheetFact("Status", when {
-            detail.resting -> "Resting"
-            detail.onGround -> "On ground"
-            else -> "Flying"
-        })
-        if (detail.seen.isNotEmpty()) SheetFact("Position", detail.seen)
-        SheetFact("Type", detail.type)
-        SheetFact("Registration", detail.reg)
-        if (!detail.onGround) SheetFact("Altitude", detail.altitude)
-        SheetFact("Ground speed", detail.speed)
-        SheetFact("Heading", detail.heading)
+        if (expanded) {
+            Spacer(Modifier.height(8.dp))
+            SheetFact("Type", detail.type)
+            SheetFact("Registration", detail.reg)
+            SheetFact("Heading", detail.heading)
+            vm.route?.let { route ->
+                if (route.label.count { it == '→' } > 1) SheetFact("Stops", route.label)
+                route.note?.let { Text(it, color = SheetMuted, fontSize = 11.sp) }
+                Text(route.credit.line, color = SheetMuted, fontSize = 10.sp, modifier = Modifier.padding(top = 2.dp))
+            }
+        }
         Spacer(Modifier.height(10.dp))
         Text(
             if (following) "Following · tap to stop" else "Follow",
@@ -152,6 +144,79 @@ fun FlightSheet(vm: SkyViewModel, detail: PlaneDetail, favourite: Boolean) {
                 .clickable { vm.toggleFollow() }
                 .padding(horizontal = 16.dp, vertical = 8.dp),
         )
+    }
+}
+
+@Composable
+private fun RouteCard(route: FlightRoute?, lookedUp: Boolean, callsign: String) {
+    val from = route?.from
+    val to = route?.to
+    if (route == null || from == null || to == null) {
+        if (route != null && route.label.isNotBlank()) {
+            Text(route.label, color = SheetPaper, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            return
+        }
+        if (airlineName(callsign) == null) return
+        Text(
+            if (lookedUp) "Route unknown" else "Looking up route…",
+            color = SheetMuted,
+            fontSize = 12.sp,
+        )
+        return
+    }
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f)) {
+            Text(from.code, color = SheetPaper, fontSize = 22.sp, fontWeight = FontWeight.Bold)
+            Text(from.place, color = SheetMuted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+        Text("✈", color = SheetGold, fontSize = 16.sp, modifier = Modifier.padding(horizontal = 8.dp))
+        Column(Modifier.weight(1f), horizontalAlignment = Alignment.End) {
+            Text(to.code, color = SheetPaper, fontSize = 22.sp, fontWeight = FontWeight.Bold, textAlign = TextAlign.End)
+            Text(to.place, color = SheetMuted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, textAlign = TextAlign.End)
+        }
+    }
+    route.progressPct?.let { pct ->
+        Spacer(Modifier.height(8.dp))
+        Box(
+            Modifier
+                .fillMaxWidth()
+                .height(3.dp)
+                .clip(RoundedCornerShape(2.dp))
+                .background(Color(0x33FFFFFF)),
+        ) {
+            Box(
+                Modifier
+                    .fillMaxWidth((pct / 100f).coerceIn(0f, 1f))
+                    .height(3.dp)
+                    .background(SheetGold),
+            )
+        }
+    }
+    route.progress?.let { Text(it, color = SheetMuted, fontSize = 12.sp, modifier = Modifier.padding(top = 4.dp)) }
+    route.eta?.let { Text(it, color = SheetGold, fontSize = 12.sp, modifier = Modifier.padding(top = 2.dp)) }
+}
+
+@Composable
+private fun FlightNumbers(detail: PlaneDetail) {
+    Row(Modifier.fillMaxWidth()) {
+        FlightNumber(
+            Modifier.weight(1f),
+            "Altitude",
+            when {
+                detail.resting -> "Resting"
+                detail.onGround -> "On ground"
+                else -> detail.altitude
+            },
+        )
+        FlightNumber(Modifier.weight(1f), "Ground speed", detail.speed, TextAlign.End)
+    }
+}
+
+@Composable
+private fun FlightNumber(modifier: Modifier, label: String, value: String, align: TextAlign = TextAlign.Start) {
+    Column(modifier, horizontalAlignment = if (align == TextAlign.End) Alignment.End else Alignment.Start) {
+        Text(value, color = SheetPaper, fontSize = 20.sp, fontWeight = FontWeight.Bold, textAlign = align, maxLines = 1)
+        Text(label, color = SheetMuted, fontSize = 11.sp, textAlign = align)
     }
 }
 
@@ -237,23 +302,83 @@ fun AirportSheet(vm: SkyViewModel, airport: Airport, favourite: Boolean) {
     }
 }
 
+/** One control for aircraft kinds. The list can grow without becoming a horizontal scroll. */
 @Composable
-fun TypeChips(vm: SkyViewModel, active: Set<TypeChip>) {
-    Row(Modifier.horizontalScroll(rememberScrollState())) {
+fun TypeFilter(
+    active: Set<TypeChip>,
+    open: Boolean,
+    onToggle: (TypeChip) -> Unit,
+    onClear: () -> Unit,
+    onButton: () -> Unit,
+) {
+    val selected = active.isNotEmpty()
+    val summary = if (active.isEmpty()) "All aircraft" else active.joinToString { it.label }
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(999.dp))
+            .background(if (selected) SheetGold else SheetPanel)
+            .border(1.dp, if (selected) SheetGold else SheetLine, RoundedCornerShape(999.dp))
+            .clickable(onClick = onButton)
+            .padding(horizontal = 12.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            summary,
+            color = if (selected) SheetInk else SheetPaper,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.Bold,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+        Text(
+            if (open) "▴" else "▾",
+            color = if (selected) SheetInk else SheetPaper,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.Bold,
+        )
+    }
+    if (!open) return
+    Column(
+        Modifier
+            .padding(top = 6.dp)
+            .fillMaxWidth()
+            .heightIn(max = 320.dp)
+            .clip(RoundedCornerShape(14.dp))
+            .background(Color(0xF0080B10))
+            .border(1.dp, SheetLine, RoundedCornerShape(14.dp))
+            .verticalScroll(rememberScrollState()),
+    ) {
+        Text(
+            if (selected) "Several choices show all of them." else "Nothing selected shows every aircraft.",
+            color = SheetMuted,
+            fontSize = 12.sp,
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+        )
         for (chip in TypeChip.entries) {
             val on = chip in active
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .clickable { onToggle(chip) }
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text(chip.label, color = if (on) SheetGold else SheetPaper, fontSize = 14.sp, fontWeight = FontWeight.Bold)
+                    Text(chip.detail, color = SheetMuted, fontSize = 12.sp)
+                }
+                Text(if (on) "✓" else "", color = SheetGold, fontSize = 16.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(start = 8.dp))
+            }
+        }
+        if (selected) {
             Text(
-                chip.label,
-                color = if (on) SheetInk else SheetPaper,
-                fontSize = 12.sp,
+                "Show all aircraft",
+                color = SheetGold,
+                fontSize = 13.sp,
                 fontWeight = FontWeight.Bold,
-                modifier = Modifier
-                    .padding(end = 6.dp)
-                    .clip(RoundedCornerShape(999.dp))
-                    .background(if (on) SheetGold else SheetPanel)
-                    .border(1.dp, if (on) SheetGold else SheetLine, RoundedCornerShape(999.dp))
-                    .clickable { vm.toggleChip(chip) }
-                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                modifier = Modifier.clickable(onClick = onClear).padding(horizontal = 12.dp, vertical = 10.dp),
             )
         }
     }

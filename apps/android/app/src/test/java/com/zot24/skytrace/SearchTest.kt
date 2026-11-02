@@ -46,6 +46,8 @@ class SearchTest {
         assertEquals(listOf("a1b2c3"), searchPlanes(planes, "N525 heli").map { it.hex })
         assertTrue(planeMatchesType(bareHeli, typeMatch("helicopter")!!))
         assertTrue(planeMatchesType(jet, typeMatch("737")!!))
+        assertEquals("Private jets", typeMatch("private jets")?.label)
+        assertEquals("Small planes", typeMatch("small planes")?.label)
         assertEquals("737", typeMatch("boeing 737")?.label)
         assertEquals("Black Hawk", typeMatch("black hawk")?.label)
         assertEquals("Cessna", typeMatch("cessna 172")?.label)
@@ -56,9 +58,28 @@ class SearchTest {
         assertNull(typeMatch("N12345"))
 
         val focus = typeMatch("737")!!
-        val shown = planesForFrame(planes, emptySet(), focus, pins = setOf("a1b2c3"), favourites = emptySet())
+        val shown = planesForFrame(planes, emptySet(), focus, held = setOf("a1b2c3"), favourites = emptySet())
         assertEquals(setOf("abcdef", "a1b2c3"), shown.map { it.hex }.toSet())
         val helis = planesForFrame(planes, setOf(TypeChip.HELIS), null, emptySet(), emptySet())
         assertEquals(setOf("a1b2c3", "h60001", "bare01"), helis.map { it.hex }.toSet())
+    }
+
+    @Test
+    fun typeChoiceKeepsItsKindAndDropsAFavouriteOfAnotherKind() {
+        val airliner = plane("air", "DAL1", "B738", "N1", Silhouette.NARROW_BODY)
+        val jet = plane("jet", "N1GJ", "C700", "N1GJ", Silhouette.BIZJET)
+        val small = plane("sma", "N172", "C172", "N172", Silhouette.LIGHT_PISTON)
+        val heli = plane("hel", "N44", "R44", "N44", Silhouette.HELI_LIGHT)
+        val unknown = plane("unk", "", "", "", Silhouette.UNKNOWN)
+        val planes = listOf(airliner, jet, small, heli, unknown)
+
+        val jets = planesForFrame(planes, setOf(TypeChip.BIZJETS), null, held = setOf("hel"), favourites = setOf("air"))
+        assertEquals(setOf("jet", "hel"), jets.map { it.hex }.toSet())
+        val liners = planesForFrame(planes, setOf(TypeChip.AIRLINERS), null, emptySet(), emptySet())
+        assertEquals(listOf("air"), liners.map { it.hex })
+        val favs = planesForFrame(planes, setOf(TypeChip.FAVOURITES), null, emptySet(), favourites = setOf("air"))
+        assertEquals(listOf("air"), favs.map { it.hex })
+        val all = planesForFrame(planes, emptySet(), null, emptySet(), favourites = setOf("air"))
+        assertEquals(planes.map { it.hex }.toSet(), all.map { it.hex }.toSet())
     }
 }

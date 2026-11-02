@@ -22,6 +22,7 @@ import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -67,6 +68,7 @@ fun SkyScreen(vm: SkyViewModel = viewModel()) {
     var focused by remember { mutableStateOf(false) }
     var resultsOpen by remember { mutableStateOf(false) }
     var about by remember { mutableStateOf(false) }
+    var filterOpen by remember { mutableStateOf(false) }
     var fpsLine by remember { mutableStateOf<String?>(null) }
     val hits = if (query.isBlank()) emptyList() else searchAirports(vm.airports, query)
     val showFavs = focused && query.isBlank()
@@ -78,10 +80,15 @@ fun SkyScreen(vm: SkyViewModel = viewModel()) {
         keyboard?.hide()
         focusManager.clearFocus(force = true)
         resultsOpen = false
+        filterOpen = false
     }
     val clearQuery = {
         hideResults()
         if (query.isNotEmpty()) query = ""
+    }
+    val goToAirport = { airport: Airport ->
+        vm.focusAirport(airport)
+        clearQuery()
     }
     // Any path that opens a sheet (search pick, favourite, widget link) closes the search dropdown first.
     val lifecycle = androidx.lifecycle.compose.LocalLifecycleOwner.current.lifecycle
@@ -102,9 +109,10 @@ fun SkyScreen(vm: SkyViewModel = viewModel()) {
     val mapStyle by vm.mapStyle.collectAsState()
     val showOverlay = BuildConfig.DEBUG && SyntheticTraffic.overlay
     val listOpen = resultsOpen || (focused && query.isBlank())
-    BackHandler(enabled = about || searchOpen || vm.detail != null || vm.picker.isNotEmpty() || vm.airportSheet != null) {
+    BackHandler(enabled = about || filterOpen || searchOpen || vm.detail != null || vm.picker.isNotEmpty() || vm.airportSheet != null) {
         when {
             about -> about = false
+            filterOpen -> filterOpen = false
             listOpen -> clearQuery()
             vm.picker.isNotEmpty() -> vm.closePicker()
             vm.airportSheet != null -> vm.closeAirport()
@@ -187,16 +195,21 @@ fun SkyScreen(vm: SkyViewModel = viewModel()) {
                     onValueChange = {
                         query = it
                         resultsOpen = it.isNotBlank()
+                        if (it.isNotBlank()) filterOpen = false
                     },
                     textStyle = TextStyle(color = Paper, fontSize = 14.sp),
                     cursorBrush = SolidColor(Gold),
                     singleLine = true,
                     keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search, autoCorrectEnabled = false),
+                    keyboardActions = KeyboardActions(onSearch = { hits.firstOrNull()?.let(goToAirport) }),
                     modifier = Modifier
                         .weight(1f)
                         .onFocusChanged {
                             focused = it.isFocused
-                            if (it.isFocused && query.isNotBlank()) resultsOpen = true
+                            if (it.isFocused) {
+                                filterOpen = false
+                                if (query.isNotBlank()) resultsOpen = true
+                            }
                         }
                         .padding(vertical = 4.dp),
                     decorationBox = { inner ->
@@ -206,6 +219,9 @@ fun SkyScreen(vm: SkyViewModel = viewModel()) {
                         inner()
                     },
                 )
+                hits.firstOrNull()?.let { airport ->
+                    GoChip { goToAirport(airport) }
+                }
                 if (searchOpen) {
                     Text(
                         "×",
@@ -224,7 +240,21 @@ fun SkyScreen(vm: SkyViewModel = viewModel()) {
                 )
             }
             Spacer(Modifier.height(8.dp))
-            TypeChips(vm, chips)
+            TypeFilter(
+                chips,
+                filterOpen,
+                onToggle = vm::toggleChip,
+                onClear = vm::clearChips,
+                onButton = {
+                    val next = !filterOpen
+                    filterOpen = next
+                    if (next) {
+                        keyboard?.hide()
+                        focusManager.clearFocus(force = true)
+                        resultsOpen = false
+                    }
+                },
+            )
             val aircraftHits = vm.aircraftHits
             if ((showFavs || resultsOpen) && (hits.isNotEmpty() || showFavs || aircraftHits.isNotEmpty())) {
                 Column(
@@ -236,11 +266,11 @@ fun SkyScreen(vm: SkyViewModel = viewModel()) {
                         .border(1.dp, Line, Pill),
                 ) {
                     if (showFavs) {
-                        FavouriteBlock(vm, favAirports, favAircraft)
+                        FavouriteBlock(vm, favAirports, favAircraft) { hideResults() }
                     }
                     aircraftHits.forEach { hit -> AircraftHitRow(vm, hit, hideResults) }
                     hits.forEach { airport ->
-                        AirportRow(airport, favAirports.contains(airport.icao), { vm.focusAirport(airport); clearQuery() }) {
+                        AirportRow(airport, favAirports.contains(airport.icao), { goToAirport(airport) }) {
                             vm.toggleAirport(airport.icao)
                         }
                     }
@@ -277,7 +307,7 @@ fun SkyScreen(vm: SkyViewModel = viewModel()) {
 }
 
 @Composable
-private fun FavouriteBlock(vm: SkyViewModel, airports: Set<String>, aircraft: Set<String>) {
+private fun FavouriteBlock(vm: SkyViewModel, airports: Set<String>, aircraft: Set<String>, onLeave: () -> Unit) {
     val airportHits = vm.airports.filter { airports.contains(it.icao) }.take(8)
     val now = System.currentTimeMillis()
     val seen by vm.lastSeen.collectAsState()
@@ -289,13 +319,13 @@ private fun FavouriteBlock(vm: SkyViewModel, airports: Set<String>, aircraft: Se
         val plane = vm.fleet.one(hex, now)
         val sighting = seen[hex]
         when {
-            plane != null -> AircraftRow(plane.callsign.ifBlank { hex.uppercase(Locale.US) }, null) { vm.focusAircraft(hex) }
-            sighting != null -> AircraftRow(sighting.callsign.ifBlank { hex.uppercase(Locale.US) }, vm.lastSeenText(sighting, now)) { vm.showLastSeen(sighting) }
+            plane != null -> AircraftRow(plane.callsign.ifBlank { hex.uppercase(Locale.US) }, null) { vm.focusAircraft(hex); onLeave() }
+            sighting != null -> AircraftRow(sighting.callsign.ifBlank { hex.uppercase(Locale.US) }, vm.lastSeenText(sighting, now)) { vm.showLastSeen(sighting); onLeave() }
             else -> AircraftRow(hex.uppercase(Locale.US), "not seen on this phone yet") {}
         }
     }
     airportHits.forEach { airport ->
-        AirportRow(airport, favourite = true, onPick = { vm.focusAirport(airport) }) { vm.toggleAirport(airport.icao) }
+        AirportRow(airport, favourite = true, onPick = { vm.focusAirport(airport); onLeave() }) { vm.toggleAirport(airport.icao) }
     }
 }
 
@@ -349,6 +379,7 @@ private fun AirportRow(airport: Airport, favourite: Boolean, onPick: () -> Unit,
                 overflow = TextOverflow.Ellipsis,
             )
         }
+        GoChip(onPick)
         Text(
             if (favourite) "★" else "☆",
             color = Gold,
@@ -356,6 +387,22 @@ private fun AirportRow(airport: Airport, favourite: Boolean, onPick: () -> Unit,
             modifier = Modifier.clickable(onClick = onStar).padding(8.dp),
         )
     }
+}
+
+@Composable
+private fun GoChip(onGo: () -> Unit) {
+    Text(
+        "Go",
+        color = Ink,
+        fontSize = 12.sp,
+        fontWeight = FontWeight.Bold,
+        modifier = Modifier
+            .padding(start = 8.dp)
+            .clip(RoundedCornerShape(999.dp))
+            .background(Gold)
+            .clickable(onClick = onGo)
+            .padding(horizontal = 10.dp, vertical = 4.dp),
+    )
 }
 
 @Composable

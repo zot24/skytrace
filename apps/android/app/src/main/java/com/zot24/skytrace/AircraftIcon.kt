@@ -8,7 +8,7 @@ import kotlin.math.sqrt
 
 private fun iconDrawable(kind: Silhouette): Int = when (kind) {
     Silhouette.WIDE_BODY -> R.drawable.ic_ac_wide_body
-    Silhouette.NARROW_BODY -> R.drawable.ic_ac_narrow_body
+    Silhouette.NARROW_BODY, Silhouette.UNKNOWN -> R.drawable.ic_ac_narrow_body
     Silhouette.REGIONAL_JET -> R.drawable.ic_ac_regional_jet
     Silhouette.BIZJET -> R.drawable.ic_ac_bizjet
     Silhouette.TURBOPROP -> R.drawable.ic_ac_turboprop

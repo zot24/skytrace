@@ -8,6 +8,7 @@ const val LOW_ZOOM_PUSH_MS = 200L
 const val HIGH_ZOOM_PUSH_MS = 50L
 const val PLANE_LAYER_ID = "plane-symbols"
 const val HIT_HALF_DP = 32f
+const val GROUND_SPREAD_DP = 40.0
 
 data class PlaneHit(val hex: String, val x: Float, val y: Float)
 
@@ -127,6 +128,36 @@ fun planesInHitBox(
     return hits
 }
 
+fun routeSignature(route: List<List<Pair<Double, Double>>>): Int {
+    var signature = route.size
+    for (segment in route) {
+        signature = signature * 31 + segment.size
+        val tip = segment.lastOrNull() ?: continue
+        signature = signature * 31 + tip.first.hashCode()
+        signature = signature * 31 + tip.second.hashCode()
+    }
+    return signature
+}
+
+fun appendRouteJson(out: StringBuilder, route: List<List<Pair<Double, Double>>>) {
+    out.setLength(0)
+    out.append("{\"type\":\"FeatureCollection\",\"features\":[")
+    var written = 0
+    for (segment in route) {
+        if (segment.size < 2) continue
+        if (written > 0) out.append(',')
+        written += 1
+        out.append("{\"type\":\"Feature\",\"geometry\":{\"type\":\"LineString\",\"coordinates\":[")
+        for (i in segment.indices) {
+            if (i > 0) out.append(',')
+            val (lat, lon) = segment[i]
+            out.append('[').append(lon).append(',').append(lat).append(']')
+        }
+        out.append("]}}")
+    }
+    out.append("]}")
+}
+
 fun trailSignature(trails: List<List<TrailPoint>>): Int {
     var signature = trails.size
     for (segment in trails) {
@@ -138,7 +169,7 @@ fun trailSignature(trails: List<List<TrailPoint>>): Int {
     return signature
 }
 
-fun appendPlaneJson(out: StringBuilder, planes: List<VisiblePlane>, selected: String?, pins: Set<String>, favourites: Set<String>) {
+fun appendPlaneJson(out: StringBuilder, planes: List<VisiblePlane>, selected: String?, held: Set<String>, favourites: Set<String>) {
     out.setLength(0)
     out.append("{\"type\":\"FeatureCollection\",\"features\":[")
     for (i in planes.indices) {
@@ -160,9 +191,14 @@ fun appendPlaneJson(out: StringBuilder, planes: List<VisiblePlane>, selected: St
         out.append(",\"sel\":")
         out.append(plane.hex == selected)
         out.append(",\"pin\":")
-        out.append(plane.hex in pins)
+        out.append(plane.hex in held)
         out.append(",\"fav\":")
         out.append(plane.hex in favourites)
+        out.append(",\"gnd\":")
+        out.append(isParked(plane.altFt, plane.gsKt))
+        out.append(",\"cs\":\"")
+        appendJsonString(out, plane.callsign.ifBlank { plane.reg })
+        out.append('"')
         out.append("},\"geometry\":{\"type\":\"Point\",\"coordinates\":[")
         out.append(plane.lon)
         out.append(',')

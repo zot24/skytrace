@@ -8,6 +8,10 @@ import org.json.JSONArray
 import java.io.File
 import java.io.RandomAccessFile
 import java.util.concurrent.TimeUnit
+import kotlin.math.atan2
+import kotlin.math.cos
+import kotlin.math.sin
+import kotlin.math.sqrt
 
 /** Where a route came from, with the licence line the sheet shows under it. */
 enum class RouteCredit(val line: String) {
@@ -16,8 +20,20 @@ enum class RouteCredit(val line: String) {
 
 data class RouteResult(val airports: List<String>, val credit: RouteCredit)
 
+/** One end of a scheduled route, as the flight card draws it. */
+data class RouteEnd(val code: String, val place: String)
+
 /** What the flight sheet shows. Progress and ETA are null unless they can be computed from the position. */
-data class FlightRoute(val label: String, val progress: String?, val eta: String?, val credit: RouteCredit, val note: String?)
+data class FlightRoute(
+    val label: String,
+    val from: RouteEnd?,
+    val to: RouteEnd?,
+    val progress: String?,
+    val progressPct: Int?,
+    val eta: String?,
+    val credit: RouteCredit,
+    val note: String?,
+)
 
 /**
  * Callsign to scheduled route.
@@ -155,20 +171,103 @@ object RouteSource {
  * airports, with the plane airborne, moving and roughly on the line between them.
  */
 fun describeRoute(route: RouteResult, airports: Map<String, Airport>, plane: VisiblePlane, onGround: Boolean, now: Long): FlightRoute {
+    if (route.airports.isEmpty()) return FlightRoute("", null, null, null, null, null, route.credit, null)
     val label = route.airports.joinToString(" → ") { code -> airports[code]?.iata?.ifBlank { null } ?: code }
-    val note: String? = null
-    val from = airports[route.airports.first()]
-    val to = airports[route.airports.last()]
-    if (route.airports.size != 2 || from == null || to == null || onGround || plane.gsKt < 80) {
-        return FlightRoute(label, null, null, route.credit, note)
-    }
-    val total = distanceNm(from.lat, from.lon, to.lat, to.lon)
-    val done = distanceNm(from.lat, from.lon, plane.lat, plane.lon)
-    val left = distanceNm(plane.lat, plane.lon, to.lat, to.lon)
-    if (total < 20 || done + left > total * 1.15 + 30) return FlightRoute(label, null, null, route.credit, note)
+    val origin = airports[route.airports.first()]
+    val destination = airports[route.airports.last()]
+    val from = origin?.let(::routeEnd)
+    val to = if (route.airports.size >= 2) destination?.let(::routeEnd) else null
+    fun bare() = FlightRoute(label, from, to, null, null, null, route.credit, null)
+    if (route.airports.size != 2 || origin == null || destination == null || onGround || plane.gsKt < 80) return bare()
+    val total = distanceNm(origin.lat, origin.lon, destination.lat, destination.lon)
+    val done = distanceNm(origin.lat, origin.lon, plane.lat, plane.lon)
+    val left = distanceNm(plane.lat, plane.lon, destination.lat, destination.lon)
+    if (total < 20 || done + left > total * 1.15 + 30) return bare()
     val pct = (100 * done / (done + left)).toInt().coerceIn(0, 100)
     val minutes = (left / plane.gsKt * 60).toInt()
     val clock = java.text.SimpleDateFormat("HH:mm", java.util.Locale.US).format(java.util.Date(now + minutes * 60_000L))
     val eta = "~$clock (${if (minutes >= 60) "${minutes / 60} h ${minutes % 60} min" else "$minutes min"} at current speed)"
-    return FlightRoute(label, "$pct% · ${left.toInt()} nm to go", eta, route.credit, note)
+    return FlightRoute(label, from, to, "$pct% · ${left.toInt()} nm to go", pct, eta, route.credit, null)
+}
+
+private fun routeEnd(airport: Airport) = RouteEnd(airport.iata.ifBlank { airport.icao }, airport.city.ifBlank { airport.name })
+
+/**
+ * Great-circle line through [stops], as lat/lon pairs. A leg that crosses the date line
+ * comes back as two segments so the map does not draw it the long way across the world.
+ */
+fun routeLine(stops: List<Pair<Double, Double>>): List<List<Pair<Double, Double>>> {
+    if (stops.size < 2) return emptyList()
+    val points = ArrayList<Pair<Double, Double>>()
+    for (leg in 0 until stops.lastIndex) {
+        val start = stops[leg]
+        val end = stops[leg + 1]
+        val steps = (distanceNm(start.first, start.second, end.first, end.second) / 60.0).toInt().coerceIn(1, 48)
+        if (points.isEmpty()) points.add(start)
+        for (step in 1..steps) {
+            points.add(geodesic(start.first, start.second, end.first, end.second, step.toDouble() / steps))
+        }
+    }
+    return splitDateLine(points)
+}
+
+private fun geodesic(lat1: Double, lon1: Double, lat2: Double, lon2: Double, fraction: Double): Pair<Double, Double> {
+    val p1 = Math.toRadians(lat1)
+    val l1 = Math.toRadians(lon1)
+    val p2 = Math.toRadians(lat2)
+    val l2 = Math.toRadians(lon2)
+    val dp = p2 - p1
+    val dl = l2 - l1
+    val h = sin(dp / 2) * sin(dp / 2) + cos(p1) * cos(p2) * sin(dl / 2) * sin(dl / 2)
+    val d = 2 * atan2(sqrt(h), sqrt(1 - h.coerceAtMost(1.0)))
+    if (d < 1e-8) return lat2 to lon2
+    val a = sin((1 - fraction) * d) / sin(d)
+    val b = sin(fraction * d) / sin(d)
+    val x = a * cos(p1) * cos(l1) + b * cos(p2) * cos(l2)
+    val y = a * cos(p1) * sin(l1) + b * cos(p2) * sin(l2)
+    val z = a * sin(p1) + b * sin(p2)
+    val lat = Math.toDegrees(atan2(z, sqrt(x * x + y * y)))
+    var lon = Math.toDegrees(atan2(y, x))
+    while (lon > 180.0) lon -= 360.0
+    while (lon < -180.0) lon += 360.0
+    return lat to lon
+}
+
+private fun splitDateLine(points: List<Pair<Double, Double>>): List<List<Pair<Double, Double>>> {
+    if (points.size < 2) return emptyList()
+    val segments = ArrayList<List<Pair<Double, Double>>>()
+    var segment = ArrayList<Pair<Double, Double>>()
+    segment.add(points[0])
+    var prevLon = points[0].second
+    for (index in 1 until points.size) {
+        val lat = points[index].first
+        var lon = points[index].second
+        var delta = lon - prevLon
+        while (delta > 180.0) {
+            lon -= 360.0
+            delta -= 360.0
+        }
+        while (delta < -180.0) {
+            lon += 360.0
+            delta += 360.0
+        }
+        if (lon > 180.0 || lon < -180.0) {
+            val boundary = if (lon > 180.0) 180.0 else -180.0
+            val span = lon - prevLon
+            val crossed = if (span == 0.0) lat else segment.last().first + (lat - segment.last().first) * ((boundary - prevLon) / span)
+            segment.add(crossed to boundary)
+            if (segment.size >= 2) segments.add(segment)
+            val wrappedBoundary = if (boundary > 0) -180.0 else 180.0
+            val wrapped = if (lon > 180.0) lon - 360.0 else lon + 360.0
+            segment = ArrayList()
+            segment.add(crossed to wrappedBoundary)
+            segment.add(lat to wrapped)
+            prevLon = wrapped
+        } else {
+            segment.add(lat to lon)
+            prevLon = lon
+        }
+    }
+    if (segment.size >= 2) segments.add(segment)
+    return segments
 }

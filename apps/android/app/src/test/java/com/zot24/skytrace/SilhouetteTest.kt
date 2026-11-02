@@ -34,7 +34,12 @@ class SilhouetteTest {
         assertEquals(Silhouette.BIZJET, silhouetteFor(null, "A6"))
         assertEquals(Silhouette.LIGHT_PISTON, silhouetteFor(null, "A1"))
         assertEquals(Silhouette.HELI_MEDIUM, silhouetteFor(null, "A7"))
-        assertEquals(Silhouette.NARROW_BODY, silhouetteFor(null, null))
-        assertEquals(Silhouette.NARROW_BODY, silhouetteFor("  ", "nope"))
+        assertEquals(Silhouette.UNKNOWN, silhouetteFor(null, null))
+        assertEquals(Silhouette.UNKNOWN, silhouetteFor("  ", "nope"))
+        assertEquals(Silhouette.BIZJET, silhouetteFor("C700", "A2"))
+        assertEquals(Silhouette.BIZJET, silhouetteFor("PC24", "A2"))
+        assertEquals(Silhouette.BIZJET, silhouetteFor("SF50", "A1"))
+        assertEquals(Silhouette.TURBOPROP, silhouetteFor("GA8C", "A3"))
+        assertEquals(Silhouette.REGIONAL_JET, silhouetteFor("E135", null))
     }
 }

@@ -12,6 +12,8 @@ enum class Silhouette {
     HELI_LIGHT,
     HELI_MEDIUM,
     HELI_HEAVY,
+    /** No type code and no emitter category. Drawn, and hidden once a type filter is on. */
+    UNKNOWN,
 }
 
 fun iconScale(kind: Silhouette): Double = when (kind) {
@@ -22,7 +24,8 @@ fun iconScale(kind: Silhouette): Double = when (kind) {
     Silhouette.TURBOPROP,
     Silhouette.HELI_LIGHT,
     Silhouette.HELI_MEDIUM,
-    Silhouette.HELI_HEAVY -> 1.0
+    Silhouette.HELI_HEAVY,
+    Silhouette.UNKNOWN -> 1.0
 }
 
 fun silhouetteFor(typeCode: String?, emitterCategory: String?): Silhouette {
@@ -60,7 +63,7 @@ fun categoryFallback(emitterCategory: String?): Silhouette {
         "A6" -> Silhouette.BIZJET
         "A1", "B1", "B4", "B6" -> Silhouette.LIGHT_PISTON
         "A7" -> Silhouette.HELI_MEDIUM
-        else -> Silhouette.NARROW_BODY
+        else -> Silhouette.UNKNOWN
     }
 }
 
@@ -103,6 +106,8 @@ private val prefixes: List<Pair<String, Silhouette>> = listOf(
     "MD9" to Silhouette.NARROW_BODY,
     "T204" to Silhouette.NARROW_BODY,
     "B712" to Silhouette.NARROW_BODY,
+    "E135" to Silhouette.REGIONAL_JET,
+    "E145" to Silhouette.REGIONAL_JET,
     "E170" to Silhouette.REGIONAL_JET,
     "E75" to Silhouette.REGIONAL_JET,
     "E190" to Silhouette.REGIONAL_JET,
@@ -127,6 +132,7 @@ private val prefixes: List<Pair<String, Silhouette>> = listOf(
     "C550" to Silhouette.BIZJET,
     "C560" to Silhouette.BIZJET,
     "C680" to Silhouette.BIZJET,
+    "C700" to Silhouette.BIZJET,
     "C750" to Silhouette.BIZJET,
     "C56" to Silhouette.BIZJET,
     "C68" to Silhouette.BIZJET,
@@ -135,6 +141,7 @@ private val prefixes: List<Pair<String, Silhouette>> = listOf(
     "GLEX" to Silhouette.BIZJET,
     "GL5T" to Silhouette.BIZJET,
     "GL7T" to Silhouette.BIZJET,
+    "G150" to Silhouette.BIZJET,
     "G280" to Silhouette.BIZJET,
     "CL30" to Silhouette.BIZJET,
     "CL35" to Silhouette.BIZJET,
@@ -150,6 +157,8 @@ private val prefixes: List<Pair<String, Silhouette>> = listOf(
     "E550" to Silhouette.BIZJET,
     "GALX" to Silhouette.BIZJET,
     "PRM1" to Silhouette.BIZJET,
+    "PC24" to Silhouette.BIZJET,
+    "SF50" to Silhouette.BIZJET,
     "HDJT" to Silhouette.BIZJET,
     "H25" to Silhouette.BIZJET,
     "LJ" to Silhouette.BIZJET,
@@ -165,6 +174,7 @@ private val prefixes: List<Pair<String, Silhouette>> = listOf(
     "SF34" to Silhouette.TURBOPROP,
     "B190" to Silhouette.TURBOPROP,
     "BE20" to Silhouette.TURBOPROP,
+    "GA8" to Silhouette.TURBOPROP,
     "C208" to Silhouette.TURBOPROP,
     "C130" to Silhouette.TURBOPROP,
     "C30J" to Silhouette.TURBOPROP,

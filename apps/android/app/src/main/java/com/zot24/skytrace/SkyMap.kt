@@ -189,6 +189,7 @@ fun SkyMap(
                 map.uiSettings.isAttributionEnabled = false
                 val planeJson = StringBuilder(64 * 1024)
                 val trailJson = StringBuilder(4 * 1024)
+                val routeJson = StringBuilder(4 * 1024)
                 holder.onStyleReady = {
                     if (holder.loadedStyle == MapStyle.SATELLITE) SatellitePrefetch.maybePrefetch(mapView.context, map)
                     if (holder.callback == null) {
@@ -232,10 +233,18 @@ fun SkyMap(
                             val picture = vm.prepareFrame(System.currentTimeMillis(), view, zoom)
                             val selected = vm.selected
                             val favourites = vm.favouriteAircraft.value
-                            val pins = HashSet<String>(favourites)
-                            selected?.let { pins += it }
-                            vm.followHex?.let { pins += it }
-                            val signature = trailSignature(picture.trails) * 31 + pins.hashCode()
+                            val held = HashSet<String>(2)
+                            selected?.let { held += it }
+                            vm.followHex?.let { held += it }
+                            val pins = HashSet<String>(favourites.size + held.size)
+                            pins.addAll(favourites)
+                            pins.addAll(held)
+                            // Chip and type-search changes have to rebuild the source even when nothing has moved.
+                            val signature = trailSignature(picture.trails) * 31 +
+                                routeSignature(picture.route) +
+                                pins.hashCode() +
+                                vm.typeChips.value.hashCode() +
+                                (vm.typeFocusLabel?.hashCode() ?: 0)
                             projectPlanes(map, picture.planes, holder)
                             if (holder.drawn.unchanged(picture.planes, holder.sx, holder.sy, selected, signature)) {
                                 val maintained = SystemClock.elapsedRealtime()
@@ -252,10 +261,11 @@ fun SkyMap(
                             try {
                                 geoExecutor.execute {
                                     val built = try {
-                                        appendPlaneJson(planeJson, picture.planes, selected, pins, favourites)
+                                        appendPlaneJson(planeJson, picture.planes, selected, held, favourites)
                                         val planeBody = planeJson.toString()
                                         appendTrailJson(trailJson, picture.trails)
-                                        planeBody to trailJson.toString()
+                                        appendRouteJson(routeJson, picture.route)
+                                        Triple(planeBody, trailJson.toString(), routeJson.toString())
                                     } catch (error: Exception) {
                                         Log.e("skytrace-geo", "plane frame failed", error)
                                         null
@@ -268,6 +278,10 @@ fun SkyMap(
                                                 if (picture.trails.isNotEmpty() || !holder.trailClear) {
                                                     holder.trailSource?.setGeoJson(built.second)
                                                     holder.trailClear = picture.trails.isEmpty()
+                                                }
+                                                if (picture.route.isNotEmpty() || !holder.routeClear) {
+                                                    holder.routeSource?.setGeoJson(built.third)
+                                                    holder.routeClear = picture.route.isEmpty()
                                                 }
                                                 holder.drawn.commit(picture.planes, screenX, screenY, selected, signature)
                                                 holder.drawnPlanes = picture.planes.size
@@ -369,6 +383,7 @@ private class MapHolder {
     var style: Style? = null
     var planesSource: GeoJsonSource? = null
     var trailSource: GeoJsonSource? = null
+    var routeSource: GeoJsonSource? = null
     var loadedStyle: MapStyle? = null
     var wantedStyle: MapStyle = MapStyle.DARK
     var onStyleReady: (() -> Unit)? = null
@@ -392,6 +407,7 @@ private class MapHolder {
     var userMoved: Boolean = false
     var followJump: Boolean = false
     var trailClear: Boolean = true
+    var routeClear: Boolean = true
     var desired: CameraJump = BUSY_OPENING
     var touchX: Float = 0f
     var touchY: Float = 0f
@@ -446,7 +462,9 @@ private fun applyStyle(map: MapLibreMap, holder: MapHolder, vm: SkyViewModel, ma
         holder.airportsSent = vm.airports.isNotEmpty()
         holder.planesSource = style.getSourceAs("planes")
         holder.trailSource = style.getSourceAs("trail")
+        holder.routeSource = style.getSourceAs("route")
         holder.trailClear = false
+        holder.routeClear = false
         holder.drawn.reset()
         holder.style = style
         if (!holder.appliedOpening) applyOpening(map, holder)
@@ -526,6 +544,7 @@ private fun install(style: Style, airports: List<Airport>, context: Context): Pl
         style.addImage(kind.name, iconCache.getOrPut(kind) { aircraftIcon(context, kind) }, true)
     }
     style.addSource(GeoJsonSource("airports", airportsJson(airports)))
+    style.addSource(GeoJsonSource("route", EMPTY))
     style.addSource(GeoJsonSource("trail", EMPTY))
     style.addSource(GeoJsonSource("planes", EMPTY))
 
@@ -627,13 +646,44 @@ private fun install(style: Style, airports: List<Airport>, context: Context): Pl
             ),
         ),
     )
+    val routeLine = LineLayer("route-line", "route").withProperties(
+        PropertyFactory.lineColor(Expression.color(0xFFE4B15A.toInt())),
+        PropertyFactory.lineOpacity(0.9f),
+        PropertyFactory.lineCap(Property.LINE_CAP_BUTT),
+        PropertyFactory.lineJoin(Property.LINE_JOIN_ROUND),
+        PropertyFactory.lineDasharray(arrayOf(1.4f, 1.1f)),
+        PropertyFactory.lineWidth(
+            Expression.interpolate(
+                Expression.linear(),
+                Expression.zoom(),
+                Expression.stop(1, 1.2),
+                Expression.stop(6, 1.8),
+                Expression.stop(11, 2.6),
+            ),
+        ),
+    )
     style.addLayer(large)
     style.addLayer(medium)
     style.addLayer(labels)
+    style.addLayer(routeLine)
     style.addLayer(line("trail-glow", altitudeColor(), 0.35f, 1.5f, Expression.stop(1, 10), Expression.stop(6, 14), Expression.stop(10, 18), Expression.stop(14, 24)))
     style.addLayer(line("trail-casing", Expression.color(0xFF1A1004.toInt()), 0.95f, 0f, Expression.stop(1, 6), Expression.stop(6, 8), Expression.stop(10, 11), Expression.stop(14, 15)))
     style.addLayer(line("trail-core", altitudeColor(), 1f, 0f, Expression.stop(1, 3), Expression.stop(6, 4), Expression.stop(10, 5.5), Expression.stop(14, 7.5)))
+    val groundLabels = SymbolLayer("ground-labels", "planes").withFilter(Expression.eq(Expression.get("gnd"), true)).withProperties(
+        PropertyFactory.textField(Expression.get("cs")),
+        PropertyFactory.textFont(arrayOf("Noto Sans Regular")),
+        PropertyFactory.textSize(10f),
+        PropertyFactory.textColor("#E8ECF2"),
+        PropertyFactory.textHaloColor("rgba(4,6,10,0.9)"),
+        PropertyFactory.textHaloWidth(1.4f),
+        PropertyFactory.textAnchor(Property.TEXT_ANCHOR_TOP),
+        PropertyFactory.textOffset(arrayOf(0f, 1.2f)),
+        PropertyFactory.textAllowOverlap(false),
+        PropertyFactory.textOptional(true),
+    )
+    groundLabels.minZoom = GROUND_ZOOM.toFloat()
     style.addLayer(planes)
+    style.addLayer(groundLabels)
     return PlaneSymbols(planes)
 }
 
