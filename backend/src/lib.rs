@@ -3,6 +3,7 @@
 //!
 //! Everything except `shell` is plain Rust and is tested natively with `cargo test`.
 
+pub mod api;
 pub mod feeds;
 pub mod fuse;
 pub mod model;
