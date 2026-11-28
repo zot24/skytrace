@@ -10,3 +10,6 @@ pub mod model;
 pub mod motion;
 pub mod track;
 pub mod tracker;
+
+#[cfg(target_arch = "wasm32")]
+mod shell;
