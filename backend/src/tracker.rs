@@ -45,9 +45,9 @@ pub enum Write {
         fixes: u32,
         compared: u32,
         outliers: u32,
-        dev_p50_m: Option<f32>,
-        dev_p90_m: Option<f32>,
-        age_p50_s: Option<f32>,
+        dev_p50_m: Option<f64>,
+        dev_p90_m: Option<f64>,
+        age_p50_s: Option<f64>,
     },
 }
 
@@ -174,11 +174,15 @@ impl HourStats {
             fixes: self.fixes,
             compared: self.compared,
             outliers: self.outliers,
-            dev_p50_m: self.dev_p50_m(),
-            dev_p90_m: self.dev_p90_m(),
-            age_p50_s: self.age_p50_s(),
+            dev_p50_m: self.dev_p50_m().map(round1),
+            dev_p90_m: self.dev_p90_m().map(round1),
+            age_p50_s: self.age_p50_s().map(round1),
         }
     }
+}
+
+fn round1(v: f32) -> f64 {
+    (f64::from(v) * 10.0).round() / 10.0
 }
 
 fn hour_of(ms: i64) -> i64 {

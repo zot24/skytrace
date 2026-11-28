@@ -107,8 +107,9 @@ fn inside(boxes: &[Bbox], lat: f64, lon: f64) -> bool {
     boxes.iter().any(|b| lon >= b[0] && lon <= b[2] && lat >= b[1] && lat <= b[3])
 }
 
-fn round1(v: f32) -> f32 {
-    (v * 10.0).round() / 10.0
+/// One decimal, as `f64` so that JSON does not show the `f32` widening noise.
+fn round1(v: f32) -> f64 {
+    (f64::from(v) * 10.0).round() / 10.0
 }
 
 #[derive(Serialize)]
@@ -122,12 +123,12 @@ pub struct LiveRow<'a> {
     lon: f64,
     alt_ft: Option<i32>,
     ground: bool,
-    gs_kt: Option<f32>,
-    track: Option<f32>,
+    gs_kt: Option<f64>,
+    track: Option<f64>,
     fix_ms: i64,
     src: SourceId,
     kind: &'static str,
-    err_m: f32,
+    err_m: f64,
     sources: u8,
     agree: u8,
     conflict: bool,
@@ -148,8 +149,8 @@ fn live_row(c: &Craft) -> Option<LiveRow<'_>> {
         lon: f.lon,
         alt_ft: f.alt_ft,
         ground: f.ground,
-        gs_kt: f.gs_kt,
-        track: f.track_deg,
+        gs_kt: f.gs_kt.map(round1),
+        track: f.track_deg.map(round1),
         fix_ms: f.at_ms,
         src: f.source,
         kind: f.kind.name(),
@@ -238,10 +239,10 @@ fn fix_json(f: &Fix, now_ms: i64) -> Value {
         "lon": f.lon,
         "alt_ft": f.alt_ft,
         "ground": f.ground,
-        "gs_kt": f.gs_kt,
-        "track": f.track_deg,
+        "gs_kt": f.gs_kt.map(round1),
+        "track": f.track_deg.map(round1),
         "kind": f.kind.name(),
-        "epu_m": f.epu_m,
+        "epu_m": round1(f.epu_m),
     })
 }
 
