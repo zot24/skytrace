@@ -1,0 +1,6 @@
+//! skytrace backend: live aircraft positions from several free feeds, fused into one fix
+//! per aircraft, with a record of where each aircraft stood still and where it flew.
+//!
+//! Everything except `shell` is plain Rust and is tested natively with `cargo test`.
+
+pub mod model;
