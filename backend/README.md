@@ -31,6 +31,8 @@ curl 'http://127.0.0.1:8789/__scheduled?cron=*+*+*+*+*'
 curl 'http://127.0.0.1:8789/v1/aircraft?bbox=-1,51,1,52'
 ```
 
+`scripts/live-check.sh [ticks]` does the same for a few ticks and prints the per-feed counters, the live aircraft by feed and fix age, and how many open stays lie within 3 km of an airport. Set `WRANGLER` to use a local Wrangler.
+
 Each tick calls the real feeds, so mind the budgets in [Feeds and their terms](#feeds-and-their-terms). A tick takes 43 to 47 s, mostly the adsb.fi round. Wrangler keeps the SQLite state in `.wrangler/state`, so stays survive a restart.
 
 To poll OpenSky with an account, put the client credentials in `.dev.vars` for local runs, or set them with `wrangler secret put` for a deployed Worker:
