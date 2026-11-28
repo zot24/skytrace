@@ -3,4 +3,5 @@
 //!
 //! Everything except `shell` is plain Rust and is tested natively with `cargo test`.
 
+pub mod feeds;
 pub mod model;

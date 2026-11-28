@@ -1,0 +1,561 @@
+//! The boundary with the feeds: URLs, wire formats, cadence and backoff. Parsers are pure.
+
+use std::fmt;
+
+use serde_json::Value;
+
+use crate::model::{Fix, FixKind, Icao, MPS_PER_KT, SourceId, epu_m};
+
+pub const USER_AGENT: &str = "skytrace-backend (github.com/zot24/skytrace)";
+pub const FETCH_TIMEOUT_MS: i64 = 10_000;
+pub const OPENSKY_TOKEN_URL: &str =
+    "https://auth.opensky-network.org/auth/realms/opensky-network/protocol/openid-connect/token";
+/// A cached OpenSky token is replaced this long before it expires.
+pub const TOKEN_EARLY_MS: i64 = 60_000;
+
+/// readsb rows whose position is older than this are dropped at the parser.
+const MAX_SEEN_POS_S: f64 = 60.0;
+const FT_PER_M: f64 = 3.280_84;
+
+/// Cron ticks drift by a second or two. Without this slack a source due every 120 s
+/// would slip to 180 s whenever a tick starts a little early.
+pub const DUE_SLACK_MS: i64 = 5_000;
+const BACKOFF_BASE_MS: i64 = 60_000;
+const BACKOFF_CAP_MS: i64 = 30 * 60_000;
+
+/// Centre points of the 250 nm circles, as `(lat, lon)`. Same grid as `worker/index.ts`.
+#[rustfmt::skip]
+pub const TILES: [(f64, f64); 40] = [
+    (40.6, -73.8), (33.6, -84.4), (41.9, -87.6), (32.9, -97.0), (39.8, -104.7),
+    (34.0, -118.2), (47.5, -122.3), (25.8, -80.3), (43.7, -79.4), (61.2, -150.0),
+    (21.3, -157.9), (19.4, -99.1), (4.7, -74.1), (-23.4, -46.6), (-34.8, -58.4),
+    (51.5, -0.5), (50.0, 8.6), (41.9, 12.5), (40.4, -3.7), (59.3, 18.1),
+    (55.8, 37.6), (41.0, 29.0), (25.3, 55.4), (30.1, 31.4), (-26.1, 28.2),
+    (1.4, 103.8), (13.7, 100.5), (28.6, 77.2), (19.1, 72.9), (31.2, 121.5),
+    (39.9, 116.4), (22.3, 114.2), (35.7, 139.8), (37.6, 127.0), (-33.9, 151.2),
+    (-37.7, 145.0), (52.0, -30.0), (48.0, -15.0), (30.0, -45.0), (20.0, 160.0),
+];
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Coverage {
+    /// One call returns the whole world.
+    World,
+    /// Every tile, one request after another, each tick.
+    AllTiles,
+    /// One tile per call, round robin.
+    RoundRobin,
+}
+
+pub struct SourceSpec {
+    pub id: SourceId,
+    pub url: fn((f64, f64)) -> String,
+    pub parse: fn(&str) -> Result<Vec<Fix>, FeedError>,
+    /// Resolution of the feed's position timestamps.
+    pub time_resolution_ms: i64,
+    pub coverage: Coverage,
+    /// Minimum time between the start of one call and the next.
+    pub every_ms: i64,
+    /// Minimum time between request starts inside one round of tiles.
+    pub gap_ms: i64,
+}
+
+/// Indexed by `SourceId::index()`.
+pub static SOURCES: [SourceSpec; 3] = [
+    SourceSpec {
+        id: SourceId::OpenSky,
+        url: |_| "https://opensky-network.org/api/states/all".to_string(),
+        parse: parse_opensky,
+        time_resolution_ms: 1_000,
+        coverage: Coverage::World,
+        every_ms: OPENSKY_ANON_EVERY_MS,
+        gap_ms: 0,
+    },
+    SourceSpec {
+        id: SourceId::AdsbFi,
+        url: |(lat, lon)| format!("https://opendata.adsb.fi/api/v3/lat/{lat}/lon/{lon}/dist/250"),
+        parse: parse_adsbfi,
+        time_resolution_ms: 100,
+        coverage: Coverage::AllTiles,
+        every_ms: 0,
+        gap_ms: 1_100,
+    },
+    SourceSpec {
+        id: SourceId::AdsbLol,
+        url: |(lat, lon)| format!("https://api.adsb.lol/v2/point/{lat}/{lon}/250"),
+        parse: parse_adsblol,
+        time_resolution_ms: 100,
+        coverage: Coverage::RoundRobin,
+        every_ms: 180_000,
+        gap_ms: 0,
+    },
+];
+
+const OPENSKY_AUTH_EVERY_MS: i64 = 120_000;
+const OPENSKY_ANON_EVERY_MS: i64 = 900_000;
+
+pub fn spec(id: SourceId) -> &'static SourceSpec {
+    &SOURCES[id.index()]
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub enum FeedError {
+    Json(String),
+    Shape(&'static str),
+}
+
+impl fmt::Display for FeedError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            FeedError::Json(e) => write!(f, "bad JSON: {e}"),
+            FeedError::Shape(e) => write!(f, "unexpected shape: {e}"),
+        }
+    }
+}
+
+pub fn parse_adsbfi(body: &str) -> Result<Vec<Fix>, FeedError> {
+    parse_readsb(SourceId::AdsbFi, body)
+}
+
+pub fn parse_adsblol(body: &str) -> Result<Vec<Fix>, FeedError> {
+    parse_readsb(SourceId::AdsbLol, body)
+}
+
+fn parse_readsb(source: SourceId, body: &str) -> Result<Vec<Fix>, FeedError> {
+    let doc: Value = serde_json::from_str(body).map_err(|e| FeedError::Json(e.to_string()))?;
+    let now = num(&doc["now"]).ok_or(FeedError::Shape("no `now`"))?;
+    let rows = doc.get("ac").or_else(|| doc.get("aircraft")).ok_or(FeedError::Shape("no `ac` array"))?;
+    let rows = match rows {
+        Value::Array(rows) => rows.as_slice(),
+        Value::Null => &[],
+        _ => return Err(FeedError::Shape("`ac` is not an array")),
+    };
+    Ok(rows.iter().filter_map(|row| readsb_fix(source, now, row)).collect())
+}
+
+fn readsb_fix(source: SourceId, now_ms: f64, row: &Value) -> Option<Fix> {
+    let icao = Icao::parse(row["hex"].as_str()?)?;
+    let (lat, lon) = (num(&row["lat"])?, num(&row["lon"])?);
+    if !in_range(lat, lon) {
+        return None;
+    }
+    let seen_pos = num(&row["seen_pos"])?.max(0.0);
+    if seen_pos > MAX_SEEN_POS_S {
+        return None;
+    }
+    let kind = row["type"].as_str().map_or(FixKind::Other, FixKind::from_readsb);
+    let nac_p = row["nac_p"].as_u64().and_then(|n| u8::try_from(n).ok());
+    let ground = row["alt_baro"].as_str() == Some("ground");
+    let alt = num(&row["alt_baro"]).or_else(|| num(&row["alt_geom"]));
+    Some(Fix {
+        source,
+        icao,
+        at_ms: (now_ms - seen_pos * 1000.0).round() as i64,
+        lat,
+        lon,
+        alt_ft: alt.map(|a| a.round() as i32),
+        ground,
+        gs_kt: num(&row["gs"]).map(|v| v as f32),
+        track_deg: num(&row["track"]).or_else(|| num(&row["true_heading"])).map(|v| v as f32),
+        kind,
+        epu_m: epu_m(kind, nac_p),
+        callsign: text(&row["flight"]),
+        reg: text(&row["r"]),
+        type_code: text(&row["t"]),
+    })
+}
+
+pub fn parse_opensky(body: &str) -> Result<Vec<Fix>, FeedError> {
+    let doc: Value = serde_json::from_str(body).map_err(|e| FeedError::Json(e.to_string()))?;
+    let states = match &doc["states"] {
+        Value::Array(states) => states.as_slice(),
+        Value::Null if doc.get("time").is_some() => &[],
+        _ => return Err(FeedError::Shape("no `states` array")),
+    };
+    Ok(states.iter().filter_map(opensky_fix).collect())
+}
+
+fn opensky_fix(state: &Value) -> Option<Fix> {
+    let s = state.as_array()?;
+    let at = |i: usize| s.get(i).unwrap_or(&Value::Null);
+    let icao = Icao::parse(at(0).as_str()?)?;
+    let time_position = num(at(3))?;
+    let (lon, lat) = (num(at(5))?, num(at(6))?);
+    if !in_range(lat, lon) {
+        return None;
+    }
+    let kind = at(16).as_i64().map_or(FixKind::Other, FixKind::from_opensky);
+    let alt_m = num(at(7)).or_else(|| num(at(13)));
+    Some(Fix {
+        source: SourceId::OpenSky,
+        icao,
+        at_ms: (time_position * 1000.0).round() as i64,
+        lat,
+        lon,
+        alt_ft: alt_m.map(|m| (m * FT_PER_M).round() as i32),
+        ground: at(8).as_bool().unwrap_or(false),
+        gs_kt: num(at(9)).map(|mps| (mps / MPS_PER_KT) as f32),
+        track_deg: num(at(10)).map(|v| v as f32),
+        kind,
+        epu_m: epu_m(kind, None),
+        callsign: text(at(1)),
+        reg: None,
+        type_code: None,
+    })
+}
+
+fn num(v: &Value) -> Option<f64> {
+    v.as_f64().filter(|x| x.is_finite())
+}
+
+fn text(v: &Value) -> Option<String> {
+    let s = v.as_str()?.trim();
+    (!s.is_empty()).then(|| s.to_string())
+}
+
+fn in_range(lat: f64, lon: f64) -> bool {
+    lat.abs() <= 90.0 && lon.abs() <= 180.0
+}
+
+/// Runtime settings that change the cadence.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Config {
+    pub opensky_auth: bool,
+    /// `OPENSKY_EVERY_S`, when set.
+    pub opensky_every_s: Option<i64>,
+}
+
+pub fn every_ms(spec: &SourceSpec, cfg: &Config) -> i64 {
+    match spec.id {
+        SourceId::OpenSky => match cfg.opensky_every_s {
+            Some(s) => s * 1000,
+            None if cfg.opensky_auth => OPENSKY_AUTH_EVERY_MS,
+            None => OPENSKY_ANON_EVERY_MS,
+        },
+        _ => spec.every_ms,
+    }
+}
+
+/// `prior_failures` counts the consecutive failures before this one, so the first
+/// failure waits 60 s.
+pub fn backoff_ms(prior_failures: u32, retry_after_ms: Option<i64>) -> i64 {
+    let exp = BACKOFF_BASE_MS.saturating_mul(1i64 << prior_failures.min(20)).min(BACKOFF_CAP_MS);
+    exp.max(retry_after_ms.unwrap_or(0))
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub enum PollOutcome {
+    Ok { fixes: usize },
+    Failed { error: String, retry_after_ms: Option<i64> },
+}
+
+/// One request in a tick.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Call {
+    pub source: SourceId,
+    pub url: String,
+    /// Index into `TILES`, for tiled sources.
+    pub tile: Option<usize>,
+}
+
+#[derive(Clone, Default, Debug, serde::Serialize)]
+pub struct SourceSchedule {
+    pub next_due_ms: i64,
+    pub failures: u32,
+    pub last_ok_ms: Option<i64>,
+    pub last_error: Option<String>,
+    pub last_error_ms: Option<i64>,
+    pub cursor: usize,
+}
+
+#[derive(Clone, Default, Debug)]
+pub struct Scheduler {
+    pub sources: [SourceSchedule; 3],
+}
+
+impl Scheduler {
+    /// Returns the calls that are due, in order, and pushes each source's `next_due_ms`
+    /// forward before anything is fetched, so an overlapping tick cannot claim it again.
+    ///
+    /// A round-robin tile is placed right after the all-tiles call for the same tile.
+    /// Fixes are compared after dead reckoning, and two fixes taken 45 s apart in a turn
+    /// disagree by kilometres, so the two feeds should see the tile at nearly the same time.
+    pub fn claim(&mut self, now_ms: i64, cfg: &Config) -> Vec<Call> {
+        let mut calls: Vec<Call> = Vec::new();
+        for spec in &SOURCES {
+            let st = &mut self.sources[spec.id.index()];
+            if now_ms + DUE_SLACK_MS < st.next_due_ms {
+                continue;
+            }
+            st.next_due_ms = now_ms + every_ms(spec, cfg);
+            let call = |tile: Option<usize>| Call {
+                source: spec.id,
+                url: (spec.url)(tile.map_or((0.0, 0.0), |i| TILES[i])),
+                tile,
+            };
+            match spec.coverage {
+                Coverage::World => calls.push(call(None)),
+                Coverage::AllTiles => calls.extend((0..TILES.len()).map(|i| call(Some(i)))),
+                Coverage::RoundRobin => {
+                    let tile = st.cursor % TILES.len();
+                    st.cursor = (tile + 1) % TILES.len();
+                    let after = calls.iter().position(|c| c.tile == Some(tile)).map_or(calls.len(), |i| i + 1);
+                    calls.insert(after, call(Some(tile)));
+                }
+            }
+        }
+        calls
+    }
+
+    pub fn record(&mut self, source: SourceId, now_ms: i64, outcome: &PollOutcome) {
+        let st = &mut self.sources[source.index()];
+        match outcome {
+            PollOutcome::Ok { .. } => {
+                st.failures = 0;
+                st.last_ok_ms = Some(now_ms);
+            }
+            PollOutcome::Failed { error, retry_after_ms } => {
+                let wait = backoff_ms(st.failures, *retry_after_ms);
+                st.next_due_ms = st.next_due_ms.max(now_ms + wait);
+                st.failures += 1;
+                st.last_error = Some(error.clone());
+                st.last_error_ms = Some(now_ms);
+            }
+        }
+    }
+}
+
+/// `application/x-www-form-urlencoded` body for the OpenSky client-credentials grant.
+pub fn opensky_token_body(client_id: &str, client_secret: &str) -> String {
+    format!(
+        "grant_type=client_credentials&client_id={}&client_secret={}",
+        form_encode(client_id),
+        form_encode(client_secret)
+    )
+}
+
+fn form_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// Seconds to wait from `X-Rate-Limit-Retry-After-Seconds` or `Retry-After` (delta form).
+pub fn retry_after_ms(opensky_header: Option<&str>, retry_after: Option<&str>) -> Option<i64> {
+    [opensky_header, retry_after]
+        .into_iter()
+        .flatten()
+        .find_map(|v| v.trim().parse::<f64>().ok())
+        .filter(|s| s.is_finite() && *s >= 0.0)
+        .map(|s| (s * 1000.0) as i64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture(name: &str) -> String {
+        std::fs::read_to_string(format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"))).unwrap()
+    }
+
+    fn find(fixes: &[Fix], hex: &str) -> Fix {
+        let icao = Icao::parse(hex).unwrap();
+        fixes.iter().find(|f| f.icao == icao).cloned().unwrap()
+    }
+
+    #[test]
+    fn readsb_counts() {
+        assert_eq!(parse_adsbfi(&fixture("fra-adsbfi.json")).unwrap().len(), 8);
+        assert_eq!(parse_adsblol(&fixture("fra-adsblol.json")).unwrap().len(), 8);
+        assert_eq!(parse_adsbfi(&fixture("lon-adsbfi.json")).unwrap().len(), 25);
+        assert_eq!(parse_adsblol(&fixture("lon-adsblol.json")).unwrap().len(), 25);
+    }
+
+    #[test]
+    fn opensky_counts() {
+        assert_eq!(parse_opensky(&fixture("fra-opensky.json")).unwrap().len(), 6);
+        let world = parse_opensky(&fixture("world-opensky-300.json")).unwrap();
+        // Two of the 300 states have no position.
+        assert_eq!(world.len(), 298);
+        assert_eq!(world.iter().filter(|f| f.ground).count(), 150);
+    }
+
+    #[test]
+    fn readsb_fields_of_one_aircraft() {
+        let f = find(&parse_adsbfi(&fixture("fra-adsbfi.json")).unwrap(), "45cf24");
+        assert_eq!(f.source, SourceId::AdsbFi);
+        assert_eq!(f.at_ms, 1_795_826_660_001 - 28);
+        assert_eq!((f.lat, f.lon), (50.823778, 7.805862));
+        assert_eq!(f.alt_ft, Some(13_875));
+        assert!(!f.ground);
+        assert_eq!(f.gs_kt, Some(331.2));
+        assert_eq!(f.track_deg, Some(340.42));
+        assert_eq!(f.kind, FixKind::Adsb);
+        assert_eq!(f.epu_m, 3.0);
+        assert_eq!(f.callsign.as_deref(), Some("SRR6401"));
+        assert_eq!(f.reg.as_deref(), Some("OY-SYD"));
+        assert_eq!(f.type_code.as_deref(), Some("B763"));
+    }
+
+    #[test]
+    fn readsb_ground_mlat_and_fallbacks() {
+        let lon = parse_adsbfi(&fixture("lon-adsbfi.json")).unwrap();
+        let parked = find(&lon, "40649f");
+        assert!(parked.ground);
+        assert_eq!(parked.alt_ft, None);
+        assert_eq!(parked.track_deg, None);
+        assert_eq!(parked.epu_m, 30.0);
+        // On the ground alt_baro is "ground", so altitude falls back to alt_geom.
+        assert_eq!(find(&lon, "4d228f").alt_ft, Some(550));
+        // No `track`, so `true_heading` is used.
+        assert_eq!(find(&lon, "346319").track_deg, Some(222.19));
+        let heli = find(&lon, "400f2a");
+        assert_eq!(heli.kind, FixKind::Mlat);
+        assert_eq!(heli.epu_m, 250.0);
+        // NACp 0 means the transmitter does not trust its own position.
+        assert_eq!(find(&lon, "424a66").epu_m, 18_520.0);
+        // Blank callsign.
+        assert_eq!(find(&lon, "407994").callsign, None);
+    }
+
+    #[test]
+    fn readsb_skips_bad_rows() {
+        let body = r#"{"now": 1000000, "ac": [
+            {"hex": "~abcdef", "lat": 1, "lon": 1, "seen_pos": 1},
+            {"hex": "abcdeg", "lat": 1, "lon": 1, "seen_pos": 1},
+            {"hex": "abcdef", "lon": 1, "seen_pos": 1},
+            {"hex": "abcdef", "lat": 91, "lon": 1, "seen_pos": 1},
+            {"hex": "abcdef", "lat": 1, "lon": -181, "seen_pos": 1},
+            {"hex": "abcdef", "lat": 1, "lon": 1, "seen_pos": 61},
+            {"hex": "abcdef", "lat": 1, "lon": 1, "seen_pos": 60, "type": "tisb_icao"}
+        ]}"#;
+        let fixes = parse_adsblol(body).unwrap();
+        assert_eq!(fixes.len(), 1);
+        assert_eq!(fixes[0].at_ms, 1_000_000 - 60_000);
+        assert_eq!(fixes[0].kind, FixKind::Tisb);
+        assert_eq!(fixes[0].epu_m, 500.0);
+    }
+
+    #[test]
+    fn opensky_fields_of_one_aircraft() {
+        let f = find(&parse_opensky(&fixture("fra-opensky.json")).unwrap(), "45cf24");
+        assert_eq!(f.source, SourceId::OpenSky);
+        assert_eq!(f.at_ms, 1_795_826_656_000);
+        assert_eq!((f.lat, f.lon), (50.8179, 7.8092));
+        assert_eq!(f.alt_ft, Some(14_025));
+        assert!((f.gs_kt.unwrap() - 331.15).abs() < 0.01);
+        assert_eq!(f.track_deg, Some(340.42));
+        assert_eq!(f.kind, FixKind::Adsb);
+        assert_eq!(f.epu_m, 100.0);
+        assert_eq!(f.callsign.as_deref(), Some("SRR6401"));
+    }
+
+    #[test]
+    fn feed_errors() {
+        assert!(matches!(parse_adsbfi("<html>"), Err(FeedError::Json(_))));
+        assert!(matches!(parse_adsbfi(r#"{"ac": []}"#), Err(FeedError::Shape(_))));
+        assert!(matches!(parse_opensky(r#"{"x": 1}"#), Err(FeedError::Shape(_))));
+        assert_eq!(parse_opensky(r#"{"time": 1, "states": null}"#).unwrap(), vec![]);
+    }
+
+    #[test]
+    fn backoff_doubles_to_a_cap_and_honours_retry_after() {
+        assert_eq!(backoff_ms(0, None), 60_000);
+        assert_eq!(backoff_ms(1, None), 120_000);
+        assert_eq!(backoff_ms(4, None), 960_000);
+        assert_eq!(backoff_ms(5, None), 1_800_000);
+        assert_eq!(backoff_ms(40, None), 1_800_000);
+        assert_eq!(backoff_ms(0, Some(3_600_000)), 3_600_000);
+        assert_eq!(backoff_ms(3, Some(1_000)), 480_000);
+        assert_eq!(retry_after_ms(Some("42"), Some("7")), Some(42_000));
+        assert_eq!(retry_after_ms(None, Some("7")), Some(7_000));
+        assert_eq!(retry_after_ms(None, Some("Wed, 21 Oct 2026 07:28:00 GMT")), None);
+    }
+
+    #[test]
+    fn cadence() {
+        let anon = Config::default();
+        let auth = Config { opensky_auth: true, opensky_every_s: None };
+        let forced = Config { opensky_auth: false, opensky_every_s: Some(120) };
+        let os = spec(SourceId::OpenSky);
+        assert_eq!(every_ms(os, &anon), 900_000);
+        assert_eq!(every_ms(os, &auth), 120_000);
+        assert_eq!(every_ms(os, &forced), 120_000);
+
+        let mut s = Scheduler::default();
+        let t0 = 1_000_000_000;
+        let calls = s.claim(t0, &forced);
+        assert_eq!(calls.len(), 42);
+        assert_eq!(
+            calls[0],
+            Call { source: SourceId::OpenSky, url: "https://opensky-network.org/api/states/all".into(), tile: None }
+        );
+        assert_eq!(calls[1].url, "https://opendata.adsb.fi/api/v3/lat/40.6/lon/-73.8/dist/250");
+        // adsb.lol's tile comes straight after adsb.fi's request for the same tile.
+        assert_eq!(
+            calls[2],
+            Call {
+                source: SourceId::AdsbLol,
+                url: "https://api.adsb.lol/v2/point/40.6/-73.8/250".into(),
+                tile: Some(0)
+            }
+        );
+        assert_eq!(calls[18].url, "https://opendata.adsb.fi/api/v3/lat/50/lon/8.6/dist/250");
+        assert!(calls[3..].iter().all(|c| c.source == SourceId::AdsbFi));
+
+        // A minute later only adsb.fi is due; a tick that starts 2 s early still counts.
+        let ids = |calls: Vec<Call>| {
+            let mut ids: Vec<SourceId> = calls.into_iter().map(|c| c.source).collect();
+            ids.dedup();
+            ids
+        };
+        assert_eq!(ids(s.claim(t0 + 60_000, &forced)), [SourceId::AdsbFi]);
+        assert_eq!(ids(s.claim(t0 + 118_000, &forced)), [SourceId::OpenSky, SourceId::AdsbFi]);
+        let calls = s.claim(t0 + 180_000, &forced);
+        assert_eq!(
+            calls[2],
+            Call {
+                source: SourceId::AdsbLol,
+                url: "https://api.adsb.lol/v2/point/33.6/-84.4/250".into(),
+                tile: Some(1)
+            }
+        );
+        assert_eq!((calls[0].tile, calls[1].tile, calls[3].tile), (Some(0), Some(1), Some(2)));
+
+        // With adsb.fi backing off, adsb.lol still gets its tile.
+        s.sources[SourceId::AdsbFi.index()].next_due_ms = t0 + 3_600_000;
+        let calls = s.claim(t0 + 360_000, &forced);
+        assert_eq!(ids(calls.clone()), [SourceId::OpenSky, SourceId::AdsbLol]);
+        assert_eq!(calls[1].tile, Some(2));
+    }
+
+    #[test]
+    fn a_failure_never_pulls_the_next_poll_earlier() {
+        let mut s = Scheduler::default();
+        let t0 = 1_000_000_000;
+        s.claim(t0, &Config::default());
+        let fail = PollOutcome::Failed { error: "429".into(), retry_after_ms: None };
+        s.record(SourceId::OpenSky, t0, &fail);
+        assert_eq!(s.sources[0].next_due_ms, t0 + 900_000);
+        s.record(SourceId::AdsbFi, t0, &fail);
+        s.record(SourceId::AdsbFi, t0, &fail);
+        assert_eq!(s.sources[1].next_due_ms, t0 + 120_000);
+        assert_eq!(s.sources[1].failures, 2);
+        s.record(SourceId::AdsbFi, t0, &PollOutcome::Ok { fixes: 3 });
+        assert_eq!(s.sources[1].failures, 0);
+        assert_eq!(s.sources[1].last_error.as_deref(), Some("429"));
+    }
+
+    #[test]
+    fn token_body_is_form_encoded() {
+        assert_eq!(
+            opensky_token_body("me@x", "a b&c"),
+            "grant_type=client_credentials&client_id=me%40x&client_secret=a%20b%26c"
+        );
+    }
+}
