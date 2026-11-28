@@ -5,7 +5,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::feeds;
-use crate::fuse::MAX_AGE_MS;
+use crate::fuse;
 use crate::model::{Fix, Icao, SourceId};
 use crate::motion::Motion;
 use crate::tracker::{Craft, SourceHourRow, StayRow, Tracker};
@@ -16,6 +16,10 @@ pub type Bbox = [f64; 4];
 const DAY_MS: i64 = 24 * 3_600_000;
 const MAX_HISTORY_MS: i64 = 7 * DAY_MS;
 const WORLD: Bbox = [-180.0, -90.0, 180.0, 90.0];
+/// How long a served fix stays listed: one OpenSky cycle with an account (120 s), plus the
+/// age its fixes already have when polled, plus cron jitter. Fusion itself only compares
+/// fixes younger than `fuse::MAX_AGE_MS`.
+pub const LIVE_MAX_AGE_MS: i64 = 180_000;
 
 #[derive(Clone, PartialEq, Debug)]
 pub enum Route {
@@ -137,7 +141,7 @@ pub struct LiveRow<'a> {
     since_ms: Option<i64>,
 }
 
-fn live_row(c: &Craft) -> Option<LiveRow<'_>> {
+fn live_row(c: &Craft, now_ms: i64) -> Option<LiveRow<'_>> {
     let d = c.decision.as_ref()?;
     let f = &d.fix;
     Some(LiveRow {
@@ -154,7 +158,7 @@ fn live_row(c: &Craft) -> Option<LiveRow<'_>> {
         fix_ms: f.at_ms,
         src: f.source,
         kind: f.kind.name(),
-        err_m: round1(d.err_m),
+        err_m: round1(fuse::err_at(f, now_ms) as f32),
         sources: d.sources,
         agree: d.agree,
         conflict: !d.outliers.is_empty(),
@@ -164,14 +168,14 @@ fn live_row(c: &Craft) -> Option<LiveRow<'_>> {
 }
 
 fn is_live(c: &Craft, now_ms: i64) -> bool {
-    c.served().is_some_and(|f| f.at_ms >= now_ms - MAX_AGE_MS)
+    c.served().is_some_and(|f| f.at_ms >= now_ms - LIVE_MAX_AGE_MS)
 }
 
 pub fn aircraft(t: &Tracker, boxes: &[Bbox], now_ms: i64) -> Value {
     let mut rows: Vec<LiveRow> = t
         .crafts()
         .filter(|c| is_live(c, now_ms))
-        .filter_map(live_row)
+        .filter_map(|c| live_row(c, now_ms))
         .filter(|r| inside(boxes, r.lat, r.lon))
         .collect();
     rows.sort_unstable_by_key(|r| r.icao);
@@ -252,7 +256,7 @@ pub fn one(t: &Tracker, icao: Icao, stays: &[StayRow], now_ms: i64) -> Option<Va
     if craft.is_none() && stays.is_empty() {
         return None;
     }
-    let live = craft.and_then(live_row);
+    let live = craft.and_then(|c| live_row(c, now_ms));
     let motion = craft.map(|c| match c.motion {
         Motion::Moving { last_ms } => json!({ "state": "moving", "last_ms": last_ms }),
         Motion::Settling { anchor, since_ms, last_ms, ground } => {
@@ -441,6 +445,18 @@ mod tests {
         assert_eq!(row["callsign"], "BAW5GU");
         assert_eq!(row["src"], "adsb.fi");
         assert_eq!(row["state"], "settling");
-        assert_eq!(aircraft(&t, &[WORLD], now + 61_000)["count"], 0);
+        let err_at = |t_ms: i64| {
+            let rows = aircraft(&t, &[WORLD], t_ms);
+            rows["aircraft"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["icao"] == "40649f")
+                .map(|r| r["err_m"].as_f64().unwrap())
+        };
+        let fresh = err_at(now).unwrap();
+        let aged = err_at(now + 150_000).expect("a fix stays listed between OpenSky polls");
+        assert!(aged > fresh, "err_m grows with age: {fresh} then {aged}");
+        assert_eq!(aircraft(&t, &[WORLD], now + LIVE_MAX_AGE_MS + 1_000)["count"], 0);
     }
 }

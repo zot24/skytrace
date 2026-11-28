@@ -48,14 +48,14 @@ Every response is JSON with `access-control-allow-origin: *`. Bad input gets a `
 
 | Route | Returns |
 |---|---|
-| `GET /v1/aircraft?bbox=` | Aircraft whose served fix is at most 60 s old. Each row has `icao`, `callsign`, `reg`, `type`, `lat`, `lon`, `alt_ft`, `ground`, `gs_kt`, `track`, `fix_ms`, `src`, `kind`, `err_m`, `sources`, `agree`, `conflict`, `state`, and `since_ms` when the state is not `moving`. |
+| `GET /v1/aircraft?bbox=` | Aircraft whose served fix is at most 180 s old. Each row has `icao`, `callsign`, `reg`, `type`, `lat`, `lon`, `alt_ft`, `ground`, `gs_kt`, `track`, `fix_ms`, `src`, `kind`, `err_m`, `sources`, `agree`, `conflict`, `state`, and `since_ms` when the state is not `moving`. |
 | `GET /v1/stationary?bbox=` | Open stays, including aircraft that went silent while parked: `icao`, `callsign`, `lat`, `lon`, `ground`, `since_ms`, `last_seen_ms`. |
-| `GET /v1/aircraft/{icao}` | `live` (the row above, or `null` when the fix is older than 60 s), `last` (the last served row at any age), `motion`, each feed's latest fix with its `deviation_m` from the served fix and whether it was an `outlier`, and the last 10 `stays`. `404` when the aircraft is unknown. |
+| `GET /v1/aircraft/{icao}` | `live` (the row above, or `null` when the fix is older than 180 s), `last` (the last served row at any age), `motion`, each feed's latest fix with its `deviation_m` from the served fix and whether it was an `outlier`, and the last 10 `stays`. `404` when the aircraft is unknown. |
 | `GET /v1/aircraft/{icao}/history?from=&to=` | `stays` and `segments` that overlap the window, the open in-memory segment included. `from` and `to` are Unix milliseconds. The default window is the last 24 hours, and the longest is 7 days. |
 | `GET /v1/sources` | For each feed: `next_due_ms`, `failures`, `last_error`, and this hour's counters. Then `hours`, the stored `source_hours` rows of the last 24 hours. |
 | `GET /health` | Aircraft counts and the last tick's log line. |
 
-`fix_ms` is when the position was measured, not when it was fetched. `err_m` is the estimated error of the served fix at the moment it was chosen. `sources` counts the feeds that had a fix younger than 60 s, `agree` counts those that agree with the chosen one, and `conflict` is true when any feed disagreed.
+`fix_ms` is when the position was measured, not when it was fetched. `err_m` is the estimated error of the served fix at the time of the request, so it grows while the fix ages. `sources` counts the feeds that had a fix younger than 60 s, `agree` counts those that agree with the chosen one, and `conflict` is true when any feed disagreed.
 
 ## How one fix is chosen
 
@@ -139,7 +139,7 @@ The other meters are small at this size:
 - Cron and Durable Object requests: 43,200 a month each, plus API calls.
 - Duration: the object stays in memory all month. At 128 MB that is about 332,000 GB-s.
 - Storage: about 15 million segment rows of 100 to 300 bytes for the 30 days kept, so 2 to 5 GB. `stays` is never pruned and grows by about 3 million small rows a month.
-- Rows read: the daily purge scans `segments` once, and each start scans `stays` for open rows.
+- Rows read: the daily purge scans `segments` once, and each start scans `stays` for open rows. A year of stays is about 36 million rows, so a start reads about $0.04 worth. An index on open stays would save that read but add two written rows to every stay, about 6 million a month, which costs more.
 
 Check Cloudflare's current Durable Objects pricing before you rely on these numbers.
 
@@ -147,7 +147,7 @@ Check Cloudflare's current Durable Objects pricing before you rely on these numb
 
 - All state lives in memory. A restart, a deploy, or an eviction keeps only the open stays and the current hour's counters. Open segments and the motion of aircraft that are not stationary start again.
 - Cloudflare hibernates an idle Durable Object after about 10 s, and hibernation discards memory. Each tick leaves 10 to 15 s idle, so `Hub` keeps a 75 s timer pending. A pending timer makes it non-hibernateable, and those are evicted after 70 to 140 s of inactivity, which spans the gap between ticks. Cloudflare documents both figures as current behaviour, not as guarantees.
-- `/v1/aircraft` shows a fix only while it is at most 60 s old. An aircraft that only OpenSky sees therefore appears for less than a minute after each OpenSky poll: every 2 minutes with an account, every 15 without.
+- `/v1/aircraft` keeps a served fix for 180 s, which bridges OpenSky's 2-minute cycle with an account. Without an account OpenSky polls every 15 minutes, so an aircraft that only OpenSky sees appears for 3 minutes after each poll and is then missing until the next one.
 - The 40 tiles cover the busiest regions. Elsewhere only OpenSky reports, so fixes there are 2 to 15 minutes apart.
 - A tick takes about 45 s, mostly the adsb.fi round. If a round runs past a minute, the next cron tick gets a `409` and is skipped.
 - A parked aircraft that leaves where no feed sees it keeps an open stay. The stay closes at the first fix that arrives afterwards, which can be days later and far away.
