@@ -6,3 +6,4 @@
 pub mod feeds;
 pub mod fuse;
 pub mod model;
+pub mod motion;
