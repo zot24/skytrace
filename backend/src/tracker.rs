@@ -1,0 +1,816 @@
+//! All per-aircraft state, in memory. Turns fixes into decisions, stays, segments and
+//! source statistics, and says which rows to write.
+
+use std::collections::HashMap;
+
+use serde::{Deserialize, Serialize};
+
+use crate::feeds::{Call, Config, PollOutcome, Scheduler, SourceSchedule};
+use crate::fuse::{self, Decision, fuse};
+use crate::model::{Fix, Icao, SourceId};
+use crate::motion::{self, Motion, StayEvent};
+use crate::track::{Point, Segment};
+
+/// No fix for this long, while not stationary, means the aircraft is gone.
+pub const LOST_MS: i64 = 30 * 60_000;
+/// An open stay is written again at most this often to refresh `last_seen_ms`.
+pub const STAY_REFRESH_MS: i64 = 30 * 60_000;
+/// Fixes this far ahead of our clock are dropped: one would block every real fix after it.
+const MAX_FUTURE_MS: i64 = 10_000;
+const HOUR_MS: i64 = 3_600_000;
+
+#[derive(Clone, PartialEq, Debug)]
+pub enum Write {
+    UpsertStay {
+        icao: Icao,
+        started_ms: i64,
+        lat: f64,
+        lon: f64,
+        ground: bool,
+        last_seen_ms: i64,
+        ended_ms: Option<i64>,
+        callsign: Option<String>,
+    },
+    UpsertSegment {
+        icao: Icao,
+        started_ms: i64,
+        ended_ms: i64,
+        points_json: String,
+    },
+    UpsertSourceHour {
+        hour_ms: i64,
+        source: SourceId,
+        polls: u32,
+        errors: u32,
+        fixes: u32,
+        compared: u32,
+        outliers: u32,
+        dev_p50_m: Option<f32>,
+        dev_p90_m: Option<f32>,
+        age_p50_s: Option<f32>,
+    },
+}
+
+/// A `stays` row as read back from storage.
+#[derive(Clone, PartialEq, Debug, Deserialize, Serialize)]
+pub struct StayRow {
+    pub icao: i64,
+    pub started_ms: i64,
+    pub lat: f64,
+    pub lon: f64,
+    pub ground: i64,
+    pub last_seen_ms: i64,
+    pub ended_ms: Option<i64>,
+    pub callsign: Option<String>,
+}
+
+/// A `source_hours` row as read back from storage.
+#[derive(Clone, PartialEq, Debug, Deserialize, Serialize)]
+pub struct SourceHourRow {
+    pub hour_ms: i64,
+    pub source: String,
+    pub polls: i64,
+    pub errors: i64,
+    pub fixes: i64,
+    pub compared: i64,
+    pub outliers: i64,
+    pub dev_p50_m: Option<f64>,
+    pub dev_p90_m: Option<f64>,
+    pub age_p50_s: Option<f64>,
+}
+
+/// Fixed-bucket histogram. Quantiles interpolate inside a bucket.
+#[derive(Clone, Debug)]
+struct Histogram {
+    edges: &'static [f32],
+    counts: Vec<u32>,
+}
+
+const DEV_EDGES_M: &[f32] = &[
+    1.0, 2.0, 3.0, 5.0, 7.0, 10.0, 15.0, 20.0, 30.0, 40.0, 50.0, 70.0, 100.0, 150.0, 200.0, 300.0, 500.0, 700.0,
+    1_000.0, 1_500.0, 2_000.0, 3_000.0, 5_000.0, 10_000.0, 20_000.0, 50_000.0,
+];
+const AGE_EDGES_S: &[f32] = &[0.25, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 5.0, 7.0, 10.0, 15.0, 20.0, 30.0, 45.0, 60.0];
+
+impl Histogram {
+    fn new(edges: &'static [f32]) -> Self {
+        Histogram { edges, counts: vec![0; edges.len() + 1] }
+    }
+
+    fn add(&mut self, v: f32) {
+        let i = self.edges.iter().position(|&e| v < e).unwrap_or(self.edges.len());
+        self.counts[i] += 1;
+    }
+
+    fn quantile(&self, q: f32) -> Option<f32> {
+        let total: u32 = self.counts.iter().sum();
+        if total == 0 {
+            return None;
+        }
+        let rank = q * total as f32;
+        let mut below = 0u32;
+        for (i, &c) in self.counts.iter().enumerate() {
+            if c > 0 && (below + c) as f32 >= rank {
+                let Some(&hi) = self.edges.get(i) else { return self.edges.last().copied() };
+                let lo = if i == 0 { 0.0 } else { self.edges[i - 1] };
+                let within = ((rank - below as f32) / c as f32).clamp(0.0, 1.0);
+                return Some(lo + (hi - lo) * within);
+            }
+            below += c;
+        }
+        self.edges.last().copied()
+    }
+}
+
+/// Counters for one source in one UTC hour.
+#[derive(Clone, Debug)]
+pub struct HourStats {
+    pub hour_ms: i64,
+    pub polls: u32,
+    pub errors: u32,
+    /// Fixes accepted: newer than the one already held for that aircraft.
+    pub fixes: u32,
+    /// Decisions where this source had a candidate and another source's fix was served.
+    pub compared: u32,
+    pub outliers: u32,
+    dev: Histogram,
+    age: Histogram,
+    dirty: bool,
+}
+
+impl HourStats {
+    fn new(hour_ms: i64) -> Self {
+        HourStats {
+            hour_ms,
+            polls: 0,
+            errors: 0,
+            fixes: 0,
+            compared: 0,
+            outliers: 0,
+            dev: Histogram::new(DEV_EDGES_M),
+            age: Histogram::new(AGE_EDGES_S),
+            dirty: false,
+        }
+    }
+
+    pub fn dev_p50_m(&self) -> Option<f32> {
+        self.dev.quantile(0.5)
+    }
+
+    pub fn dev_p90_m(&self) -> Option<f32> {
+        self.dev.quantile(0.9)
+    }
+
+    pub fn age_p50_s(&self) -> Option<f32> {
+        self.age.quantile(0.5)
+    }
+
+    fn write(&self, source: SourceId) -> Write {
+        Write::UpsertSourceHour {
+            hour_ms: self.hour_ms,
+            source,
+            polls: self.polls,
+            errors: self.errors,
+            fixes: self.fixes,
+            compared: self.compared,
+            outliers: self.outliers,
+            dev_p50_m: self.dev_p50_m(),
+            dev_p90_m: self.dev_p90_m(),
+            age_p50_s: self.age_p50_s(),
+        }
+    }
+}
+
+fn hour_of(ms: i64) -> i64 {
+    ms.div_euclid(HOUR_MS) * HOUR_MS
+}
+
+/// Per-source hour counters. A new hour flushes the old one into `pending`.
+#[derive(Clone, Debug)]
+struct Stats {
+    hours: [HourStats; 3],
+    pending: Vec<Write>,
+}
+
+impl Stats {
+    fn get(&mut self, source: SourceId, now_ms: i64) -> &mut HourStats {
+        let h = &mut self.hours[source.index()];
+        if h.hour_ms != hour_of(now_ms) {
+            if h.dirty {
+                self.pending.push(h.write(source));
+            }
+            *h = HourStats::new(hour_of(now_ms));
+        }
+        h.dirty = true;
+        h
+    }
+
+    fn record(&mut self, d: &Decision, now_ms: i64) {
+        for &(source, dev) in &d.deviations {
+            if source == d.fix.source {
+                continue;
+            }
+            let outlier = d.outliers.contains(&source);
+            let h = self.get(source, now_ms);
+            h.compared += 1;
+            h.outliers += u32::from(outlier);
+            h.dev.add(dev);
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Craft {
+    pub icao: Icao,
+    /// Newest fix per source, indexed by `SourceId::index()`.
+    pub latest: [Option<Fix>; 3],
+    /// The last decision. Its fix is the served fix.
+    pub decision: Option<Decision>,
+    pub motion: Motion,
+    pub segment: Option<Segment>,
+    pub callsign: Option<String>,
+    pub reg: Option<String>,
+    pub type_code: Option<String>,
+    dirty: bool,
+    /// `last_seen_ms` of the open stay as last written.
+    stay_written_ms: i64,
+}
+
+impl Craft {
+    fn new(icao: Icao) -> Self {
+        Craft {
+            icao,
+            latest: [None, None, None],
+            decision: None,
+            motion: Motion::default(),
+            segment: None,
+            callsign: None,
+            reg: None,
+            type_code: None,
+            dirty: false,
+            stay_written_ms: i64::MIN,
+        }
+    }
+
+    pub fn served(&self) -> Option<&Fix> {
+        self.decision.as_ref().map(|d| &d.fix)
+    }
+
+    fn last_heard_ms(&self) -> i64 {
+        let newest = self.latest.iter().flatten().map(|f| f.at_ms).max();
+        newest.unwrap_or(i64::MIN).max(self.motion.last_ms())
+    }
+
+    fn stay_write(
+        &self,
+        since_ms: i64,
+        anchor: (f64, f64),
+        ground: bool,
+        last_seen_ms: i64,
+        ended_ms: Option<i64>,
+    ) -> Write {
+        Write::UpsertStay {
+            icao: self.icao,
+            started_ms: since_ms,
+            lat: anchor.0,
+            lon: anchor.1,
+            ground,
+            last_seen_ms,
+            ended_ms,
+            callsign: self.callsign.clone(),
+        }
+    }
+
+    fn close_segment(&mut self, out: &mut Vec<Write>) {
+        if let Some(closed) = self.segment.take().and_then(Segment::close) {
+            out.push(Write::UpsertSegment {
+                icao: self.icao,
+                started_ms: closed.started_ms,
+                ended_ms: closed.ended_ms,
+                points_json: closed.points_json(),
+            });
+        }
+    }
+
+    /// Records movement. A segment only starts on a fix that is not still, so an aircraft
+    /// first seen parked does not leave a one-place segment behind.
+    fn track(&mut self, fix: &Fix, out: &mut Vec<Write>) {
+        let p = Point::from_fix(fix);
+        match &mut self.segment {
+            Some(seg) => {
+                if let Some(closed) = seg.push(p) {
+                    out.push(Write::UpsertSegment {
+                        icao: self.icao,
+                        started_ms: closed.started_ms,
+                        ended_ms: closed.ended_ms,
+                        points_json: closed.points_json(),
+                    });
+                }
+            }
+            None if !motion::is_still(fix) => self.segment = Some(Segment::start(p)),
+            None => {}
+        }
+    }
+
+    /// Steps motion and the track with a newly served fix.
+    fn advance(&mut self, fix: &Fix, out: &mut Vec<Write>) {
+        let before = self.motion;
+        if fix.at_ms <= before.last_ms() {
+            return;
+        }
+        let (after, event) = motion::step(before, fix);
+        self.motion = after;
+        match event {
+            Some(StayEvent::Opened { since_ms, anchor, ground }) => {
+                self.track(fix, out);
+                self.close_segment(out);
+                out.push(self.stay_write(since_ms, anchor, ground, fix.at_ms, None));
+                self.stay_written_ms = fix.at_ms;
+            }
+            Some(StayEvent::Closed { since_ms, ended_ms, last_seen_ms }) => {
+                if let Motion::Stationary { anchor, ground, .. } = before {
+                    out.push(self.stay_write(since_ms, anchor, ground, last_seen_ms, Some(ended_ms)));
+                }
+                self.track(fix, out);
+            }
+            None => match after {
+                Motion::Stationary { anchor, since_ms, last_seen_ms, ground } => {
+                    if last_seen_ms - self.stay_written_ms >= STAY_REFRESH_MS {
+                        out.push(self.stay_write(since_ms, anchor, ground, last_seen_ms, None));
+                        self.stay_written_ms = last_seen_ms;
+                    }
+                }
+                _ => self.track(fix, out),
+            },
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Tracker {
+    crafts: HashMap<Icao, Craft>,
+    dirty: Vec<Icao>,
+    stats: Stats,
+    pub sched: Scheduler,
+}
+
+impl Default for Tracker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Tracker {
+    pub fn new() -> Self {
+        Tracker {
+            crafts: HashMap::new(),
+            dirty: Vec::new(),
+            stats: Stats { hours: std::array::from_fn(|_| HourStats::new(0)), pending: Vec::new() },
+            sched: Scheduler::default(),
+        }
+    }
+
+    pub fn claim(&mut self, now_ms: i64, cfg: &Config) -> Vec<Call> {
+        self.sched.claim(now_ms, cfg)
+    }
+
+    pub fn note_poll(&mut self, source: SourceId, now_ms: i64, outcome: &PollOutcome) {
+        self.sched.record(source, now_ms, outcome);
+        let h = self.stats.get(source, now_ms);
+        h.polls += 1;
+        h.errors += u32::from(matches!(outcome, PollOutcome::Failed { .. }));
+    }
+
+    /// Keeps the newest fix per aircraft and source. Never replaces a fix with an older
+    /// one. Returns the number of fixes accepted.
+    pub fn ingest(&mut self, fixes: Vec<Fix>, now_ms: i64) -> usize {
+        let mut accepted = 0;
+        for fix in fixes {
+            if fix.at_ms < now_ms - fuse::MAX_AGE_MS || fix.at_ms > now_ms + MAX_FUTURE_MS {
+                continue;
+            }
+            let craft = self.crafts.entry(fix.icao).or_insert_with(|| Craft::new(fix.icao));
+            let slot = &mut craft.latest[fix.source.index()];
+            if slot.as_ref().is_some_and(|old| old.at_ms >= fix.at_ms) {
+                continue;
+            }
+            for (held, new) in [
+                (&mut craft.callsign, &fix.callsign),
+                (&mut craft.reg, &fix.reg),
+                (&mut craft.type_code, &fix.type_code),
+            ] {
+                if new.is_some() {
+                    held.clone_from(new);
+                }
+            }
+            let h = self.stats.get(fix.source, now_ms);
+            h.fixes += 1;
+            h.age.add((now_ms - fix.at_ms).max(0) as f32 / 1000.0);
+            *slot = Some(fix);
+            if !craft.dirty {
+                craft.dirty = true;
+                self.dirty.push(craft.icao);
+            }
+            accepted += 1;
+        }
+        accepted
+    }
+
+    /// Decides the served fix of every aircraft that got a new fix, and steps its motion
+    /// and track.
+    pub fn settle(&mut self, now_ms: i64) -> Vec<Write> {
+        let mut out = Vec::new();
+        for icao in std::mem::take(&mut self.dirty) {
+            let Some(craft) = self.crafts.get_mut(&icao) else { continue };
+            craft.dirty = false;
+            let cands: Vec<&Fix> = craft.latest.iter().flatten().collect();
+            let Some(d) = fuse(&cands, craft.served(), now_ms) else { continue };
+            self.stats.record(&d, now_ms);
+            let fix = d.fix.clone();
+            craft.decision = Some(d);
+            craft.advance(&fix, &mut out);
+        }
+        out
+    }
+
+    /// Applies silence to every aircraft, drops lost ones, and flushes source counters.
+    /// Call once per tick.
+    pub fn sweep(&mut self, now_ms: i64) -> Vec<Write> {
+        let mut out = std::mem::take(&mut self.stats.pending);
+        let mut icaos: Vec<Icao> = self.crafts.keys().copied().collect();
+        icaos.sort_unstable();
+        for icao in icaos {
+            let craft = self.crafts.get_mut(&icao).expect("listed");
+            let (after, event) = motion::silence(craft.motion, now_ms);
+            craft.motion = after;
+            if let Some(StayEvent::Opened { since_ms, anchor, ground }) = event {
+                craft.close_segment(&mut out);
+                let last = after.last_ms();
+                out.push(craft.stay_write(since_ms, anchor, ground, last, None));
+                craft.stay_written_ms = last;
+            }
+            if !craft.motion.is_stationary() && now_ms - craft.last_heard_ms() >= LOST_MS {
+                craft.close_segment(&mut out);
+                self.crafts.remove(&icao);
+            }
+        }
+        for source in SourceId::ALL {
+            let h = &mut self.stats.hours[source.index()];
+            if h.dirty {
+                out.push(h.write(source));
+                h.dirty = false;
+            }
+        }
+        out
+    }
+
+    /// Puts aircraft with an open stay back after a restart.
+    pub fn restore_open_stays(&mut self, rows: Vec<StayRow>) {
+        for r in rows {
+            if r.ended_ms.is_some() {
+                continue;
+            }
+            let Ok(raw) = u32::try_from(r.icao) else { continue };
+            let craft = self.crafts.entry(Icao(raw)).or_insert_with(|| Craft::new(Icao(raw)));
+            if craft.motion.since_ms().is_some_and(|s| s > r.started_ms) {
+                continue;
+            }
+            craft.motion = Motion::Stationary {
+                anchor: (r.lat, r.lon),
+                since_ms: r.started_ms,
+                last_seen_ms: r.last_seen_ms,
+                ground: r.ground != 0,
+            };
+            craft.stay_written_ms = r.last_seen_ms;
+            craft.callsign = r.callsign;
+        }
+    }
+
+    /// Carries the current hour's counters across a restart. The histograms start empty.
+    pub fn restore_source_hours(&mut self, rows: Vec<SourceHourRow>, now_ms: i64) {
+        for r in rows.into_iter().filter(|r| r.hour_ms == hour_of(now_ms)) {
+            let Some(source) = SourceId::from_name(&r.source) else { continue };
+            let h = &mut self.stats.hours[source.index()];
+            *h = HourStats::new(r.hour_ms);
+            let n = |v: i64| u32::try_from(v).unwrap_or(0);
+            (h.polls, h.errors, h.fixes, h.compared, h.outliers) =
+                (n(r.polls), n(r.errors), n(r.fixes), n(r.compared), n(r.outliers));
+        }
+    }
+
+    pub fn craft(&self, icao: Icao) -> Option<&Craft> {
+        self.crafts.get(&icao)
+    }
+
+    pub fn crafts(&self) -> impl Iterator<Item = &Craft> {
+        self.crafts.values()
+    }
+
+    pub fn hour_stats(&self, source: SourceId) -> &HourStats {
+        &self.stats.hours[source.index()]
+    }
+
+    pub fn schedule(&self, source: SourceId) -> &SourceSchedule {
+        &self.sched.sources[source.index()]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::feeds::{parse_adsbfi, parse_adsblol, parse_opensky};
+    use crate::fuse::project;
+    use crate::model::{EARTH_RADIUS_M, FixKind};
+
+    fn fixture(name: &str) -> String {
+        std::fs::read_to_string(format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"))).unwrap()
+    }
+
+    const MIN: i64 = 60_000;
+
+    #[test]
+    fn re_ingesting_the_same_batch_writes_nothing_new() {
+        // The Frankfurt samples are moved back in time to line up with the London one.
+        let now = 1_795_826_477_000;
+        let shift = 1_795_826_661_000 - now;
+        let mut batch = parse_adsbfi(&fixture("fra-adsbfi.json")).unwrap();
+        batch.extend(parse_adsblol(&fixture("fra-adsblol.json")).unwrap());
+        batch.extend(parse_opensky(&fixture("fra-opensky.json")).unwrap());
+        batch.iter_mut().for_each(|f| f.at_ms -= shift);
+        batch.extend(parse_adsbfi(&fixture("lon-adsbfi.json")).unwrap());
+        let later = now + 4 * MIN;
+
+        let mut t = Tracker::new();
+        assert_eq!(t.ingest(batch.clone(), now), batch.len());
+        let mut first = t.settle(now);
+        first.extend(t.sweep(later));
+        let parked = first.iter().filter(|w| matches!(w, Write::UpsertStay { ended_ms: None, .. })).count();
+        assert!(parked >= 5, "ground aircraft standing still should park: {first:?}");
+
+        assert_eq!(t.ingest(batch.clone(), now), 0);
+        assert_eq!(t.settle(later), []);
+        assert_eq!(t.sweep(later), []);
+    }
+
+    #[derive(Clone, Copy)]
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        }
+
+        fn unit(&mut self) -> f64 {
+            (self.next() >> 11) as f64 / (1u64 << 53) as f64
+        }
+
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+    }
+
+    /// Polls of the six airborne Frankfurt aircraft for 15 minutes, one batch per poll.
+    /// One source reports one aircraft 5 km off between minutes 4 and 11.
+    fn traffic(rng: &mut Rng, t0: i64) -> Vec<(i64, Vec<Fix>)> {
+        let truth = parse_adsbfi(&fixture("fra-adsbfi.json")).unwrap();
+        let truth: Vec<Fix> = truth.into_iter().filter(|f| !f.ground).collect();
+        let spoofed = (truth[rng.below(truth.len())].icao, SourceId::ALL[rng.below(3)]);
+        let mut batches = Vec::new();
+        for (source, offset_ms, max_age_ms) in [
+            (SourceId::AdsbFi, 0, 3_000.0),
+            (SourceId::AdsbLol, 30_000, 3_000.0),
+            (SourceId::OpenSky, 15_000, 15_000.0),
+        ] {
+            let mut poll = t0 + offset_ms;
+            while poll < t0 + 15 * MIN {
+                let batch = truth
+                    .iter()
+                    .map(|base| {
+                        let measured = poll - (rng.unit() * max_age_ms) as i64;
+                        let (mut lat, lon) = project(base, measured);
+                        lat += (rng.unit() - 0.5) * 2.0 * (15.0 / EARTH_RADIUS_M).to_degrees();
+                        if (base.icao, source) == spoofed && (4 * MIN..11 * MIN).contains(&(poll - t0)) {
+                            lat += (5_000.0 / EARTH_RADIUS_M).to_degrees();
+                        }
+                        // OpenSky timestamps are whole seconds.
+                        let at_ms = if source == SourceId::OpenSky { measured / 1000 * 1000 } else { measured };
+                        let epu_m = if source == SourceId::OpenSky { 100.0 } else { 10.0 };
+                        Fix { source, at_ms, lat, lon, kind: FixKind::Adsb, epu_m, ..base.clone() }
+                    })
+                    .collect();
+                batches.push((poll + (rng.unit() * 30_000.0) as i64, batch));
+                poll += MIN;
+            }
+        }
+        batches
+    }
+
+    #[test]
+    fn the_served_fix_time_only_goes_back_when_out_voted() {
+        let base = parse_adsbfi(&fixture("fra-adsbfi.json")).unwrap()[0].at_ms;
+        let (mut went_back, mut decisions) = (0, 0);
+        for seed in 0..300 {
+            let mut rng = Rng(seed);
+            let mut batches = traffic(&mut rng, base);
+            batches.sort_by_key(|(t, _)| *t);
+            for i in 1..batches.len() {
+                if rng.unit() < 0.3 {
+                    batches.swap(i - 1, i);
+                }
+            }
+            let mut t = Tracker::new();
+            let mut served: HashMap<Icao, i64> = HashMap::new();
+            let mut now = 0;
+            for (arrival, batch) in batches {
+                now = now.max(arrival);
+                t.ingest(batch, now);
+                t.settle(now);
+                for c in t.crafts() {
+                    let Some(d) = &c.decision else { continue };
+                    decisions += 1;
+                    if let Some(&prev) = served.get(&c.icao)
+                        && d.fix.at_ms < prev
+                    {
+                        assert_eq!(
+                            d.served_agrees,
+                            Some(false),
+                            "seed {seed}: {} went back without being out-voted",
+                            c.icao
+                        );
+                        went_back += 1;
+                    }
+                    served.insert(c.icao, d.fix.at_ms);
+                }
+            }
+        }
+        assert!(decisions > 10_000);
+        assert!(went_back > 0, "the 5 km reports should be out-voted at least once");
+        println!("{went_back} of {decisions} served fixes went back after being out-voted");
+    }
+
+    fn ground_fix(at_ms: i64, gs: f32, lat: f64) -> Fix {
+        Fix {
+            source: SourceId::AdsbLol,
+            icao: Icao(0x40649f),
+            at_ms,
+            lat,
+            lon: -0.4803,
+            alt_ft: None,
+            ground: true,
+            gs_kt: Some(gs),
+            track_deg: Some(270.0),
+            kind: FixKind::Adsb,
+            epu_m: 10.0,
+            callsign: Some("BAW5GU".into()),
+            reg: None,
+            type_code: None,
+        }
+    }
+
+    #[test]
+    fn arrival_stay_and_departure_produce_rows() {
+        let t0 = 1_800_000_000_000;
+        let mut t = Tracker::new();
+        let mut writes = Vec::new();
+        let feed = |t: &mut Tracker, f: Fix| {
+            let now = f.at_ms + 1_000;
+            t.ingest(vec![f], now);
+            let mut w = t.settle(now);
+            w.extend(t.sweep(now));
+            w
+        };
+        // Taxi in for 5 minutes, then stand at the gate for an hour, then push back.
+        for i in 0..10 {
+            writes.extend(feed(&mut t, ground_fix(t0 + i * 30_000, 15.0, 51.47 + i as f64 * 0.0005)));
+        }
+        for i in 0..120 {
+            writes.extend(feed(&mut t, ground_fix(t0 + 5 * MIN + i * 30_000, 0.0, 51.4745)));
+        }
+        writes.extend(feed(&mut t, ground_fix(t0 + 66 * MIN, 9.0, 51.4745)));
+        writes.retain(|w| !matches!(w, Write::UpsertSourceHour { .. }));
+
+        let stays: Vec<_> = writes
+            .iter()
+            .filter_map(|w| match w {
+                Write::UpsertStay { started_ms, last_seen_ms, ended_ms, callsign, .. } => {
+                    Some((*started_ms - t0, *last_seen_ms - t0, ended_ms.map(|e| e - t0), callsign.clone()))
+                }
+                _ => None,
+            })
+            .collect();
+        let cs = Some("BAW5GU".to_string());
+        assert_eq!(
+            stays,
+            [
+                (5 * MIN, 10 * MIN, None, cs.clone()),
+                (5 * MIN, 40 * MIN, None, cs.clone()),
+                (5 * MIN, 64 * MIN + 30_000, Some(66 * MIN), cs),
+            ]
+        );
+        let segments: Vec<_> = writes
+            .iter()
+            .filter_map(|w| match w {
+                Write::UpsertSegment { started_ms, ended_ms, .. } => Some((*started_ms - t0, *ended_ms - t0)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(segments, [(0, 10 * MIN)]);
+        assert!(t.craft(Icao(0x40649f)).unwrap().segment.is_some());
+    }
+
+    #[test]
+    fn a_lost_aircraft_closes_its_segment_and_is_dropped() {
+        let t0 = 1_800_000_000_000;
+        let mut t = Tracker::new();
+        for i in 0..5 {
+            let f = Fix { gs_kt: Some(200.0), ground: false, ..ground_fix(t0 + i * MIN, 0.0, 51.4 + i as f64 * 0.05) };
+            t.ingest(vec![f], t0 + i * MIN);
+            assert_eq!(t.settle(t0 + i * MIN), []);
+        }
+        assert!(t.sweep(t0 + 4 * MIN + LOST_MS - 1).iter().all(|w| !matches!(w, Write::UpsertSegment { .. })));
+        let w = t.sweep(t0 + 4 * MIN + LOST_MS);
+        assert!(
+            matches!(w.as_slice(), [Write::UpsertSegment { started_ms, ended_ms, .. }] if *started_ms == t0 && *ended_ms == t0 + 4 * MIN)
+        );
+        assert!(t.craft(Icao(0x40649f)).is_none());
+    }
+
+    #[test]
+    fn restored_stays_survive_silence_and_close_on_departure() {
+        let t0 = 1_800_000_000_000;
+        let mut t = Tracker::new();
+        t.restore_open_stays(vec![StayRow {
+            icao: 0x40649f,
+            started_ms: t0,
+            lat: 51.4745,
+            lon: -0.4803,
+            ground: 1,
+            last_seen_ms: t0 + MIN,
+            ended_ms: None,
+            callsign: Some("BAW5GU".into()),
+        }]);
+        assert_eq!(t.sweep(t0 + 48 * 60 * MIN), []);
+        let c = t.craft(Icao(0x40649f)).unwrap();
+        assert!(c.motion.is_stationary());
+        let now = t0 + 49 * 60 * MIN;
+        t.ingest(vec![ground_fix(now, 12.0, 51.4745)], now);
+        let w = t.settle(now);
+        assert!(
+            matches!(w.as_slice(), [Write::UpsertStay { ended_ms: Some(e), last_seen_ms, .. }] if *e == now && *last_seen_ms == t0 + MIN)
+        );
+    }
+
+    #[test]
+    fn source_hours_roll_over_and_count_comparisons() {
+        let fra = || {
+            let mut b = parse_adsbfi(&fixture("fra-adsbfi.json")).unwrap();
+            b.extend(parse_adsblol(&fixture("fra-adsblol.json")).unwrap());
+            b.extend(parse_opensky(&fixture("fra-opensky.json")).unwrap());
+            b
+        };
+        let now = 1_795_826_661_000;
+        let mut t = Tracker::new();
+        for s in SourceId::ALL {
+            t.note_poll(s, now, &PollOutcome::Ok { fixes: 1 });
+        }
+        t.ingest(fra(), now);
+        t.settle(now);
+        let os = t.hour_stats(SourceId::OpenSky);
+        assert_eq!((os.polls, os.fixes, os.compared, os.outliers), (1, 6, 6, 0));
+        assert!(os.dev_p50_m().unwrap() < 150.0);
+        let rows = t.sweep(now);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(t.sweep(now), []);
+
+        let next_hour = hour_of(now) + HOUR_MS;
+        t.note_poll(
+            SourceId::AdsbFi,
+            next_hour,
+            &PollOutcome::Failed { error: "timeout".into(), retry_after_ms: None },
+        );
+        let mut rows = t.sweep(next_hour);
+        rows.retain(|w| matches!(w, Write::UpsertSourceHour { .. }));
+        assert!(
+            matches!(rows.as_slice(), [Write::UpsertSourceHour { hour_ms, polls: 1, errors: 1, .. }] if *hour_ms == next_hour)
+        );
+    }
+
+    #[test]
+    fn histogram_quantiles() {
+        let mut h = Histogram::new(DEV_EDGES_M);
+        assert_eq!(h.quantile(0.5), None);
+        for v in [4.0, 4.0, 4.0, 60.0] {
+            h.add(v);
+        }
+        let p50 = h.quantile(0.5).unwrap();
+        assert!((3.0..5.0).contains(&p50), "{p50}");
+        let p90 = h.quantile(0.9).unwrap();
+        assert!((50.0..70.0).contains(&p90), "{p90}");
+        h.add(1e9);
+        assert_eq!(h.quantile(1.0), Some(50_000.0));
+    }
+}

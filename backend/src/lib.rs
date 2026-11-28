@@ -8,3 +8,4 @@ pub mod fuse;
 pub mod model;
 pub mod motion;
 pub mod track;
+pub mod tracker;
