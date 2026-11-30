@@ -96,7 +96,7 @@ The sum runs over the aircraft whose served fix lies in the cell. `growth` is ho
 
 A feed skips an aircraft when it polled the aircraft's cell after the served fix was taken, and its own newest fix of that aircraft is older than that poll by more than 70 s. The feed did not hear it there. The aircraft counts again once another feed reports it. In a simulated run without this rule, adsb.fi went back to aircraft that only OpenSky hears every few seconds after each OpenSky call.
 
-Each call goes to the centre of the cell whose circle covers the most demand. A cell counts when its centre lies within the feed's radius of the circle's centre, by great-circle distance. Ties go to the lower cell. In a native release build, one choice over 8,000 aircraft takes 1.8 ms, or 2.5 ms with 2,000 views of 30°.
+Each call goes to the centre of the cell whose circle covers the most demand. A cell counts when its centre lies within the feed's radius of the circle's centre, by great-circle distance. Ties go to the lower cell. In a native release build, one choice over 8,000 aircraft and 2,000 views of 30° takes about 2 ms.
 
 The first adsb.fi call of every tick explores, and so does any call when no cell has demand. Exploring goes to the target that the feed polled longest ago. The targets are the 40 seeds in `TILES` and the cells that people view. At one call a minute, each seed is visited at least every 40 minutes.
 
