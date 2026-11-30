@@ -80,7 +80,7 @@ The body is `{"ac": [...], "msg": "No error", "now", "total", "ctime"}`, with `n
 
 readsb, which serves adsb.lol, drops a position after 60 s. So a point query lists only served fixes up to 60 s old. A lookup lists fixes up to 180 s old, like `/v1/aircraft`, and puts a position older than 60 s under `lastPosition`, as readsb does. An aircraft that is not live gets `200` with an empty `ac` and `total` 0, which is what adsb.lol answers for an aircraft it does not hear. The app then parks a favourite at its last fix. Bad point parameters get a `400` with `{"error": ...}`; adsb.lol answers a radius above 250 with a `403` in plain text.
 
-A served fix is only as new as the backend's last poll of that place, while adsb.lol serves positions as it hears them. On 30 November 2026, for `/v2/point/40.720/-73.980/250` right after the second of two local ticks, the backend listed 421 aircraft and adsb.lol 437, with 417 in both. The median `seen_pos` was 4.8 s from the backend and 0.27 s from adsb.lol. Moved to the same instant, the two positions of the same aircraft were 9 m apart at the median and 37 m at p90. Of the 20 aircraft only adsb.lol listed, 19 were on the ground. In a run where the place was last polled earlier in the tick, the median `seen_pos` was 34 s. The app draws an aircraft faded once its fix is 30 s old.
+A served fix is only as new as the backend's last poll of that place, while adsb.lol serves positions as it hears them. On 30 November 2026, for `/v2/point/40.720/-73.980/250` right after the second of two local ticks, the backend listed 421 aircraft and adsb.lol 437, with 417 in both. The median `seen_pos` was 4.8 s from the backend and 0.27 s from adsb.lol. Moved to the same instant, the two positions of the same aircraft were 9 m apart at the median and 37 m at p90. Of the 20 aircraft only adsb.lol listed, 19 were on the ground. In a run where the place was last polled earlier in the tick, the median `seen_pos` was 34 s. The app draws an aircraft faded once its fix is 30 s old. A place someone watches gets an adsb.fi call about every 11 s. See [Places watched now](#places-watched-now) for how old its positions were.
 
 ## How one fix is chosen
 
@@ -132,6 +132,15 @@ Each FlyItalyADSB call first goes to the watched place that no feed covered for 
 
 None of this adds a call. Each feed makes the same calls per tick, and adsb.fi's are still at least 1.1 s apart.
 
+On 30 November 2026, under `wrangler dev`, one client requested `/v2/point/40.720/-73.980/250` and another `/v2/point/41.4/2.1/120` every 10 s for 7 ticks. Their responses were sampled across whole ticks and the gaps between them. The code from before watched places ran the same test right after. For each response, take the median `seen_pos`. The table gives the median of those over all responses, their 90th percentile, and the oldest response after the first.
+
+| Place | Before | With watched places |
+|---|---|---|
+| New York, 250 nm, about 560 aircraft | 8.6 s, 14.2 s, 19.5 s | 7.4 s, 12.1 s, 21.9 s |
+| Barcelona, 120 nm, 75 to 90 aircraft | 10.5 s, 20.5 s, 23.4 s | 8.6 s, 14.6 s, 18.6 s |
+
+New York, the busiest place in the world, was already polled often by demand and its view weight, so it gained little. Barcelona gained more. The oldest responses came at the start of a tick, after the gap between ticks. With nobody watching, the two places were 17.2 s and 21.2 s at the median. Across the world, the median fix age in `/v1/aircraft` was 31.2 s on ticks with an OpenSky call and 35.3 s on the others while the two places were watched. It was 26.9 s and 31.6 s before, and 27.2 s and 33.1 s with nobody watching, so watched places cost the rest of the world 2 to 4 s.
+
 The tick's log line lists each circle feed's centres under `polls`, rounded to 0.1°.
 
 ## When an aircraft is stationary
@@ -178,7 +187,7 @@ In `source_hours`, `fixes` counts fixes newer than the one already held. `compar
 
 The 40 seeds for exploring are the grid in `worker/index.ts`. Every request sends `User-Agent: skytrace-backend (github.com/zot24/skytrace)` and gives up after 10 s. FlyItalyADSB's Cloudflare blocks requests without a user agent. A feed's calls start at least its gap apart, also across ticks. After any status other than 2xx, a timeout, or a body that does not parse, the rest of the feed's round is skipped, and the feed waits `min(60 s × 2^failures, 30 min)`, or longer if the server sends `Retry-After` in seconds. For FlyItalyADSB a 401 means a bad key, a 403 a radius above the plan, and a 429 the rate or the monthly quota.
 
-Every FlyItalyADSB reply, whatever its status, carries `x-fia-used-month` and `x-fia-quota-month`. `/v1/sources` shows the last values as `used_month` and `quota_month`. Once `used_month` reaches 95% of `quota_month`, the rest of the round is skipped and FlyItalyADSB is not called again until the next UTC month. In the first 3 days of a month the provider's month may not have turned yet, so a quota that still reads as spent then waits only until the next UTC day. The values live in memory, so after a restart the first FlyItalyADSB call reads them again.
+FlyItalyADSB's replies carry `x-fia-used-month` and `x-fia-quota-month`. The backend reads them from every reply, whatever its status, and `/v1/sources` shows the last values as `used_month` and `quota_month`. Once `used_month` reaches 95% of `quota_month`, the rest of the round is skipped and FlyItalyADSB is not called again until the next UTC month. In the first 3 days of a month the provider's month may not have turned yet, so a quota that still reads as spent then waits only until the next UTC day. The values live in memory, so after a restart the first FlyItalyADSB call reads them again.
 
 FlyItalyADSB's licence asks for the credit "Flight data: FlyItalyADSB (flyitalyadsb.com), CC BY-SA 4.0" wherever users see the data, with a link to flyitalyadsb.com. The app must show this credit whenever the backend runs with the key set.
 
@@ -214,7 +223,8 @@ Check Cloudflare's current Durable Objects pricing before you rely on these numb
 - `/v1/aircraft` keeps a served fix for 180 s, which bridges OpenSky's 2-minute cycle with an account. Without an account OpenSky polls every 15 minutes, so an aircraft that only OpenSky sees appears for 3 minutes after each poll and is then missing until the next one.
 - adsb.fi aims only at aircraft that some feed already reported, at seeds, and at viewed cells. It does not find traffic elsewhere that OpenSky misses. Where adsb.fi hears nothing, only OpenSky reports, 2 to 15 minutes apart.
 - A view's weight does not depend on who sent it. A client that refreshes every 10 s would give its cells a view factor near 76, so the factor is capped at 8. A watched place then gets at most 3 times the polls, whether one person or a thousand watch it. Counting distinct viewers needs the per-install session that app-only access would add.
-- adsb.fi's 22 calls a tick for watched places keep about 4 separate places within 10 s, since each is due about 5 times a tick. People who watch the same area share calls. With more separate places, each is served in turn, so each waits longer. A client that requests many places can take all 22 calls, but never more, so demand keeps the other half.
+- adsb.fi's 22 calls a tick for watched places keep about 4 separate places within 10 s, since each is due about 5 times a tick. People who watch the same area share calls. With more separate places, each is served in turn, so each waits longer. A client that requests many places can take all 22 calls, but never more, so demand keeps the other half. With 2 places watched, the rest of the world's median fix age rose about 4 s. With 5 or more, demand gets half of adsb.fi's calls. `view_every` in `src/feeds.rs` sets the share.
+- A watched place gets its calls even when demand already keeps it fresh, as it did New York. Skipping a place while its served fixes are young would leave more calls to demand.
 - A tick takes about 50 s, mostly adsb.fi's 44 calls. If a round runs past a minute, the next cron tick gets a `409` and is skipped.
 - A parked aircraft that leaves where no feed sees it keeps an open stay. The stay closes at the first fix that arrives afterwards, which can be days later and far away.
 - The error model's age terms are guesses. Two old fixes that dead-reckon the same old track can agree with each other and outvote a fresh one. Polling the followers' circles right after adsb.fi's avoids the case where it was common.

@@ -505,7 +505,7 @@ struct Reply {
     status: u16,
     retry_after_ms: Option<i64>,
     /// This month's use and quota, from FlyItalyADSB's `x-fia-used-month` and
-    /// `x-fia-quota-month`. Its replies carry them whatever the status.
+    /// `x-fia-quota-month`, read whatever the status.
     month_quota: Option<(u64, u64)>,
     body: String,
 }
