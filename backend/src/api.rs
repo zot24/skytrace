@@ -2,11 +2,11 @@
 //! row shapes are tested natively. Storage rows come in from the shell.
 
 use serde::Serialize;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use crate::feeds;
 use crate::fuse;
-use crate::model::{Bbox, Fix, Icao, SourceId};
+use crate::model::{Bbox, EARTH_RADIUS_M, Fix, Icao, SourceId};
 use crate::motion::Motion;
 use crate::tracker::{Craft, SourceHourRow, StayRow, Tracker};
 
@@ -17,7 +17,16 @@ const WORLD: Bbox = [-180.0, -90.0, 180.0, 90.0];
 /// age its fixes already have when polled, plus cron jitter. Fusion itself only compares
 /// fixes younger than `fuse::MAX_AGE_MS`.
 pub const LIVE_MAX_AGE_MS: i64 = 180_000;
+/// readsb, which serves adsb.lol, treats a position older than this as invalid. Its area
+/// queries skip the aircraft, and its lookups move the position into `lastPosition`.
+const V2_POSITION_MAX_AGE_MS: i64 = 60_000;
+/// adsb.lol's largest point radius.
+const V2_MAX_RADIUS_NM: f64 = 250.0;
+const M_PER_NM: f64 = 1_852.0;
 
+/// The `V2` routes answer adsb.lol's URLs in its shape. `V2Point::boxes` bound the circle,
+/// for views. `V2Hex` drops addresses that do not parse, which adsb.lol answers with no
+/// aircraft.
 #[derive(Clone, PartialEq, Debug)]
 pub enum Route {
     Health,
@@ -27,6 +36,10 @@ pub enum Route {
     One { icao: Icao },
     History { icao: Icao, from_ms: i64, to_ms: i64 },
     Sources,
+    V2Point { lat: f64, lon: f64, radius_nm: f64, boxes: Vec<Bbox> },
+    V2Hex { icaos: Vec<Icao> },
+    V2Callsign { callsign: String },
+    V2Reg { reg: String },
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -61,6 +74,18 @@ pub fn route(method: &str, path: &str, query: &[(String, String)], now_ms: i64) 
             Route::History { icao, from_ms, to_ms }
         }
         ["v1", "sources"] => Route::Sources,
+        ["v2", "point", lat, lon, radius] => parse_point(lat, lon, radius)?,
+        ["v2", "hex", list] => {
+            let mut icaos: Vec<Icao> = Vec::new();
+            for icao in list.split(',').filter_map(Icao::parse) {
+                if !icaos.contains(&icao) {
+                    icaos.push(icao);
+                }
+            }
+            Route::V2Hex { icaos }
+        }
+        ["v2", "callsign", callsign] => Route::V2Callsign { callsign: callsign.to_string() },
+        ["v2", "reg", reg] => Route::V2Reg { reg: reg.to_string() },
         _ => return Err(ApiError { status: 404, message: "not found".into() }),
     };
     if method != "GET" {
@@ -101,6 +126,37 @@ pub fn parse_bbox(v: Option<&str>) -> Result<Vec<Bbox>, ApiError> {
         Ok(vec![[min_lon, min_lat, max_lon, max_lat]])
     } else {
         Ok(vec![[min_lon, min_lat, 180.0, max_lat], [-180.0, min_lat, max_lon, max_lat]])
+    }
+}
+
+fn parse_point(lat: &str, lon: &str, radius: &str) -> Result<Route, ApiError> {
+    let num = |s: &str| s.parse::<f64>().ok().filter(|x| x.is_finite());
+    let lat = num(lat).filter(|x| x.abs() <= 90.0).ok_or_else(|| bad("lat must be a number within ±90"))?;
+    let lon = num(lon).filter(|x| x.abs() <= 180.0).ok_or_else(|| bad("lon must be a number within ±180"))?;
+    let radius_nm = num(radius)
+        .filter(|r| *r > 0.0 && *r <= V2_MAX_RADIUS_NM)
+        .ok_or_else(|| bad("radius must be nautical miles, above 0 and at most 250"))?;
+    Ok(Route::V2Point { lat, lon, radius_nm, boxes: circle_boxes(lat, lon, radius_nm) })
+}
+
+/// The box around a circle, split at the antimeridian like a `bbox`. A circle that reaches
+/// a pole spans every longitude.
+fn circle_boxes(lat: f64, lon: f64, radius_nm: f64) -> Vec<Bbox> {
+    let reach = radius_nm * M_PER_NM / EARTH_RADIUS_M;
+    let reach_deg = reach.to_degrees();
+    let (south, north) = ((lat - reach_deg).max(-90.0), (lat + reach_deg).min(90.0));
+    let ratio = reach.sin() / lat.to_radians().cos();
+    if south <= -90.0 || north >= 90.0 || ratio >= 1.0 {
+        return vec![[-180.0, south, 180.0, north]];
+    }
+    let half = ratio.asin().to_degrees();
+    let (west, east) = (lon - half, lon + half);
+    if west < -180.0 {
+        vec![[west + 360.0, south, 180.0, north], [-180.0, south, east, north]]
+    } else if east > 180.0 {
+        vec![[west, south, 180.0, north], [-180.0, south, east - 360.0, north]]
+    } else {
+        vec![[west, south, east, north]]
     }
 }
 
@@ -355,6 +411,97 @@ pub fn sources(t: &Tracker, rows: &[SourceHourRow], now_ms: i64) -> Value {
     json!({ "now_ms": now_ms, "sources": current, "hours": rows })
 }
 
+fn put(row: &mut Map<String, Value>, key: &str, value: Value) {
+    if !value.is_null() {
+        row.insert(key.into(), value);
+    }
+}
+
+/// One aircraft in adsb.lol's v2 shape, from its served fix, with only the fields the
+/// backend holds. `None` once the fix is older than `LIVE_MAX_AGE_MS`. `alt_baro` is the
+/// altitude the feed gave, which falls back to geometric altitude when it had no
+/// barometric one.
+fn v2_row(c: &Craft, now_ms: i64) -> Option<Map<String, Value>> {
+    let f = c.served().filter(|f| f.at_ms >= now_ms - LIVE_MAX_AGE_MS)?;
+    let mut row = Map::new();
+    put(&mut row, "hex", json!(c.icao));
+    put(&mut row, "flight", json!(c.callsign));
+    put(&mut row, "r", json!(c.reg));
+    put(&mut row, "t", json!(c.type_code));
+    put(&mut row, "alt_baro", if f.ground { json!("ground") } else { json!(f.alt_ft) });
+    put(&mut row, "gs", json!(f.gs_kt.map(round1)));
+    put(&mut row, "track", json!(f.track_deg.map(round1)));
+    let age_ms = (now_ms - f.at_ms).max(0);
+    let position = json!({ "lat": f.lat, "lon": f.lon, "seen_pos": age_ms as f64 / 1000.0 });
+    if age_ms <= V2_POSITION_MAX_AGE_MS {
+        if let Value::Object(position) = position {
+            row.extend(position);
+        }
+    } else {
+        row.insert("lastPosition".into(), position);
+    }
+    Some(row)
+}
+
+fn v2_body(rows: Vec<Map<String, Value>>, now_ms: i64) -> Value {
+    json!({ "ac": rows, "msg": "No error", "now": now_ms, "total": rows.len(), "ctime": now_ms })
+}
+
+/// Great-circle distance in nautical miles and initial bearing in degrees, from `a` to `b`.
+fn range_and_bearing(a: (f64, f64), b: (f64, f64)) -> (f64, f64) {
+    let (la1, la2) = (a.0.to_radians(), b.0.to_radians());
+    let dlon = (b.1 - a.1).to_radians();
+    let h = ((la2 - la1) / 2.0).sin().powi(2) + la1.cos() * la2.cos() * (dlon / 2.0).sin().powi(2);
+    let nm = 2.0 * EARTH_RADIUS_M * h.sqrt().min(1.0).asin() / M_PER_NM;
+    let y = dlon.sin() * la2.cos();
+    let x = la1.cos() * la2.sin() - la1.sin() * la2.cos() * dlon.cos();
+    (nm, y.atan2(x).to_degrees().rem_euclid(360.0))
+}
+
+/// adsb.lol's `/v2/point`: aircraft whose served position is at most 60 s old and within
+/// `radius_nm` of the point, with readsb's `dst` and `dir` from the point.
+pub fn v2_point(t: &Tracker, lat: f64, lon: f64, radius_nm: f64, now_ms: i64) -> Value {
+    let mut rows: Vec<(Icao, Map<String, Value>)> = t
+        .crafts()
+        .filter_map(|c| {
+            let f = c.served().filter(|f| f.at_ms >= now_ms - V2_POSITION_MAX_AGE_MS)?;
+            let (nm, bearing) = range_and_bearing((lat, lon), (f.lat, f.lon));
+            if nm > radius_nm {
+                return None;
+            }
+            let mut row = v2_row(c, now_ms)?;
+            row.insert("dst".into(), json!((nm * 1000.0).round() / 1000.0));
+            row.insert("dir".into(), json!((bearing * 10.0).round() / 10.0));
+            Some((c.icao, row))
+        })
+        .collect();
+    rows.sort_unstable_by_key(|r| r.0);
+    v2_body(rows.into_iter().map(|r| r.1).collect(), now_ms)
+}
+
+/// adsb.lol's `/v2/hex`, in the order asked. An aircraft that is not live is left out, so
+/// a lookup of it has an empty `ac`, as adsb.lol answers.
+pub fn v2_hex(t: &Tracker, icaos: &[Icao], now_ms: i64) -> Value {
+    v2_body(icaos.iter().filter_map(|&i| t.craft(i)).filter_map(|c| v2_row(c, now_ms)).collect(), now_ms)
+}
+
+fn v2_matching(t: &Tracker, now_ms: i64, field: impl Fn(&Craft) -> Option<&str>, want: &str) -> Value {
+    let mut crafts: Vec<&Craft> =
+        t.crafts().filter(|c| field(c).is_some_and(|v| v.eq_ignore_ascii_case(want))).collect();
+    crafts.sort_unstable_by_key(|c| c.icao);
+    v2_body(crafts.into_iter().filter_map(|c| v2_row(c, now_ms)).collect(), now_ms)
+}
+
+/// adsb.lol's `/v2/callsign`, ignoring case.
+pub fn v2_callsign(t: &Tracker, callsign: &str, now_ms: i64) -> Value {
+    v2_matching(t, now_ms, |c| c.callsign.as_deref(), callsign.trim())
+}
+
+/// adsb.lol's `/v2/reg`, ignoring case.
+pub fn v2_reg(t: &Tracker, reg: &str, now_ms: i64) -> Value {
+    v2_matching(t, now_ms, |c| c.reg.as_deref(), reg.trim())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -455,5 +602,209 @@ mod tests {
         let aged = err_at(now + 150_000).expect("a fix stays listed between OpenSky polls");
         assert!(aged > fresh, "err_m grows with age: {fresh} then {aged}");
         assert_eq!(aircraft(&t, &[WORLD], now + LIVE_MAX_AGE_MS + 1_000)["count"], 0);
+    }
+
+    #[test]
+    fn v2_routes_take_the_apps_urls() {
+        let now = 1_800_000_000_000;
+        let get = |path: &str| route("GET", path, &[], now);
+        // The app sends `%.3f/%.3f/%.0f`, with the radius between 5 and 250 nm.
+        let Ok(Route::V2Point { lat, lon, radius_nm, boxes }) = get("/v2/point/51.470/-0.454/120") else {
+            panic!("a point route")
+        };
+        assert_eq!((lat, lon, radius_nm), (51.47, -0.454, 120.0));
+        // 120 nm is 2° of latitude, and about 3.2° of longitude each way at 51.5°.
+        let &[b] = boxes.as_slice() else { panic!("{boxes:?}") };
+        assert!((b[1] - 49.47).abs() < 0.01 && (b[3] - 53.47).abs() < 0.01, "{b:?}");
+        assert!((b[2] - b[0] - 6.42).abs() < 0.02, "{b:?}");
+        let Ok(Route::V2Point { boxes, .. }) = get("/v2/point/0/179.5/60") else { panic!() };
+        let &[east, west] = boxes.as_slice() else { panic!("{boxes:?}") };
+        assert_eq!((east[2], west[0]), (180.0, -180.0));
+        assert!((east[0] - 178.5).abs() < 0.01 && (west[2] + 179.5).abs() < 0.01, "{boxes:?}");
+        let Ok(Route::V2Point { boxes, .. }) = get("/v2/point/89.5/10/60") else { panic!() };
+        assert_eq!(boxes, [[-180.0, 89.5 - (60.0 * M_PER_NM / EARTH_RADIUS_M).to_degrees(), 180.0, 90.0]]);
+
+        assert_eq!(
+            get("/v2/hex/4CA7B5,zzzzzz,4ca7b5,~40649f,40649f"),
+            Ok(Route::V2Hex { icaos: vec![Icao(0x4ca7b5), Icao(0x40649f)] })
+        );
+        assert_eq!(get("/v2/hex/zzzzzz"), Ok(Route::V2Hex { icaos: vec![] }));
+        assert_eq!(get("/v2/callsign/BAW5GU"), Ok(Route::V2Callsign { callsign: "BAW5GU".into() }));
+        assert_eq!(get("/v2/reg/G-EUYK"), Ok(Route::V2Reg { reg: "G-EUYK".into() }));
+
+        let err = |path: &str| get(path).unwrap_err();
+        for (path, message) in [
+            ("/v2/point/91/0/10", "lat must be a number within ±90"),
+            ("/v2/point/x/0/10", "lat must be a number within ±90"),
+            ("/v2/point/0/-180.5/10", "lon must be a number within ±180"),
+            ("/v2/point/0/inf/10", "lon must be a number within ±180"),
+            ("/v2/point/0/0/0", "radius must be nautical miles, above 0 and at most 250"),
+            ("/v2/point/0/0/251", "radius must be nautical miles, above 0 and at most 250"),
+            ("/v2/point/0/0/NaN", "radius must be nautical miles, above 0 and at most 250"),
+        ] {
+            assert_eq!(err(path), bad(message), "{path}");
+        }
+        assert_eq!(err("/v2/point/0/0").status, 404);
+        assert_eq!(err("/v2/hex").status, 404);
+        assert_eq!(err("/v2/callsign/A/B").status, 404);
+        assert_eq!(route("POST", "/v2/point/0/0/10", &[], now).unwrap_err().status, 405);
+    }
+
+    /// What the app's `parseFeed` in `FeedJson.kt` takes from one `ac` row, with its
+    /// fallbacks, after checking each field has adsb.lol's JSON type.
+    #[derive(Debug, PartialEq)]
+    struct AppRow {
+        hex: String,
+        callsign: String,
+        lat: f64,
+        lon: f64,
+        alt_ft: f64,
+        gs_kt: f64,
+        track: f64,
+        type_code: String,
+        reg: String,
+        seen_pos: f64,
+    }
+
+    fn app_rows(body: &Value) -> Vec<AppRow> {
+        assert!(body["now"].is_i64(), "now is Unix milliseconds");
+        let ac = body["ac"].as_array().expect("an `ac` array");
+        assert_eq!(body["total"], ac.len());
+        ac.iter()
+            .map(|row| {
+                let row = row.as_object().unwrap();
+                for (k, v) in row {
+                    let ok = match k.as_str() {
+                        "hex" | "flight" | "r" | "t" => v.as_str().is_some_and(|s| !s.is_empty()),
+                        "alt_baro" => v == "ground" || v.is_i64(),
+                        "gs" | "track" | "lat" | "lon" | "seen_pos" | "dst" | "dir" => v.is_f64() || v.is_i64(),
+                        "lastPosition" => v.is_object(),
+                        _ => false,
+                    };
+                    assert!(ok, "{k}: {v}");
+                }
+                let text = |k: &str| row.get(k).and_then(Value::as_str).unwrap_or("").trim().to_string();
+                let num = |k: &str| row.get(k).and_then(Value::as_f64);
+                let pos = if row.contains_key("lat") && row.contains_key("lon") {
+                    row
+                } else {
+                    row["lastPosition"].as_object().unwrap()
+                };
+                let alt_ft = match row.get("alt_baro") {
+                    Some(v) if v == "ground" => 0.0,
+                    Some(v) => v.as_f64().unwrap(),
+                    None => num("alt_geom").unwrap_or(0.0),
+                };
+                AppRow {
+                    hex: text("hex").to_lowercase(),
+                    callsign: text("flight"),
+                    lat: pos["lat"].as_f64().unwrap(),
+                    lon: pos["lon"].as_f64().unwrap(),
+                    alt_ft,
+                    gs_kt: num("gs").unwrap_or(0.0),
+                    track: num("track").or(num("true_heading")).unwrap_or(0.0),
+                    type_code: text("t"),
+                    reg: text("r"),
+                    seen_pos: pos.get("seen_pos").and_then(Value::as_f64).unwrap_or(0.0),
+                }
+            })
+            .collect()
+    }
+
+    fn london() -> (Tracker, i64) {
+        let body =
+            std::fs::read_to_string(format!("{}/tests/fixtures/lon-adsbfi.json", env!("CARGO_MANIFEST_DIR"))).unwrap();
+        // The fixture's own `now`, so `seen_pos` comes back as adsb.fi gave it.
+        let now = 1_795_826_476_001;
+        let mut t = Tracker::new();
+        t.ingest(parse_adsbfi(&body).unwrap(), now);
+        t.settle(now);
+        (t, now)
+    }
+
+    #[test]
+    fn v2_point_answers_in_adsb_lols_shape() {
+        let (t, now) = london();
+        let wide = v2_point(&t, 51.47, -0.4543, 250.0, now);
+        assert_eq!(wide["total"], 25, "the whole fixture lies within 100 nm");
+        assert_eq!(app_rows(&wide).len(), 25);
+        let keys: Vec<&str> = wide.as_object().unwrap().keys().map(String::as_str).collect();
+        assert_eq!(keys, ["ac", "msg", "now", "total", "ctime"]);
+        assert_eq!(wide["now"], now);
+
+        let heathrow = v2_point(&t, 51.47, -0.4543, 5.0, now);
+        let rows = app_rows(&heathrow);
+        let hexes: Vec<&str> = rows.iter().map(|r| r.hex.as_str()).collect();
+        assert_eq!(hexes, ["40649f", "407994", "4081bc", "424a66", "42584b", "42584c", "425957"]);
+        let ac = heathrow["ac"].as_array().unwrap();
+        let baw = &ac[0];
+        let keys: Vec<&str> = baw.as_object().unwrap().keys().map(String::as_str).collect();
+        assert_eq!(keys, ["hex", "flight", "r", "t", "alt_baro", "gs", "lat", "lon", "seen_pos", "dst", "dir"]);
+        assert_eq!(baw["alt_baro"], "ground");
+        assert_eq!(
+            rows[0],
+            AppRow {
+                hex: "40649f".into(),
+                callsign: "BAW5GU".into(),
+                lat: 51.472914,
+                lon: -0.480347,
+                alt_ft: 0.0,
+                gs_kt: 0.0,
+                track: 0.0,
+                type_code: "A320".into(),
+                reg: "G-EUYK".into(),
+                seen_pos: 0.63,
+            }
+        );
+        assert_eq!((baw["dst"].as_f64().unwrap(), baw["dir"].as_f64().unwrap()), (0.99, 280.2));
+        let east = &ac[4];
+        assert_eq!(
+            (east["hex"].as_str(), east["dst"].as_f64(), east["dir"].as_f64()),
+            (Some("42584b"), Some(0.274), Some(82.7))
+        );
+        // No callsign in the feed: `flight` is left out, and the app reads "".
+        assert!(!east.as_object().unwrap().contains_key("flight"));
+        // A flying one has a number for `alt_baro`, and its speed and track.
+        let flying = app_rows(&wide).into_iter().find(|r| r.hex == "407477").unwrap();
+        assert_eq!(
+            (flying.alt_ft, flying.gs_kt, flying.track, flying.callsign.as_str()),
+            (250.0, 116.0, 89.0, "NPT3E")
+        );
+    }
+
+    #[test]
+    fn v2_lookups_drop_aircraft_that_are_not_live() {
+        let (t, now) = london();
+        let at = |dt_ms: i64| {
+            let body = v2_hex(&t, &[Icao(0x40649f), Icao(0x4ca7b5), Icao(0x407477)], now + dt_ms);
+            (body["total"].as_u64().unwrap(), app_rows(&body))
+        };
+        let (n, rows) = at(0);
+        assert_eq!(
+            (n, rows[0].hex.as_str(), rows[1].hex.as_str()),
+            (2, "40649f", "407477"),
+            "asked order, unknown left out"
+        );
+
+        // Past 60 s the position moves to `lastPosition`, as readsb does, and area queries
+        // skip it. The app reads it from there.
+        let (_, rows) = at(61_000);
+        assert_eq!((rows[0].lat, rows[0].lon, rows[0].seen_pos), (51.472914, -0.480347, 61.63));
+        let body = v2_hex(&t, &[Icao(0x40649f)], now + 61_000);
+        let row = body["ac"][0].as_object().unwrap();
+        assert!(!row.contains_key("lat") && row["lastPosition"]["seen_pos"] == 61.63, "{row:?}");
+        assert_eq!(v2_point(&t, 51.47, -0.4543, 250.0, now + 61_000)["total"], 0);
+
+        // Not live: an empty `ac`, which the app treats as not found and parks favourites.
+        let gone = v2_hex(&t, &[Icao(0x40649f)], now + LIVE_MAX_AGE_MS + 1_000);
+        assert_eq!(gone["ac"], json!([]));
+        assert_eq!(gone["total"], 0);
+
+        let by_callsign = v2_callsign(&t, "baw5gu", now);
+        assert_eq!(app_rows(&by_callsign).iter().map(|r| r.hex.as_str()).collect::<Vec<_>>(), ["40649f"]);
+        let by_reg = v2_reg(&t, "G-EUYK", now);
+        assert_eq!(app_rows(&by_reg).iter().map(|r| r.hex.as_str()).collect::<Vec<_>>(), ["40649f"]);
+        assert_eq!(v2_reg(&t, "G-EUYK", now + LIVE_MAX_AGE_MS + 1_000)["total"], 0);
+        assert_eq!(v2_callsign(&t, "NOPE1", now)["ac"], json!([]));
     }
 }

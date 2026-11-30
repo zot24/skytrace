@@ -48,7 +48,7 @@ fn hub(env: &Env) -> Result<Stub> {
 #[event(fetch)]
 async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
     let path = req.path();
-    if path == "/health" || path.starts_with("/v1/") {
+    if path == "/health" || path.starts_with("/v1/") || path.starts_with("/v2/") {
         return hub(&env)?.fetch_with_request(req).await;
     }
     respond(404, &json!({ "error": "not found" }))
@@ -208,6 +208,13 @@ impl DurableObject for Hub {
                     .to_array()?;
                 respond(200, &api::sources(&self.tracker.borrow(), &rows, now))
             }
+            Route::V2Point { lat, lon, radius_nm, boxes } => {
+                self.tracker.borrow_mut().note_view(&boxes, now);
+                respond(200, &api::v2_point(&self.tracker.borrow(), lat, lon, radius_nm, now))
+            }
+            Route::V2Hex { icaos } => respond(200, &api::v2_hex(&self.tracker.borrow(), &icaos, now)),
+            Route::V2Callsign { callsign } => respond(200, &api::v2_callsign(&self.tracker.borrow(), &callsign, now)),
+            Route::V2Reg { reg } => respond(200, &api::v2_reg(&self.tracker.borrow(), &reg, now)),
         }
     }
 }
