@@ -47,13 +47,20 @@ pub struct Aim {
     polled: [Vec<i64>; SourceId::COUNT],
     /// Per source, the centres aimed at so far in this tick.
     tick: [Vec<(f64, f64)>; SourceId::COUNT],
+    /// Per follower, how many lead calls this tick had when it last followed one.
+    followed: [usize; SourceId::COUNT],
     /// The boxes of recent map requests, oldest first, as `(at_ms, bbox)`.
     views: VecDeque<(i64, Bbox)>,
 }
 
 impl Default for Aim {
     fn default() -> Self {
-        Aim { polled: std::array::from_fn(|_| vec![NEVER; CELLS]), tick: Default::default(), views: VecDeque::new() }
+        Aim {
+            polled: std::array::from_fn(|_| vec![NEVER; CELLS]),
+            tick: Default::default(),
+            followed: [0; SourceId::COUNT],
+            views: VecDeque::new(),
+        }
     }
 }
 
@@ -61,6 +68,7 @@ impl Aim {
     /// Forgets the centres of the last tick.
     pub fn start_tick(&mut self) {
         self.tick.iter_mut().for_each(Vec::clear);
+        self.followed = [0; SourceId::COUNT];
     }
 
     /// The centres aimed at so far in this tick.
@@ -117,11 +125,16 @@ impl Aim {
         for_each_covered(centre, radius_km, |cell| polled[cell] = polled[cell].max(now_ms));
     }
 
-    /// The lead's latest centre in this tick, unless this follower already polled it there.
-    fn follow(&self, source: SourceId) -> Option<(f64, f64)> {
-        let lead = feeds::spec(source).follows?;
-        let centre = *self.tick[lead.index()].last()?;
-        (!self.tick[source.index()].contains(&centre)).then_some(centre)
+    /// The centre of the lead's latest call in this tick, unless this follower already
+    /// followed that call. That happens when the lead's round stopped after a failure.
+    fn follow(&mut self, source: SourceId) -> Option<(f64, f64)> {
+        let lead = &self.tick[feeds::spec(source).follows?.index()];
+        let centre = *lead.last()?;
+        if self.followed[source.index()] == lead.len() {
+            return None;
+        }
+        self.followed[source.index()] = lead.len();
+        Some(centre)
     }
 
     /// The seed or viewed cell that `source` polled longest ago.
@@ -278,7 +291,8 @@ mod tests {
     const OPENSKY_ONLY: &[SourceId] = &[SourceId::OpenSky];
     const ADSB_FI_AND_LOL: &[SourceId] = &[SourceId::AdsbFi, SourceId::AdsbLol];
     /// OpenSky is due at the first tick and never again.
-    const OPENSKY_ONCE: Config = Config { opensky_auth: false, opensky_every_s: Some(1_000_000_000) };
+    const OPENSKY_ONCE: Config =
+        Config { opensky_auth: false, opensky_every_s: Some(1_000_000_000), flyitaly_key: false };
 
     /// An aircraft that holds its position in the air at 450 kt, heard by `heard_by`.
     struct Plane {
@@ -345,22 +359,28 @@ mod tests {
         fn tick(&mut self) {
             let start = self.now;
             for source in self.tracker.claim(self.now, &self.cfg) {
-                let call = self.tracker.aim(source, self.now);
-                let fixes: Vec<Fix> = self
-                    .planes
-                    .iter()
-                    .filter(|p| p.heard_by.contains(&source))
-                    .filter(|p| call.centre.is_none_or(|c| great_circle_km(c, p.at) <= radius_km(source)))
-                    .map(|p| p.fix(source, self.now - 1_000))
-                    .collect();
-                self.tracker.note_poll(&call, self.now, &PollOutcome::Ok { fixes: fixes.len() });
-                self.tracker.ingest(fixes, self.now);
-                self.tracker.settle(self.now);
-                self.calls.push((self.now, call));
-                self.now += 1_100;
+                self.call(source);
             }
             self.tracker.sweep(self.now);
             self.now = start + MIN;
+        }
+
+        /// Aims one call of `source`, answers it, and moves the clock on 1.1 s.
+        fn call(&mut self, source: SourceId) -> Call {
+            let call = self.tracker.aim(source, self.now);
+            let fixes: Vec<Fix> = self
+                .planes
+                .iter()
+                .filter(|p| p.heard_by.contains(&source))
+                .filter(|p| call.centre.is_none_or(|c| great_circle_km(c, p.at) <= radius_km(source)))
+                .map(|p| p.fix(source, self.now - 1_000))
+                .collect();
+            self.tracker.note_poll(&call, self.now, &PollOutcome::Ok { fixes: fixes.len() });
+            self.tracker.ingest(fixes, self.now);
+            self.tracker.settle(self.now);
+            self.calls.push((self.now, call.clone()));
+            self.now += 1_100;
+            call
         }
 
         /// When `source`'s circles covered `at`, from `from_ms` on.
@@ -409,7 +429,7 @@ mod tests {
             for at in lattice() {
                 cluster(&mut planes, 1, at, lattice_heard_by);
             }
-            let mut sim = Sim::new(planes, Config { opensky_auth: false, opensky_every_s: Some(120) });
+            let mut sim = Sim::new(planes, Config { opensky_every_s: Some(120), ..OPENSKY_ONCE });
             for _ in 0..30 {
                 sim.tick();
             }
@@ -532,21 +552,55 @@ mod tests {
         for at in lattice() {
             cluster(&mut planes, 1, at, EVERY_FEED);
         }
-        let mut sim = Sim::new(planes, OPENSKY_ONCE);
+        let mut sim = Sim::new(planes, Config { flyitaly_key: true, ..OPENSKY_ONCE });
         sim.tick();
-        let lol = sim.calls.iter().position(|(_, c)| c.source == SourceId::AdsbLol).unwrap();
-        let (_, lead) = sim.calls[..lol].iter().rfind(|(_, c)| c.source == SourceId::AdsbFi).unwrap();
-        assert_eq!(sim.calls[lol].1.centre, lead.centre);
+        let mut followed = 0;
+        for (i, (_, call)) in sim.calls.iter().enumerate() {
+            if feeds::spec(call.source).follows.is_some() {
+                let (_, lead) = sim.calls[..i].iter().rfind(|(_, c)| c.source == SourceId::AdsbFi).unwrap();
+                assert_eq!(call.centre, lead.centre, "{:?}", call.source);
+                followed += 1;
+            }
+        }
+        assert_eq!(followed, 7, "adsb.lol's call and FlyItalyADSB's six");
 
-        // adsb.fi backs off for an hour. Three minutes on, adsb.lol is due and aims alone.
+        // adsb.fi backs off for an hour. The followers aim by their own demand: each call
+        // goes to a different place with traffic.
         sim.tracker.sched.sources[SourceId::AdsbFi.index()].next_due_ms = T0 + 60 * MIN;
         let before = sim.calls.len();
         for _ in 0..3 {
             sim.tick();
         }
-        let alone: Vec<&Call> = sim.calls[before..].iter().map(|(_, c)| c).collect();
-        assert!(matches!(alone.as_slice(), [c] if c.source == SourceId::AdsbLol));
-        assert!(great_circle_km(alone[0].centre.unwrap(), busiest) <= 463.0, "{:?}", alone[0].centre);
+        let alone = &sim.calls[before..];
+        let count = |source| alone.iter().filter(|(_, c)| c.source == source).count();
+        assert_eq!((count(SourceId::AdsbFi), count(SourceId::AdsbLol), count(SourceId::FlyItaly)), (0, 1, 18));
+        let mut places = lattice();
+        places.push(busiest);
+        for tick in alone.chunk_by(|(a, _), (b, _)| (a - T0) / MIN == (b - T0) / MIN) {
+            let centres: Vec<(f64, f64)> = tick.iter().map(|(_, c)| c.centre.unwrap()).collect();
+            assert!(centres.iter().enumerate().all(|(i, c)| !centres[..i].contains(c)), "{centres:?}");
+            for (_, call) in tick {
+                let c = call.centre.unwrap();
+                assert!(places.iter().any(|&p| great_circle_km(c, p) <= radius_km(call.source)), "{c:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_follower_follows_each_lead_call_once() {
+        let mut planes = Vec::new();
+        for at in lattice() {
+            cluster(&mut planes, 1, at, EVERY_FEED);
+        }
+        let mut sim = Sim::new(planes, Config { flyitaly_key: true, ..OPENSKY_ONCE });
+        sim.tick();
+        // The next tick, adsb.fi fails after its third call, so the shell skips the rest.
+        let cfg = sim.cfg;
+        sim.tracker.claim(sim.now, &cfg);
+        let lead: Vec<Call> = (0..3).map(|_| sim.call(SourceId::AdsbFi)).collect();
+        let follower: Vec<Call> = (0..3).map(|_| sim.call(SourceId::FlyItaly)).collect();
+        assert_eq!(follower[0].centre, lead[2].centre);
+        assert!(follower[1..].iter().all(|c| c.centre != lead[2].centre), "{follower:?}");
     }
 
     #[test]

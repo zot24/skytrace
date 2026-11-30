@@ -206,7 +206,7 @@ mod tests {
     fn a_source_shifted_5_km_is_an_outlier() {
         let all = fra();
         for hex in SHARED {
-            for bad in SourceId::ALL {
+            for bad in [SourceId::OpenSky, SourceId::AdsbFi, SourceId::AdsbLol] {
                 let fixes: Vec<Fix> = for_aircraft(&all, hex)
                     .into_iter()
                     .map(|f| if f.source == bad { shifted(f, 5_000.0) } else { f })

@@ -226,6 +226,7 @@ impl Hub {
         Config {
             opensky_auth: self.text("OPENSKY_CLIENT_ID").is_some() && self.text("OPENSKY_CLIENT_SECRET").is_some(),
             opensky_every_s: self.text("OPENSKY_EVERY_S").and_then(|s| s.trim().parse().ok()).filter(|s| *s > 0),
+            flyitaly_key: self.text("FLYITALY_API_KEY").is_some(),
         }
     }
 
@@ -342,6 +343,10 @@ impl Hub {
                 }
                 Err(e) => return failed(format!("token: {e}"), None),
             }
+        }
+        if source == SourceId::FlyItaly {
+            let Some(key) = self.text("FLYITALY_API_KEY") else { return failed("no FLYITALY_API_KEY".into(), None) };
+            let _ = headers.set("x-api-key", key.trim());
         }
         let mut init = RequestInit::new();
         init.with_headers(headers);

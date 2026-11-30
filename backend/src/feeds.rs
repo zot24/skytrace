@@ -6,6 +6,7 @@ use serde_json::Value;
 
 use crate::model::{Fix, FixKind, Icao, MPS_PER_KT, SourceId, epu_m};
 
+/// Sent with every request. FlyItalyADSB's Cloudflare blocks requests without a user agent.
 pub const USER_AGENT: &str = "skytrace-backend (github.com/zot24/skytrace)";
 pub const FETCH_TIMEOUT_MS: i64 = 10_000;
 pub const OPENSKY_TOKEN_URL: &str =
@@ -71,6 +72,14 @@ impl SourceSpec {
         };
         (self.make_url)(centre.unwrap_or_default(), radius_km)
     }
+
+    /// A disabled source gets no calls.
+    pub fn enabled(&self, cfg: &Config) -> bool {
+        match self.id {
+            SourceId::FlyItaly => cfg.flyitaly_key,
+            _ => true,
+        }
+    }
 }
 
 fn nautical_miles(km: f64) -> i64 {
@@ -115,6 +124,19 @@ pub static SOURCES: [SourceSpec; SourceId::COUNT] = [
         calls: 1,
         follows: Some(SourceId::AdsbFi),
     },
+    // The Free plan allows 30 calls a minute, 300,000 a month, and 500 km. 6 calls a tick are
+    // 267,840 in a 31-day month. Only enabled when FLYITALY_API_KEY is set.
+    SourceSpec {
+        id: SourceId::FlyItaly,
+        make_url: |(lat, lon), km| format!("https://api.flyitalyadsb.com/v2/lat/{lat}/lon/{lon}/dist/{km}"),
+        parse: parse_flyitaly,
+        time_resolution_ms: 100,
+        coverage: Coverage::Circles { radius_km: 500.0 },
+        every_ms: 0,
+        gap_ms: 2_000,
+        calls: 6,
+        follows: Some(SourceId::AdsbFi),
+    },
 ];
 
 const OPENSKY_AUTH_EVERY_MS: i64 = 120_000;
@@ -139,17 +161,32 @@ impl fmt::Display for FeedError {
     }
 }
 
+/// The unit of a readsb body's `now`, which differs between feeds.
+#[derive(Clone, Copy)]
+enum NowUnit {
+    Millis,
+    Seconds,
+}
+
 pub fn parse_adsbfi(body: &str) -> Result<Vec<Fix>, FeedError> {
-    parse_readsb(SourceId::AdsbFi, body)
+    parse_readsb(SourceId::AdsbFi, NowUnit::Millis, body)
 }
 
 pub fn parse_adsblol(body: &str) -> Result<Vec<Fix>, FeedError> {
-    parse_readsb(SourceId::AdsbLol, body)
+    parse_readsb(SourceId::AdsbLol, NowUnit::Millis, body)
 }
 
-fn parse_readsb(source: SourceId, body: &str) -> Result<Vec<Fix>, FeedError> {
+pub fn parse_flyitaly(body: &str) -> Result<Vec<Fix>, FeedError> {
+    parse_readsb(SourceId::FlyItaly, NowUnit::Seconds, body)
+}
+
+fn parse_readsb(source: SourceId, unit: NowUnit, body: &str) -> Result<Vec<Fix>, FeedError> {
     let doc: Value = serde_json::from_str(body).map_err(|e| FeedError::Json(e.to_string()))?;
     let now = num(&doc["now"]).ok_or(FeedError::Shape("no `now`"))?;
+    let now = match unit {
+        NowUnit::Millis => now,
+        NowUnit::Seconds => now * 1000.0,
+    };
     let rows = doc.get("ac").or_else(|| doc.get("aircraft")).ok_or(FeedError::Shape("no `ac` array"))?;
     let rows = match rows {
         Value::Array(rows) => rows.as_slice(),
@@ -249,6 +286,8 @@ pub struct Config {
     pub opensky_auth: bool,
     /// `OPENSKY_EVERY_S`, when set.
     pub opensky_every_s: Option<i64>,
+    /// `FLYITALY_API_KEY` is set. FlyItalyADSB gets no calls without it.
+    pub flyitaly_key: bool,
 }
 
 pub fn every_ms(spec: &SourceSpec, cfg: &Config) -> i64 {
@@ -316,7 +355,7 @@ impl Scheduler {
     /// runs on its own.
     pub fn claim(&mut self, now_ms: i64, cfg: &Config) -> Vec<SourceId> {
         let mut due: Vec<&SourceSpec> = Vec::new();
-        for spec in &SOURCES {
+        for spec in SOURCES.iter().filter(|s| s.enabled(cfg)) {
             let st = &mut self.sources[spec.id.index()];
             if now_ms + DUE_SLACK_MS < st.next_due_ms {
                 continue;
@@ -490,6 +529,27 @@ mod tests {
     }
 
     #[test]
+    fn flyitaly_rows_with_now_in_seconds() {
+        let fixes = parse_flyitaly(&fixture("flyitaly.json")).unwrap();
+        // The fourth aircraft's position is 75 s old.
+        assert_eq!(fixes.len(), 3);
+        let f = find(&fixes, "300789");
+        assert_eq!(f.source, SourceId::FlyItaly);
+        assert_eq!(f.at_ms, 1_792_670_400_100 - 800);
+        assert_eq!((f.alt_ft, f.gs_kt, f.track_deg), (Some(12_000), Some(310.4), Some(182.3)));
+        assert_eq!((f.kind, f.epu_m), (FixKind::Adsb, 100.0), "no nac_p, so the ADS-B default");
+        assert_eq!(
+            (f.callsign.as_deref(), f.reg.as_deref(), f.type_code.as_deref()),
+            (Some("AZA1234"), Some("EI-DTF"), Some("A320"))
+        );
+        let parked = find(&fixes, "33ff12");
+        assert!(parked.ground);
+        assert_eq!(parked.alt_ft, None);
+        let mlat = find(&fixes, "3c6dd4");
+        assert_eq!((mlat.kind, mlat.epu_m), (FixKind::Mlat, 250.0));
+    }
+
+    #[test]
     fn opensky_fields_of_one_aircraft() {
         let f = find(&parse_opensky(&fixture("fra-opensky.json")).unwrap(), "45cf24");
         assert_eq!(f.source, SourceId::OpenSky);
@@ -525,7 +585,7 @@ mod tests {
         assert_eq!(retry_after_ms(None, Some("Wed, 21 Oct 2026 07:28:00 GMT")), None);
     }
 
-    /// One letter per slot: O OpenSky, f adsb.fi, l adsb.lol.
+    /// One letter per slot: O OpenSky, f adsb.fi, l adsb.lol, y FlyItalyADSB.
     fn plan(slots: &[SourceId]) -> String {
         slots
             .iter()
@@ -533,6 +593,7 @@ mod tests {
                 SourceId::OpenSky => 'O',
                 SourceId::AdsbFi => 'f',
                 SourceId::AdsbLol => 'l',
+                SourceId::FlyItaly => 'y',
             })
             .collect()
     }
@@ -540,8 +601,8 @@ mod tests {
     #[test]
     fn cadence() {
         let anon = Config::default();
-        let auth = Config { opensky_auth: true, opensky_every_s: None };
-        let forced = Config { opensky_auth: false, opensky_every_s: Some(120) };
+        let auth = Config { opensky_auth: true, ..anon };
+        let forced = Config { opensky_every_s: Some(120), ..anon };
         let os = spec(SourceId::OpenSky);
         assert_eq!(every_ms(os, &anon), 900_000);
         assert_eq!(every_ms(os, &auth), 120_000);
@@ -562,6 +623,22 @@ mod tests {
     }
 
     #[test]
+    fn flyitaly_spreads_six_calls_between_adsb_fi_calls_only_with_a_key() {
+        let keyed = Config { flyitaly_key: true, ..Config::default() };
+        let mut s = Scheduler::default();
+        let t0 = 1_000_000_000;
+        // After adsb.fi calls 4, 11, 18, 26, 33 and 40, and adsb.lol after call 22.
+        let f = |n: usize| "f".repeat(n);
+        let spread = format!("{}y{}y{}y{}l{}y{}y{}y{}", f(4), f(7), f(7), f(4), f(4), f(7), f(7), f(4));
+        assert_eq!(plan(&s.claim(t0, &keyed)), format!("O{spread}"));
+        assert_eq!(plan(&s.claim(t0 + 60_000, &keyed)), spread.replace('l', ""));
+        assert_eq!(plan(&s.claim(t0 + 120_000, &Config::default())), f(44));
+        // Without adsb.fi, FlyItalyADSB makes its six calls on its own.
+        s.sources[SourceId::AdsbFi.index()].next_due_ms = t0 + 3_600_000;
+        assert_eq!(plan(&s.claim(t0 + 180_000, &keyed)), "lyyyyyy");
+    }
+
+    #[test]
     fn urls_carry_the_centre_and_the_spec_radius() {
         assert_eq!(spec(SourceId::OpenSky).url(None), "https://opensky-network.org/api/states/all");
         assert_eq!(
@@ -569,6 +646,10 @@ mod tests {
             "https://opendata.adsb.fi/api/v3/lat/41/lon/-73/dist/250"
         );
         assert_eq!(spec(SourceId::AdsbLol).url(Some((50.0, 8.6))), "https://api.adsb.lol/v2/point/50/8.6/250");
+        assert_eq!(
+            spec(SourceId::FlyItaly).url(Some((45.0, 9.0))),
+            "https://api.flyitalyadsb.com/v2/lat/45/lon/9/dist/500"
+        );
     }
 
     #[test]
