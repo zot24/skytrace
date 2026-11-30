@@ -6,12 +6,9 @@ use serde_json::{Value, json};
 
 use crate::feeds;
 use crate::fuse;
-use crate::model::{Fix, Icao, SourceId};
+use crate::model::{Bbox, Fix, Icao, SourceId};
 use crate::motion::Motion;
 use crate::tracker::{Craft, SourceHourRow, StayRow, Tracker};
-
-/// `[minLon, minLat, maxLon, maxLat]`.
-pub type Bbox = [f64; 4];
 
 const DAY_MS: i64 = 24 * 3_600_000;
 const MAX_HISTORY_MS: i64 = 7 * DAY_MS;

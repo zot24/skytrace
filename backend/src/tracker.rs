@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::aim::{Aim, ServedFix};
 use crate::feeds::{self, Call, Config, PollOutcome, Scheduler, SourceSchedule};
 use crate::fuse::{self, Decision, fuse};
-use crate::model::{Fix, Icao, SourceId};
+use crate::model::{Bbox, Fix, Icao, SourceId};
 use crate::motion::{self, Motion, StayEvent};
 use crate::track::{Point, Segment};
 
@@ -408,6 +408,11 @@ impl Tracker {
     /// The centres aimed at so far in this tick.
     pub fn tick_centres(&self, source: SourceId) -> &[(f64, f64)] {
         self.aim.tick_centres(source)
+    }
+
+    /// Records where a map request looked, so aiming favours the places people watch.
+    pub fn note_view(&mut self, boxes: &[Bbox], now_ms: i64) {
+        self.aim.note_view(boxes, now_ms);
     }
 
     pub fn note_poll(&mut self, call: &Call, now_ms: i64, outcome: &PollOutcome) {

@@ -157,8 +157,14 @@ impl DurableObject for Hub {
                     }),
                 )
             }
-            Route::Aircraft { boxes } => respond(200, &api::aircraft(&self.tracker.borrow(), &boxes, now)),
-            Route::Stationary { boxes } => respond(200, &api::stationary(&self.tracker.borrow(), &boxes, now)),
+            Route::Aircraft { boxes } => {
+                self.tracker.borrow_mut().note_view(&boxes, now);
+                respond(200, &api::aircraft(&self.tracker.borrow(), &boxes, now))
+            }
+            Route::Stationary { boxes } => {
+                self.tracker.borrow_mut().note_view(&boxes, now);
+                respond(200, &api::stationary(&self.tracker.borrow(), &boxes, now))
+            }
             Route::One { icao } => {
                 let stays = self.stays(
                     &format!("SELECT {STAY_COLUMNS} FROM stays WHERE icao = ? ORDER BY started_ms DESC LIMIT 10"),

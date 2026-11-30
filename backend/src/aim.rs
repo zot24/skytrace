@@ -1,8 +1,10 @@
 //! Aims each circle call where it cuts the served error most. Pure, so the shell only asks
 //! for a centre just before each fetch, and each choice sees the fixes of the call before.
 
+use std::collections::VecDeque;
+
 use crate::feeds::{self, Coverage, TILES};
-use crate::model::{EARTH_RADIUS_M, SourceId};
+use crate::model::{Bbox, EARTH_RADIUS_M, SourceId};
 
 const CELL_DEG: f64 = 2.0;
 const ROWS: usize = 90;
@@ -17,6 +19,15 @@ pub const AGE_CAP_MS: i64 = 300_000;
 /// newest fix is older than its last poll by more than this, the feed missed the aircraft.
 /// The other 10 s cover clock skew.
 const MISSED_AFTER_MS: i64 = 70_000;
+
+/// A view's weight halves every 10 minutes.
+const VIEW_HALF_LIFE_MS: f64 = 600_000.0;
+const VIEW_KEEP_MS: i64 = 30 * 60_000;
+const MAX_VIEWS: usize = 2_000;
+/// A wider or taller request shows too much of the world to say where anyone looks.
+const MAX_VIEW_DEG: f64 = 30.0;
+/// Viewed cells with at least this view factor are explored like seeds.
+const EXPLORE_VIEW: f64 = 0.1;
 
 /// One aircraft as aiming sees it, for one feed: where its served fix is, when that fix
 /// was taken, how fast its error grows, and when the feed's own newest fix was taken.
@@ -36,11 +47,13 @@ pub struct Aim {
     polled: [Vec<i64>; SourceId::COUNT],
     /// Per source, the centres aimed at so far in this tick.
     tick: [Vec<(f64, f64)>; SourceId::COUNT],
+    /// The boxes of recent map requests, oldest first, as `(at_ms, bbox)`.
+    views: VecDeque<(i64, Bbox)>,
 }
 
 impl Default for Aim {
     fn default() -> Self {
-        Aim { polled: std::array::from_fn(|_| vec![NEVER; CELLS]), tick: Default::default() }
+        Aim { polled: std::array::from_fn(|_| vec![NEVER; CELLS]), tick: Default::default(), views: VecDeque::new() }
     }
 }
 
@@ -53,6 +66,20 @@ impl Aim {
     /// The centres aimed at so far in this tick.
     pub fn tick_centres(&self, source: SourceId) -> &[(f64, f64)] {
         &self.tick[source.index()]
+    }
+
+    /// Records the boxes of one map request. A request without a bbox gets the world box,
+    /// which is too wide to count.
+    pub fn note_view(&mut self, boxes: &[Bbox], now_ms: i64) {
+        let width: f64 = boxes.iter().map(|b| b[2] - b[0]).sum();
+        let height = boxes.iter().map(|b| b[3] - b[1]).fold(0.0, f64::max);
+        if boxes.is_empty() || width > MAX_VIEW_DEG || height > MAX_VIEW_DEG {
+            return;
+        }
+        self.views.extend(boxes.iter().map(|&b| (now_ms, b)));
+        while self.views.front().is_some_and(|&(at, _)| at < now_ms - VIEW_KEEP_MS) || self.views.len() > MAX_VIEWS {
+            self.views.pop_front();
+        }
     }
 
     /// Picks the centre of the next call of `source`. `None` for a world source.
@@ -70,11 +97,14 @@ impl Aim {
         let Coverage::Circles { radius_km } = spec.coverage else { return None };
         let centre = if let Some(centre) = self.follow(source) {
             centre
-        } else if spec.follows.is_none() && self.tick[source.index()].is_empty() {
-            self.explore(source)
         } else {
-            let demand = self.demand(source, served, now_ms);
-            best(&demand, radius_km).unwrap_or_else(|| self.explore(source))
+            let views = self.view_factors(now_ms);
+            if spec.follows.is_none() && self.tick[source.index()].is_empty() {
+                self.explore(source, &views)
+            } else {
+                let demand = self.demand(source, served, &views, now_ms);
+                best(&demand, radius_km).unwrap_or_else(|| self.explore(source, &views))
+            }
         };
         self.tick[source.index()].push(centre);
         Some(centre)
@@ -94,13 +124,35 @@ impl Aim {
         (!self.tick[source.index()].contains(&centre)).then_some(centre)
     }
 
-    /// The seed that `source` polled longest ago.
-    fn explore(&self, source: SourceId) -> (f64, f64) {
+    /// The seed or viewed cell that `source` polled longest ago.
+    fn explore(&self, source: SourceId, views: &[f64]) -> (f64, f64) {
         let polled = &self.polled[source.index()];
-        TILES.iter().copied().min_by_key(|&(lat, lon)| polled[cell_of(lat, lon)]).expect("TILES is not empty")
+        let viewed = views.iter().enumerate().filter(|(_, v)| **v > EXPLORE_VIEW).map(|(cell, _)| cell_centre(cell));
+        TILES.iter().copied().chain(viewed).min_by_key(|&(lat, lon)| polled[cell_of(lat, lon)]).expect("seeds")
     }
 
-    fn demand(&self, source: SourceId, served: impl IntoIterator<Item = ServedFix>, now_ms: i64) -> Vec<f64> {
+    /// Each cell's view factor: every recent view of it, weighted by how recent it is.
+    fn view_factors(&self, now_ms: i64) -> Vec<f64> {
+        let mut views = vec![0.0; CELLS];
+        for &(at, b) in self.views.iter().filter(|(at, _)| now_ms - at <= VIEW_KEEP_MS) {
+            let weight = 0.5f64.powf((now_ms - at).max(0) as f64 / VIEW_HALF_LIFE_MS);
+            let col = |lon: f64| (((lon + 180.0) / CELL_DEG).floor() as i64).clamp(0, COLS as i64 - 1) as usize;
+            for row in row_of(b[1])..=row_of(b[3]) {
+                for c in col(b[0])..=col(b[2]) {
+                    views[row * COLS + c] += weight;
+                }
+            }
+        }
+        views
+    }
+
+    fn demand(
+        &self,
+        source: SourceId,
+        served: impl IntoIterator<Item = ServedFix>,
+        views: &[f64],
+        now_ms: i64,
+    ) -> Vec<f64> {
         let polled = &self.polled[source.index()];
         let mut demand = vec![0.0; CELLS];
         for a in served {
@@ -120,6 +172,8 @@ impl Aim {
             // weight × age would starve quiet places.
             demand[cell] += a.growth_m_per_s * age_s * age_s;
         }
+        // Each view of a cell counts its aircraft once more.
+        demand.iter_mut().zip(views).for_each(|(d, v)| *d *= 1.0 + v);
         demand
     }
 }
@@ -369,6 +423,87 @@ mod tests {
         }
     }
 
+    fn box_around((lat, lon): (f64, f64)) -> Bbox {
+        [lon - 1.0, lat - 1.0, lon + 1.0, lat + 1.0]
+    }
+
+    #[test]
+    fn a_viewed_place_gets_more_polls_until_the_view_decays() {
+        // Two places with equal traffic, at the same latitude and far from every seed.
+        let (viewed, other) = ((-30.0, -134.0), (-30.0, -98.0));
+        let mut planes = Vec::new();
+        for at in lattice() {
+            cluster(&mut planes, 3, at, EVERY_FEED);
+        }
+        let mut sim = Sim::new(planes, OPENSKY_ONCE);
+        let polls = |sim: &Sim, from: i64| {
+            (sim.visits(SourceId::AdsbFi, viewed, from).len(), sim.visits(SourceId::AdsbFi, other, from).len())
+        };
+        for _ in 0..30 {
+            sim.tracker.note_view(&[box_around(viewed)], sim.now);
+            sim.tick();
+        }
+        let (a, b) = polls(&sim, T0);
+        println!("while viewed: {a} polls of the viewed place, {b} of the other");
+        assert!(a as f64 >= 1.5 * b as f64, "viewed {a}, other {b}");
+        // Views count for 30 minutes.
+        for _ in 0..31 {
+            sim.tick();
+        }
+        let from = sim.now;
+        for _ in 0..40 {
+            sim.tick();
+        }
+        let (a, b) = polls(&sim, from);
+        println!("after the view decayed: {a} and {b}");
+        assert!(a.abs_diff(b) <= 1, "viewed {a}, other {b}");
+    }
+
+    #[test]
+    fn exploring_finds_traffic_only_where_people_look() {
+        // OpenSky does not hear the aircraft at `unknown`, and no seed is near it.
+        let unknown = (-60.0, 0.0);
+        for view in [false, true] {
+            let mut planes = Vec::new();
+            for at in lattice() {
+                cluster(&mut planes, 3, at, EVERY_FEED);
+            }
+            cluster(&mut planes, 5, unknown, ADSB_FI_AND_LOL);
+            let mut sim = Sim::new(planes, OPENSKY_ONCE);
+            for _ in 0..45 {
+                sim.tick();
+            }
+            let from = sim.now;
+            for _ in 0..2 {
+                if view {
+                    sim.tracker.note_view(&[box_around(unknown)], sim.now);
+                }
+                sim.tick();
+            }
+            assert_eq!(!sim.visits(SourceId::AdsbFi, unknown, from).is_empty(), view, "view {view}");
+        }
+    }
+
+    #[test]
+    fn views_wider_than_30_degrees_and_old_views_do_not_count() {
+        let mut aim = Aim::default();
+        aim.note_view(&[[-180.0, -90.0, 180.0, 90.0]], T0);
+        aim.note_view(&[[170.0, 0.0, 180.0, 10.0], [-180.0, 0.0, -159.0, 10.0]], T0);
+        aim.note_view(&[[0.0, 0.0, 10.0, 31.0]], T0);
+        assert!(aim.view_factors(T0).iter().all(|&v| v == 0.0));
+        aim.note_view(&[[170.0, 0.0, 180.0, 1.0], [-180.0, 0.0, -179.0, 1.0]], T0);
+        let views = aim.view_factors(T0 + 10 * MIN);
+        assert_eq!(views[cell_of(0.5, 179.0)], 0.5);
+        assert_eq!(views[cell_of(0.5, -179.5)], 0.5);
+        assert_eq!(views.iter().filter(|&&v| v > 0.0).count(), 6);
+        assert!(aim.view_factors(T0 + 31 * MIN).iter().all(|&v| v == 0.0));
+        for i in 0..2_500 {
+            aim.note_view(&[box_around((0.0, 0.0))], T0 + i);
+        }
+        assert_eq!(aim.views.len(), 2_000);
+        assert_eq!(aim.views.front().map(|v| v.0), Some(T0 + 500));
+    }
+
     #[test]
     fn exploration_visits_every_seed_within_40_ticks() {
         let mut busy = Vec::new();
@@ -431,6 +566,11 @@ mod tests {
         let mut t = Tracker::new();
         t.ingest(planes.iter().map(|p| p.fix(SourceId::OpenSky, T0 - 30_000)).collect(), T0);
         t.settle(T0);
+        // The most views kept, each as wide as counts.
+        for _ in 0..2_000 {
+            let (lat, lon) = (unit() * 120.0 - 60.0, unit() * 300.0 - 150.0);
+            t.note_view(&[[lon - 15.0, lat - 15.0, lon + 15.0, lat + 15.0]], T0);
+        }
         t.claim(T0, &OPENSKY_ONCE);
         t.aim(SourceId::AdsbFi, T0);
         let n = 50;
@@ -439,7 +579,7 @@ mod tests {
             std::hint::black_box(t.aim(SourceId::AdsbFi, T0));
         }
         let per_call = started.elapsed() / n;
-        println!("aim with 8,000 aircraft: {per_call:?} per call");
+        println!("aim with 8,000 aircraft and 2,000 views: {per_call:?} per call");
         assert!(per_call < std::time::Duration::from_millis(10));
     }
 

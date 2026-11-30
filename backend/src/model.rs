@@ -162,6 +162,9 @@ pub fn epu_m(kind: FixKind, nac_p: Option<u8>) -> f32 {
     }
 }
 
+/// `[minLon, minLat, maxLon, maxLat]`.
+pub type Bbox = [f64; 4];
+
 pub const EARTH_RADIUS_M: f64 = 6_371_008.8;
 pub const MPS_PER_KT: f64 = 0.514_444;
 
