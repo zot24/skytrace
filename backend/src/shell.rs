@@ -253,7 +253,6 @@ impl Hub {
         let started = now_ms();
         let cfg = self.config();
         let slots = self.tracker.borrow_mut().claim(started, &cfg);
-        let mut last_start: [Option<i64>; SourceId::COUNT] = [None; SourceId::COUNT];
         let mut failed = [false; SourceId::COUNT];
         let mut counts = [(0usize, 0usize); SourceId::COUNT];
         let mut errors: [Vec<String>; SourceId::COUNT] = std::array::from_fn(|_| Vec::new());
@@ -263,15 +262,12 @@ impl Hub {
             if failed[i] {
                 continue;
             }
-            if let Some(at) = last_start[i] {
-                let wait = at + feeds::spec(source).gap_ms - now_ms();
-                if wait > 0 {
-                    Delay::from(Duration::from_millis(wait as u64)).await;
-                }
+            let wait = self.tracker.borrow().wait_ms(source, now_ms());
+            if wait > 0 {
+                Delay::from(Duration::from_millis(wait as u64)).await;
             }
             // Aimed just before the fetch, so the choice sees the fixes of the call before.
             let call = self.tracker.borrow_mut().aim(source, now_ms());
-            last_start[i] = Some(now_ms());
             let (outcome, batch) = self.poll(&call).await;
             counts[i].0 += 1;
             counts[i].1 += batch.len();

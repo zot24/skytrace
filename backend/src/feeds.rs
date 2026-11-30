@@ -339,6 +339,9 @@ pub struct SourceSchedule {
     pub last_ok_ms: Option<i64>,
     pub last_error: Option<String>,
     pub last_error_ms: Option<i64>,
+    /// When the last call started. The next starts `gap_ms` later at the earliest, also
+    /// across ticks.
+    pub last_start_ms: Option<i64>,
 }
 
 #[derive(Clone, Default, Debug)]
@@ -394,6 +397,17 @@ impl Scheduler {
             slots.extend(std::iter::repeat_n(spec.id, spec.calls));
         }
         slots
+    }
+
+    /// How long the next call of `source` must wait to start `gap_ms` after the last one.
+    pub fn wait_ms(&self, source: SourceId, now_ms: i64) -> i64 {
+        let last = self.sources[source.index()].last_start_ms;
+        last.map_or(0, |at| (at + spec(source).gap_ms - now_ms).max(0))
+    }
+
+    /// Records that a call of `source` starts now.
+    pub fn started(&mut self, source: SourceId, now_ms: i64) {
+        self.sources[source.index()].last_start_ms = Some(now_ms);
     }
 
     pub fn record(&mut self, source: SourceId, now_ms: i64, outcome: &PollOutcome) {
@@ -670,6 +684,22 @@ mod tests {
         s.record(SourceId::AdsbFi, t0, &PollOutcome::Ok { fixes: 3 });
         assert_eq!(s.sources[1].failures, 0);
         assert_eq!(s.sources[1].last_error.as_deref(), Some("429"));
+    }
+
+    #[test]
+    fn calls_of_one_source_start_at_least_its_gap_apart_across_ticks() {
+        let mut s = Scheduler::default();
+        let t0 = 1_000_000_000;
+        assert_eq!(s.wait_ms(SourceId::AdsbFi, t0), 0);
+        s.started(SourceId::AdsbFi, t0);
+        assert_eq!(s.wait_ms(SourceId::AdsbFi, t0 + 400), 700);
+        assert_eq!(s.wait_ms(SourceId::AdsbFi, t0 + 1_100), 0);
+        assert_eq!(s.wait_ms(SourceId::FlyItaly, t0 + 400), 0, "each source has its own gap");
+        s.started(SourceId::FlyItaly, t0);
+        assert_eq!(s.wait_ms(SourceId::FlyItaly, t0 + 1_100), 900);
+        // A new tick does not reset the gap.
+        s.claim(t0 + 500, &Config { flyitaly_key: true, ..Config::default() });
+        assert_eq!(s.wait_ms(SourceId::FlyItaly, t0 + 500), 1_500);
     }
 
     #[test]

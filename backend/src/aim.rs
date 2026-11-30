@@ -371,8 +371,10 @@ mod tests {
             self.now = start + MIN;
         }
 
-        /// Aims one call of `source`, answers it, and moves the clock on 1.1 s.
+        /// Waits out the source's gap as the shell does, aims one call of `source`, answers
+        /// it, and moves the clock on 1.1 s.
         fn call(&mut self, source: SourceId) -> Call {
+            self.now += self.tracker.wait_ms(source, self.now);
             let call = self.tracker.aim(source, self.now);
             let fixes: Vec<Fix> = self
                 .planes

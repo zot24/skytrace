@@ -388,9 +388,16 @@ impl Tracker {
         self.sched.claim(now_ms, cfg)
     }
 
-    /// Picks where the next call of `source` goes, from every fix ingested so far. Call it
-    /// just before the fetch.
+    /// How long the next call of `source` must wait so that it starts at least the source's
+    /// `gap_ms` after the last one.
+    pub fn wait_ms(&self, source: SourceId, now_ms: i64) -> i64 {
+        self.sched.wait_ms(source, now_ms)
+    }
+
+    /// Picks where the next call of `source` goes, from every fix ingested so far, and
+    /// records that the call starts now. Call it just before the fetch, after `wait_ms`.
     pub fn aim(&mut self, source: SourceId, now_ms: i64) -> Call {
+        self.sched.started(source, now_ms);
         let served = self.crafts.values().filter(|c| !c.is_lost(now_ms)).filter_map(|c| {
             let f = c.served()?;
             Some(ServedFix {
