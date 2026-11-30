@@ -205,6 +205,7 @@ impl DurableObject for Hub {
                     .to_array()?;
                 respond(200, &api::sources(&self.tracker.borrow(), &rows, now))
             }
+            Route::Views => respond(200, &api::views(&self.tracker.borrow(), now)),
             Route::V2Point { lat, lon, radius_nm, .. } => {
                 respond(200, &api::v2_point(&self.tracker.borrow(), lat, lon, radius_nm, now))
             }

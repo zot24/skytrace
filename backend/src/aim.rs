@@ -104,6 +104,19 @@ impl ActiveView {
     }
 }
 
+/// One 2° cell that people viewed, for `/v1/views`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ViewedCell {
+    /// The cell's centre.
+    pub lat: f64,
+    pub lon: f64,
+    /// The sum of the recent views of the cell, each 1 when new and halving every 10
+    /// minutes, before aiming caps it at 8.
+    pub weight: f64,
+    /// A view of the cell arrived in the last `ACTIVE_MS`.
+    pub active: bool,
+}
+
 /// One aircraft as aiming sees it, for one feed: where its served fix is, when that fix
 /// was taken, how fast its error grows, and when the feed's own newest fix was taken.
 #[derive(Clone, Copy, Debug)]
@@ -183,6 +196,25 @@ impl Aim {
     /// The places watched now.
     pub fn active_views(&self, now_ms: i64) -> impl Iterator<Item = &ActiveView> {
         self.active.iter().filter(move |v| v.is_active(now_ms))
+    }
+
+    /// The `limit` cells with the most view weight, heaviest first.
+    pub fn viewed_cells(&self, now_ms: i64, limit: usize) -> Vec<ViewedCell> {
+        let (mut weight, mut active) = (vec![0.0; CELLS], vec![false; CELLS]);
+        self.each_viewed_cell(now_ms, |cell, w, at| {
+            weight[cell] += w;
+            active[cell] |= now_ms - at <= ACTIVE_MS;
+        });
+        let mut cells: Vec<ViewedCell> = (0..CELLS)
+            .filter(|&cell| weight[cell] > 0.0)
+            .map(|cell| {
+                let (lat, lon) = cell_centre(cell);
+                ViewedCell { lat, lon, weight: weight[cell], active: active[cell] }
+            })
+            .collect();
+        cells.sort_by(|a, b| b.weight.total_cmp(&a.weight));
+        cells.truncate(limit);
+        cells
     }
 
     /// Picks the centre of the next call of `source`. `None` for a world source.
@@ -276,17 +308,22 @@ impl Aim {
     /// recent it is, up to `MAX_VIEW_FACTOR`.
     fn view_factors(&self, now_ms: i64) -> Vec<f64> {
         let mut views = vec![0.0; CELLS];
+        self.each_viewed_cell(now_ms, |cell, weight, _| views[cell] += weight);
+        views.iter_mut().for_each(|v| *v = v.min(MAX_VIEW_FACTOR));
+        views
+    }
+
+    /// Calls `f(cell, weight, at_ms)` for each cell that each recent view's box overlaps.
+    fn each_viewed_cell(&self, now_ms: i64, mut f: impl FnMut(usize, f64, i64)) {
         for &(at, b) in self.views.iter().filter(|(at, _)| now_ms - at <= VIEW_KEEP_MS) {
             let weight = 0.5f64.powf((now_ms - at).max(0) as f64 / VIEW_HALF_LIFE_MS);
             let col = |lon: f64| (((lon + 180.0) / CELL_DEG).floor() as i64).clamp(0, COLS as i64 - 1) as usize;
             for row in row_of(b[1])..=row_of(b[3]) {
                 for c in col(b[0])..=col(b[2]) {
-                    views[row * COLS + c] += weight;
+                    f(row * COLS + c, weight, at);
                 }
             }
         }
-        views.iter_mut().for_each(|v| *v = v.min(MAX_VIEW_FACTOR));
-        views
     }
 
     fn demand(
@@ -779,6 +816,22 @@ mod tests {
         let c = circle_of(&[[170.0, -10.0, 180.0, 10.0], [-180.0, -10.0, -170.0, 10.0]]);
         assert_eq!((c.lat, c.lon), (0.0, -180.0));
         assert!((c.radius_km - 1_568.0).abs() < 5.0, "{}", c.radius_km);
+    }
+
+    #[test]
+    fn viewed_cells_list_the_heaviest_first_and_which_are_watched_now() {
+        let mut aim = Aim::default();
+        // One view of the cell centred on 1° N 1° E, then two of the one on 11° N 11° E.
+        look(&mut aim, &[[0.5, 0.5, 1.5, 1.5]], T0);
+        look(&mut aim, &[[10.5, 10.5, 11.5, 11.5]], T0 + 5 * MIN);
+        look(&mut aim, &[[10.5, 10.5, 11.5, 11.5]], T0 + 10 * MIN);
+        let cells = aim.viewed_cells(T0 + 10 * MIN + 1_000, 10);
+        assert_eq!(cells.len(), 2);
+        assert_eq!((cells[0].lat, cells[0].lon, cells[0].active), (11.0, 11.0, true));
+        assert!((cells[0].weight - 1.705).abs() < 0.001, "{}", cells[0].weight);
+        assert_eq!((cells[1].lat, cells[1].lon, cells[1].active), (1.0, 1.0, false));
+        assert!((cells[1].weight - 0.499).abs() < 0.001, "{}", cells[1].weight);
+        assert_eq!(aim.viewed_cells(T0 + 10 * MIN, 1).len(), 1);
     }
 
     #[test]

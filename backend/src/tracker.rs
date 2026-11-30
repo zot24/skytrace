@@ -5,7 +5,7 @@ use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::aim::{Aim, Circle, ServedFix};
+use crate::aim::{ActiveView, Aim, Circle, ServedFix, ViewedCell};
 use crate::feeds::{self, Call, Config, PollOutcome, Scheduler, SourceSchedule};
 use crate::fuse::{self, Decision, fuse};
 use crate::model::{Bbox, Fix, Icao, SourceId};
@@ -421,6 +421,16 @@ impl Tracker {
     /// serves the circle it shows while it is watched.
     pub fn note_view(&mut self, boxes: &[Bbox], circle: Circle, now_ms: i64) {
         self.aim.note_view(boxes, circle, now_ms);
+    }
+
+    /// The places watched now.
+    pub fn active_views(&self, now_ms: i64) -> impl Iterator<Item = &ActiveView> {
+        self.aim.active_views(now_ms)
+    }
+
+    /// The `limit` cells with the most view weight, heaviest first.
+    pub fn viewed_cells(&self, now_ms: i64, limit: usize) -> Vec<ViewedCell> {
+        self.aim.viewed_cells(now_ms, limit)
     }
 
     /// Records the monthly use a reply of `source` reported. Returns true when the quota is

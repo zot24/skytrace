@@ -4,7 +4,7 @@
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 
-use crate::aim::Circle;
+use crate::aim::{ACTIVE_MS, Circle, ViewedCell};
 use crate::feeds;
 use crate::fuse;
 use crate::model::{Bbox, EARTH_RADIUS_M, Fix, Icao, SourceId};
@@ -24,6 +24,8 @@ const V2_POSITION_MAX_AGE_MS: i64 = 60_000;
 /// adsb.lol's largest point radius.
 const V2_MAX_RADIUS_NM: f64 = 250.0;
 const M_PER_NM: f64 = 1_852.0;
+/// `/v1/views` lists at most this many cells.
+const VIEWED_CELLS: usize = 100;
 
 /// The `V2` routes answer adsb.lol's URLs in its shape. `V2Point::boxes` bound the circle,
 /// for views. `V2Hex` drops addresses that do not parse, which adsb.lol answers with no
@@ -37,6 +39,7 @@ pub enum Route {
     One { icao: Icao },
     History { icao: Icao, from_ms: i64, to_ms: i64 },
     Sources,
+    Views,
     V2Point { lat: f64, lon: f64, radius_nm: f64, boxes: Vec<Bbox> },
     V2Hex { icaos: Vec<Icao> },
     V2Callsign { callsign: String },
@@ -89,6 +92,7 @@ pub fn route(method: &str, path: &str, query: &[(String, String)], now_ms: i64) 
             Route::History { icao, from_ms, to_ms }
         }
         ["v1", "sources"] => Route::Sources,
+        ["v1", "views"] => Route::Views,
         ["v2", "point", lat, lon, radius] => parse_point(lat, lon, radius)?,
         ["v2", "hex", list] => {
             let mut icaos: Vec<Icao> = Vec::new();
@@ -428,6 +432,20 @@ pub fn sources(t: &Tracker, rows: &[SourceHourRow], now_ms: i64) -> Value {
     json!({ "now_ms": now_ms, "sources": current, "hours": rows })
 }
 
+/// The most viewed 2° cells, heaviest first, and how many places are watched now. A cell
+/// is `active` when a view of it arrived in the last 30 s. Only cells are listed, never the
+/// points requested, since a point can be where someone stands.
+pub fn views(t: &Tracker, now_ms: i64) -> Value {
+    let cell = |c: &ViewedCell| json!({ "lat": c.lat, "lon": c.lon, "weight": (c.weight * 100.0).round() / 100.0, "active": c.active });
+    let cells: Vec<Value> = t.viewed_cells(now_ms, VIEWED_CELLS).iter().map(cell).collect();
+    json!({
+        "now_ms": now_ms,
+        "active_ms": ACTIVE_MS,
+        "active_views": t.active_views(now_ms).count(),
+        "cells": cells,
+    })
+}
+
 fn put(row: &mut Map<String, Value>, key: &str, value: Value) {
     if !value.is_null() {
         row.insert(key.into(), value);
@@ -555,6 +573,7 @@ mod tests {
         assert_eq!(route("GET", "/health", &[], now), Ok(Route::Health));
         assert_eq!(route("POST", "/tick", &[], now), Ok(Route::Tick));
         assert_eq!(route("GET", "/v1/sources", &[], now), Ok(Route::Sources));
+        assert_eq!(route("GET", "/v1/views", &[], now), Ok(Route::Views));
         assert_eq!(route("GET", "/v1/aircraft/4CA7B5", &[], now), Ok(Route::One { icao: Icao(0x4ca7b5) }));
         assert_eq!(
             route("GET", "/v1/aircraft/4ca7b5/history", &[], now),
@@ -787,6 +806,26 @@ mod tests {
             (flying.alt_ft, flying.gs_kt, flying.track, flying.callsign.as_str()),
             (250.0, 116.0, 89.0, "NPT3E")
         );
+    }
+
+    #[test]
+    fn views_list_cells_but_not_the_points_requested() {
+        let mut t = Tracker::new();
+        let now = 1_800_000_000_000;
+        let point = route("GET", "/v2/point/40.723/-73.987/50", &[], now).unwrap();
+        let (boxes, circle) = point.view().unwrap();
+        t.note_view(boxes, circle, now);
+        let body = views(&t, now + 1_000);
+        assert_eq!(body["active_views"], 1);
+        let cells = body["cells"].as_array().unwrap();
+        assert_eq!(cells.len(), 4, "a 50 nm circle about 40.7 N 74 W overlaps four 2° cells");
+        for c in cells {
+            let keys: Vec<&str> = c.as_object().unwrap().keys().map(String::as_str).collect();
+            assert_eq!(keys, ["lat", "lon", "weight", "active"]);
+            assert_eq!((c["lat"].as_f64().unwrap() % 2.0).abs(), 1.0, "a cell centre");
+            assert_eq!(c["active"], true);
+        }
+        assert!(!body.to_string().contains("40.723"));
     }
 
     #[test]
