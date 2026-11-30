@@ -60,9 +60,24 @@ Every response is JSON with `access-control-allow-origin: *`. Bad input gets a `
 | `GET /v1/sources` | For each feed: `next_due_ms`, `failures`, `last_error`, and this hour's counters. Then `hours`, the stored `source_hours` rows of the last 24 hours. |
 | `GET /health` | Aircraft counts and the last tick's log line. |
 
-`/v1/aircraft` and `/v1/stationary` record their `bbox`, so later calls favour the places people watch. See [Where each call is aimed](#where-each-call-is-aimed).
+`/v1/aircraft`, `/v1/stationary`, and `/v2/point` record their `bbox`, so later calls favour the places people watch. See [Where each call is aimed](#where-each-call-is-aimed).
 
 `fix_ms` is when the position was measured, not when it was fetched. `err_m` is the estimated error of the served fix at the time of the request, so it grows while the fix ages. `sources` counts the feeds that had a fix younger than 60 s, `agree` counts those that agree with the chosen one, and `conflict` is true when any feed disagreed.
+
+## adsb.lol URLs
+
+The app calls adsb.lol. These routes answer the same URLs in adsb.lol's shape, so the app can switch by changing only its base URL.
+
+| Route | Returns |
+|---|---|
+| `GET /v2/point/{lat}/{lon}/{radius}` | Aircraft within `radius` nautical miles of the point, sorted by `hex`. The radius must be above 0 and at most 250, as on adsb.lol. |
+| `GET /v2/hex/{hex,hex,...}` | The aircraft asked for, in the order asked. An address that is not 6 hex digits is skipped. |
+| `GET /v2/callsign/{callsign}` | Aircraft with that callsign, ignoring case. |
+| `GET /v2/reg/{reg}` | Aircraft with that registration, ignoring case. |
+
+The body is `{"ac": [...], "msg": "No error", "now", "total", "ctime"}`, with `now` and `ctime` in Unix milliseconds. Each row comes from the aircraft's served fix: `hex`, `flight`, `r`, `t`, `alt_baro` in feet or `"ground"`, `gs` in knots, `track` in degrees, `lat`, `lon`, and `seen_pos`, the fix's age in seconds. A point query adds `dst` in nautical miles and `dir` in degrees from the point. A field the backend does not hold is left out, never guessed: `category`, `alt_geom`, `seen`, `type`, `nac_p`, and the rest of readsb's fields. `alt_baro` falls back to the geometric altitude when a feed gave no barometric one. adsb.lol's `ptime` is left out too.
+
+readsb, which serves adsb.lol, drops a position after 60 s. So a point query lists only served fixes up to 60 s old. A lookup lists fixes up to 180 s old, like `/v1/aircraft`, and puts a position older than 60 s under `lastPosition`, as readsb does. An aircraft that is not live gets `200` with an empty `ac` and `total` 0, which is what adsb.lol answers for an aircraft it does not hear. The app then parks a favourite at its last fix. Bad point parameters get a `400` with `{"error": ...}`; adsb.lol answers a radius above 250 with a `403` in plain text.
 
 ## How one fix is chosen
 
@@ -100,7 +115,7 @@ Each call goes to the centre of the cell whose circle covers the most demand. A 
 
 The first adsb.fi call of every tick explores, and so does any call when no cell has demand. Exploring goes to the target that the feed polled longest ago. The targets are the 40 seeds in `TILES` and the cells that people view. At one call a minute, each seed is visited at least every 40 minutes.
 
-`views` sums the recent `/v1/aircraft` and `/v1/stationary` requests whose `bbox` overlaps the cell. A view counts 1 when new and halves every 10 minutes. Views older than 30 minutes do not count, and at most 2,000 are kept. Requests without a `bbox`, or wider or taller than 30°, are ignored. A cell's `views` is capped at 8.
+`views` sums the recent `/v1/aircraft`, `/v1/stationary`, and `/v2/point` requests whose `bbox` overlaps the cell. For `/v2/point` the box is the one around its circle. A view counts 1 when new and halves every 10 minutes. Views older than 30 minutes do not count, and at most 2,000 are kept. Requests without a `bbox`, or wider or taller than 30°, are ignored. A cell's `views` is capped at 8.
 
 adsb.fi leads, and adsb.lol and FlyItalyADSB follow it. A follower's calls fall evenly between adsb.fi's calls. Each one reuses the centre of adsb.fi's latest call, with the follower's own radius. When adsb.fi has no call this tick, or its round stopped after a failure, a follower aims by its own demand.
 
