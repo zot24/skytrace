@@ -20,8 +20,13 @@ pub const AGE_SPEED_SHARE: f64 = 0.03;
 pub const AGREE_FACTOR: f64 = 2.0;
 pub const AGREE_SLACK_M: f64 = 100.0;
 
-fn gs_mps(fix: &Fix) -> f64 {
-    fix.gs_kt.map_or(0.0, |kt| f64::from(kt) * MPS_PER_KT)
+fn gs_mps(gs_kt: Option<f32>) -> f64 {
+    gs_kt.map_or(0.0, |kt| f64::from(kt) * MPS_PER_KT)
+}
+
+/// How many metres the error of a fix grows per second of age. A missing speed counts as 0.
+pub fn err_growth_m_per_s(gs_kt: Option<f32>) -> f64 {
+    AGE_M_PER_S + AGE_SPEED_SHARE * gs_mps(gs_kt)
 }
 
 /// Where `fix` would be at `t_ms`, moving along its track at its ground speed.
@@ -48,10 +53,9 @@ pub fn project(fix: &Fix, t_ms: i64) -> (f64, f64) {
 
 /// Expected position error in metres of `fix` dead-reckoned to `t_ms`.
 pub fn err_at(fix: &Fix, t_ms: i64) -> f64 {
-    let gs = gs_mps(fix);
     let res_s = feeds::spec(fix.source).time_resolution_ms as f64 / 1000.0;
     let age_s = ((t_ms - fix.at_ms) as f64 / 1000.0).max(0.0);
-    f64::from(fix.epu_m) + gs * res_s / 2.0 + age_s * (AGE_M_PER_S + AGE_SPEED_SHARE * gs)
+    f64::from(fix.epu_m) + gs_mps(fix.gs_kt) * res_s / 2.0 + age_s * err_growth_m_per_s(fix.gs_kt)
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -306,5 +310,7 @@ mod tests {
         assert!((err_at(&f, FRA_NOW) - (10.0 + gs / 2.0)).abs() < 1e-6);
         let later = err_at(&f, FRA_NOW + 5_000);
         assert!((later - (10.0 + gs / 2.0 + 5.0 * (1.0 + 0.03 * gs))).abs() < 1e-6);
+        assert!((err_growth_m_per_s(f.gs_kt) - (later - err_at(&f, FRA_NOW)) / 5.0).abs() < 1e-9);
+        assert_eq!(err_growth_m_per_s(None), 1.0);
     }
 }
