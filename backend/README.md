@@ -79,6 +79,8 @@ The body is `{"ac": [...], "msg": "No error", "now", "total", "ctime"}`, with `n
 
 readsb, which serves adsb.lol, drops a position after 60 s. So a point query lists only served fixes up to 60 s old. A lookup lists fixes up to 180 s old, like `/v1/aircraft`, and puts a position older than 60 s under `lastPosition`, as readsb does. An aircraft that is not live gets `200` with an empty `ac` and `total` 0, which is what adsb.lol answers for an aircraft it does not hear. The app then parks a favourite at its last fix. Bad point parameters get a `400` with `{"error": ...}`; adsb.lol answers a radius above 250 with a `403` in plain text.
 
+A served fix is only as new as the backend's last poll of that place, while adsb.lol serves positions as it hears them. On 30 November 2026, for `/v2/point/40.720/-73.980/250` right after the second of two local ticks, the backend listed 421 aircraft and adsb.lol 437, with 417 in both. The median `seen_pos` was 4.8 s from the backend and 0.27 s from adsb.lol. Moved to the same instant, the two positions of the same aircraft were 9 m apart at the median and 37 m at p90. Of the 20 aircraft only adsb.lol listed, 19 were on the ground. In a run where the place was last polled earlier in the tick, the median `seen_pos` was 34 s. The app draws an aircraft faded once its fix is 30 s old.
+
 ## How one fix is chosen
 
 Feeds mostly disagree because their fixes have different ages. Over Frankfurt, adsb.fi and OpenSky were 694 to 872 m apart as fetched, and 15 to 109 m apart once both were moved to the same instant. So every comparison happens after dead reckoning: each fix moves along its track at its ground speed to the decision time.
