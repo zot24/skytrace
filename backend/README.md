@@ -100,7 +100,7 @@ Each call goes to the centre of the cell whose circle covers the most demand. A 
 
 The first adsb.fi call of every tick explores, and so does any call when no cell has demand. Exploring goes to the target that the feed polled longest ago. The targets are the 40 seeds in `TILES` and the cells that people view. At one call a minute, each seed is visited at least every 40 minutes.
 
-`views` sums the recent `/v1/aircraft` and `/v1/stationary` requests whose `bbox` overlaps the cell. A view counts 1 when new and halves every 10 minutes. Views older than 30 minutes do not count, and at most 2,000 are kept. Requests without a `bbox`, or wider or taller than 30°, are ignored.
+`views` sums the recent `/v1/aircraft` and `/v1/stationary` requests whose `bbox` overlaps the cell. A view counts 1 when new and halves every 10 minutes. Views older than 30 minutes do not count, and at most 2,000 are kept. Requests without a `bbox`, or wider or taller than 30°, are ignored. A cell's `views` is capped at 8.
 
 adsb.fi leads, and adsb.lol and FlyItalyADSB follow it. A follower's calls fall evenly between adsb.fi's calls. Each one reuses the centre of adsb.fi's latest call, with the follower's own radius. When adsb.fi has no call this tick, or its round stopped after a failure, a follower aims by its own demand.
 
@@ -183,7 +183,7 @@ Check Cloudflare's current Durable Objects pricing before you rely on these numb
 - Cloudflare hibernates an idle Durable Object after about 10 s, and hibernation discards memory. Each tick leaves about 10 s idle, so `Hub` keeps a 75 s timer pending. A pending timer makes it non-hibernateable, and those are evicted after 70 to 140 s of inactivity, which spans the gap between ticks. Cloudflare documents both figures as current behaviour, not as guarantees.
 - `/v1/aircraft` keeps a served fix for 180 s, which bridges OpenSky's 2-minute cycle with an account. Without an account OpenSky polls every 15 minutes, so an aircraft that only OpenSky sees appears for 3 minutes after each poll and is then missing until the next one.
 - adsb.fi aims only at aircraft that some feed already reported, at seeds, and at viewed cells. It does not find traffic elsewhere that OpenSky misses. Where adsb.fi hears nothing, only OpenSky reports, 2 to 15 minutes apart.
-- A view's weight does not depend on who sent it. A client that refreshes every 10 s gives its cells a view factor near 76, so each viewer's refresh rate sets how much it pulls the polls.
+- A view's weight does not depend on who sent it. A client that refreshes every 10 s would give its cells a view factor near 76, so the factor is capped at 8. A watched place then gets at most 3 times the polls, whether one person or a thousand watch it. Counting distinct viewers needs the per-install session that app-only access would add.
 - A tick takes about 50 s, mostly adsb.fi's 44 calls. If a round runs past a minute, the next cron tick gets a `409` and is skipped.
 - A parked aircraft that leaves where no feed sees it keeps an open stay. The stay closes at the first fix that arrives afterwards, which can be days later and far away.
 - The error model's age terms are guesses. Two old fixes that dead-reckon the same old track can agree with each other and outvote a fresh one. Polling the followers' circles right after adsb.fi's avoids the case where it was common.

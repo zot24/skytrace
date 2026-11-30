@@ -28,6 +28,10 @@ const MAX_VIEWS: usize = 2_000;
 const MAX_VIEW_DEG: f64 = 30.0;
 /// Viewed cells with at least this view factor are explored like seeds.
 const EXPLORE_VIEW: f64 = 0.1;
+/// The backend cannot tell one client refreshing every 10 s, a view factor near 76, from
+/// many viewers. Capped at 8, a watched place gets at most 3 times the polls, the square
+/// root of 1 + 8, so one client cannot pull most of the budget.
+const MAX_VIEW_FACTOR: f64 = 8.0;
 
 /// One aircraft as aiming sees it, for one feed: where its served fix is, when that fix
 /// was taken, how fast its error grows, and when the feed's own newest fix was taken.
@@ -144,7 +148,8 @@ impl Aim {
         TILES.iter().copied().chain(viewed).min_by_key(|&(lat, lon)| polled[cell_of(lat, lon)]).expect("seeds")
     }
 
-    /// Each cell's view factor: every recent view of it, weighted by how recent it is.
+    /// Each cell's view factor. It sums every recent view of the cell, weighted by how
+    /// recent it is, up to `MAX_VIEW_FACTOR`.
     fn view_factors(&self, now_ms: i64) -> Vec<f64> {
         let mut views = vec![0.0; CELLS];
         for &(at, b) in self.views.iter().filter(|(at, _)| now_ms - at <= VIEW_KEEP_MS) {
@@ -156,6 +161,7 @@ impl Aim {
                 }
             }
         }
+        views.iter_mut().for_each(|v| *v = v.min(MAX_VIEW_FACTOR));
         views
     }
 
@@ -522,6 +528,8 @@ mod tests {
         }
         assert_eq!(aim.views.len(), 2_000);
         assert_eq!(aim.views.front().map(|v| v.0), Some(T0 + 500));
+        // 2,000 views of one place count no more than 8.
+        assert_eq!(aim.view_factors(T0 + 2_500)[cell_of(0.0, 0.0)], MAX_VIEW_FACTOR);
     }
 
     #[test]
