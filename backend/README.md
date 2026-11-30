@@ -1,6 +1,6 @@
 # skytrace backend
 
-This Worker polls three free feeds for live aircraft positions around the world. For each aircraft it picks one fix, the most accurate one the feeds agree on, and serves it. It also records where each aircraft stood still and for how long, and keeps the flown track between stops.
+This Worker polls OpenSky, adsb.fi, adsb.lol, and, when its key is set, FlyItalyADSB for live aircraft positions around the world. For each aircraft it picks one fix, the most accurate one the feeds agree on, and serves it. It aims each regional call where it cuts the served error most. It also records where each aircraft stood still and for how long, and keeps the flown track between stops.
 
 It is a Rust crate built with [workers-rs](https://github.com/cloudflare/workers-rs). One Durable Object, `Hub`, holds every aircraft in memory and writes stays, track segments, and per-feed statistics to its SQLite storage. A cron trigger runs one tick a minute.
 
@@ -31,16 +31,19 @@ curl 'http://127.0.0.1:8789/__scheduled?cron=*+*+*+*+*'
 curl 'http://127.0.0.1:8789/v1/aircraft?bbox=-1,51,1,52'
 ```
 
-`scripts/live-check.sh [ticks]` does the same for a few ticks and prints the per-feed counters, the live aircraft by feed and fix age, and how many open stays lie within 3 km of an airport. Set `WRANGLER` to use a local Wrangler.
+`scripts/live-check.sh [ticks]` does the same for a few ticks. For each tick it prints the calls per feed and how many distinct centres adsb.fi used. At the end it prints the per-feed counters, the live aircraft by feed with each feed's share, the p50 and p90 of fix age and `err_m`, and how many open stays lie within 3 km of an airport. Set `WRANGLER` to use a local Wrangler. Set `VIEW_BBOX=minLon,minLat,maxLon,maxLat` to request `/v1/aircraft` for that box every 10 s during the ticks. The script then says for each tick whether an adsb.fi centre lay within 463 km of the box's centre.
 
-Each tick calls the real feeds, so mind the budgets in [Feeds and their terms](#feeds-and-their-terms). A tick takes 43 to 47 s, mostly the adsb.fi round. Wrangler keeps the SQLite state in `.wrangler/state`, so stays survive a restart.
+Each tick calls the real feeds, so mind the budgets in [Feeds and their terms](#feeds-and-their-terms). Each tick makes 44 adsb.fi calls at least 1.1 s apart, so it takes about 50 s. With 40 calls it took 43 to 47 s. Wrangler keeps the SQLite state in `.wrangler/state`, so stays survive a restart.
 
-To poll OpenSky with an account, put the client credentials in `.dev.vars` for local runs, or set them with `wrangler secret put` for a deployed Worker:
+To poll OpenSky with an account, or to add FlyItalyADSB, put the secrets in `backend/.dev.vars` for local runs. `.dev.vars` is gitignored. For a deployed Worker, set them with `wrangler secret put`.
 
 ```
 OPENSKY_CLIENT_ID=...
 OPENSKY_CLIENT_SECRET=...
+FLYITALY_API_KEY=...
 ```
+
+Without `FLYITALY_API_KEY`, FlyItalyADSB gets no calls.
 
 This repository does not deploy the backend.
 
@@ -56,6 +59,8 @@ Every response is JSON with `access-control-allow-origin: *`. Bad input gets a `
 | `GET /v1/aircraft/{icao}/history?from=&to=` | `stays` and `segments` that overlap the window, the open in-memory segment included. `from` and `to` are Unix milliseconds. The default window is the last 24 hours, and the longest is 7 days. |
 | `GET /v1/sources` | For each feed: `next_due_ms`, `failures`, `last_error`, and this hour's counters. Then `hours`, the stored `source_hours` rows of the last 24 hours. |
 | `GET /health` | Aircraft counts and the last tick's log line. |
+
+`/v1/aircraft` and `/v1/stationary` record their `bbox`, so later calls favour the places people watch. See [Where each call is aimed](#where-each-call-is-aimed).
 
 `fix_ms` is when the position was measured, not when it was fetched. `err_m` is the estimated error of the served fix at the time of the request, so it grows while the fix ages. `sources` counts the feeds that had a fix younger than 60 s, `agree` counts those that agree with the chosen one, and `conflict` is true when any feed disagreed.
 
@@ -75,7 +80,31 @@ Two fixes agree when they are within `2 × (err_a + err_b) + 100 m`. The chosen 
 
 The served fix time for an aircraft never goes backwards unless the old fix is outvoted. When the previous fix agrees with the best candidate and is newer, it stays served.
 
-Each tick polls adsb.lol's tile straight after adsb.fi polls the same tile. Fixes taken 45 s apart during a turn disagree by kilometres after dead reckoning, so the two feeds have to see a tile at nearly the same time to be compared fairly.
+adsb.lol and FlyItalyADSB poll the centre that adsb.fi polled seconds before. Fixes taken 45 s apart during a turn disagree by kilometres after dead reckoning, so two feeds have to see a place at nearly the same time to be compared fairly.
+
+## Where each call is aimed
+
+OpenSky returns the whole world in one call. adsb.fi, adsb.lol, and FlyItalyADSB return the aircraft within a radius of a centre, so each of their calls needs a centre. `src/aim.rs` picks it just before the fetch, so each choice sees the fixes from the call before. The 40 fixed tiles that aiming replaced covered 62.3% of the 8,377 positions in one OpenSky snapshot. 40 circles placed by traffic covered 85.4%.
+
+The world is split into 2° cells, 90 rows by 180 columns. For one feed, each cell gets a demand:
+
+```
+demand = (1 + views) × Σ growth × age²
+```
+
+The sum runs over the aircraft whose served fix lies in the cell. `growth` is how many metres per second the fix's error grows, `1 m/s + 0.03 × gs`, from the error model above. `age` is the time since the served fix was taken. It stops at the time since the feed last polled the cell, and at 300 s. Squaring the age gives each place a poll rate that grows with the square root of its traffic. That spends a fixed number of calls where they cut the average error most, and quiet places still get polled. In a simulated run, places with 9 times the traffic got 2.8 times the polls. Aircraft without a served fix, and lost aircraft, do not count.
+
+A feed skips an aircraft when it polled the aircraft's cell after the served fix was taken, and its own newest fix of that aircraft is older than that poll by more than 70 s. The feed did not hear it there. The aircraft counts again once another feed reports it. In a simulated run without this rule, adsb.fi went back to aircraft that only OpenSky hears every few seconds after each OpenSky call.
+
+Each call goes to the centre of the cell whose circle covers the most demand. A cell counts when its centre lies within the feed's radius of the circle's centre, by great-circle distance. Ties go to the lower cell. In a native release build, one choice over 8,000 aircraft takes 1.8 ms, or 2.5 ms with 2,000 views of 30°.
+
+The first adsb.fi call of every tick explores, and so does any call when no cell has demand. Exploring goes to the target that the feed polled longest ago. The targets are the 40 seeds in `TILES` and the cells that people view. At one call a minute, each seed is visited at least every 40 minutes.
+
+`views` sums the recent `/v1/aircraft` and `/v1/stationary` requests whose `bbox` overlaps the cell. A view counts 1 when new and halves every 10 minutes. Views older than 30 minutes do not count, and at most 2,000 are kept. Requests without a `bbox`, or wider or taller than 30°, are ignored.
+
+adsb.fi leads, and adsb.lol and FlyItalyADSB follow it. A follower's calls fall evenly between adsb.fi's calls. Each one reuses the centre of adsb.fi's latest call, with the follower's own radius. When adsb.fi has no call this tick, or its round stopped after a failure, a follower aims by its own demand.
+
+The tick's log line lists each circle feed's centres under `polls`, rounded to 0.1°.
 
 ## When an aircraft is stationary
 
@@ -115,10 +144,13 @@ In `source_hours`, `fixes` counts fixes newer than the one already held. `compar
 | Feed | Call | Cadence | Limits and terms |
 |---|---|---|---|
 | OpenSky Network | `/api/states/all`, the whole world in one 1 MB call | every 120 s with `OPENSKY_CLIENT_ID` and `OPENSKY_CLIENT_SECRET`, every 900 s without. `OPENSKY_EVERY_S` overrides both. | A world call costs 4 credits. Anonymous use gets 400 credits a day per IP, a free account 4,000. Timestamps are whole seconds. Read OpenSky's terms of use before any commercial use. |
-| adsb.fi | `opendata.adsb.fi/api/v3/lat/{lat}/lon/{lon}/dist/250` | all 40 tiles every tick, one after another, at least 1.1 s apart | 1 request per second, and 4xx responses count. Personal, non-commercial use only. |
-| adsb.lol | `api.adsb.lol/v2/point/{lat}/{lon}/250` | one tile every 180 s, round robin | 500 requests a day per IP. The data is ODbL. |
+| adsb.fi | `opendata.adsb.fi/api/v3/lat/{lat}/lon/{lon}/dist/250`, in nautical miles, so 463 km | 44 calls every tick, at least 1.1 s apart | 1 request per second, and 4xx responses count. Personal, non-commercial use only. |
+| adsb.lol | `api.adsb.lol/v2/point/{lat}/{lon}/250`, in nautical miles | one call every 180 s, after adsb.fi's 22nd call | 500 requests a day per IP. The data is ODbL. |
+| FlyItalyADSB | `api.flyitalyadsb.com/v2/lat/{lat}/lon/{lon}/dist/500`, in km, with the key in `X-Api-Key` | 6 calls every tick, after adsb.fi's calls 4, 11, 18, 26, 33, and 40, and at least 2 s apart. Only when `FLYITALY_API_KEY` is set. | The Free plan allows 30 requests a minute, 300,000 a month, 100 a minute per IP, and a radius of 500 km. 6 calls a minute are 267,840 in a 31-day month. Commercial use is allowed on every plan. The data is CC BY-SA 4.0. |
 
-The 40 tile centres are the grid in `worker/index.ts`. Every request sends `User-Agent: skytrace-backend (github.com/zot24/skytrace)` and gives up after 10 s. After a 429, a 5xx, a timeout, or a body that does not parse, the feed waits `min(60 s × 2^failures, 30 min)`, or longer if the server sends a retry-after.
+The 40 seeds for exploring are the grid in `worker/index.ts`. Every request sends `User-Agent: skytrace-backend (github.com/zot24/skytrace)` and gives up after 10 s. FlyItalyADSB's Cloudflare blocks requests without a user agent. After any status other than 2xx, a timeout, or a body that does not parse, the feed waits `min(60 s × 2^failures, 30 min)`, or longer if the server sends a retry-after. For FlyItalyADSB a 401 means a bad key, a 403 a radius above the plan, and a 429 the rate or the monthly quota.
+
+FlyItalyADSB's licence asks for the credit "Flight data: FlyItalyADSB (flyitalyadsb.com), CC BY-SA 4.0" wherever users see the data, with a link to flyitalyadsb.com. The app must show this credit whenever the backend runs with the key set.
 
 ## Cost
 
@@ -130,7 +162,7 @@ These are estimates. They assume the Workers Paid plan, where Durable Object SQL
 | Stays opened and closed | 70 arrivals a minute × 2 | 6 million |
 | Segments that close when a stay opens | 70 a minute | 3 million |
 | Open stays refreshed while seen | 2,000 transmitting parked aircraft ÷ 30 = 67 a minute | 2.9 million |
-| `source_hours` | 3 a minute | 0.13 million |
+| `source_hours` | 4 a minute, with FlyItalyADSB | 0.17 million |
 | Daily deletes of 30-day-old segments, if deletes count as writes | 340 a minute | 14.6 million |
 | Total | | about 38 million |
 
@@ -148,10 +180,11 @@ Check Cloudflare's current Durable Objects pricing before you rely on these numb
 ## Known limits
 
 - All state lives in memory. A restart, a deploy, or an eviction keeps only the open stays and the current hour's counters. Open segments and the motion of aircraft that are not stationary start again.
-- Cloudflare hibernates an idle Durable Object after about 10 s, and hibernation discards memory. Each tick leaves 10 to 15 s idle, so `Hub` keeps a 75 s timer pending. A pending timer makes it non-hibernateable, and those are evicted after 70 to 140 s of inactivity, which spans the gap between ticks. Cloudflare documents both figures as current behaviour, not as guarantees.
+- Cloudflare hibernates an idle Durable Object after about 10 s, and hibernation discards memory. Each tick leaves about 10 s idle, so `Hub` keeps a 75 s timer pending. A pending timer makes it non-hibernateable, and those are evicted after 70 to 140 s of inactivity, which spans the gap between ticks. Cloudflare documents both figures as current behaviour, not as guarantees.
 - `/v1/aircraft` keeps a served fix for 180 s, which bridges OpenSky's 2-minute cycle with an account. Without an account OpenSky polls every 15 minutes, so an aircraft that only OpenSky sees appears for 3 minutes after each poll and is then missing until the next one.
-- The 40 tiles cover the busiest regions. Elsewhere only OpenSky reports, so fixes there are 2 to 15 minutes apart.
-- A tick takes about 45 s, mostly the adsb.fi round. If a round runs past a minute, the next cron tick gets a `409` and is skipped.
+- adsb.fi aims only at aircraft that some feed already reported, at seeds, and at viewed cells. It does not find traffic elsewhere that OpenSky misses. Where adsb.fi hears nothing, only OpenSky reports, 2 to 15 minutes apart.
+- A view's weight does not depend on who sent it. A client that refreshes every 10 s gives its cells a view factor near 76, so each viewer's refresh rate sets how much it pulls the polls.
+- A tick takes about 50 s, mostly adsb.fi's 44 calls. If a round runs past a minute, the next cron tick gets a `409` and is skipped.
 - A parked aircraft that leaves where no feed sees it keeps an open stay. The stay closes at the first fix that arrives afterwards, which can be days later and far away.
-- The error model's age terms are guesses. Two old fixes that dead-reckon the same old track can agree with each other and outvote a fresh one. Polling adsb.lol's tile right after adsb.fi's avoids the case where it was common.
+- The error model's age terms are guesses. Two old fixes that dead-reckon the same old track can agree with each other and outvote a fresh one. Polling the followers' circles right after adsb.fi's avoids the case where it was common.
 - `segments.points` is a few hundred bytes of JSON. SQLite suggests rowid tables for rows that large, but a `WITHOUT ROWID` table writes one row per upsert instead of two.
