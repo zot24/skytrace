@@ -60,7 +60,7 @@ Every response is JSON with `access-control-allow-origin: *`. Bad input gets a `
 | `GET /v1/sources` | For each feed: `next_due_ms`, `failures`, `last_error`, `used_month` and `quota_month` when the feed reports them, and this hour's counters. Then `hours`, the stored `source_hours` rows of the last 24 hours. |
 | `GET /health` | Aircraft counts and the last tick's log line. |
 
-`/v1/aircraft`, `/v1/stationary`, and `/v2/point` record their `bbox`, so later calls favour the places people watch. See [Where each call is aimed](#where-each-call-is-aimed).
+`/v1/aircraft`, `/v1/stationary`, and `/v2/point` record their `bbox`, so later calls favour the places people watch, and the place they show stays watched for 30 s. See [Where each call is aimed](#where-each-call-is-aimed).
 
 `fix_ms` is when the position was measured, not when it was fetched. `err_m` is the estimated error of the served fix at the time of the request, so it grows while the fix ages. `sources` counts the feeds that had a fix younger than 60 s, `agree` counts those that agree with the chosen one, and `conflict` is true when any feed disagreed.
 
@@ -119,7 +119,17 @@ The first adsb.fi call of every tick explores, and so does any call when no cell
 
 `views` sums the recent `/v1/aircraft`, `/v1/stationary`, and `/v2/point` requests whose `bbox` overlaps the cell. For `/v2/point` the box is the one around its circle. A view counts 1 when new and halves every 10 minutes. Views older than 30 minutes do not count, and at most 2,000 are kept. Requests without a `bbox`, or wider or taller than 30°, are ignored. A cell's `views` is capped at 8.
 
-adsb.fi leads, and adsb.lol and FlyItalyADSB follow it. A follower's calls fall evenly between adsb.fi's calls. Each one reuses the centre of adsb.fi's latest call, with the follower's own radius. When adsb.fi has no call this tick, or its round stopped after a failure, a follower aims by its own demand.
+adsb.fi leads, and adsb.lol and FlyItalyADSB follow it. A follower's calls fall evenly between adsb.fi's calls. Each one reuses the centre of adsb.fi's latest call, with the follower's own radius, unless it serves a watched place, below. When adsb.fi has no call this tick, or its round stopped after a failure, a follower aims by its own demand.
+
+### Places watched now
+
+The view weights move calls over minutes. A person looking at a map needs fresh positions now, and the app draws an aircraft faded once its fix is 30 s old. So each map request also marks the circle it shows as watched: the circle of a `/v2/point` request, or the circle around a `bbox` that reaches its corners. Requests for the same place, to 0.01° and 1 km, share one watched place. A place stops being watched 30 s after its last request. The app asks every 10 s. At most 256 places are kept, and when that many are watched, the one requested longest ago makes room.
+
+Every second adsb.fi call after the first, 22 of its 44, may serve a watched place. Such a call goes to the watched place that adsb.fi covered longest ago, if that was more than 10 s ago, and is centred on it. A call covers a place when its circle holds the place's circle, or as much of it as one circle can hold, to within 50 km at the edge. When no place is due, the call is aimed by demand as before. With nobody watching, every call is aimed exactly as it was before watched places existed. Since the covered cells count as polled, demand then sends the other calls elsewhere.
+
+Each FlyItalyADSB call first goes to the watched place that no feed covered for longest, if that was more than 10 s ago. Otherwise it follows adsb.fi as before. A FlyItalyADSB call never stands in for adsb.fi's: its fixes seldom become the served fix while adsb.fi's are recent. Its 1.2 s time resolution costs an aircraft at 450 kt 127 m, as much as 16 s of age, so the served fix of a fast aircraft stays adsb.fi's older one, and the app's `seen_pos` would not drop. In a simulated run where FlyItalyADSB's calls counted, a watched place's served fixes reached 23 s, and 17 s where they did not. FlyItalyADSB also hears little in some regions: over Delhi it returned 4 aircraft where adsb.fi returned 72. FlyItalyADSB's calls at watched places help most when adsb.fi is backing off.
+
+None of this adds a call. Each feed makes the same calls per tick, and adsb.fi's are still at least 1.1 s apart.
 
 The tick's log line lists each circle feed's centres under `polls`, rounded to 0.1°.
 
@@ -161,9 +171,9 @@ In `source_hours`, `fixes` counts fixes newer than the one already held. `compar
 | Feed | Call | Cadence | Limits and terms |
 |---|---|---|---|
 | OpenSky Network | `/api/states/all`, the whole world in one 1 MB call | every 120 s with `OPENSKY_CLIENT_ID` and `OPENSKY_CLIENT_SECRET`, every 900 s without. `OPENSKY_EVERY_S` overrides both. | A world call costs 4 credits. Anonymous use gets 400 credits a day per IP, a free account 4,000. Timestamps are whole seconds. Read OpenSky's terms of use before any commercial use. |
-| adsb.fi | `opendata.adsb.fi/api/v3/lat/{lat}/lon/{lon}/dist/250`, in nautical miles, so 463 km | 44 calls every tick, at least 1.1 s apart | 1 request per second, and 4xx responses count. Personal, non-commercial use only. |
+| adsb.fi | `opendata.adsb.fi/api/v3/lat/{lat}/lon/{lon}/dist/250`, in nautical miles, so 463 km | 44 calls every tick, at least 1.1 s apart. Every second call after the first may serve a watched place. | 1 request per second, and 4xx responses count. Personal, non-commercial use only. |
 | adsb.lol | `api.adsb.lol/v2/point/{lat}/{lon}/250`, in nautical miles | one call every 180 s, after adsb.fi's 22nd call | 500 requests a day per IP. The data is ODbL. |
-| FlyItalyADSB | `api.flyitalyadsb.com/v2/lat/{lat}/lon/{lon}/dist/500`, in km, with the key in `X-Api-Key` | 6 calls every tick, after adsb.fi's calls 4, 11, 18, 26, 33, and 40, and at least 2 s apart. Only when `FLYITALY_API_KEY` is set. No calls for the rest of the month once the month's use reaches 95% of the quota. | The Free plan allows 30 requests a minute, 300,000 a month, 100 a minute per IP, and a radius of 500 km. 6 calls a minute are 267,840 in a 31-day month. Commercial use is allowed on every plan. The data is CC BY-SA 4.0. |
+| FlyItalyADSB | `api.flyitalyadsb.com/v2/lat/{lat}/lon/{lon}/dist/500`, in km, with the key in `X-Api-Key` | 6 calls every tick, after adsb.fi's calls 4, 11, 18, 26, 33, and 40, and at least 2 s apart. Each goes to a watched place that is due, or follows adsb.fi. Only when `FLYITALY_API_KEY` is set. No calls for the rest of the month once the month's use reaches 95% of the quota. | The Free plan allows 30 requests a minute, 300,000 a month, 100 a minute per IP, and a radius of 500 km. 6 calls a minute are 267,840 in a 31-day month. Commercial use is allowed on every plan. The data is CC BY-SA 4.0. |
 
 The 40 seeds for exploring are the grid in `worker/index.ts`. Every request sends `User-Agent: skytrace-backend (github.com/zot24/skytrace)` and gives up after 10 s. FlyItalyADSB's Cloudflare blocks requests without a user agent. A feed's calls start at least its gap apart, also across ticks. After any status other than 2xx, a timeout, or a body that does not parse, the rest of the feed's round is skipped, and the feed waits `min(60 s × 2^failures, 30 min)`, or longer if the server sends `Retry-After` in seconds. For FlyItalyADSB a 401 means a bad key, a 403 a radius above the plan, and a 429 the rate or the monthly quota.
 
@@ -203,6 +213,7 @@ Check Cloudflare's current Durable Objects pricing before you rely on these numb
 - `/v1/aircraft` keeps a served fix for 180 s, which bridges OpenSky's 2-minute cycle with an account. Without an account OpenSky polls every 15 minutes, so an aircraft that only OpenSky sees appears for 3 minutes after each poll and is then missing until the next one.
 - adsb.fi aims only at aircraft that some feed already reported, at seeds, and at viewed cells. It does not find traffic elsewhere that OpenSky misses. Where adsb.fi hears nothing, only OpenSky reports, 2 to 15 minutes apart.
 - A view's weight does not depend on who sent it. A client that refreshes every 10 s would give its cells a view factor near 76, so the factor is capped at 8. A watched place then gets at most 3 times the polls, whether one person or a thousand watch it. Counting distinct viewers needs the per-install session that app-only access would add.
+- adsb.fi's 22 calls a tick for watched places keep about 4 separate places within 10 s, since each is due about 5 times a tick. People who watch the same area share calls. With more separate places, each is served in turn, so each waits longer. A client that requests many places can take all 22 calls, but never more, so demand keeps the other half.
 - A tick takes about 50 s, mostly adsb.fi's 44 calls. If a round runs past a minute, the next cron tick gets a `409` and is skipped.
 - A parked aircraft that leaves where no feed sees it keeps an open stay. The stay closes at the first fix that arrives afterwards, which can be days later and far away.
 - The error model's age terms are guesses. Two old fixes that dead-reckon the same old track can agree with each other and outvote a fresh one. Polling the followers' circles right after adsb.fi's avoids the case where it was common.

@@ -4,6 +4,7 @@
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 
+use crate::aim::Circle;
 use crate::feeds;
 use crate::fuse;
 use crate::model::{Bbox, EARTH_RADIUS_M, Fix, Icao, SourceId};
@@ -40,6 +41,20 @@ pub enum Route {
     V2Hex { icaos: Vec<Icao> },
     V2Callsign { callsign: String },
     V2Reg { reg: String },
+}
+
+impl Route {
+    /// Where a map request looked: its boxes, and the circle it shows. `None` for a route
+    /// that is not a map request.
+    pub fn view(&self) -> Option<(&[Bbox], Circle)> {
+        match self {
+            Route::Aircraft { boxes } | Route::Stationary { boxes } => Some((boxes, Circle::around(boxes)?)),
+            Route::V2Point { lat, lon, radius_nm, boxes } => {
+                Some((boxes, Circle { lat: *lat, lon: *lon, radius_km: radius_nm * M_PER_NM / 1000.0 }))
+            }
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, PartialEq, Debug)]

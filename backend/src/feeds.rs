@@ -68,6 +68,9 @@ pub struct SourceSpec {
     pub calls: usize,
     /// The source whose calls this one is spread between, and whose latest centre it reuses.
     pub follows: Option<SourceId>,
+    /// Every how many calls one may go to a place someone is watching now, or 0 for never.
+    /// See `aim::ActiveView`.
+    pub view_every: usize,
 }
 
 impl SourceSpec {
@@ -105,8 +108,10 @@ pub static SOURCES: [SourceSpec; SourceId::COUNT] = [
         gap_ms: 0,
         calls: 1,
         follows: None,
+        view_every: 0,
     },
     // 250 nm, the most adsb.fi and adsb.lol allow. 44 calls 1.1 s apart end before the next cron tick.
+    // Every second call after the first may go to a place someone is watching now.
     SourceSpec {
         id: SourceId::AdsbFi,
         make_url: |(lat, lon), km| {
@@ -119,6 +124,7 @@ pub static SOURCES: [SourceSpec; SourceId::COUNT] = [
         gap_ms: 1_100,
         calls: 44,
         follows: None,
+        view_every: 2,
     },
     SourceSpec {
         id: SourceId::AdsbLol,
@@ -130,9 +136,11 @@ pub static SOURCES: [SourceSpec; SourceId::COUNT] = [
         gap_ms: 0,
         calls: 1,
         follows: Some(SourceId::AdsbFi),
+        view_every: 0,
     },
     // The Free plan allows 30 calls a minute, 300,000 a month, and 500 km. 6 calls a tick are
-    // 267,840 in a 31-day month. Only enabled when FLYITALY_API_KEY is set.
+    // 267,840 in a 31-day month. Only enabled when FLYITALY_API_KEY is set. Each call goes to
+    // a watched place that is due, if there is one, and follows adsb.fi otherwise.
     SourceSpec {
         id: SourceId::FlyItaly,
         make_url: |(lat, lon), km| format!("https://api.flyitalyadsb.com/v2/lat/{lat}/lon/{lon}/dist/{km}"),
@@ -146,6 +154,7 @@ pub static SOURCES: [SourceSpec; SourceId::COUNT] = [
         gap_ms: 2_000,
         calls: 6,
         follows: Some(SourceId::AdsbFi),
+        view_every: 1,
     },
 ];
 

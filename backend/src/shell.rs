@@ -140,6 +140,9 @@ impl DurableObject for Hub {
             Ok(r) => r,
             Err(e) => return respond(e.status, &json!({ "error": e.message })),
         };
+        if let Some((boxes, circle)) = route.view() {
+            self.tracker.borrow_mut().note_view(boxes, circle, now);
+        }
         match route {
             Route::Tick => self.tick().await,
             Route::Health => {
@@ -157,14 +160,8 @@ impl DurableObject for Hub {
                     }),
                 )
             }
-            Route::Aircraft { boxes } => {
-                self.tracker.borrow_mut().note_view(&boxes, now);
-                respond(200, &api::aircraft(&self.tracker.borrow(), &boxes, now))
-            }
-            Route::Stationary { boxes } => {
-                self.tracker.borrow_mut().note_view(&boxes, now);
-                respond(200, &api::stationary(&self.tracker.borrow(), &boxes, now))
-            }
+            Route::Aircraft { boxes } => respond(200, &api::aircraft(&self.tracker.borrow(), &boxes, now)),
+            Route::Stationary { boxes } => respond(200, &api::stationary(&self.tracker.borrow(), &boxes, now)),
             Route::One { icao } => {
                 let stays = self.stays(
                     &format!("SELECT {STAY_COLUMNS} FROM stays WHERE icao = ? ORDER BY started_ms DESC LIMIT 10"),
@@ -208,8 +205,7 @@ impl DurableObject for Hub {
                     .to_array()?;
                 respond(200, &api::sources(&self.tracker.borrow(), &rows, now))
             }
-            Route::V2Point { lat, lon, radius_nm, boxes } => {
-                self.tracker.borrow_mut().note_view(&boxes, now);
+            Route::V2Point { lat, lon, radius_nm, .. } => {
                 respond(200, &api::v2_point(&self.tracker.borrow(), lat, lon, radius_nm, now))
             }
             Route::V2Hex { icaos } => respond(200, &api::v2_hex(&self.tracker.borrow(), &icaos, now)),

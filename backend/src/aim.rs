@@ -4,7 +4,7 @@
 use std::collections::VecDeque;
 
 use crate::feeds::{self, Coverage, TILES};
-use crate::model::{Bbox, EARTH_RADIUS_M, SourceId};
+use crate::model::{Bbox, EARTH_RADIUS_M, SourceId, distance_m};
 
 const CELL_DEG: f64 = 2.0;
 const ROWS: usize = 90;
@@ -33,6 +33,77 @@ const EXPLORE_VIEW: f64 = 0.1;
 /// root of 1 + 8, so one client cannot pull most of the budget.
 const MAX_VIEW_FACTOR: f64 = 8.0;
 
+/// A place someone requested in the last 30 s is watched now. The app asks every 10 s.
+pub const ACTIVE_MS: i64 = 30_000;
+/// A watched place is due for another call once its last covering call is this old.
+const DUE_MS: i64 = 10_000;
+/// Each request refreshes the active view of the same place or adds one. When this many
+/// are kept, the one requested longest ago makes room.
+const MAX_ACTIVE: usize = 256;
+/// A call covers a view when its circle holds the view's circle, or as much of it as one
+/// circle can hold, to within this much at the edge. 50 km of a 463 km circle is about 7%
+/// of its area.
+const COVER_SLACK_KM: f64 = 50.0;
+
+/// A circle on the Earth's surface.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Circle {
+    pub lat: f64,
+    pub lon: f64,
+    pub radius_km: f64,
+}
+
+impl Circle {
+    /// The circle about the boxes' centre that reaches their farthest corner. Two boxes
+    /// are one box split at the antimeridian, as `api::parse_bbox` makes them.
+    pub fn around(boxes: &[Bbox]) -> Option<Circle> {
+        let (west, east) = match boxes {
+            [b] => (b[0], b[2]),
+            [a, b] => (a[0], b[2] + 360.0),
+            _ => return None,
+        };
+        let (south, north) = (boxes[0][1], boxes[0][3]);
+        let (lat, mid) = ((south + north) / 2.0, (west + east) / 2.0);
+        let lon = (mid + 180.0).rem_euclid(360.0) - 180.0;
+        let corners = [(south, west), (south, east), (north, west), (north, east)];
+        let radius_m = corners.iter().map(|&(clat, clon)| distance_m(lat, lon, clat, clon)).fold(0.0, f64::max);
+        Some(Circle { lat, lon, radius_km: radius_m / 1000.0 })
+    }
+
+    /// Two requests for the same place, to 0.01° and 1 km, share one active view.
+    fn key(&self) -> (i64, i64, i64) {
+        ((self.lat * 100.0).round() as i64, (self.lon * 100.0).round() as i64, self.radius_km.round() as i64)
+    }
+}
+
+/// A place someone is watching now: the circle of a map request that arrived in the last
+/// `ACTIVE_MS`. `Aim` owns the active views. A request for the same place refreshes its
+/// view, and a view nobody requested for `ACTIVE_MS` is ignored and later dropped.
+///
+/// A call of a source with `view_every` set may go to the view that is due, so the people
+/// watching it see positions at most about `DUE_MS` old.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ActiveView {
+    pub circle: Circle,
+    /// When the latest request for this place arrived.
+    pub seen_ms: i64,
+    /// When a successful call of the lead last covered the view. `i64::MIN` until then.
+    ///
+    /// A follower's reply does not count here, however full. Its fixes rarely become the
+    /// served fix while the lead's are recent: FlyItalyADSB's 1.2 s time resolution costs a
+    /// 450 kt aircraft 127 m, as much as 16 s of age, so the served fix of a fast aircraft
+    /// stays the lead's older one. An empty or thin reply would not help either.
+    pub lead_polled_ms: i64,
+    /// When a successful call of any feed last covered the view.
+    pub polled_ms: i64,
+}
+
+impl ActiveView {
+    fn is_active(&self, now_ms: i64) -> bool {
+        now_ms - self.seen_ms <= ACTIVE_MS
+    }
+}
+
 /// One aircraft as aiming sees it, for one feed: where its served fix is, when that fix
 /// was taken, how fast its error grows, and when the feed's own newest fix was taken.
 #[derive(Clone, Copy, Debug)]
@@ -55,6 +126,8 @@ pub struct Aim {
     followed: [usize; SourceId::COUNT],
     /// The boxes of recent map requests, oldest first, as `(at_ms, bbox)`.
     views: VecDeque<(i64, Bbox)>,
+    /// The places watched now, in the order first requested. At most `MAX_ACTIVE`.
+    active: Vec<ActiveView>,
 }
 
 impl Default for Aim {
@@ -64,6 +137,7 @@ impl Default for Aim {
             tick: Default::default(),
             followed: [0; SourceId::COUNT],
             views: VecDeque::new(),
+            active: Vec::new(),
         }
     }
 }
@@ -80,9 +154,10 @@ impl Aim {
         &self.tick[source.index()]
     }
 
-    /// Records the boxes of one map request. A request without a bbox gets the world box,
-    /// which is too wide to count.
-    pub fn note_view(&mut self, boxes: &[Bbox], now_ms: i64) {
+    /// Records one map request: its boxes for the view weights, and the circle it shows as
+    /// an active view. A request without a bbox gets the world box, which is too wide to
+    /// count.
+    pub fn note_view(&mut self, boxes: &[Bbox], circle: Circle, now_ms: i64) {
         let width: f64 = boxes.iter().map(|b| b[2] - b[0]).sum();
         let height = boxes.iter().map(|b| b[3] - b[1]).fold(0.0, f64::max);
         if boxes.is_empty() || width > MAX_VIEW_DEG || height > MAX_VIEW_DEG {
@@ -92,11 +167,28 @@ impl Aim {
         while self.views.front().is_some_and(|&(at, _)| at < now_ms - VIEW_KEEP_MS) || self.views.len() > MAX_VIEWS {
             self.views.pop_front();
         }
+        self.active.retain(|v| v.is_active(now_ms));
+        if let Some(view) = self.active.iter_mut().find(|v| v.circle.key() == circle.key()) {
+            view.seen_ms = view.seen_ms.max(now_ms);
+            return;
+        }
+        if self.active.len() >= MAX_ACTIVE
+            && let Some(oldest) = self.active.iter().enumerate().min_by_key(|(_, v)| v.seen_ms).map(|(i, _)| i)
+        {
+            self.active.remove(oldest);
+        }
+        self.active.push(ActiveView { circle, seen_ms: now_ms, lead_polled_ms: NEVER, polled_ms: NEVER });
+    }
+
+    /// The places watched now.
+    pub fn active_views(&self, now_ms: i64) -> impl Iterator<Item = &ActiveView> {
+        self.active.iter().filter(move |v| v.is_active(now_ms))
     }
 
     /// Picks the centre of the next call of `source`. `None` for a world source.
     ///
-    /// A follower reuses its lead's latest centre in this tick. The lead's first call in a
+    /// A call that may serve a watched place goes to the one that is due, if any. Otherwise
+    /// a follower reuses its lead's latest centre in this tick. The lead's first call in a
     /// tick explores. Every other call goes where it covers the most demand, or explores
     /// when there is none.
     pub fn aim(
@@ -107,7 +199,9 @@ impl Aim {
     ) -> Option<(f64, f64)> {
         let spec = feeds::spec(source);
         let Coverage::Circles { radius_km } = spec.coverage else { return None };
-        let centre = if let Some(centre) = self.follow(source) {
+        let centre = if let Some(view) = self.due_view(source, now_ms) {
+            (view.lat, view.lon)
+        } else if let Some(centre) = self.follow(source) {
             centre
         } else {
             let views = self.view_factors(now_ms);
@@ -122,11 +216,41 @@ impl Aim {
         Some(centre)
     }
 
-    /// Marks the cells a successful call of `source` covered.
+    /// Marks the cells and the active views a successful call of `source` covered.
     pub fn note_polled(&mut self, source: SourceId, centre: (f64, f64), now_ms: i64) {
-        let Coverage::Circles { radius_km } = feeds::spec(source).coverage else { return };
+        let spec = feeds::spec(source);
+        let Coverage::Circles { radius_km } = spec.coverage else { return };
         let polled = &mut self.polled[source.index()];
         for_each_covered(centre, radius_km, |cell| polled[cell] = polled[cell].max(now_ms));
+        for view in self.active.iter_mut().filter(|v| covers(centre, radius_km, &v.circle)) {
+            view.polled_ms = view.polled_ms.max(now_ms);
+            if spec.follows.is_none() {
+                view.lead_polled_ms = view.lead_polled_ms.max(now_ms);
+            }
+        }
+    }
+
+    /// The circle of the watched place that the next call of `source` serves, if this call
+    /// may serve one and one is due.
+    ///
+    /// The lead serves views on every `view_every`th call after its first, and counts only
+    /// its own calls, since a follower's fixes rarely become the served fix. A follower
+    /// counts any feed's call, so it fills in where nothing called for a while and does not
+    /// keep going back where it hears little. Of the views last covered more than `DUE_MS`
+    /// ago, the one covered longest ago goes first. With no view due, the call is aimed as
+    /// it would be without views.
+    fn due_view(&self, source: SourceId, now_ms: i64) -> Option<Circle> {
+        let spec = feeds::spec(source);
+        let every = spec.view_every;
+        if every == 0 || self.tick[source.index()].len() % every != every - 1 {
+            return None;
+        }
+        let lead = spec.follows.is_none();
+        self.active_views(now_ms)
+            .map(|v| (if lead { v.lead_polled_ms } else { v.polled_ms }, v.circle))
+            .filter(|&(at, _)| now_ms.saturating_sub(at) > DUE_MS)
+            .min_by_key(|&(at, _)| at)
+            .map(|(_, circle)| circle)
     }
 
     /// The centre of the lead's latest call in this tick, unless this follower already
@@ -229,6 +353,13 @@ fn scores(demand: &[f64], radius_km: f64) -> impl Iterator<Item = (usize, f64)> 
         }
         (cell, score)
     })
+}
+
+/// Whether a circle of `radius_km` about `centre` covers `view`: it holds the view's circle,
+/// or, for a view wider than the call, is centred on it, to within `COVER_SLACK_KM`.
+fn covers(centre: (f64, f64), radius_km: f64, view: &Circle) -> bool {
+    let apart_km = distance_m(centre.0, centre.1, view.lat, view.lon) / 1000.0;
+    apart_km + view.radius_km.min(radius_km) <= radius_km + COVER_SLACK_KM
 }
 
 fn row_of(lat: f64) -> usize {
@@ -355,11 +486,32 @@ mod tests {
         planes: Vec<Plane>,
         now: i64,
         calls: Vec<(i64, Call)>,
+        /// Places an app requests every 10 s, as `/v2/point` would record them.
+        watching: Vec<Circle>,
+        next_watch_ms: i64,
     }
 
     impl Sim {
         fn new(planes: Vec<Plane>, cfg: Config) -> Sim {
-            Sim { tracker: Tracker::new(), cfg, planes, now: T0, calls: Vec::new() }
+            Sim {
+                tracker: Tracker::new(),
+                cfg,
+                planes,
+                now: T0,
+                calls: Vec::new(),
+                watching: Vec::new(),
+                next_watch_ms: T0,
+            }
+        }
+
+        /// Sends the app's requests that are due by now.
+        fn requests(&mut self) {
+            while self.next_watch_ms <= self.now {
+                for &c in &self.watching {
+                    self.tracker.note_view(&[box_around((c.lat, c.lon))], c, self.next_watch_ms);
+                }
+                self.next_watch_ms += 10_000;
+            }
         }
 
         fn tick(&mut self) {
@@ -375,6 +527,7 @@ mod tests {
         /// it, and moves the clock on 1.1 s.
         fn call(&mut self, source: SourceId) -> Call {
             self.now += self.tracker.wait_ms(source, self.now);
+            self.requests();
             let call = self.tracker.aim(source, self.now);
             let fixes: Vec<Fix> = self
                 .planes
@@ -455,6 +608,263 @@ mod tests {
         [lon - 1.0, lat - 1.0, lon + 1.0, lat + 1.0]
     }
 
+    fn circle_of(boxes: &[Bbox]) -> Circle {
+        Circle::around(boxes).unwrap()
+    }
+
+    /// One map request of `boxes`, as a `bbox` route records it.
+    fn look(aim: &mut Aim, boxes: &[Bbox], at_ms: i64) {
+        aim.note_view(boxes, circle_of(boxes), at_ms);
+    }
+
+    /// One `/v2/point` request of `circle`, with a box around its centre for the weights.
+    fn watch(aim: &mut Aim, circle: Circle, at_ms: i64) {
+        aim.note_view(&[box_around((circle.lat, circle.lon))], circle, at_ms);
+    }
+
+    /// Far from each other and from every seed and cell centre.
+    const PACIFIC: Circle = Circle { lat: -30.0, lon: -134.0, radius_km: 463.0 };
+    const PACIFIC_EAST: Circle = Circle { lat: -30.0, lon: -98.0, radius_km: 463.0 };
+
+    fn at(circle: Circle) -> (f64, f64) {
+        (circle.lat, circle.lon)
+    }
+
+    /// Aims and answers one call with no traffic. Returns its centre.
+    fn call_at(aim: &mut Aim, source: SourceId, now_ms: i64) -> (f64, f64) {
+        let centre = aim.aim(source, std::iter::empty(), now_ms).unwrap();
+        aim.note_polled(source, centre, now_ms);
+        centre
+    }
+
+    /// Runs `ticks` ticks and samples, every second of each whole minute, how old the served
+    /// fix of the first aircraft at each place is. Returns the ages in seconds per place.
+    fn ages(sim: &mut Sim, ticks: usize, places: &[(f64, f64)]) -> Vec<Vec<f64>> {
+        let first: Vec<Icao> = places
+            .iter()
+            .map(|&p| Icao(sim.planes.iter().find(|pl| pl.at == p).expect("a plane there").icao))
+            .collect();
+        let mut ages = vec![Vec::new(); places.len()];
+        // (time, served fix time) of each place after each call.
+        let mut log: Vec<(i64, Vec<i64>)> = Vec::new();
+        for _ in 0..ticks {
+            let start = sim.now;
+            let cfg = sim.cfg;
+            for source in sim.tracker.claim(sim.now, &cfg) {
+                sim.call(source);
+                let served =
+                    first.iter().map(|&i| sim.tracker.craft(i).and_then(|c| c.served()).map_or(NEVER, |f| f.at_ms));
+                log.push((sim.now, served.collect()));
+            }
+            sim.tracker.sweep(sim.now);
+            sim.now = start + MIN;
+            sim.requests();
+            for t in (start..start + MIN).step_by(1_000) {
+                let Some((_, served)) = log.iter().rev().find(|(at, _)| *at <= t) else { continue };
+                for (place, &at) in served.iter().enumerate().filter(|(_, at)| **at != NEVER) {
+                    ages[place].push((t - at) as f64 / 1000.0);
+                }
+            }
+        }
+        ages
+    }
+
+    /// NaN for no samples.
+    fn quantile(xs: &[f64], q: f64) -> f64 {
+        let mut xs = xs.to_vec();
+        xs.sort_by(f64::total_cmp);
+        xs.get(((xs.len().max(1) - 1) as f64 * q).round() as usize).copied().unwrap_or(f64::NAN)
+    }
+
+    #[test]
+    fn watched_places_stay_fresh_without_more_calls() {
+        // New York and Barcelona, heard by every feed, and Delhi, where FlyItalyADSB hears
+        // nothing, so its replies there are empty. OpenSky does not hear Delhi either, so
+        // unwatched it is found only when exploring reaches its seed.
+        let nyc = Circle { lat: 40.72, lon: -73.98, radius_km: 463.0 };
+        let bcn = Circle { lat: 41.4, lon: 2.1, radius_km: 222.2 };
+        let del = Circle { lat: 28.56, lon: 77.1, radius_km: 463.0 };
+        let places = [at(nyc), at(bcn), at(del)];
+        let run = |watching: bool| {
+            let mut planes = Vec::new();
+            for at in lattice() {
+                cluster(&mut planes, 3, at, EVERY_FEED);
+            }
+            cluster(&mut planes, 30, places[0], EVERY_FEED);
+            cluster(&mut planes, 10, places[1], EVERY_FEED);
+            cluster(&mut planes, 20, places[2], ADSB_FI_AND_LOL);
+            let cfg = Config { flyitaly_key: true, opensky_every_s: Some(120), ..OPENSKY_ONCE };
+            let mut sim = Sim::new(planes, cfg);
+            ages(&mut sim, 3, &places);
+            let from = sim.now;
+            if watching {
+                sim.watching = vec![nyc, bcn, del];
+                sim.next_watch_ms = sim.now;
+            }
+            let ages = ages(&mut sim, 9, &places);
+            (sim, from, ages)
+        };
+        let (idle, idle_from, idle_ages) = run(false);
+        let (busy, busy_from, busy_ages) = run(true);
+        for (i, name) in ["New York", "Barcelona", "Delhi"].iter().enumerate() {
+            let (a, b) = (&idle_ages[i], &busy_ages[i]);
+            println!(
+                "{name}: age p50 {:.1} s, p90 {:.1} s, max {:.1} s unwatched; {:.1}, {:.1}, {:.1} watched",
+                quantile(a, 0.5),
+                quantile(a, 0.9),
+                quantile(a, 1.0),
+                quantile(b, 0.5),
+                quantile(b, 0.9),
+                quantile(b, 1.0)
+            );
+            assert!(quantile(b, 0.5) < 8.0, "{name} p50 {}", quantile(b, 0.5));
+            assert!(quantile(b, 1.0) < 20.0, "{name} max {}", quantile(b, 1.0));
+        }
+        // Watching moves calls, never adds any: the same calls per feed in every tick, each
+        // feed's calls at least its gap apart, and FlyItalyADSB at most 6 a tick.
+        let per_tick = |sim: &Sim, from: i64| {
+            let mut counts: Vec<[usize; SourceId::COUNT]> = Vec::new();
+            for (t, call) in sim.calls.iter().filter(|(t, _)| *t >= from) {
+                let tick = ((t - from) / MIN) as usize;
+                counts.resize(counts.len().max(tick + 1), [0; SourceId::COUNT]);
+                counts[tick][call.source.index()] += 1;
+            }
+            counts
+        };
+        let counts = per_tick(&busy, busy_from);
+        assert_eq!(counts, per_tick(&idle, idle_from));
+        assert!(counts.iter().all(|c| c[SourceId::AdsbFi.index()] == 44 && c[SourceId::FlyItaly.index()] == 6));
+        for source in SourceId::ALL {
+            let starts: Vec<i64> = busy.calls.iter().filter(|(_, c)| c.source == source).map(|(t, _)| *t).collect();
+            assert!(starts.windows(2).all(|w| w[1] - w[0] >= feeds::spec(source).gap_ms), "{source:?}");
+        }
+        let lol: Vec<i64> = busy.calls.iter().filter(|(_, c)| c.source == SourceId::AdsbLol).map(|(t, _)| *t).collect();
+        assert!(lol.windows(2).all(|w| w[1] - w[0] >= 180_000 - feeds::DUE_SLACK_MS), "{lol:?}");
+        let fly_at = |p: (f64, f64)| {
+            let fly = busy.calls.iter().filter(|(t, c)| *t >= busy_from && c.source == SourceId::FlyItaly);
+            fly.filter(|(_, c)| c.centre == Some(p)).count()
+        };
+        println!(
+            "FlyItalyADSB calls aimed at New York {}, Barcelona {}, Delhi {} of {}",
+            fly_at(places[0]),
+            fly_at(places[1]),
+            fly_at(places[2]),
+            counts.len() * 6
+        );
+    }
+
+    #[test]
+    fn active_views_collapse_expire_and_stay_bounded() {
+        let mut aim = Aim::default();
+        for i in 0..3 {
+            watch(&mut aim, PACIFIC, T0 + i * 10_000);
+        }
+        assert_eq!(aim.active.len(), 1, "repeated requests of one place are one view");
+        assert_eq!(aim.active[0].seen_ms, T0 + 20_000);
+        // A request 0.004° away is the same place; another radius is another view.
+        watch(&mut aim, Circle { lat: -30.004, ..PACIFIC }, T0 + 20_000);
+        watch(&mut aim, Circle { radius_km: 222.0, ..PACIFIC }, T0 + 20_000);
+        assert_eq!(aim.active.len(), 2);
+        // A view ends 30 s after its last request.
+        assert_eq!(aim.active_views(T0 + 50_000).count(), 2);
+        assert_eq!(aim.active_views(T0 + 50_001).count(), 0);
+        // Many places at once: the table keeps the 256 requested last.
+        for i in 0..300 {
+            let lat = -60.0 + 0.4 * i as f64;
+            watch(&mut aim, Circle { lat, ..PACIFIC }, T0 + 30_000 + i);
+        }
+        assert_eq!(aim.active.len(), MAX_ACTIVE);
+        assert_eq!(aim.active.iter().map(|v| v.seen_ms).min(), Some(T0 + 30_000 + 44));
+        // A wide box becomes the circle that reaches its corners.
+        let c = circle_of(&[[170.0, -10.0, 180.0, 10.0], [-180.0, -10.0, -170.0, 10.0]]);
+        assert_eq!((c.lat, c.lon), (0.0, -180.0));
+        assert!((c.radius_km - 1_568.0).abs() < 5.0, "{}", c.radius_km);
+    }
+
+    #[test]
+    fn a_watched_place_gets_a_reserved_lead_call_whenever_it_is_due() {
+        let mut aim = Aim::default();
+        let mut hits = Vec::new();
+        for tick in 0..3 {
+            aim.start_tick();
+            for k in 0..44 {
+                let now = T0 + tick * MIN + k * 1_100;
+                // The app asks every 10 s, and stops after the second tick.
+                if tick < 2 && k % 9 == 0 {
+                    watch(&mut aim, PACIFIC, now);
+                }
+                if call_at(&mut aim, SourceId::AdsbFi, now) == at(PACIFIC) {
+                    hits.push((tick, k));
+                }
+            }
+        }
+        // The first call of a tick explores. Then every other call may serve the view, and
+        // does once its last call is more than 10 s old. The view ends 30 s after the last
+        // request, at 99.6 s.
+        let want = [(0, 1), (0, 11), (0, 21), (0, 31), (0, 41), (1, 1), (1, 11), (1, 21), (1, 31), (1, 41), (2, 1)];
+        assert_eq!(hits, want);
+    }
+
+    #[test]
+    fn the_watched_place_covered_longest_ago_goes_first() {
+        let mut aim = Aim::default();
+        aim.start_tick();
+        let mut order = Vec::new();
+        for k in 0..16 {
+            let now = T0 + k * 1_100;
+            if k == 0 {
+                watch(&mut aim, PACIFIC, now);
+                watch(&mut aim, PACIFIC_EAST, now);
+            }
+            match call_at(&mut aim, SourceId::AdsbFi, now) {
+                c if c == at(PACIFIC) => order.push((k, "west")),
+                c if c == at(PACIFIC_EAST) => order.push((k, "east")),
+                _ => {}
+            }
+        }
+        assert_eq!(order, [(1, "west"), (3, "east"), (11, "west"), (13, "east")]);
+    }
+
+    #[test]
+    fn flyitaly_serves_due_views_first_and_never_stands_in_for_the_lead() {
+        let mut aim = Aim::default();
+        watch(&mut aim, PACIFIC, T0);
+        aim.start_tick();
+        let explored = call_at(&mut aim, SourceId::AdsbFi, T0);
+        assert_ne!(explored, at(PACIFIC));
+        // FlyItalyADSB goes to the due view instead of following adsb.fi.
+        assert_eq!(call_at(&mut aim, SourceId::FlyItaly, T0 + 500), at(PACIFIC));
+        // adsb.fi's reserved call goes there too: FlyItalyADSB's fixes would rarely be served.
+        assert_eq!(call_at(&mut aim, SourceId::AdsbFi, T0 + 1_100), at(PACIFIC));
+        // With no view due, FlyItalyADSB follows adsb.fi as before.
+        let lead = call_at(&mut aim, SourceId::AdsbFi, T0 + 2_200);
+        assert_eq!(call_at(&mut aim, SourceId::FlyItaly, T0 + 2_700), lead);
+        // When adsb.fi has not covered the view for 10 s, FlyItalyADSB fills in, once.
+        let later = T0 + 12_000;
+        watch(&mut aim, PACIFIC, later);
+        assert_eq!(call_at(&mut aim, SourceId::FlyItaly, later), at(PACIFIC));
+        assert_ne!(call_at(&mut aim, SourceId::FlyItaly, later + 2_000), at(PACIFIC));
+    }
+
+    #[test]
+    fn a_call_covers_a_view_it_holds_to_within_50_km() {
+        let nyc = Circle { lat: 40.72, lon: -73.98, radius_km: 463.0 };
+        assert!(covers(at(nyc), 463.0, &nyc));
+        // The nearest cell centre is 88 km off, so a demand call there does not cover it.
+        assert!(!covers((41.0, -73.0), 463.0, &nyc));
+        // FlyItalyADSB's 500 km circle holds it from 80 km away, but not from 88 km.
+        assert!(covers((41.0, -73.1), 500.0, &nyc));
+        assert!(!covers((41.0, -73.0), 500.0, &nyc));
+        // A 120 nm view is held by any 463 km circle centred within about 290 km.
+        let bcn = Circle { lat: 41.4, lon: 2.1, radius_km: 222.2 };
+        assert!(covers((41.0, 3.0), 463.0, &bcn));
+        assert!(!covers((43.0, 5.0), 463.0, &bcn));
+        // A view wider than any call is covered by a call centred on it.
+        let wide = Circle { radius_km: 1_500.0, ..nyc };
+        assert!(covers((41.0, -74.0), 463.0, &wide));
+        assert!(!covers((41.0, -73.0), 463.0, &wide));
+    }
+
     #[test]
     fn a_viewed_place_gets_more_polls_until_the_view_decays() {
         // Two places with equal traffic, at the same latitude and far from every seed.
@@ -468,7 +878,7 @@ mod tests {
             (sim.visits(SourceId::AdsbFi, viewed, from).len(), sim.visits(SourceId::AdsbFi, other, from).len())
         };
         for _ in 0..30 {
-            sim.tracker.note_view(&[box_around(viewed)], sim.now);
+            sim.tracker.note_view(&[box_around(viewed)], circle_of(&[box_around(viewed)]), sim.now);
             sim.tick();
         }
         let (a, b) = polls(&sim, T0);
@@ -504,7 +914,7 @@ mod tests {
             let from = sim.now;
             for _ in 0..2 {
                 if view {
-                    sim.tracker.note_view(&[box_around(unknown)], sim.now);
+                    sim.tracker.note_view(&[box_around(unknown)], circle_of(&[box_around(unknown)]), sim.now);
                 }
                 sim.tick();
             }
@@ -515,18 +925,19 @@ mod tests {
     #[test]
     fn views_wider_than_30_degrees_and_old_views_do_not_count() {
         let mut aim = Aim::default();
-        aim.note_view(&[[-180.0, -90.0, 180.0, 90.0]], T0);
-        aim.note_view(&[[170.0, 0.0, 180.0, 10.0], [-180.0, 0.0, -159.0, 10.0]], T0);
-        aim.note_view(&[[0.0, 0.0, 10.0, 31.0]], T0);
+        look(&mut aim, &[[-180.0, -90.0, 180.0, 90.0]], T0);
+        look(&mut aim, &[[170.0, 0.0, 180.0, 10.0], [-180.0, 0.0, -159.0, 10.0]], T0);
+        look(&mut aim, &[[0.0, 0.0, 10.0, 31.0]], T0);
         assert!(aim.view_factors(T0).iter().all(|&v| v == 0.0));
-        aim.note_view(&[[170.0, 0.0, 180.0, 1.0], [-180.0, 0.0, -179.0, 1.0]], T0);
+        assert_eq!(aim.active_views(T0).count(), 0, "too wide to be watched");
+        look(&mut aim, &[[170.0, 0.0, 180.0, 1.0], [-180.0, 0.0, -179.0, 1.0]], T0);
         let views = aim.view_factors(T0 + 10 * MIN);
         assert_eq!(views[cell_of(0.5, 179.0)], 0.5);
         assert_eq!(views[cell_of(0.5, -179.5)], 0.5);
         assert_eq!(views.iter().filter(|&&v| v > 0.0).count(), 6);
         assert!(aim.view_factors(T0 + 31 * MIN).iter().all(|&v| v == 0.0));
         for i in 0..2_500 {
-            aim.note_view(&[box_around((0.0, 0.0))], T0 + i);
+            look(&mut aim, &[box_around((0.0, 0.0))], T0 + i);
         }
         assert_eq!(aim.views.len(), 2_000);
         assert_eq!(aim.views.front().map(|v| v.0), Some(T0 + 500));
@@ -633,7 +1044,8 @@ mod tests {
         // The most views kept, each as wide as counts.
         for _ in 0..2_000 {
             let (lat, lon) = (unit() * 120.0 - 60.0, unit() * 300.0 - 150.0);
-            t.note_view(&[[lon - 15.0, lat - 15.0, lon + 15.0, lat + 15.0]], T0);
+            let b = [[lon - 15.0, lat - 15.0, lon + 15.0, lat + 15.0]];
+            t.note_view(&b, circle_of(&b), T0);
         }
         t.claim(T0, &OPENSKY_ONCE);
         t.aim(SourceId::AdsbFi, T0);

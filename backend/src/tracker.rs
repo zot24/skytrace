@@ -5,7 +5,7 @@ use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::aim::{Aim, ServedFix};
+use crate::aim::{Aim, Circle, ServedFix};
 use crate::feeds::{self, Call, Config, PollOutcome, Scheduler, SourceSchedule};
 use crate::fuse::{self, Decision, fuse};
 use crate::model::{Bbox, Fix, Icao, SourceId};
@@ -417,9 +417,10 @@ impl Tracker {
         self.aim.tick_centres(source)
     }
 
-    /// Records where a map request looked, so aiming favours the places people watch.
-    pub fn note_view(&mut self, boxes: &[Bbox], now_ms: i64) {
-        self.aim.note_view(boxes, now_ms);
+    /// Records where a map request looked, so aiming favours the places people watch, and
+    /// serves the circle it shows while it is watched.
+    pub fn note_view(&mut self, boxes: &[Bbox], circle: Circle, now_ms: i64) {
+        self.aim.note_view(boxes, circle, now_ms);
     }
 
     /// Records the monthly use a reply of `source` reported. Returns true when the quota is
