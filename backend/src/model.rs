@@ -38,7 +38,8 @@ pub enum SourceId {
 }
 
 impl SourceId {
-    pub const ALL: [SourceId; 3] = [SourceId::OpenSky, SourceId::AdsbFi, SourceId::AdsbLol];
+    pub const COUNT: usize = 3;
+    pub const ALL: [SourceId; SourceId::COUNT] = [SourceId::OpenSky, SourceId::AdsbFi, SourceId::AdsbLol];
 
     pub fn name(self) -> &'static str {
         match self {

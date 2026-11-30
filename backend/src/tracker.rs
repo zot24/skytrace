@@ -192,7 +192,7 @@ fn hour_of(ms: i64) -> i64 {
 /// Per-source hour counters. A new hour flushes the old one into `pending`.
 #[derive(Clone, Debug)]
 struct Stats {
-    hours: [HourStats; 3],
+    hours: [HourStats; SourceId::COUNT],
     pending: Vec<Write>,
 }
 
@@ -227,7 +227,7 @@ impl Stats {
 pub struct Craft {
     pub icao: Icao,
     /// Newest fix per source, indexed by `SourceId::index()`.
-    pub latest: [Option<Fix>; 3],
+    pub latest: [Option<Fix>; SourceId::COUNT],
     /// The last decision. Its fix is the served fix.
     pub decision: Option<Decision>,
     pub motion: Motion,
@@ -244,7 +244,7 @@ impl Craft {
     fn new(icao: Icao) -> Self {
         Craft {
             icao,
-            latest: [None, None, None],
+            latest: [const { None }; SourceId::COUNT],
             decision: None,
             motion: Motion::default(),
             segment: None,
@@ -582,13 +582,14 @@ mod tests {
     fn traffic(rng: &mut Rng, t0: i64) -> Vec<(i64, Vec<Fix>)> {
         let truth = parse_adsbfi(&fixture("fra-adsbfi.json")).unwrap();
         let truth: Vec<Fix> = truth.into_iter().filter(|f| !f.ground).collect();
-        let spoofed = (truth[rng.below(truth.len())].icao, SourceId::ALL[rng.below(3)]);
-        let mut batches = Vec::new();
-        for (source, offset_ms, max_age_ms) in [
+        let feeds = [
             (SourceId::AdsbFi, 0, 3_000.0),
             (SourceId::AdsbLol, 30_000, 3_000.0),
             (SourceId::OpenSky, 15_000, 15_000.0),
-        ] {
+        ];
+        let spoofed = (truth[rng.below(truth.len())].icao, feeds[rng.below(feeds.len())].0);
+        let mut batches = Vec::new();
+        for (source, offset_ms, max_age_ms) in feeds {
             let mut poll = t0 + offset_ms;
             while poll < t0 + 15 * MIN {
                 let batch = truth
@@ -787,7 +788,7 @@ mod tests {
         assert_eq!((os.polls, os.fixes, os.compared, os.outliers), (1, 6, 6, 0));
         assert!(os.dev_p50_m().unwrap() < 150.0);
         let rows = t.sweep(now);
-        assert_eq!(rows.len(), 3);
+        assert_eq!(rows.len(), SourceId::COUNT);
         assert_eq!(t.sweep(now), []);
 
         let next_hour = hour_of(now) + HOUR_MS;

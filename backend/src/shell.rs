@@ -237,10 +237,10 @@ impl Hub {
         let started = now_ms();
         let cfg = self.config();
         let calls = self.tracker.borrow_mut().claim(started, &cfg);
-        let mut last_start: [Option<i64>; 3] = [None; 3];
-        let mut failed = [false; 3];
-        let mut counts = [(0usize, 0usize); 3];
-        let mut errors: [Vec<String>; 3] = Default::default();
+        let mut last_start: [Option<i64>; SourceId::COUNT] = [None; SourceId::COUNT];
+        let mut failed = [false; SourceId::COUNT];
+        let mut counts = [(0usize, 0usize); SourceId::COUNT];
+        let mut errors: [Vec<String>; SourceId::COUNT] = std::array::from_fn(|_| Vec::new());
         let mut rows_written = 0;
         for call in calls {
             let i = call.source.index();

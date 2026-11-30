@@ -60,7 +60,7 @@ pub struct SourceSpec {
 }
 
 /// Indexed by `SourceId::index()`.
-pub static SOURCES: [SourceSpec; 3] = [
+pub static SOURCES: [SourceSpec; SourceId::COUNT] = [
     SourceSpec {
         id: SourceId::OpenSky,
         url: |_| "https://opensky-network.org/api/states/all".to_string(),
@@ -269,7 +269,7 @@ pub struct SourceSchedule {
 
 #[derive(Clone, Default, Debug)]
 pub struct Scheduler {
-    pub sources: [SourceSchedule; 3],
+    pub sources: [SourceSchedule; SourceId::COUNT],
 }
 
 impl Scheduler {
