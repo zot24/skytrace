@@ -391,11 +391,15 @@ impl Tracker {
     /// Picks where the next call of `source` goes, from every fix ingested so far. Call it
     /// just before the fetch.
     pub fn aim(&mut self, source: SourceId, now_ms: i64) -> Call {
-        let served = self.crafts.values().filter(|c| !c.is_lost(now_ms)).filter_map(Craft::served).map(|f| ServedFix {
-            lat: f.lat,
-            lon: f.lon,
-            at_ms: f.at_ms,
-            growth_m_per_s: fuse::err_growth_m_per_s(f.gs_kt),
+        let served = self.crafts.values().filter(|c| !c.is_lost(now_ms)).filter_map(|c| {
+            let f = c.served()?;
+            Some(ServedFix {
+                lat: f.lat,
+                lon: f.lon,
+                at_ms: f.at_ms,
+                growth_m_per_s: fuse::err_growth_m_per_s(f.gs_kt),
+                heard_ms: c.latest[source.index()].as_ref().map_or(i64::MIN, |h| h.at_ms),
+            })
         });
         let centre = self.aim.aim(source, served, now_ms);
         Call { source, url: feeds::spec(source).url(centre), centre }

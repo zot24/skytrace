@@ -13,15 +13,21 @@ const NEVER: i64 = i64::MIN;
 /// An aircraft's age stops growing here, so aircraft that no feed hears any more cannot
 /// pile up demand.
 pub const AGE_CAP_MS: i64 = 300_000;
+/// A feed that hears an aircraft returns a position at most 60 s old. When the feed's
+/// newest fix is older than its last poll by more than this, the feed missed the aircraft.
+/// The other 10 s cover clock skew.
+const MISSED_AFTER_MS: i64 = 70_000;
 
-/// One aircraft as aiming sees it: where its served fix is, when that fix was taken, and
-/// how fast its error grows.
+/// One aircraft as aiming sees it, for one feed: where its served fix is, when that fix
+/// was taken, how fast its error grows, and when the feed's own newest fix was taken.
 #[derive(Clone, Copy, Debug)]
 pub struct ServedFix {
     pub lat: f64,
     pub lon: f64,
     pub at_ms: i64,
     pub growth_m_per_s: f64,
+    /// `i64::MIN` when the feed never returned this aircraft.
+    pub heard_ms: i64,
 }
 
 #[derive(Clone, Debug)]
@@ -99,8 +105,13 @@ impl Aim {
         let mut demand = vec![0.0; CELLS];
         for a in served {
             let cell = cell_of(a.lat, a.lon);
-            // Once `source` polls a cell, the aircraft it did not return there stop pulling
-            // it back until this age regrows.
+            // `source` polled the cell after the served fix was taken and did not return
+            // the aircraft, so it does not hear it there. Without this, it would keep coming
+            // back whenever everything else had just been polled. The aircraft counts again
+            // once another feed reports it.
+            if polled[cell] >= a.at_ms && a.heard_ms < polled[cell].saturating_sub(MISSED_AFTER_MS) {
+                continue;
+            }
             let age_ms = (now_ms - a.at_ms).min(now_ms.saturating_sub(polled[cell])).clamp(0, AGE_CAP_MS);
             let age_s = age_ms as f64 / 1000.0;
             // The age is squared on purpose. Polling a place once weight × age² reaches a
@@ -210,6 +221,8 @@ mod tests {
     const MIN: i64 = 60_000;
     const T0: i64 = 1_800_000_000_000;
     const EVERY_FEED: &[SourceId] = &SourceId::ALL;
+    const OPENSKY_ONLY: &[SourceId] = &[SourceId::OpenSky];
+    const ADSB_FI_AND_LOL: &[SourceId] = &[SourceId::AdsbFi, SourceId::AdsbLol];
     /// OpenSky is due at the first tick and never again.
     const OPENSKY_ONCE: Config = Config { opensky_auth: false, opensky_every_s: Some(1_000_000_000) };
 
@@ -328,6 +341,32 @@ mod tests {
         assert!(quietest > 0, "every quiet place is still polled");
         let ratio = busy / quiet;
         assert!((3.0 / 1.5..=3.0 * 1.5).contains(&ratio), "busy/quiet = {ratio:.2}, want near sqrt(9) = 3");
+    }
+
+    #[test]
+    fn a_feed_stops_aiming_at_aircraft_it_does_not_hear_until_their_age_regrows() {
+        // 20 aircraft only OpenSky hears, in mid-Atlantic. OpenSky also hears the lattice in
+        // the first case. In the second, adsb.fi finds the lattice only by exploring, so
+        // little else competes for its calls.
+        let hidden = (0.0, -26.0);
+        for lattice_heard_by in [EVERY_FEED, ADSB_FI_AND_LOL] {
+            let mut planes = Vec::new();
+            cluster(&mut planes, 20, hidden, OPENSKY_ONLY);
+            for at in lattice() {
+                cluster(&mut planes, 1, at, lattice_heard_by);
+            }
+            let mut sim = Sim::new(planes, Config { opensky_auth: false, opensky_every_s: Some(120) });
+            for _ in 0..30 {
+                sim.tick();
+            }
+            let visits = sim.visits(SourceId::AdsbFi, hidden, T0);
+            let calls = sim.calls.iter().filter(|(_, c)| c.source == SourceId::AdsbFi).count();
+            let gaps: Vec<i64> = visits.windows(2).map(|w| (w[1] - w[0]) / 1000).collect();
+            println!("adsb.fi made {} of {calls} calls at aircraft it cannot hear, gaps in s: {gaps:?}", visits.len());
+            assert!(visits.len() >= 2, "adsb.fi comes back once another feed reports them");
+            assert!(gaps.iter().all(|&g| g >= 10), "adsb.fi re-aimed within seconds: {gaps:?}");
+            assert!(visits.len() * 100 < calls * 3, "{} of {calls} calls wasted", visits.len());
+        }
     }
 
     #[test]
