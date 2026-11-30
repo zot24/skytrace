@@ -18,6 +18,8 @@ use crate::tracker::{SourceHourRow, StayRow, Tracker, Write};
 
 const SEGMENT_RETAIN_MS: i64 = 30 * 24 * 3_600_000;
 const DAY_MS: i64 = 24 * 3_600_000;
+/// No call starts later than this into a tick. A call may take `FETCH_TIMEOUT_MS` more.
+const TICK_BUDGET_MS: i64 = 53_000;
 
 const SCHEMA: [&str; 3] = [
     "CREATE TABLE IF NOT EXISTS stays (
@@ -254,9 +256,16 @@ impl Hub {
         let mut counts = [(0usize, 0usize); SourceId::COUNT];
         let mut errors: [Vec<String>; SourceId::COUNT] = std::array::from_fn(|_| Vec::new());
         let mut rows_written = 0;
+        let mut cut_short = 0usize;
         for source in slots {
             let i = source.index();
             if stopped[i] {
+                continue;
+            }
+            // A tick still running when the next cron fires makes that cron a no-op, so a
+            // slow tick drops its last calls instead of costing the whole next tick.
+            if now_ms() - started > TICK_BUDGET_MS {
+                cut_short += 1;
                 continue;
             }
             let wait = self.tracker.borrow().wait_ms(source, now_ms());
@@ -319,6 +328,7 @@ impl Hub {
         Ok(json!({
             "tick_ms": started,
             "took_ms": now_ms() - started,
+            "cut_short": cut_short,
             "polls": polls,
             "tracked": tracker.crafts().count(),
             "live": api::live_count(&tracker, t),
