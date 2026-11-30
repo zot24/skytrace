@@ -23,7 +23,7 @@ pub const DUE_SLACK_MS: i64 = 5_000;
 const BACKOFF_BASE_MS: i64 = 60_000;
 const BACKOFF_CAP_MS: i64 = 30 * 60_000;
 
-/// Centre points of the 250 nm circles, as `(lat, lon)`. Same grid as `worker/index.ts`.
+/// Seeds for exploring, as `(lat, lon)`: the busiest regions. Same grid as `worker/index.ts`.
 #[rustfmt::skip]
 pub const TILES: [(f64, f64); 40] = [
     (40.6, -73.8), (33.6, -84.4), (41.9, -87.6), (32.9, -97.0), (39.8, -104.7),
@@ -36,57 +36,84 @@ pub const TILES: [(f64, f64); 40] = [
     (-37.7, 145.0), (52.0, -30.0), (48.0, -15.0), (30.0, -45.0), (20.0, 160.0),
 ];
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Coverage {
     /// One call returns the whole world.
     World,
-    /// Every tile, one request after another, each tick.
-    AllTiles,
-    /// One tile per call, round robin.
-    RoundRobin,
+    /// Each call returns the aircraft within `radius_km` of a centre that `aim` picks.
+    Circles { radius_km: f64 },
 }
 
 pub struct SourceSpec {
     pub id: SourceId,
-    pub url: fn((f64, f64)) -> String,
+    /// The request URL for a centre and a radius in km. A world source ignores both.
+    make_url: fn((f64, f64), f64) -> String,
     pub parse: fn(&str) -> Result<Vec<Fix>, FeedError>,
     /// Resolution of the feed's position timestamps.
     pub time_resolution_ms: i64,
     pub coverage: Coverage,
-    /// Minimum time between the start of one call and the next.
+    /// Minimum time between the start of one round and the next.
     pub every_ms: i64,
-    /// Minimum time between request starts inside one round of tiles.
+    /// Minimum time between request starts inside one round.
     pub gap_ms: i64,
+    /// Calls per round.
+    pub calls: usize,
+    /// The source whose calls this one is spread between, and whose latest centre it reuses.
+    pub follows: Option<SourceId>,
+}
+
+impl SourceSpec {
+    /// `centre` is `None` only for a world source.
+    pub fn url(&self, centre: Option<(f64, f64)>) -> String {
+        let radius_km = match self.coverage {
+            Coverage::Circles { radius_km } => radius_km,
+            Coverage::World => 0.0,
+        };
+        (self.make_url)(centre.unwrap_or_default(), radius_km)
+    }
+}
+
+fn nautical_miles(km: f64) -> i64 {
+    (km / 1.852).round() as i64
 }
 
 /// Indexed by `SourceId::index()`.
 pub static SOURCES: [SourceSpec; SourceId::COUNT] = [
     SourceSpec {
         id: SourceId::OpenSky,
-        url: |_| "https://opensky-network.org/api/states/all".to_string(),
+        make_url: |_, _| "https://opensky-network.org/api/states/all".to_string(),
         parse: parse_opensky,
         time_resolution_ms: 1_000,
         coverage: Coverage::World,
         every_ms: OPENSKY_ANON_EVERY_MS,
         gap_ms: 0,
+        calls: 1,
+        follows: None,
     },
+    // 250 nm, the most adsb.fi and adsb.lol allow. 44 calls 1.1 s apart end before the next cron tick.
     SourceSpec {
         id: SourceId::AdsbFi,
-        url: |(lat, lon)| format!("https://opendata.adsb.fi/api/v3/lat/{lat}/lon/{lon}/dist/250"),
+        make_url: |(lat, lon), km| {
+            format!("https://opendata.adsb.fi/api/v3/lat/{lat}/lon/{lon}/dist/{}", nautical_miles(km))
+        },
         parse: parse_adsbfi,
         time_resolution_ms: 100,
-        coverage: Coverage::AllTiles,
+        coverage: Coverage::Circles { radius_km: 463.0 },
         every_ms: 0,
         gap_ms: 1_100,
+        calls: 44,
+        follows: None,
     },
     SourceSpec {
         id: SourceId::AdsbLol,
-        url: |(lat, lon)| format!("https://api.adsb.lol/v2/point/{lat}/{lon}/250"),
+        make_url: |(lat, lon), km| format!("https://api.adsb.lol/v2/point/{lat}/{lon}/{}", nautical_miles(km)),
         parse: parse_adsblol,
         time_resolution_ms: 100,
-        coverage: Coverage::RoundRobin,
+        coverage: Coverage::Circles { radius_km: 463.0 },
         every_ms: 180_000,
         gap_ms: 0,
+        calls: 1,
+        follows: Some(SourceId::AdsbFi),
     },
 ];
 
@@ -235,6 +262,12 @@ pub fn every_ms(spec: &SourceSpec, cfg: &Config) -> i64 {
     }
 }
 
+/// How many of the lead's `lead_calls` come before call `i` of a follower that makes
+/// `calls` calls, so the follower's calls fall evenly between the lead's.
+fn spread(i: usize, calls: usize, lead_calls: usize) -> usize {
+    (((i as f64 + 0.5) * lead_calls as f64 / calls as f64).round() as usize).min(lead_calls)
+}
+
 /// `prior_failures` counts the consecutive failures before this one, so the first
 /// failure waits 60 s.
 pub fn backoff_ms(prior_failures: u32, retry_after_ms: Option<i64>) -> i64 {
@@ -253,8 +286,8 @@ pub enum PollOutcome {
 pub struct Call {
     pub source: SourceId,
     pub url: String,
-    /// Index into `TILES`, for tiled sources.
-    pub tile: Option<usize>,
+    /// Where a circles call is aimed, as `(lat, lon)`. `None` for a world call.
+    pub centre: Option<(f64, f64)>,
 }
 
 #[derive(Clone, Default, Debug, serde::Serialize)]
@@ -264,7 +297,6 @@ pub struct SourceSchedule {
     pub last_ok_ms: Option<i64>,
     pub last_error: Option<String>,
     pub last_error_ms: Option<i64>,
-    pub cursor: usize,
 }
 
 #[derive(Clone, Default, Debug)]
@@ -273,37 +305,53 @@ pub struct Scheduler {
 }
 
 impl Scheduler {
-    /// Returns the calls that are due, in order, and pushes each source's `next_due_ms`
-    /// forward before anything is fetched, so an overlapping tick cannot claim it again.
+    /// Returns the sources of this tick's calls, in order, and pushes each due source's
+    /// `next_due_ms` forward before anything is fetched, so an overlapping tick cannot
+    /// claim it again. The calls get their centres later, one at a time, from `aim`.
     ///
-    /// A round-robin tile is placed right after the all-tiles call for the same tile.
-    /// Fixes are compared after dead reckoning, and two fixes taken 45 s apart in a turn
-    /// disagree by kilometres, so the two feeds should see the tile at nearly the same time.
-    pub fn claim(&mut self, now_ms: i64, cfg: &Config) -> Vec<Call> {
-        let mut calls: Vec<Call> = Vec::new();
+    /// World calls come first. A follower's calls are spread evenly between its lead's
+    /// calls and reuse the lead's latest centre. Fixes are compared after dead reckoning,
+    /// and two fixes taken 45 s apart in a turn disagree by kilometres, so two feeds should
+    /// see a circle at nearly the same time. A follower whose lead has no calls this tick
+    /// runs on its own.
+    pub fn claim(&mut self, now_ms: i64, cfg: &Config) -> Vec<SourceId> {
+        let mut due: Vec<&SourceSpec> = Vec::new();
         for spec in &SOURCES {
             let st = &mut self.sources[spec.id.index()];
             if now_ms + DUE_SLACK_MS < st.next_due_ms {
                 continue;
             }
             st.next_due_ms = now_ms + every_ms(spec, cfg);
-            let call = |tile: Option<usize>| Call {
-                source: spec.id,
-                url: (spec.url)(tile.map_or((0.0, 0.0), |i| TILES[i])),
-                tile,
-            };
-            match spec.coverage {
-                Coverage::World => calls.push(call(None)),
-                Coverage::AllTiles => calls.extend((0..TILES.len()).map(|i| call(Some(i)))),
-                Coverage::RoundRobin => {
-                    let tile = st.cursor % TILES.len();
-                    st.cursor = (tile + 1) % TILES.len();
-                    let after = calls.iter().position(|c| c.tile == Some(tile)).map_or(calls.len(), |i| i + 1);
-                    calls.insert(after, call(Some(tile)));
+            due.push(spec);
+        }
+        let mut slots = Vec::new();
+        for spec in due.iter().filter(|s| s.coverage == Coverage::World) {
+            slots.extend(std::iter::repeat_n(spec.id, spec.calls));
+        }
+        let leads: Vec<&SourceSpec> =
+            due.iter().copied().filter(|s| s.coverage != Coverage::World && s.follows.is_none()).collect();
+        for lead in &leads {
+            // (lead calls before it, source) for each follower call.
+            let mut followers: Vec<(usize, SourceId)> = due
+                .iter()
+                .filter(|f| f.follows == Some(lead.id))
+                .flat_map(|f| (0..f.calls).map(|i| (spread(i, f.calls, lead.calls), f.id)))
+                .collect();
+            followers.sort_unstable();
+            let mut followers = followers.into_iter().peekable();
+            for n in 0..=lead.calls {
+                while let Some((_, id)) = followers.next_if(|&(after, _)| after == n) {
+                    slots.push(id);
+                }
+                if n < lead.calls {
+                    slots.push(lead.id);
                 }
             }
         }
-        calls
+        for spec in due.iter().filter(|s| s.follows.is_some_and(|lead| !leads.iter().any(|l| l.id == lead))) {
+            slots.extend(std::iter::repeat_n(spec.id, spec.calls));
+        }
+        slots
     }
 
     pub fn record(&mut self, source: SourceId, now_ms: i64, outcome: &PollOutcome) {
@@ -477,6 +525,18 @@ mod tests {
         assert_eq!(retry_after_ms(None, Some("Wed, 21 Oct 2026 07:28:00 GMT")), None);
     }
 
+    /// One letter per slot: O OpenSky, f adsb.fi, l adsb.lol.
+    fn plan(slots: &[SourceId]) -> String {
+        slots
+            .iter()
+            .map(|s| match s {
+                SourceId::OpenSky => 'O',
+                SourceId::AdsbFi => 'f',
+                SourceId::AdsbLol => 'l',
+            })
+            .collect()
+    }
+
     #[test]
     fn cadence() {
         let anon = Config::default();
@@ -489,49 +549,26 @@ mod tests {
 
         let mut s = Scheduler::default();
         let t0 = 1_000_000_000;
-        let calls = s.claim(t0, &forced);
-        assert_eq!(calls.len(), 42);
-        assert_eq!(
-            calls[0],
-            Call { source: SourceId::OpenSky, url: "https://opensky-network.org/api/states/all".into(), tile: None }
-        );
-        assert_eq!(calls[1].url, "https://opendata.adsb.fi/api/v3/lat/40.6/lon/-73.8/dist/250");
-        // adsb.lol's tile comes straight after adsb.fi's request for the same tile.
-        assert_eq!(
-            calls[2],
-            Call {
-                source: SourceId::AdsbLol,
-                url: "https://api.adsb.lol/v2/point/40.6/-73.8/250".into(),
-                tile: Some(0)
-            }
-        );
-        assert_eq!(calls[18].url, "https://opendata.adsb.fi/api/v3/lat/50/lon/8.6/dist/250");
-        assert!(calls[3..].iter().all(|c| c.source == SourceId::AdsbFi));
-
-        // A minute later only adsb.fi is due; a tick that starts 2 s early still counts.
-        let ids = |calls: Vec<Call>| {
-            let mut ids: Vec<SourceId> = calls.into_iter().map(|c| c.source).collect();
-            ids.dedup();
-            ids
-        };
-        assert_eq!(ids(s.claim(t0 + 60_000, &forced)), [SourceId::AdsbFi]);
-        assert_eq!(ids(s.claim(t0 + 118_000, &forced)), [SourceId::OpenSky, SourceId::AdsbFi]);
-        let calls = s.claim(t0 + 180_000, &forced);
-        assert_eq!(
-            calls[2],
-            Call {
-                source: SourceId::AdsbLol,
-                url: "https://api.adsb.lol/v2/point/33.6/-84.4/250".into(),
-                tile: Some(1)
-            }
-        );
-        assert_eq!((calls[0].tile, calls[1].tile, calls[3].tile), (Some(0), Some(1), Some(2)));
-
-        // With adsb.fi backing off, adsb.lol still gets its tile.
+        let (fi, half) = ("f".repeat(44), "f".repeat(22));
+        // OpenSky first, then adsb.fi's 44 calls with adsb.lol's one call in the middle.
+        assert_eq!(plan(&s.claim(t0, &forced)), format!("O{half}l{half}"));
+        // A minute later only adsb.fi is due. A tick that starts 2 s early still counts.
+        assert_eq!(plan(&s.claim(t0 + 60_000, &forced)), fi);
+        assert_eq!(plan(&s.claim(t0 + 118_000, &forced)), format!("O{fi}"));
+        assert_eq!(plan(&s.claim(t0 + 180_000, &forced)), format!("{half}l{half}"));
+        // With adsb.fi backing off, adsb.lol runs on its own.
         s.sources[SourceId::AdsbFi.index()].next_due_ms = t0 + 3_600_000;
-        let calls = s.claim(t0 + 360_000, &forced);
-        assert_eq!(ids(calls.clone()), [SourceId::OpenSky, SourceId::AdsbLol]);
-        assert_eq!(calls[1].tile, Some(2));
+        assert_eq!(plan(&s.claim(t0 + 360_000, &forced)), "Ol");
+    }
+
+    #[test]
+    fn urls_carry_the_centre_and_the_spec_radius() {
+        assert_eq!(spec(SourceId::OpenSky).url(None), "https://opensky-network.org/api/states/all");
+        assert_eq!(
+            spec(SourceId::AdsbFi).url(Some((41.0, -73.0))),
+            "https://opendata.adsb.fi/api/v3/lat/41/lon/-73/dist/250"
+        );
+        assert_eq!(spec(SourceId::AdsbLol).url(Some((50.0, 8.6))), "https://api.adsb.lol/v2/point/50/8.6/250");
     }
 
     #[test]

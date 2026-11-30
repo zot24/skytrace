@@ -5,7 +5,8 @@ use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::feeds::{Call, Config, PollOutcome, Scheduler, SourceSchedule};
+use crate::aim::{Aim, ServedFix};
+use crate::feeds::{self, Call, Config, PollOutcome, Scheduler, SourceSchedule};
 use crate::fuse::{self, Decision, fuse};
 use crate::model::{Fix, Icao, SourceId};
 use crate::motion::{self, Motion, StayEvent};
@@ -265,6 +266,11 @@ impl Craft {
         newest.unwrap_or(i64::MIN).max(self.motion.last_ms())
     }
 
+    /// No fix for `LOST_MS` while not stationary.
+    fn is_lost(&self, now_ms: i64) -> bool {
+        !self.motion.is_stationary() && now_ms - self.last_heard_ms() >= LOST_MS
+    }
+
     fn stay_write(
         &self,
         since_ms: i64,
@@ -356,6 +362,7 @@ pub struct Tracker {
     dirty: Vec<Icao>,
     stats: Stats,
     pub sched: Scheduler,
+    aim: Aim,
 }
 
 impl Default for Tracker {
@@ -371,15 +378,40 @@ impl Tracker {
             dirty: Vec::new(),
             stats: Stats { hours: std::array::from_fn(|_| HourStats::new(0)), pending: Vec::new() },
             sched: Scheduler::default(),
+            aim: Aim::default(),
         }
     }
 
-    pub fn claim(&mut self, now_ms: i64, cfg: &Config) -> Vec<Call> {
+    /// Starts a tick. Returns the sources of its calls, in order.
+    pub fn claim(&mut self, now_ms: i64, cfg: &Config) -> Vec<SourceId> {
+        self.aim.start_tick();
         self.sched.claim(now_ms, cfg)
     }
 
-    pub fn note_poll(&mut self, source: SourceId, now_ms: i64, outcome: &PollOutcome) {
+    /// Picks where the next call of `source` goes, from every fix ingested so far. Call it
+    /// just before the fetch.
+    pub fn aim(&mut self, source: SourceId, now_ms: i64) -> Call {
+        let served = self.crafts.values().filter(|c| !c.is_lost(now_ms)).filter_map(Craft::served).map(|f| ServedFix {
+            lat: f.lat,
+            lon: f.lon,
+            at_ms: f.at_ms,
+            growth_m_per_s: fuse::err_growth_m_per_s(f.gs_kt),
+        });
+        let centre = self.aim.aim(source, served, now_ms);
+        Call { source, url: feeds::spec(source).url(centre), centre }
+    }
+
+    /// The centres aimed at so far in this tick.
+    pub fn tick_centres(&self, source: SourceId) -> &[(f64, f64)] {
+        self.aim.tick_centres(source)
+    }
+
+    pub fn note_poll(&mut self, call: &Call, now_ms: i64, outcome: &PollOutcome) {
+        let source = call.source;
         self.sched.record(source, now_ms, outcome);
+        if let (PollOutcome::Ok { .. }, Some(centre)) = (outcome, call.centre) {
+            self.aim.note_polled(source, centre, now_ms);
+        }
         let h = self.stats.get(source, now_ms);
         h.polls += 1;
         h.errors += u32::from(matches!(outcome, PollOutcome::Failed { .. }));
@@ -453,7 +485,7 @@ impl Tracker {
                 out.push(craft.stay_write(since_ms, anchor, ground, last, None));
                 craft.stay_written_ms = last;
             }
-            if !craft.motion.is_stationary() && now_ms - craft.last_heard_ms() >= LOST_MS {
+            if craft.is_lost(now_ms) {
                 craft.close_segment(&mut out);
                 self.crafts.remove(&icao);
             }
@@ -780,7 +812,8 @@ mod tests {
         let now = 1_795_826_661_000;
         let mut t = Tracker::new();
         for s in SourceId::ALL {
-            t.note_poll(s, now, &PollOutcome::Ok { fixes: 1 });
+            let call = t.aim(s, now);
+            t.note_poll(&call, now, &PollOutcome::Ok { fixes: 1 });
         }
         t.ingest(fra(), now);
         t.settle(now);
@@ -792,11 +825,8 @@ mod tests {
         assert_eq!(t.sweep(now), []);
 
         let next_hour = hour_of(now) + HOUR_MS;
-        t.note_poll(
-            SourceId::AdsbFi,
-            next_hour,
-            &PollOutcome::Failed { error: "timeout".into(), retry_after_ms: None },
-        );
+        let call = t.aim(SourceId::AdsbFi, next_hour);
+        t.note_poll(&call, next_hour, &PollOutcome::Failed { error: "timeout".into(), retry_after_ms: None });
         let mut rows = t.sweep(next_hour);
         rows.retain(|w| matches!(w, Write::UpsertSourceHour { .. }));
         assert!(

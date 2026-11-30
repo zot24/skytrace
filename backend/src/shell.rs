@@ -10,7 +10,9 @@ use worker::wasm_bindgen::JsCast;
 use worker::*;
 
 use crate::api::{self, Route};
-use crate::feeds::{self, Config, FETCH_TIMEOUT_MS, OPENSKY_TOKEN_URL, PollOutcome, TOKEN_EARLY_MS, USER_AGENT};
+use crate::feeds::{
+    self, Call, Config, Coverage, FETCH_TIMEOUT_MS, OPENSKY_TOKEN_URL, PollOutcome, TOKEN_EARLY_MS, USER_AGENT,
+};
 use crate::model::{Fix, Icao, SourceId};
 use crate::tracker::{SourceHourRow, StayRow, Tracker, Write};
 
@@ -236,31 +238,33 @@ impl Hub {
     async fn run_tick(&self) -> Result<Value> {
         let started = now_ms();
         let cfg = self.config();
-        let calls = self.tracker.borrow_mut().claim(started, &cfg);
+        let slots = self.tracker.borrow_mut().claim(started, &cfg);
         let mut last_start: [Option<i64>; SourceId::COUNT] = [None; SourceId::COUNT];
         let mut failed = [false; SourceId::COUNT];
         let mut counts = [(0usize, 0usize); SourceId::COUNT];
         let mut errors: [Vec<String>; SourceId::COUNT] = std::array::from_fn(|_| Vec::new());
         let mut rows_written = 0;
-        for call in calls {
-            let i = call.source.index();
+        for source in slots {
+            let i = source.index();
             if failed[i] {
                 continue;
             }
             if let Some(at) = last_start[i] {
-                let wait = at + feeds::spec(call.source).gap_ms - now_ms();
+                let wait = at + feeds::spec(source).gap_ms - now_ms();
                 if wait > 0 {
                     Delay::from(Duration::from_millis(wait as u64)).await;
                 }
             }
+            // Aimed just before the fetch, so the choice sees the fixes of the call before.
+            let call = self.tracker.borrow_mut().aim(source, now_ms());
             last_start[i] = Some(now_ms());
-            let (outcome, batch) = self.poll(call.source, &call.url).await;
+            let (outcome, batch) = self.poll(&call).await;
             counts[i].0 += 1;
             counts[i].1 += batch.len();
             let t = now_ms();
             let writes = {
                 let mut tracker = self.tracker.borrow_mut();
-                tracker.note_poll(call.source, t, &outcome);
+                tracker.note_poll(&call, t, &outcome);
                 tracker.ingest(batch, t);
                 tracker.settle(t)
             };
@@ -272,10 +276,18 @@ impl Hub {
             }
         }
         let mut polls = serde_json::Map::new();
+        let round = |v: f64| (v * 10.0).round() / 10.0;
         for s in SourceId::ALL {
             let (n, fixes) = counts[s.index()];
             if n > 0 {
-                polls.insert(s.name().into(), json!({ "calls": n, "fixes": fixes, "errors": errors[s.index()] }));
+                let mut entry = json!({ "calls": n, "fixes": fixes, "errors": errors[s.index()] });
+                if matches!(feeds::spec(s).coverage, Coverage::Circles { .. }) {
+                    let tracker = self.tracker.borrow();
+                    let centres: Vec<[f64; 2]> =
+                        tracker.tick_centres(s).iter().map(|&(lat, lon)| [round(lat), round(lon)]).collect();
+                    entry["centres"] = json!(centres);
+                }
+                polls.insert(s.name().into(), entry);
             }
         }
         let t = now_ms();
@@ -310,7 +322,8 @@ impl Hub {
         Ok(Some(cursor.rows_written()))
     }
 
-    async fn poll(&self, source: SourceId, url: &str) -> (PollOutcome, Vec<Fix>) {
+    async fn poll(&self, call: &Call) -> (PollOutcome, Vec<Fix>) {
+        let source = call.source;
         let failed =
             |error: String, retry_after_ms: Option<i64>| (PollOutcome::Failed { error, retry_after_ms }, Vec::new());
         let headers = Headers::new();
@@ -326,7 +339,7 @@ impl Hub {
         }
         let mut init = RequestInit::new();
         init.with_headers(headers);
-        let req = match Request::new_with_init(url, &init) {
+        let req = match Request::new_with_init(&call.url, &init) {
             Ok(r) => r,
             Err(e) => return failed(e.to_string(), None),
         };

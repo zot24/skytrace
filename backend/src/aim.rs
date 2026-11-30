@@ -1,0 +1,457 @@
+//! Aims each circle call where it cuts the served error most. Pure, so the shell only asks
+//! for a centre just before each fetch, and each choice sees the fixes of the call before.
+
+use crate::feeds::{self, Coverage, TILES};
+use crate::model::{EARTH_RADIUS_M, SourceId};
+
+const CELL_DEG: f64 = 2.0;
+const ROWS: usize = 90;
+const COLS: usize = 180;
+const CELLS: usize = ROWS * COLS;
+const NEVER: i64 = i64::MIN;
+
+/// An aircraft's age stops growing here, so aircraft that no feed hears any more cannot
+/// pile up demand.
+pub const AGE_CAP_MS: i64 = 300_000;
+
+/// One aircraft as aiming sees it: where its served fix is, when that fix was taken, and
+/// how fast its error grows.
+#[derive(Clone, Copy, Debug)]
+pub struct ServedFix {
+    pub lat: f64,
+    pub lon: f64,
+    pub at_ms: i64,
+    pub growth_m_per_s: f64,
+}
+
+#[derive(Clone, Debug)]
+pub struct Aim {
+    /// Per source, when one of its successful circles last covered each cell.
+    polled: [Vec<i64>; SourceId::COUNT],
+    /// Per source, the centres aimed at so far in this tick.
+    tick: [Vec<(f64, f64)>; SourceId::COUNT],
+}
+
+impl Default for Aim {
+    fn default() -> Self {
+        Aim { polled: std::array::from_fn(|_| vec![NEVER; CELLS]), tick: Default::default() }
+    }
+}
+
+impl Aim {
+    /// Forgets the centres of the last tick.
+    pub fn start_tick(&mut self) {
+        self.tick.iter_mut().for_each(Vec::clear);
+    }
+
+    /// The centres aimed at so far in this tick.
+    pub fn tick_centres(&self, source: SourceId) -> &[(f64, f64)] {
+        &self.tick[source.index()]
+    }
+
+    /// Picks the centre of the next call of `source`. `None` for a world source.
+    ///
+    /// A follower reuses its lead's latest centre in this tick. The lead's first call in a
+    /// tick explores. Every other call goes where it covers the most demand, or explores
+    /// when there is none.
+    pub fn aim(
+        &mut self,
+        source: SourceId,
+        served: impl IntoIterator<Item = ServedFix>,
+        now_ms: i64,
+    ) -> Option<(f64, f64)> {
+        let spec = feeds::spec(source);
+        let Coverage::Circles { radius_km } = spec.coverage else { return None };
+        let centre = if let Some(centre) = self.follow(source) {
+            centre
+        } else if spec.follows.is_none() && self.tick[source.index()].is_empty() {
+            self.explore(source)
+        } else {
+            let demand = self.demand(source, served, now_ms);
+            best(&demand, radius_km).unwrap_or_else(|| self.explore(source))
+        };
+        self.tick[source.index()].push(centre);
+        Some(centre)
+    }
+
+    /// Marks the cells a successful call of `source` covered.
+    pub fn note_polled(&mut self, source: SourceId, centre: (f64, f64), now_ms: i64) {
+        let Coverage::Circles { radius_km } = feeds::spec(source).coverage else { return };
+        let polled = &mut self.polled[source.index()];
+        for_each_covered(centre, radius_km, |cell| polled[cell] = polled[cell].max(now_ms));
+    }
+
+    /// The lead's latest centre in this tick, unless this follower already polled it there.
+    fn follow(&self, source: SourceId) -> Option<(f64, f64)> {
+        let lead = feeds::spec(source).follows?;
+        let centre = *self.tick[lead.index()].last()?;
+        (!self.tick[source.index()].contains(&centre)).then_some(centre)
+    }
+
+    /// The seed that `source` polled longest ago.
+    fn explore(&self, source: SourceId) -> (f64, f64) {
+        let polled = &self.polled[source.index()];
+        TILES.iter().copied().min_by_key(|&(lat, lon)| polled[cell_of(lat, lon)]).expect("TILES is not empty")
+    }
+
+    fn demand(&self, source: SourceId, served: impl IntoIterator<Item = ServedFix>, now_ms: i64) -> Vec<f64> {
+        let polled = &self.polled[source.index()];
+        let mut demand = vec![0.0; CELLS];
+        for a in served {
+            let cell = cell_of(a.lat, a.lon);
+            // Once `source` polls a cell, the aircraft it did not return there stop pulling
+            // it back until this age regrows.
+            let age_ms = (now_ms - a.at_ms).min(now_ms.saturating_sub(polled[cell])).clamp(0, AGE_CAP_MS);
+            let age_s = age_ms as f64 / 1000.0;
+            // The age is squared on purpose. Polling a place once weight × age² reaches a
+            // common level gives it a poll rate that grows with the square root of its
+            // weight, which minimises the average error for a fixed number of calls.
+            // weight × age would starve quiet places.
+            demand[cell] += a.growth_m_per_s * age_s * age_s;
+        }
+        demand
+    }
+}
+
+/// The centre of the cell whose circle covers the most demand. Ties go to the lower cell.
+fn best(demand: &[f64], radius_km: f64) -> Option<(f64, f64)> {
+    let mut best: Option<(f64, usize)> = None;
+    for (cell, score) in scores(demand, radius_km) {
+        if best.is_none_or(|(top, _)| score > top) {
+            best = Some((score, cell));
+        }
+    }
+    best.map(|(_, cell)| cell_centre(cell))
+}
+
+/// For each cell with demand, the demand that a circle centred on it covers.
+fn scores(demand: &[f64], radius_km: f64) -> impl Iterator<Item = (usize, f64)> {
+    // A circle centred on a cell covers the runs of a circle centred on column 0 of the
+    // same row, shifted by the cell's column. So the trigonometry runs once per row.
+    let runs: Vec<Vec<(usize, i64, i64)>> = (0..ROWS)
+        .map(|row| {
+            let mut runs = Vec::new();
+            for_each_run(cell_centre(row * COLS), radius_km, |r, first, last| runs.push((r, first, last)));
+            runs
+        })
+        .collect();
+    demand.iter().enumerate().filter(|(_, d)| **d > 0.0).map(move |(cell, _)| {
+        let (row, col) = (cell / COLS, (cell % COLS) as i64);
+        let mut score = 0.0;
+        for &(r, first, last) in &runs[row] {
+            for c in first + col..=last + col {
+                score += demand[r * COLS + c.rem_euclid(COLS as i64) as usize];
+            }
+        }
+        (cell, score)
+    })
+}
+
+fn row_of(lat: f64) -> usize {
+    (((lat + 90.0) / CELL_DEG).floor() as i64).clamp(0, ROWS as i64 - 1) as usize
+}
+
+fn cell_of(lat: f64, lon: f64) -> usize {
+    let col = (((lon + 180.0) / CELL_DEG).floor() as i64).rem_euclid(COLS as i64) as usize;
+    row_of(lat) * COLS + col
+}
+
+fn cell_centre(cell: usize) -> (f64, f64) {
+    let (row, col) = (cell / COLS, cell % COLS);
+    (-90.0 + CELL_DEG * (row as f64 + 0.5), -180.0 + CELL_DEG * (col as f64 + 0.5))
+}
+
+/// Calls `f` once with each cell whose centre lies within `radius_km` of `centre`, by
+/// great-circle distance.
+fn for_each_covered(centre: (f64, f64), radius_km: f64, mut f: impl FnMut(usize)) {
+    for_each_run(centre, radius_km, |row, first, last| {
+        for col in first..=last {
+            f(row * COLS + col.rem_euclid(COLS as i64) as usize);
+        }
+    });
+}
+
+/// The covered cells of each row, as `f(row, first, last)` over a run of columns. A run
+/// past either end of the row wraps, and a run never holds a column twice.
+fn for_each_run(centre: (f64, f64), radius_km: f64, mut f: impl FnMut(usize, i64, i64)) {
+    let (lat, lon) = centre;
+    let reach = radius_km * 1000.0 / EARTH_RADIUS_M;
+    let cos_reach = reach.cos();
+    let (sin1, cos1) = lat.to_radians().sin_cos();
+    for row in row_of(lat - reach.to_degrees())..=row_of(lat + reach.to_degrees()) {
+        let (sin2, cos2) = (-90.0 + CELL_DEG * (row as f64 + 0.5)).to_radians().sin_cos();
+        // cos(d) = sin1 sin2 + cos1 cos2 cos(dlon), and d grows with |dlon| up to 180°, so
+        // the covered cells of a row are one run of columns around `lon`.
+        let (num, den) = (cos_reach - sin1 * sin2, cos1 * cos2);
+        let half_deg = if num <= -den {
+            180.0
+        } else if num > den {
+            continue;
+        } else {
+            (num / den).acos().to_degrees()
+        };
+        let first = ((lon - half_deg + 180.0) / CELL_DEG - 0.5).ceil() as i64;
+        let last = ((lon + half_deg + 180.0) / CELL_DEG - 0.5).floor() as i64;
+        if last - first + 1 >= COLS as i64 {
+            f(row, 0, COLS as i64 - 1);
+        } else if first <= last {
+            f(row, first, last);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::feeds::{Call, Config, PollOutcome};
+    use crate::model::{Fix, FixKind, Icao};
+    use crate::tracker::Tracker;
+
+    const MIN: i64 = 60_000;
+    const T0: i64 = 1_800_000_000_000;
+    const EVERY_FEED: &[SourceId] = &SourceId::ALL;
+    /// OpenSky is due at the first tick and never again.
+    const OPENSKY_ONCE: Config = Config { opensky_auth: false, opensky_every_s: Some(1_000_000_000) };
+
+    /// An aircraft that holds its position in the air at 450 kt, heard by `heard_by`.
+    struct Plane {
+        icao: u32,
+        at: (f64, f64),
+        heard_by: &'static [SourceId],
+    }
+
+    impl Plane {
+        fn fix(&self, source: SourceId, at_ms: i64) -> Fix {
+            Fix {
+                source,
+                icao: Icao(self.icao),
+                at_ms,
+                lat: self.at.0,
+                lon: self.at.1,
+                alt_ft: Some(35_000),
+                ground: false,
+                gs_kt: Some(450.0),
+                track_deg: None,
+                kind: FixKind::Adsb,
+                epu_m: 10.0,
+                callsign: None,
+                reg: None,
+                type_code: None,
+            }
+        }
+    }
+
+    fn cluster(planes: &mut Vec<Plane>, n: usize, at: (f64, f64), heard_by: &'static [SourceId]) {
+        for _ in 0..n {
+            planes.push(Plane { icao: planes.len() as u32 + 1, at, heard_by });
+        }
+    }
+
+    /// 60 places on a 20° by 36° lattice, so far apart that no circle covers two.
+    fn lattice() -> Vec<(f64, f64)> {
+        let lats = [-50.0, -30.0, -10.0, 10.0, 30.0, 50.0];
+        lats.iter().flat_map(|&lat| (0..10).map(move |k| (lat, -170.0 + 36.0 * k as f64))).collect()
+    }
+
+    fn radius_km(source: SourceId) -> f64 {
+        match feeds::spec(source).coverage {
+            Coverage::Circles { radius_km } => radius_km,
+            Coverage::World => f64::INFINITY,
+        }
+    }
+
+    /// Runs whole ticks against a fixed traffic map. Each feed answers a call with the
+    /// aircraft it hears inside the circle, each 1 s old, and the calls are 1.1 s apart.
+    struct Sim {
+        tracker: Tracker,
+        cfg: Config,
+        planes: Vec<Plane>,
+        now: i64,
+        calls: Vec<(i64, Call)>,
+    }
+
+    impl Sim {
+        fn new(planes: Vec<Plane>, cfg: Config) -> Sim {
+            Sim { tracker: Tracker::new(), cfg, planes, now: T0, calls: Vec::new() }
+        }
+
+        fn tick(&mut self) {
+            let start = self.now;
+            for source in self.tracker.claim(self.now, &self.cfg) {
+                let call = self.tracker.aim(source, self.now);
+                let fixes: Vec<Fix> = self
+                    .planes
+                    .iter()
+                    .filter(|p| p.heard_by.contains(&source))
+                    .filter(|p| call.centre.is_none_or(|c| great_circle_km(c, p.at) <= radius_km(source)))
+                    .map(|p| p.fix(source, self.now - 1_000))
+                    .collect();
+                self.tracker.note_poll(&call, self.now, &PollOutcome::Ok { fixes: fixes.len() });
+                self.tracker.ingest(fixes, self.now);
+                self.tracker.settle(self.now);
+                self.calls.push((self.now, call));
+                self.now += 1_100;
+            }
+            self.tracker.sweep(self.now);
+            self.now = start + MIN;
+        }
+
+        /// When `source`'s circles covered `at`, from `from_ms` on.
+        fn visits(&self, source: SourceId, at: (f64, f64), from_ms: i64) -> Vec<i64> {
+            self.calls
+                .iter()
+                .filter(|(t, c)| *t >= from_ms && c.source == source)
+                .filter(|(_, c)| c.centre.is_some_and(|centre| great_circle_km(centre, at) <= radius_km(source)))
+                .map(|(t, _)| *t)
+                .collect()
+        }
+    }
+
+    #[test]
+    fn busy_places_get_more_polls_by_the_square_root_of_their_weight() {
+        // Even places hold 9 aircraft and odd places 1, so the weights differ 9 times.
+        let places = lattice();
+        let mut planes = Vec::new();
+        for (i, &at) in places.iter().enumerate() {
+            cluster(&mut planes, if i % 2 == 0 { 9 } else { 1 }, at, EVERY_FEED);
+        }
+        let mut sim = Sim::new(planes, OPENSKY_ONCE);
+        for _ in 0..130 {
+            sim.tick();
+        }
+        let polls: Vec<usize> =
+            places.iter().map(|&at| sim.visits(SourceId::AdsbFi, at, T0 + 10 * MIN).len()).collect();
+        let mean = |odd: usize| polls.iter().skip(odd).step_by(2).sum::<usize>() as f64 / 30.0;
+        let (busy, quiet) = (mean(0), mean(1));
+        let quietest = polls.iter().skip(1).step_by(2).min().copied().unwrap();
+        println!("polls per place over 120 ticks: busy {busy:.1}, quiet {quiet:.1}, quietest {quietest}");
+        assert!(quietest > 0, "every quiet place is still polled");
+        let ratio = busy / quiet;
+        assert!((3.0 / 1.5..=3.0 * 1.5).contains(&ratio), "busy/quiet = {ratio:.2}, want near sqrt(9) = 3");
+    }
+
+    #[test]
+    fn exploration_visits_every_seed_within_40_ticks() {
+        let mut busy = Vec::new();
+        for at in lattice() {
+            cluster(&mut busy, 3, at, EVERY_FEED);
+        }
+        for (planes, name) in [(Vec::new(), "no traffic"), (busy, "the lattice")] {
+            let mut sim = Sim::new(planes, OPENSKY_ONCE);
+            for _ in 0..40 {
+                sim.tick();
+            }
+            for seed in TILES {
+                assert!(!sim.visits(SourceId::AdsbFi, seed, T0).is_empty(), "{seed:?} not visited with {name}");
+            }
+            // The first adsb.fi call of every tick explores.
+            let firsts = sim.calls.iter().filter(|(t, c)| c.source == SourceId::AdsbFi && (t - T0) % MIN == 0);
+            assert!(firsts.clone().count() >= 39 && firsts.clone().all(|(_, c)| TILES.contains(&c.centre.unwrap())));
+        }
+    }
+
+    #[test]
+    fn a_follower_reuses_the_leads_latest_centre_and_aims_alone_without_it() {
+        let busiest = (30.0, 46.0);
+        let mut planes = Vec::new();
+        cluster(&mut planes, 20, busiest, EVERY_FEED);
+        for at in lattice() {
+            cluster(&mut planes, 1, at, EVERY_FEED);
+        }
+        let mut sim = Sim::new(planes, OPENSKY_ONCE);
+        sim.tick();
+        let lol = sim.calls.iter().position(|(_, c)| c.source == SourceId::AdsbLol).unwrap();
+        let (_, lead) = sim.calls[..lol].iter().rfind(|(_, c)| c.source == SourceId::AdsbFi).unwrap();
+        assert_eq!(sim.calls[lol].1.centre, lead.centre);
+
+        // adsb.fi backs off for an hour. Three minutes on, adsb.lol is due and aims alone.
+        sim.tracker.sched.sources[SourceId::AdsbFi.index()].next_due_ms = T0 + 60 * MIN;
+        let before = sim.calls.len();
+        for _ in 0..3 {
+            sim.tick();
+        }
+        let alone: Vec<&Call> = sim.calls[before..].iter().map(|(_, c)| c).collect();
+        assert!(matches!(alone.as_slice(), [c] if c.source == SourceId::AdsbLol));
+        assert!(great_circle_km(alone[0].centre.unwrap(), busiest) <= 463.0, "{:?}", alone[0].centre);
+    }
+
+    #[test]
+    #[ignore = "timing: cargo test --release aim_cost -- --ignored --nocapture"]
+    fn aim_cost() {
+        // 8,000 aircraft spread evenly between 80° S and 80° N, so most sit in a cell of
+        // their own and nearly every occupied cell is a candidate.
+        let mut seed = 7u64;
+        let mut unit = || {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let mut planes = Vec::new();
+        for _ in 0..8_000 {
+            cluster(&mut planes, 1, (unit() * 160.0 - 80.0, unit() * 360.0 - 180.0), EVERY_FEED);
+        }
+        let mut t = Tracker::new();
+        t.ingest(planes.iter().map(|p| p.fix(SourceId::OpenSky, T0 - 30_000)).collect(), T0);
+        t.settle(T0);
+        t.claim(T0, &OPENSKY_ONCE);
+        t.aim(SourceId::AdsbFi, T0);
+        let n = 50;
+        let started = std::time::Instant::now();
+        for _ in 0..n {
+            std::hint::black_box(t.aim(SourceId::AdsbFi, T0));
+        }
+        let per_call = started.elapsed() / n;
+        println!("aim with 8,000 aircraft: {per_call:?} per call");
+        assert!(per_call < std::time::Duration::from_millis(10));
+    }
+
+    #[test]
+    fn scores_match_summing_the_covered_cells() {
+        let mut seed = 11u64;
+        let mut demand = vec![0.0; CELLS];
+        for _ in 0..3_000 {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            demand[(seed >> 33) as usize % CELLS] += (seed % 1_000) as f64;
+        }
+        for radius_km in [463.0, 500.0] {
+            for (cell, score) in scores(&demand, radius_km) {
+                let mut want = 0.0;
+                for_each_covered(cell_centre(cell), radius_km, |c| want += demand[c]);
+                assert!((score - want).abs() <= 1e-9 * want, "cell {cell}: {score} != {want}");
+            }
+        }
+    }
+
+    fn great_circle_km(a: (f64, f64), b: (f64, f64)) -> f64 {
+        let (la1, la2) = (a.0.to_radians(), b.0.to_radians());
+        let h =
+            ((la2 - la1) / 2.0).sin().powi(2) + la1.cos() * la2.cos() * ((b.1 - a.1).to_radians() / 2.0).sin().powi(2);
+        2.0 * EARTH_RADIUS_M / 1000.0 * h.sqrt().asin()
+    }
+
+    #[test]
+    fn cells_follow_the_2_degree_grid() {
+        assert_eq!(cell_of(-90.0, -180.0), 0);
+        assert_eq!(cell_of(90.0, 180.0), 89 * COLS);
+        assert_eq!(cell_of(50.0, 8.6), 70 * COLS + 94);
+        assert_eq!(cell_centre(70 * COLS + 94), (51.0, 9.0));
+        assert_eq!(cell_of(-0.1, -179.9), 44 * COLS);
+        assert_eq!(cell_of(0.0, 179.99), 45 * COLS + 179);
+    }
+
+    #[test]
+    fn covered_cells_match_a_brute_force_distance_check() {
+        let mut centres: Vec<(f64, f64)> = TILES.to_vec();
+        centres.extend([(89.9, 0.0), (-88.5, 37.0), (0.3, 179.6), (65.0, -179.0), (-1.0, -180.0)]);
+        centres.extend((0..ROWS).map(|row| cell_centre(row * COLS + row)));
+        for radius_km in [463.0, 500.0] {
+            for &centre in &centres {
+                let mut got = Vec::new();
+                for_each_covered(centre, radius_km, |c| got.push(c));
+                got.sort_unstable();
+                let want: Vec<usize> =
+                    (0..CELLS).filter(|&c| great_circle_km(centre, cell_centre(c)) <= radius_km).collect();
+                assert_eq!(got, want, "{centre:?} at {radius_km} km");
+            }
+        }
+    }
+}
