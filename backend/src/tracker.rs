@@ -422,6 +422,12 @@ impl Tracker {
         self.aim.note_view(boxes, now_ms);
     }
 
+    /// Records the monthly use a reply of `source` reported. Returns true when the quota is
+    /// spent and the source must make no more calls until the next month.
+    pub fn note_quota(&mut self, source: SourceId, now_ms: i64, used: u64, quota: u64) -> bool {
+        self.sched.note_quota(source, now_ms, used, quota)
+    }
+
     pub fn note_poll(&mut self, call: &Call, now_ms: i64, outcome: &PollOutcome) {
         let source = call.source;
         self.sched.record(source, now_ms, outcome);

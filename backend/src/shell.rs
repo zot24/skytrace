@@ -253,13 +253,13 @@ impl Hub {
         let started = now_ms();
         let cfg = self.config();
         let slots = self.tracker.borrow_mut().claim(started, &cfg);
-        let mut failed = [false; SourceId::COUNT];
+        let mut stopped = [false; SourceId::COUNT];
         let mut counts = [(0usize, 0usize); SourceId::COUNT];
         let mut errors: [Vec<String>; SourceId::COUNT] = std::array::from_fn(|_| Vec::new());
         let mut rows_written = 0;
         for source in slots {
             let i = source.index();
-            if failed[i] {
+            if stopped[i] {
                 continue;
             }
             let wait = self.tracker.borrow().wait_ms(source, now_ms());
@@ -268,21 +268,35 @@ impl Hub {
             }
             // Aimed just before the fetch, so the choice sees the fixes of the call before.
             let call = self.tracker.borrow_mut().aim(source, now_ms());
-            let (outcome, batch) = self.poll(&call).await;
+            let (outcome, batch, quota) = self.poll(&call).await;
             counts[i].0 += 1;
             counts[i].1 += batch.len();
             let t = now_ms();
-            let writes = {
+            let (writes, spent) = {
                 let mut tracker = self.tracker.borrow_mut();
+                let spent = quota.is_some_and(|(used, quota)| tracker.note_quota(source, t, used, quota));
                 tracker.note_poll(&call, t, &outcome);
                 tracker.ingest(batch, t);
-                tracker.settle(t)
+                (tracker.settle(t), spent)
             };
             rows_written += self.apply(&writes)?;
-            // The rest of a failing source's round waits for its backoff.
+            // The rest of a failing source's round waits for its backoff, and the rest of a
+            // source's month waits once its quota is spent.
             if let PollOutcome::Failed { error, .. } = outcome {
                 errors[i].push(error);
-                failed[i] = true;
+                stopped[i] = true;
+            }
+            if spent {
+                let tracker = self.tracker.borrow();
+                let st = tracker.schedule(source);
+                let log = json!({
+                    "quota_spent": source.name(),
+                    "used_month": st.used_month,
+                    "quota_month": st.quota_month,
+                    "next_due_ms": st.next_due_ms,
+                });
+                console_log!("{}", log);
+                stopped[i] = true;
             }
         }
         let mut polls = serde_json::Map::new();
@@ -332,10 +346,12 @@ impl Hub {
         Ok(Some(cursor.rows_written()))
     }
 
-    async fn poll(&self, call: &Call) -> (PollOutcome, Vec<Fix>) {
+    /// Fetches one call. Also returns the monthly use and quota when the reply reports them.
+    async fn poll(&self, call: &Call) -> (PollOutcome, Vec<Fix>, Option<(u64, u64)>) {
         let source = call.source;
-        let failed =
-            |error: String, retry_after_ms: Option<i64>| (PollOutcome::Failed { error, retry_after_ms }, Vec::new());
+        let failed = |error: String, retry_after_ms: Option<i64>| {
+            (PollOutcome::Failed { error, retry_after_ms }, Vec::new(), None)
+        };
         let headers = Headers::new();
         let _ = headers.set("user-agent", USER_AGENT);
         let _ = headers.set("accept", "application/json");
@@ -357,14 +373,22 @@ impl Hub {
             Ok(r) => r,
             Err(e) => return failed(e.to_string(), None),
         };
-        match fetch_text(req).await {
-            Err(e) => failed(e, None),
-            Ok((status, retry, _)) if !(200..300).contains(&status) => failed(format!("HTTP {status}"), retry),
-            Ok((_, _, body)) => match (feeds::spec(source).parse)(&body) {
+        let reply = match fetch_text(req).await {
+            Ok(reply) => reply,
+            Err(e) => return failed(e, None),
+        };
+        let (outcome, fixes) = if !(200..300).contains(&reply.status) {
+            (
+                PollOutcome::Failed { error: format!("HTTP {}", reply.status), retry_after_ms: reply.retry_after_ms },
+                vec![],
+            )
+        } else {
+            match (feeds::spec(source).parse)(&reply.body) {
                 Ok(fixes) => (PollOutcome::Ok { fixes: fixes.len() }, fixes),
-                Err(e) => failed(e.to_string(), None),
-            },
-        }
+                Err(e) => (PollOutcome::Failed { error: e.to_string(), retry_after_ms: None }, vec![]),
+            }
+        };
+        (outcome, fixes, reply.month_quota)
     }
 
     async fn opensky_token(&self) -> std::result::Result<String, String> {
@@ -384,11 +408,11 @@ impl Hub {
             .with_headers(headers)
             .with_body(Some(feeds::opensky_token_body(&id, &secret).into()));
         let req = Request::new_with_init(OPENSKY_TOKEN_URL, &init).map_err(|e| e.to_string())?;
-        let (status, _, body) = fetch_text(req).await?;
-        if status != 200 {
-            return Err(format!("HTTP {status}"));
+        let reply = fetch_text(req).await?;
+        if reply.status != 200 {
+            return Err(format!("HTTP {}", reply.status));
         }
-        let v: Value = serde_json::from_str(&body).map_err(|e| e.to_string())?;
+        let v: Value = serde_json::from_str(&reply.body).map_err(|e| e.to_string())?;
         let token = v["access_token"].as_str().ok_or("no access_token")?.to_string();
         let expires_in = v["expires_in"].as_f64().unwrap_or(300.0);
         *self.token.borrow_mut() = Some((token.clone(), now + (expires_in * 1000.0) as i64));
@@ -479,20 +503,32 @@ fn key(icao: Icao) -> SqlStorageValue {
     i64::from(icao.0).into()
 }
 
-/// Fetches with a deadline that covers the body too. Returns status, retry-after and body.
-async fn fetch_text(req: Request) -> std::result::Result<(u16, Option<i64>, String), String> {
+/// What a fetch returned.
+struct Reply {
+    status: u16,
+    retry_after_ms: Option<i64>,
+    /// This month's use and quota, from FlyItalyADSB's `x-fia-used-month` and
+    /// `x-fia-quota-month`. Its replies carry them whatever the status.
+    month_quota: Option<(u64, u64)>,
+    body: String,
+}
+
+/// Fetches with a deadline that covers the body too.
+async fn fetch_text(req: Request) -> std::result::Result<Reply, String> {
     let controller = AbortController::default();
     let signal = controller.signal();
     let work = async {
         let mut resp = Fetch::Request(req).send_with_signal(&signal).await.map_err(|e| e.to_string())?;
         let status = resp.status_code();
         let header = |name: &str| resp.headers().get(name).ok().flatten();
-        let retry = feeds::retry_after_ms(
+        let retry_after_ms = feeds::retry_after_ms(
             header("x-rate-limit-retry-after-seconds").as_deref(),
             header("retry-after").as_deref(),
         );
+        let month_quota =
+            feeds::month_quota(header("x-fia-used-month").as_deref(), header("x-fia-quota-month").as_deref());
         let body = resp.text().await.map_err(|e| e.to_string())?;
-        Ok((status, retry, body))
+        Ok(Reply { status, retry_after_ms, month_quota, body })
     };
     let timer = Delay::from(Duration::from_millis(FETCH_TIMEOUT_MS as u64));
     match select(std::pin::pin!(work), std::pin::pin!(timer)).await {

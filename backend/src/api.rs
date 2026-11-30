@@ -394,6 +394,8 @@ pub fn sources(t: &Tracker, rows: &[SourceHourRow], now_ms: i64) -> Value {
                 "last_ok_ms": sch.last_ok_ms,
                 "last_error": sch.last_error,
                 "last_error_ms": sch.last_error_ms,
+                "used_month": sch.used_month,
+                "quota_month": sch.quota_month,
                 "hour": {
                     "hour_ms": h.hour_ms,
                     "polls": h.polls,

@@ -23,6 +23,13 @@ const FT_PER_M: f64 = 3.280_84;
 pub const DUE_SLACK_MS: i64 = 5_000;
 const BACKOFF_BASE_MS: i64 = 60_000;
 const BACKOFF_CAP_MS: i64 = 30 * 60_000;
+const DAY_MS: i64 = 24 * 3_600_000;
+/// A feed that reports its monthly use stops for the rest of the month once the use
+/// reaches this share of its quota, in percent.
+const QUOTA_STOP_PERCENT: u64 = 95;
+/// A provider's month may turn later than the UTC one. In the first days of a UTC month a
+/// feed whose quota still reads as spent tries again the next UTC day, not the next month.
+const QUOTA_RETRY_DAILY_DAYS: i64 = 3;
 
 /// Seeds for exploring, as `(lat, lon)`: the busiest regions. Same grid as `worker/index.ts`.
 #[rustfmt::skip]
@@ -342,6 +349,9 @@ pub struct SourceSchedule {
     /// When the last call started. The next starts `gap_ms` later at the earliest, also
     /// across ticks.
     pub last_start_ms: Option<i64>,
+    /// This month's calls and quota, as the feed's last reply reported them.
+    pub used_month: Option<u64>,
+    pub quota_month: Option<u64>,
 }
 
 #[derive(Clone, Default, Debug)]
@@ -410,6 +420,18 @@ impl Scheduler {
         self.sources[source.index()].last_start_ms = Some(now_ms);
     }
 
+    /// Records the monthly use that a reply reported. Returns true when the use reached 95%
+    /// of the quota. The source then makes no more calls until `quota_resume_ms`.
+    pub fn note_quota(&mut self, source: SourceId, now_ms: i64, used: u64, quota: u64) -> bool {
+        let st = &mut self.sources[source.index()];
+        (st.used_month, st.quota_month) = (Some(used), Some(quota));
+        let spent = used.saturating_mul(100) >= quota.saturating_mul(QUOTA_STOP_PERCENT);
+        if spent {
+            st.next_due_ms = st.next_due_ms.max(quota_resume_ms(now_ms));
+        }
+        spent
+    }
+
     pub fn record(&mut self, source: SourceId, now_ms: i64, outcome: &PollOutcome) {
         let st = &mut self.sources[source.index()];
         match outcome {
@@ -426,6 +448,51 @@ impl Scheduler {
             }
         }
     }
+}
+
+/// This month's use and quota from FlyItalyADSB's `x-fia-used-month` and
+/// `x-fia-quota-month` headers. `None` unless both are whole numbers and the quota is above 0.
+pub fn month_quota(used: Option<&str>, quota: Option<&str>) -> Option<(u64, u64)> {
+    let num = |v: Option<&str>| v?.trim().parse::<u64>().ok();
+    Some((num(used)?, num(quota)?)).filter(|&(_, quota)| quota > 0)
+}
+
+/// When a source whose monthly quota is spent may call again: the start of the next UTC
+/// month. In the first `QUOTA_RETRY_DAILY_DAYS` days of a month the provider's month may
+/// not have turned yet, so the source then tries again at the start of the next UTC day.
+pub fn quota_resume_ms(now_ms: i64) -> i64 {
+    let day = now_ms.div_euclid(DAY_MS);
+    let (year, month, mday) = civil_from_days(day);
+    if mday <= QUOTA_RETRY_DAILY_DAYS {
+        return (day + 1) * DAY_MS;
+    }
+    let (year, month) = if month == 12 { (year + 1, 1) } else { (year, month + 1) };
+    days_from_civil(year, month, 1) * DAY_MS
+}
+
+/// Days since 1970-01-01 of a proleptic Gregorian date, after Howard Hinnant's
+/// `days_from_civil`.
+fn days_from_civil(year: i64, month: i64, mday: i64) -> i64 {
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = year.div_euclid(400);
+    let yoe = year - era * 400;
+    let doy = (153 * ((month + 9) % 12) + 2) / 5 + mday - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// `(year, month, day)` of a day counted from 1970-01-01, after Howard Hinnant's
+/// `civil_from_days`.
+fn civil_from_days(days: i64) -> (i64, i64, i64) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let mday = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    (yoe + era * 400 + i64::from(month <= 2), month, mday)
 }
 
 /// `application/x-www-form-urlencoded` body for the OpenSky client-credentials grant.
@@ -700,6 +767,58 @@ mod tests {
         // A new tick does not reset the gap.
         s.claim(t0 + 500, &Config { flyitaly_key: true, ..Config::default() });
         assert_eq!(s.wait_ms(SourceId::FlyItaly, t0 + 500), 1_500);
+    }
+
+    #[test]
+    fn a_spent_monthly_quota_stops_the_source_until_the_next_month() {
+        assert_eq!(month_quota(Some("1234"), Some(" 300000 ")), Some((1_234, 300_000)));
+        assert_eq!(month_quota(Some("1234"), None), None);
+        assert_eq!(month_quota(Some("-1"), Some("300000")), None);
+        assert_eq!(month_quota(Some("0"), Some("0")), None, "no quota is no guard");
+
+        let keyed = Config { flyitaly_key: true, ..Config::default() };
+        let nov_30 = 1_796_040_000_000; // 2026-11-30 12:00 UTC
+        let dec_1 = 1_796_083_200_000;
+        let mut s = Scheduler::default();
+        s.claim(nov_30, &keyed);
+        assert!(!s.note_quota(SourceId::FlyItaly, nov_30, 284_999, 300_000));
+        assert!(s.note_quota(SourceId::FlyItaly, nov_30, 285_000, 300_000), "95% of 300,000");
+        let st = &s.sources[SourceId::FlyItaly.index()];
+        assert_eq!((st.used_month, st.quota_month, st.next_due_ms), (Some(285_000), Some(300_000), dec_1));
+        // No FlyItalyADSB call in any tick before December. adsb.fi keeps its 44.
+        for t in (nov_30 + 60_000..dec_1 - DUE_SLACK_MS).step_by(60_000) {
+            let slots = s.claim(t, &keyed);
+            assert!(!slots.contains(&SourceId::FlyItaly), "called at {t}");
+            assert_eq!(slots.iter().filter(|&&id| id == SourceId::AdsbFi).count(), 44);
+        }
+        assert!(s.claim(dec_1, &keyed).contains(&SourceId::FlyItaly));
+        // A failure's backoff never shortens the stop, and the stop never shortens a backoff.
+        s.note_quota(SourceId::FlyItaly, dec_1 + 5 * DAY_MS, 299_000, 300_000);
+        s.record(
+            SourceId::FlyItaly,
+            dec_1 + 5 * DAY_MS,
+            &PollOutcome::Failed { error: "HTTP 429".into(), retry_after_ms: Some(60_000) },
+        );
+        assert_eq!(s.sources[SourceId::FlyItaly.index()].next_due_ms, 1_798_761_600_000, "2027-01-01");
+    }
+
+    #[test]
+    fn a_quota_spent_early_in_a_month_is_checked_again_daily() {
+        let at = |iso_ms: i64| quota_resume_ms(iso_ms);
+        // 2026-12-31 23:59:59 to 2027-01-01.
+        assert_eq!(at(1_798_761_599_000), 1_798_761_600_000);
+        // 2027-01-01 00:00 and 2027-01-02 05:00 are early in the month: the next UTC day.
+        assert_eq!(at(1_798_761_600_000), 1_798_761_600_000 + DAY_MS);
+        assert_eq!(at(1_798_866_000_000), 1_798_934_400_000);
+        // 2027-01-03 23:59:59 is still early; 2027-01-04 00:00 waits for February.
+        assert_eq!(at(1_799_020_799_000), 1_799_020_800_000);
+        assert_eq!(at(1_799_020_800_000), 1_801_440_000_000);
+        // 2028-02-29 10:00 to 2028-03-01, a leap day.
+        assert_eq!(at(1_835_431_200_000), 1_835_481_600_000);
+        for days in [-1, 0, 59, 10_957, 20_788, 2_932_896] {
+            let (y, m, d) = civil_from_days(days);
+            assert_eq!(days_from_civil(y, m, d), days, "{y}-{m}-{d}");
+        }
     }
 
     #[test]
