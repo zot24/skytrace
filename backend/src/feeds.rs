@@ -130,7 +130,10 @@ pub static SOURCES: [SourceSpec; SourceId::COUNT] = [
         id: SourceId::FlyItaly,
         make_url: |(lat, lon), km| format!("https://api.flyitalyadsb.com/v2/lat/{lat}/lon/{lon}/dist/{km}"),
         parse: parse_flyitaly,
-        time_resolution_ms: 100,
+        // Measured against adsb.fi over New York, Tokyo and Frankfurt: the same aircraft sit
+        // 0.3 to 0.6 s behind along their track and 0 to 4 m off across it, so its position
+        // times are that much later than the positions. 1.2 s covers 0.6 s either way.
+        time_resolution_ms: 1_200,
         coverage: Coverage::Circles { radius_km: 500.0 },
         every_ms: 0,
         gap_ms: 2_000,
