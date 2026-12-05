@@ -160,7 +160,7 @@ A fix is still when its ground speed is 3 kt or less, or when it has no speed an
 
 A fix that is not newer than the last one is ignored.
 
-Movement between stops is kept as segments of `[t_ms, lat, lon, alt_ft, gs_kt, track]` points. A point is kept when a minute has passed, or the track turned 5°, or the altitude changed 300 ft, or the speed changed 15 kt, as in `collector/`. A segment starts on the first fix that is not still. It closes after 30 minutes, when a stay opens, or when the aircraft is lost. Lost means no fix for 30 minutes while not stationary. On close, Douglas-Peucker simplification at 0.002° keeps the endpoints and the turns.
+Movement between stops is kept as segments of `[t_ms, lat, lon, alt_ft, gs_kt, track]` points, with 0 ft for a fix on the ground. A point is kept when a minute has passed, the track turned 5°, the altitude changed 300 ft, the speed changed 15 kt, or the aircraft left or reached the ground. The first four rules are those of `collector/`. A segment starts on the first fix that is not still. It closes after 30 minutes, when a stay opens, or when the aircraft is lost. Lost means no fix for 30 minutes while not stationary. On close, Douglas-Peucker simplification drops the points that lie within 0.002°, about 200 m, of the line between the points it keeps, and within 300 ft of a steady climb or descent between them. It always keeps the endpoints, the last point on the ground and the first in the air at each take-off, and the last in the air and the first on the ground at each landing. So a closed segment dates a take-off or landing to the fix that showed it, and keeps the climb and descent within 300 ft.
 
 ## Data model
 
@@ -211,7 +211,7 @@ The other meters are small at this size:
 
 - Cron and Durable Object requests: 43,200 a month each, plus API calls.
 - Duration: the object stays in memory all month. At 128 MB that is about 332,000 GB-s.
-- Storage: about 15 million segment rows of 100 to 300 bytes for the 30 days kept, so 2 to 5 GB. `stays` is never pruned and grows by about 3 million small rows a month.
+- Storage: about 16 million segment rows and 13 GB for the 30 days kept. On 1,581 adsb.lol traces of 2026-11-27, fed one fix a minute, an airborne hour took 2.87 rows, 29 points, 1,475 bytes of JSON, and 2.3 KB of SQLite after `VACUUM`. SQLite takes more than the JSON because the 6% of rows over about 1 KB spill into overflow pages. 8,000 aircraft in the air for 30 days are 5.8 million airborne hours. 13 GB is more than the 10 GB that one Durable Object may store. `stays` is never pruned and grows by about 3 million small rows a month.
 - Rows read: the daily purge scans `segments` once, and each start scans `stays` for open rows. A year of stays is about 36 million rows, so a start reads about $0.04 worth. An index on open stays would save that read but add two written rows to every stay, about 6 million a month, which costs more.
 
 Check Cloudflare's current Durable Objects pricing before you rely on these numbers.

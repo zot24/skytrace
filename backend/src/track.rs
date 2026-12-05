@@ -1,5 +1,6 @@
 //! Flown tracks, cut into segments. `changed`, `simplify` and `off_line` are ported from
-//! `collector/src/index.ts`.
+//! `collector/src/index.ts`. Unlike there, both also keep take-offs and landings, and
+//! `simplify` keeps the altitude profile.
 
 use serde::ser::{Serialize, SerializeTuple, Serializer};
 
@@ -11,6 +12,9 @@ const CLIMB_FT: i32 = 300;
 const SPEED_KT: f32 = 15.0;
 /// Douglas-Peucker tolerance in degrees, about 200 m.
 const SIMPLIFY_DEG: f64 = 0.002;
+/// Douglas-Peucker tolerance in feet, off a steady climb or descent. The same step as
+/// `CLIMB_FT`, so a closed segment keeps the altitude about as finely as the open one did.
+const SIMPLIFY_FT: f64 = CLIMB_FT as f64;
 /// A segment is closed once it spans this long.
 pub const SEGMENT_MAX_MS: i64 = 30 * 60_000;
 
@@ -35,6 +39,11 @@ impl Point {
             gs_kt: f.gs_kt.unwrap_or(0.0),
             track: f.track_deg.unwrap_or(0.0),
         }
+    }
+
+    /// `from_fix` stores 0 ft for a fix on the ground.
+    fn on_ground(&self) -> bool {
+        self.alt_ft == 0
     }
 }
 
@@ -63,27 +72,39 @@ pub fn changed(a: &Point, b: &Point) -> bool {
         || turn >= TURN_DEG
         || (b.alt_ft - a.alt_ft).abs() >= CLIMB_FT
         || (b.gs_kt - a.gs_kt).abs() >= SPEED_KT
+        || a.on_ground() != b.on_ground()
 }
 
-/// Douglas-Peucker on lat/lon degrees. Always keeps both endpoints.
+/// Simplifies a track. Always keeps both endpoints, and the points either side of each
+/// take-off and landing, so the stored track still says when they happened.
 pub fn simplify(points: &[Point]) -> Vec<Point> {
+    let mut out = Vec::with_capacity(points.len());
+    for run in points.chunk_by(|a, b| a.on_ground() == b.on_ground()) {
+        out.extend(douglas_peucker(run));
+    }
+    out
+}
+
+/// Douglas-Peucker on lat/lon degrees and on altitude over time. Always keeps both
+/// endpoints.
+fn douglas_peucker(points: &[Point]) -> Vec<Point> {
     if points.len() < 3 {
         return points.to_vec();
     }
     let (a, b) = (&points[0], &points[points.len() - 1]);
     let (mut worst, mut at) = (0.0, 0);
     for (i, p) in points.iter().enumerate().take(points.len() - 1).skip(1) {
-        let d = off_line(p, a, b);
+        let d = (off_line(p, a, b) / SIMPLIFY_DEG).max(off_climb(p, a, b) / SIMPLIFY_FT);
         if d > worst {
             (worst, at) = (d, i);
         }
     }
-    if worst < SIMPLIFY_DEG {
+    if worst < 1.0 {
         return vec![*a, *b];
     }
-    let mut left = simplify(&points[..=at]);
+    let mut left = douglas_peucker(&points[..=at]);
     left.pop();
-    left.extend(simplify(&points[at..]));
+    left.extend(douglas_peucker(&points[at..]));
     left
 }
 
@@ -95,6 +116,14 @@ fn off_line(p: &Point, a: &Point, b: &Point) -> f64 {
         return (p.lon - a.lon).hypot(p.lat - a.lat);
     }
     (dy * p.lon - dx * p.lat + b.lon * a.lat - b.lat * a.lon).abs() / len
+}
+
+/// Feet between `p`'s altitude and the altitude at `p`'s time on a steady climb or descent
+/// from `a` to `b`.
+fn off_climb(p: &Point, a: &Point, b: &Point) -> f64 {
+    let along = (p.t_ms - a.t_ms) as f64 / (b.t_ms - a.t_ms) as f64;
+    let line = f64::from(a.alt_ft) + along * f64::from(b.alt_ft - a.alt_ft);
+    (f64::from(p.alt_ft) - line).abs()
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -190,13 +219,47 @@ mod tests {
     }
 
     #[test]
-    fn turns_climbs_and_speed_changes_are_kept() {
+    fn turns_climbs_speed_changes_take_offs_and_landings_are_kept() {
         let a = pt(0, 50.0, 8.0);
         assert!(!changed(&a, &Point { track: 94.0, ..pt(5, 50.0, 8.0) }));
         assert!(changed(&a, &Point { track: 95.0, ..pt(5, 50.0, 8.0) }));
         assert!(changed(&Point { track: 358.0, ..a }, &Point { track: 3.0, ..a }));
         assert!(changed(&a, &Point { alt_ft: 34_700, ..pt(5, 50.0, 8.0) }));
         assert!(changed(&a, &Point { gs_kt: 435.0, ..pt(5, 50.0, 8.0) }));
+        let (rolling, lifted) = (Point { alt_ft: 0, ..a }, Point { alt_ft: 100, ..pt(5, 50.0, 8.0) });
+        assert!(!changed(&lifted, &Point { alt_ft: 200, ..pt(10, 50.0, 8.0) }));
+        assert!(changed(&rolling, &lifted));
+        assert!(changed(&lifted, &Point { t_ms: lifted.t_ms + 5_000, ..rolling }));
+    }
+
+    /// A take-off on a straight course, one point a minute: on the ground until 120 s, then
+    /// 2,000 ft a minute up to 30,000 ft at 1,020 s, then level until 1,740 s.
+    fn climb_out() -> Vec<Point> {
+        (0..=29)
+            .map(|i| Point {
+                alt_ft: (2_000 * (i as i32 - 2)).clamp(0, 30_000),
+                ..pt(i * 60, 50.0, 8.0 + i as f64 * 0.05)
+            })
+            .collect()
+    }
+
+    fn seconds(points: &[Point]) -> Vec<i64> {
+        points.iter().map(|p| (p.t_ms - T0) / 1000).collect()
+    }
+
+    #[test]
+    fn simplify_keeps_take_off_landing_and_the_top_of_climb() {
+        assert_eq!(seconds(&simplify(&climb_out())), [0, 120, 180, 1020, 1740]);
+        let landing: Vec<Point> =
+            climb_out().iter().rev().map(|p| Point { t_ms: 2 * T0 + 1_740_000 - p.t_ms, ..*p }).collect();
+        assert_eq!(seconds(&simplify(&landing)), [0, 720, 1560, 1620, 1740]);
+    }
+
+    #[test]
+    fn simplify_drops_altitude_within_300_ft_of_a_steady_climb() {
+        let bump = |ft| [pt(0, 50.0, 8.0), Point { alt_ft: 35_000 + ft, ..pt(60, 50.0, 8.01) }, pt(120, 50.0, 8.02)];
+        assert_eq!(simplify(&bump(299)).len(), 2);
+        assert_eq!(simplify(&bump(300)).len(), 3);
     }
 
     #[test]
