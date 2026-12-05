@@ -233,7 +233,9 @@ class Fleet {
         while (path.size > 180) path.removeFirst()
     }
 
-    fun trailSegments(hex: String, now: Long): List<List<TrailPoint>> {
+    /** With [track], the backend's track of this flight replaces the 150 s stub and leads into the live trail. */
+    fun trailSegments(hex: String, now: Long, track: FlightTrack? = null): List<List<TrailPoint>> {
+        if (track != null) return joinTrack(hex, now, track)
         val item = craft[hex] ?: return emptyList()
         val pose = pose(item, now) ?: return emptyList()
         val stored = trails[hex].orEmpty()
@@ -251,6 +253,46 @@ class Fleet {
         }
         features.addAll(splitAntimeridian(real))
         return features
+    }
+
+    /**
+     * The track's runs, then the live points newer than its last point, then the plane. A parked plane
+     * that stopped emitting ends the line at its last fix. A tail that starts more than [TRACE_GAP_MS]
+     * after the track is drawn apart, so a long silence is not bridged by a straight line.
+     */
+    private fun joinTrack(hex: String, now: Long, track: FlightTrack): List<List<TrailPoint>> {
+        val live = craft[hex]
+        val tail = ArrayList<TrailPoint>()
+        var tailMs = Long.MAX_VALUE
+        if (live != null) {
+            for ((point, at) in trails[hex].orEmpty()) {
+                if (at <= track.lastMs) continue
+                if (tail.isEmpty()) tailMs = at
+                tail.add(point)
+            }
+        }
+        val parked = if (live == null) resting[hex] else null
+        val pose = live?.let { pose(it, now) } ?: parked?.let { pose(it, now, resting = true) }
+        if (pose != null) {
+            val tip = TrailPoint(pose.lon, pose.lat, pose.altFt)
+            if (tail.isEmpty()) tailMs = parked?.fixAtMs ?: now
+            if (tail.isEmpty() || !same(tail.last(), tip)) tail.add(tip)
+        }
+        val runs = ArrayList(track.runs)
+        val last = runs.lastOrNull()
+        if (tail.isNotEmpty()) {
+            if (last != null && tailMs - track.lastMs <= TRACE_GAP_MS) {
+                val joined = ArrayList<TrailPoint>(last.size + tail.size)
+                joined.addAll(last)
+                for (point in tail) if (!same(joined.last(), point)) joined.add(point)
+                runs[runs.lastIndex] = joined
+            } else {
+                runs.add(tail)
+            }
+        }
+        val lines = ArrayList<List<TrailPoint>>(runs.size)
+        for (run in runs) lines.addAll(splitAntimeridian(run))
+        return lines
     }
 
     private fun putNew(row: PlaneRow, now: Long) {
