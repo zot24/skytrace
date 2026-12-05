@@ -33,6 +33,10 @@ jobs:
           yes | "$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null
           "$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --install "platforms;android-35" "build-tools;35.0.0"
 
+      - name: Run unit tests
+        working-directory: apps/android
+        run: ./gradlew testDebugUnitTest --stacktrace --no-daemon
+
       - name: Assemble release APK
         working-directory: apps/android
         run: ./gradlew assembleRelease --stacktrace --no-daemon -PversionCode=${{ github.run_number }}
