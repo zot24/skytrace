@@ -6,6 +6,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.core.stringSetPreferencesKey
@@ -16,6 +17,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -67,6 +69,10 @@ data class FramePicture(
     val pinsDrawn: Int = 0,
     /** Great-circle segments of the selected flight's scheduled route. Empty when the route is unknown. */
     val route: List<List<Pair<Double, Double>>> = emptyList(),
+    /** Great-circle lines over silences in the selected flight's track from the backend. */
+    val gaps: List<List<Pair<Double, Double>>> = emptyList(),
+    /** Changes when a history refetch brings new points, so the map redraws the trail. */
+    val trackStamp: Int = 0,
 )
 
 data class PickerRow(val hex: String, val callsign: String, val type: String, val altitude: String)
@@ -88,6 +94,10 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
     private var routeResult: RouteResult? = null
     private var routeLineKey: List<String>? = null
     private var routeLineCache: List<List<Pair<Double, Double>>> = emptyList()
+    /** The open flight's track from a Skytrace backend. Null on any other server, or before the first reply. */
+    private var flightTrack: FlightTrack? = null
+    /** "Took off 14:02 · flying 2 h 14 min" and the like, under the route card. Null without a track. */
+    var trackLine by mutableStateOf<String?>(null)
     private var airportGrid = AirportGrid(emptyList())
     private val airportsByIcao by lazy { airports.associateBy { it.icao } }
     var baseUrl by mutableStateOf(DEFAULT_BASE)
@@ -379,6 +389,11 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
         } else {
             detail = toDetail(plane)
         }
+        refreshTrackLine(now)
+    }
+
+    private fun refreshTrackLine(now: Long) {
+        trackLine = flightTrack?.takeIf { it.hex == selected }?.times?.let { flightLine(it, now) }
     }
 
     fun prepareFrame(now: Long, view: ViewBox, zoom: Double): FramePicture {
@@ -397,6 +412,7 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
         val kept = planesForFrame(inView, chips, typeFocus, held, favourites)
         val showGround = typeFocus == null && TypeChip.GROUND in chips
         val planes = spreadGround(declutter(kept, padded, zoom, pins, airportGrid, showGround), zoom)
+        val track = flightTrack?.takeIf { it.hex == hex }
         val trails = if (hex == null) {
             emptyList()
         } else {
@@ -405,7 +421,7 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
                 fleet.noteTrail(hex, plane.lon, plane.lat, plane.altFt, now)
                 lastTrail = now
             }
-            fleet.trailSegments(hex, now)
+            fleet.trailSegments(hex, now, track)
         }
         return FramePicture(
             planes,
@@ -415,6 +431,8 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
             pinsInView = inView.count { it.hex in pins },
             pinsDrawn = planes.count { it.hex in pins },
             route = selectedRoute(),
+            gaps = track?.gaps.orEmpty(),
+            trackStamp = track?.stamp ?: 0,
         )
     }
 
@@ -446,6 +464,13 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
         prefsLoaded.await()
         launch { pollWhileStarted(lifecycle) { fetchOnce() } }
         launch { pollWhileStarted(lifecycle) { fetchFavourites() } }
+        launch {
+            snapshotFlow { selected }.collectLatest { hex ->
+                flightTrack = null
+                trackLine = null
+                if (hex != null) pollWhileStarted(lifecycle) { fetchHistory(hex) }
+            }
+        }
         launch {
             pollWhileStarted(lifecycle) {
                 delay(5_000L)
@@ -514,6 +539,33 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
         markStale(label, now)
         logCount(body.rows.size, true)
         return nextPollDelay(false, attempt, body.retryAfterMs)
+    }
+
+    /**
+     * The open flight's track over the last day, refetched every minute while it stays open.
+     * A 4xx or a body that is not a history reply means this server has no history, so it stops until
+     * the next selection: adsb.lol answers 404. A network or server error keeps what is drawn and retries.
+     */
+    private suspend fun fetchHistory(hex: String): Long {
+        val url = historyUrl(baseUrl, hex, System.currentTimeMillis() - HISTORY_SPAN_MS) ?: return Long.MAX_VALUE
+        val reply = withContext(Dispatchers.IO) {
+            try {
+                val request = Request.Builder().url(url).header("Accept", "application/json").header("User-Agent", USER_AGENT).build()
+                http.newCall(request).execute().use { response ->
+                    response.code to if (response.isSuccessful) parseHistory(response.body?.string().orEmpty()) else null
+                }
+            } catch (_: Exception) {
+                null
+            }
+        } ?: return HISTORY_POLL_MS
+        val (code, history) = reply
+        if (code >= 500) return HISTORY_POLL_MS
+        val track = history?.let { withContext(Dispatchers.Default) { flightTrack(hex, it) } }
+        if (selected == hex) {
+            flightTrack = track
+            refreshTrackLine(System.currentTimeMillis())
+        }
+        return if (history == null) Long.MAX_VALUE else HISTORY_POLL_MS
     }
 
     /** The merge runs on Default. The main thread only copies the map and swaps the result in. */
