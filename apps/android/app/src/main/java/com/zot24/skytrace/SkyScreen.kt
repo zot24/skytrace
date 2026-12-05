@@ -243,7 +243,11 @@ fun SkyScreen(vm: SkyViewModel = viewModel()) {
             TypeFilter(
                 chips,
                 filterOpen,
-                onToggle = vm::toggleChip,
+                // One pick closes the list so the map shows the result. Open it again to add another kind.
+                onToggle = {
+                    vm.toggleChip(it)
+                    filterOpen = false
+                },
                 onClear = vm::clearChips,
                 onButton = {
                     val next = !filterOpen

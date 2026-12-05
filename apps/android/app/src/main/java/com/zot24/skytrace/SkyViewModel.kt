@@ -494,7 +494,9 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
         }
         val base = baseUrl
         val view = box
-        val v = view ?: ViewBox(BUSY_OPENING.lat - 4.0, BUSY_OPENING.lat + 4.0, BUSY_OPENING.lon - 5.0, BUSY_OPENING.lon + 5.0)
+        // Before the map reports its view, load the place the app opens on: the last one used.
+        val start = opening.value
+        val v = view ?: ViewBox(start.lat - 4.0, start.lat + 4.0, start.lon - 5.0, start.lon + 5.0)
         val url = planesUrl(base, v.south, v.north, v.west, v.east)
         val fetched = withContext(Dispatchers.IO) {
             try {
