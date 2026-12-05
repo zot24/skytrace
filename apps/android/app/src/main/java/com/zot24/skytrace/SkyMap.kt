@@ -190,6 +190,7 @@ fun SkyMap(
                 val planeJson = StringBuilder(64 * 1024)
                 val trailJson = StringBuilder(4 * 1024)
                 val routeJson = StringBuilder(4 * 1024)
+                val gapJson = StringBuilder(1024)
                 holder.onStyleReady = {
                     if (holder.loadedStyle == MapStyle.SATELLITE) SatellitePrefetch.maybePrefetch(mapView.context, map)
                     if (holder.callback == null) {
@@ -242,6 +243,8 @@ fun SkyMap(
                             // Chip and type-search changes have to rebuild the source even when nothing has moved.
                             val signature = trailSignature(picture.trails) * 31 +
                                 routeSignature(picture.route) +
+                                routeSignature(picture.gaps) * 17 +
+                                picture.trackStamp +
                                 pins.hashCode() +
                                 vm.typeChips.value.hashCode() +
                                 (vm.typeFocusLabel?.hashCode() ?: 0)
@@ -265,7 +268,8 @@ fun SkyMap(
                                         val planeBody = planeJson.toString()
                                         appendTrailJson(trailJson, picture.trails)
                                         appendRouteJson(routeJson, picture.route)
-                                        Triple(planeBody, trailJson.toString(), routeJson.toString())
+                                        appendRouteJson(gapJson, picture.gaps)
+                                        FrameJson(planeBody, trailJson.toString(), routeJson.toString(), gapJson.toString())
                                     } catch (error: Exception) {
                                         Log.e("skytrace-geo", "plane frame failed", error)
                                         null
@@ -274,14 +278,18 @@ fun SkyMap(
                                         try {
                                             if (holder.alive && built != null) {
                                                 // GeoJsonSource.setGeoJson requires the UI thread. The string was built on skytrace-geo.
-                                                holder.planesSource?.setGeoJson(built.first)
+                                                holder.planesSource?.setGeoJson(built.planes)
                                                 if (picture.trails.isNotEmpty() || !holder.trailClear) {
-                                                    holder.trailSource?.setGeoJson(built.second)
+                                                    holder.trailSource?.setGeoJson(built.trail)
                                                     holder.trailClear = picture.trails.isEmpty()
                                                 }
                                                 if (picture.route.isNotEmpty() || !holder.routeClear) {
-                                                    holder.routeSource?.setGeoJson(built.third)
+                                                    holder.routeSource?.setGeoJson(built.route)
                                                     holder.routeClear = picture.route.isEmpty()
+                                                }
+                                                if (picture.gaps.isNotEmpty() || !holder.gapClear) {
+                                                    holder.gapSource?.setGeoJson(built.gaps)
+                                                    holder.gapClear = picture.gaps.isEmpty()
                                                 }
                                                 holder.drawn.commit(picture.planes, screenX, screenY, selected, signature)
                                                 holder.drawnPlanes = picture.planes.size
@@ -378,12 +386,16 @@ private fun fitPlaneAndTrail(map: MapLibreMap, vm: SkyViewModel, hex: String, ma
     map.easeCamera(CameraUpdateFactory.newLatLngZoom(bounds.center, zoom), 700)
 }
 
+/** GeoJSON bodies built on skytrace-geo for one frame. */
+private class FrameJson(val planes: String, val trail: String, val route: String, val gaps: String)
+
 private class MapHolder {
     var map: MapLibreMap? = null
     var style: Style? = null
     var planesSource: GeoJsonSource? = null
     var trailSource: GeoJsonSource? = null
     var routeSource: GeoJsonSource? = null
+    var gapSource: GeoJsonSource? = null
     var loadedStyle: MapStyle? = null
     var wantedStyle: MapStyle = MapStyle.DARK
     var onStyleReady: (() -> Unit)? = null
@@ -408,6 +420,7 @@ private class MapHolder {
     var followJump: Boolean = false
     var trailClear: Boolean = true
     var routeClear: Boolean = true
+    var gapClear: Boolean = true
     var desired: CameraJump = BUSY_OPENING
     var touchX: Float = 0f
     var touchY: Float = 0f
@@ -463,8 +476,10 @@ private fun applyStyle(map: MapLibreMap, holder: MapHolder, vm: SkyViewModel, ma
         holder.planesSource = style.getSourceAs("planes")
         holder.trailSource = style.getSourceAs("trail")
         holder.routeSource = style.getSourceAs("route")
+        holder.gapSource = style.getSourceAs("trail-gap")
         holder.trailClear = false
         holder.routeClear = false
+        holder.gapClear = false
         holder.drawn.reset()
         holder.style = style
         if (!holder.appliedOpening) applyOpening(map, holder)
@@ -545,6 +560,7 @@ private fun install(style: Style, airports: List<Airport>, context: Context): Pl
     }
     style.addSource(GeoJsonSource("airports", airportsJson(airports)))
     style.addSource(GeoJsonSource("route", EMPTY))
+    style.addSource(GeoJsonSource("trail-gap", EMPTY))
     style.addSource(GeoJsonSource("trail", EMPTY))
     style.addSource(GeoJsonSource("planes", EMPTY))
 
@@ -662,10 +678,28 @@ private fun install(style: Style, airports: List<Airport>, context: Context): Pl
             ),
         ),
     )
+    // Where the backend heard nothing for over 10 minutes: thin and dashed, under the solid trail.
+    val trailGap = LineLayer("trail-gap", "trail-gap").withProperties(
+        PropertyFactory.lineColor(Expression.color(0xFFB8C4D2.toInt())),
+        PropertyFactory.lineOpacity(0.8f),
+        PropertyFactory.lineCap(Property.LINE_CAP_BUTT),
+        PropertyFactory.lineJoin(Property.LINE_JOIN_ROUND),
+        PropertyFactory.lineDasharray(arrayOf(1.2f, 1.6f)),
+        PropertyFactory.lineWidth(
+            Expression.interpolate(
+                Expression.linear(),
+                Expression.zoom(),
+                Expression.stop(1, 1.0),
+                Expression.stop(6, 1.4),
+                Expression.stop(11, 2.0),
+            ),
+        ),
+    )
     style.addLayer(large)
     style.addLayer(medium)
     style.addLayer(labels)
     style.addLayer(routeLine)
+    style.addLayer(trailGap)
     style.addLayer(line("trail-glow", altitudeColor(), 0.35f, 1.5f, Expression.stop(1, 10), Expression.stop(6, 14), Expression.stop(10, 18), Expression.stop(14, 24)))
     style.addLayer(line("trail-casing", Expression.color(0xFF1A1004.toInt()), 0.95f, 0f, Expression.stop(1, 6), Expression.stop(6, 8), Expression.stop(10, 11), Expression.stop(14, 15)))
     style.addLayer(line("trail-core", altitudeColor(), 1f, 0f, Expression.stop(1, 3), Expression.stop(6, 4), Expression.stop(10, 5.5), Expression.stop(14, 7.5)))
