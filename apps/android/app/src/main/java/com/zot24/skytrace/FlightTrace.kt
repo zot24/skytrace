@@ -112,7 +112,8 @@ data class FlightTimes(
 private class Leg(val from: Int, val to: Int, val firstAir: Int, val takeoffSeen: Boolean, val ended: Boolean, val landedMs: Long?)
 
 /**
- * The latest flight in [history]. Parked now (an open stay), it is the flight that ended there.
+ * The latest flight in [history]: the one in the air now, or, on the ground, the last one flown. A move
+ * between stands, with a stay either side, is not a flight.
  *
  * A flight starts after the last of: the end of a parked stay, a fix on the ground, or a silence too slow
  * to have been spent flying. A stay alone is not enough: the backend opens one only when it hears the
@@ -120,15 +121,11 @@ private class Leg(val from: Int, val to: Int, val firstAir: Int, val takeoffSeen
  */
 private fun locate(history: History): Leg? {
     val points = history.points
-    if (points.isEmpty()) return null
     val parked = history.stays.filter { it.ground }
-    val open = parked.filter { it.endedMs == null }.maxByOrNull { it.startedMs }
-    val upper = open?.startedMs ?: Long.MAX_VALUE
-    val lower = parked.mapNotNull { it.endedMs }.filter { it <= upper }.maxOrNull()
+    val lastAir = points.indexOfLast { !it.onGround }
+    if (lastAir < 0) return null
+    val lower = parked.mapNotNull { it.endedMs }.filter { it <= points[lastAir].tMs }.maxOrNull()
     val first = points.indexOfFirst { it.tMs >= (lower ?: Long.MIN_VALUE) }
-    val last = points.indexOfLast { it.tMs <= upper }
-    if (first < 0 || last < first) return null
-    val lastAir = (last downTo first).firstOrNull { !points[it].onGround } ?: return null
 
     var start = lastAir
     while (start > first && !points[start - 1].onGround && !stopped(points[start - 1], points[start])) start--
@@ -140,16 +137,17 @@ private fun locate(history: History): Leg? {
     }
     val from = if (takeoffSeen && before != null) start - 1 else start
 
-    val ended = open != null || lastAir < last
+    val ended = lastAir < points.lastIndex || parked.any { it.endedMs == null }
     var to = lastAir
     var landedMs: Long? = null
     if (ended) {
         val touchdown = lastAir + 1
-        if (touchdown <= last && points[touchdown].tMs - points[lastAir].tMs <= TRACE_GAP_MS) {
+        val nextStay = parked.filter { it.startedMs >= points[lastAir].tMs }.minByOrNull { it.startedMs }
+        if (touchdown <= points.lastIndex && points[touchdown].tMs - points[lastAir].tMs <= TRACE_GAP_MS) {
             to = touchdown
             landedMs = points[touchdown].tMs
-        } else if (open != null && open.startedMs - points[lastAir].tMs <= TRACE_GAP_MS) {
-            landedMs = open.startedMs
+        } else if (nextStay != null && nextStay.startedMs - points[lastAir].tMs <= TRACE_GAP_MS) {
+            landedMs = nextStay.startedMs
         }
     }
     return Leg(from, to, start, takeoffSeen, ended, landedMs)

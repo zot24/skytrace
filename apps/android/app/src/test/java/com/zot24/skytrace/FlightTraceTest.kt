@@ -159,6 +159,25 @@ class FlightTraceTest {
     }
 
     @Test
+    fun aMoveBetweenStandsStillShowsTheLastFlight() {
+        // Landed 08:10, parked 08:15 to 09:30, towed to another stand, parked again from 09:40.
+        val stays = listOf(Stay(t0 + 15 * min, t0 + 90 * min, true), Stay(t0 + 100 * min, null, true))
+        val points = listOf(
+            ground(t0 - 8 * min, 40.0, -74.0),
+            air(t0 - 6 * min, 40.05, -74.0, alt = 2_000.0, gs = 180.0),
+            air(t0 + 4 * min, 41.0, -74.0, alt = 5_000.0),
+            ground(t0 + 10 * min, 41.4, -74.0, gs = 120.0),
+            ground(t0 + 90 * min, 41.41, -74.0, gs = 5.0),
+            ground(t0 + 95 * min, 41.42, -74.0, gs = 5.0),
+        )
+        val history = History(stays, listOf(points))
+        assertEquals(points.subList(0, 4), currentFlight(history))
+        val times = flightTimes(history)!!
+        assertEquals(t0 + 10 * min, times.landedMs)
+        assertEquals("Landed 08:10 · flew 16 min", flightLine(times, t0 + 120 * min, utc))
+    }
+
+    @Test
     fun aGroundFixLongBeforeIsNotATakeOff() {
         val points = listOf(ground(t0, 40.0, -74.0), air(t0 + 40 * min, 41.0, -74.0))
         val times = flightTimes(History(emptyList(), listOf(points)))!!
