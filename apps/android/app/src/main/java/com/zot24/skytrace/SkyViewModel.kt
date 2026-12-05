@@ -96,6 +96,8 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
     private var routeLineCache: List<List<Pair<Double, Double>>> = emptyList()
     /** The open flight's track from a Skytrace backend. Null on any other server, or before the first reply. */
     private var flightTrack: FlightTrack? = null
+    /** "Took off 14:02 · flying 2 h 14 min" and the like, under the route card. Null without a track. */
+    var trackLine by mutableStateOf<String?>(null)
     private var airportGrid = AirportGrid(emptyList())
     private val airportsByIcao by lazy { airports.associateBy { it.icao } }
     var baseUrl by mutableStateOf(DEFAULT_BASE)
@@ -387,6 +389,11 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
         } else {
             detail = toDetail(plane)
         }
+        refreshTrackLine(now)
+    }
+
+    private fun refreshTrackLine(now: Long) {
+        trackLine = flightTrack?.takeIf { it.hex == selected }?.times?.let { flightLine(it, now) }
     }
 
     fun prepareFrame(now: Long, view: ViewBox, zoom: Double): FramePicture {
@@ -460,6 +467,7 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
         launch {
             snapshotFlow { selected }.collectLatest { hex ->
                 flightTrack = null
+                trackLine = null
                 if (hex != null) pollWhileStarted(lifecycle) { fetchHistory(hex) }
             }
         }
@@ -553,7 +561,10 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
         val (code, history) = reply
         if (code >= 500) return HISTORY_POLL_MS
         val track = history?.let { withContext(Dispatchers.Default) { flightTrack(hex, it) } }
-        if (selected == hex) flightTrack = track
+        if (selected == hex) {
+            flightTrack = track
+            refreshTrackLine(System.currentTimeMillis())
+        }
         return if (history == null) Long.MAX_VALUE else HISTORY_POLL_MS
     }
 

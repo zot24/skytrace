@@ -115,6 +115,7 @@ fun FlightSheet(vm: SkyViewModel, detail: PlaneDetail, favourite: Boolean) {
         }
         Spacer(Modifier.height(8.dp))
         RouteCard(vm.route, vm.routeLookedUp, detail.title)
+        vm.trackLine?.let { Text(it, color = SheetMuted, fontSize = 12.sp, modifier = Modifier.padding(top = 4.dp)) }
         Spacer(Modifier.height(10.dp))
         FlightNumbers(detail)
         if (detail.seen.isNotEmpty()) {
