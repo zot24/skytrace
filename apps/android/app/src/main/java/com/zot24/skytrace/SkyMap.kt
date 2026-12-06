@@ -163,6 +163,7 @@ fun SkyMap(
                 holder.map = map
                 padTo(map, vm.mapInsets)
                 map.addOnCameraMoveStartedListener { reason ->
+                    vm.cameraMoving(byUser = reason == MapLibreMap.OnCameraMoveStartedListener.REASON_API_GESTURE)
                     if (reason == MapLibreMap.OnCameraMoveStartedListener.REASON_API_GESTURE) {
                         holder.userMoved = true
                         vm.stopFollow()
@@ -176,6 +177,8 @@ fun SkyMap(
                     }
                     if (!holder.appliedOpening) return@addOnCameraIdleListener
                     if (holder.loadedStyle == MapStyle.SATELLITE) SatellitePrefetch.maybePrefetch(mapView.context, map)
+                    val bounds = map.projection.visibleRegion.latLngBounds
+                    vm.cameraIdle(ViewBox(bounds.latitudeSouth, bounds.latitudeNorth, bounds.longitudeWest, bounds.longitudeEast))
                     val target = map.cameraPosition.target ?: return@addOnCameraIdleListener
                     vm.rememberView(
                         target.latitude,
