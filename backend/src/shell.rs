@@ -1,0 +1,548 @@
+//! The Workers runtime shell: cron, the `Hub` Durable Object, fetches and SQLite.
+//! Everything it decides comes from the pure modules.
+
+use std::cell::{Cell, RefCell};
+use std::time::Duration;
+
+use futures_util::future::{Either, select};
+use serde_json::{Value, json};
+use worker::wasm_bindgen::JsCast;
+use worker::*;
+
+use crate::api::{self, Route};
+use crate::feeds::{
+    self, Call, Config, Coverage, FETCH_TIMEOUT_MS, OPENSKY_TOKEN_URL, PollOutcome, TOKEN_EARLY_MS, USER_AGENT,
+};
+use crate::model::{Fix, Icao, SourceId};
+use crate::tracker::{SourceHourRow, StayRow, Tracker, Write};
+
+const SEGMENT_RETAIN_MS: i64 = 30 * 24 * 3_600_000;
+const DAY_MS: i64 = 24 * 3_600_000;
+/// No call starts later than this into a tick. A call may take `FETCH_TIMEOUT_MS` more.
+const TICK_BUDGET_MS: i64 = 53_000;
+
+const SCHEMA: [&str; 3] = [
+    "CREATE TABLE IF NOT EXISTS stays (
+        icao INTEGER NOT NULL, started_ms INTEGER NOT NULL, lat REAL NOT NULL, lon REAL NOT NULL,
+        ground INTEGER NOT NULL, last_seen_ms INTEGER NOT NULL, ended_ms INTEGER, callsign TEXT,
+        PRIMARY KEY (icao, started_ms)) WITHOUT ROWID",
+    "CREATE TABLE IF NOT EXISTS segments (
+        icao INTEGER NOT NULL, started_ms INTEGER NOT NULL, ended_ms INTEGER NOT NULL, points TEXT NOT NULL,
+        PRIMARY KEY (icao, started_ms)) WITHOUT ROWID",
+    "CREATE TABLE IF NOT EXISTS source_hours (
+        hour_ms INTEGER NOT NULL, source TEXT NOT NULL, polls INTEGER NOT NULL, errors INTEGER NOT NULL,
+        fixes INTEGER NOT NULL, compared INTEGER NOT NULL, outliers INTEGER NOT NULL,
+        dev_p50_m REAL, dev_p90_m REAL, age_p50_s REAL,
+        PRIMARY KEY (hour_ms, source)) WITHOUT ROWID",
+];
+
+const STAY_COLUMNS: &str = "icao, started_ms, lat, lon, ground, last_seen_ms, ended_ms, callsign";
+const HOUR_COLUMNS: &str = "hour_ms, source, polls, errors, fixes, compared, outliers, dev_p50_m, dev_p90_m, age_p50_s";
+
+fn now_ms() -> i64 {
+    Date::now().as_millis() as i64
+}
+
+fn hub(env: &Env) -> Result<Stub> {
+    env.durable_object("HUB")?.id_from_name("world")?.get_stub()
+}
+
+#[event(fetch)]
+async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
+    let path = req.path();
+    if path == "/health" || path.starts_with("/v1/") || path.starts_with("/v2/") {
+        return hub(&env)?.fetch_with_request(req).await;
+    }
+    respond(404, &json!({ "error": "not found" }))
+}
+
+#[event(scheduled)]
+async fn scheduled(_event: ScheduledEvent, env: Env, _ctx: ScheduleContext) {
+    let result = match hub(&env) {
+        Ok(stub) => stub.fetch_with_str("https://hub/tick").await.map(|r| r.status_code()),
+        Err(e) => Err(e),
+    };
+    match result {
+        Ok(200) => {}
+        Ok(status) => console_log!("{}", json!({ "cron": "tick", "status": status })),
+        Err(e) => console_error!("{}", json!({ "cron": "tick", "error": e.to_string() })),
+    }
+}
+
+fn respond(status: u16, body: &Value) -> Result<Response> {
+    let mut resp = Response::from_json(body)?.with_status(status);
+    let headers = resp.headers_mut();
+    headers.set("access-control-allow-origin", "*")?;
+    headers.set("cache-control", "no-store")?;
+    Ok(resp)
+}
+
+/// Resets the tick flag however the tick ends.
+struct Ticking<'a>(&'a Cell<bool>);
+
+impl Drop for Ticking<'_> {
+    fn drop(&mut self) {
+        self.0.set(false);
+    }
+}
+
+#[durable_object]
+pub struct Hub {
+    state: State,
+    env: Env,
+    tracker: RefCell<Tracker>,
+    ticking: Cell<bool>,
+    token: RefCell<Option<(String, i64)>>,
+    purged_day: Cell<i64>,
+    last_tick: RefCell<Value>,
+}
+
+impl DurableObject for Hub {
+    fn new(state: State, env: Env) -> Self {
+        let sql = state.storage().sql();
+        let mut tracker = Tracker::new();
+        let restored = (|| -> Result<(usize, usize)> {
+            for ddl in SCHEMA {
+                sql.exec(ddl, None)?;
+            }
+            let stays: Vec<StayRow> =
+                sql.exec(&format!("SELECT {STAY_COLUMNS} FROM stays WHERE ended_ms IS NULL"), None)?.to_array()?;
+            let now = now_ms();
+            let hour = now - now.rem_euclid(3_600_000);
+            let hours: Vec<SourceHourRow> = sql
+                .exec(&format!("SELECT {HOUR_COLUMNS} FROM source_hours WHERE hour_ms = ?"), vec![hour.into()])?
+                .to_array()?;
+            let counts = (stays.len(), hours.len());
+            tracker.restore_open_stays(stays);
+            tracker.restore_source_hours(hours, now);
+            Ok(counts)
+        })();
+        match restored {
+            Ok((stays, hours)) => {
+                console_log!("{}", json!({ "restored_open_stays": stays, "restored_source_hours": hours }))
+            }
+            Err(e) => console_error!("{}", json!({ "restore_error": e.to_string() })),
+        }
+        Hub {
+            state,
+            env,
+            tracker: RefCell::new(tracker),
+            ticking: Cell::new(false),
+            token: RefCell::new(None),
+            purged_day: Cell::new(i64::MIN),
+            last_tick: RefCell::new(Value::Null),
+        }
+    }
+
+    async fn fetch(&self, req: Request) -> Result<Response> {
+        let now = now_ms();
+        let url = req.url()?;
+        let query: Vec<(String, String)> = url.query_pairs().map(|(k, v)| (k.into_owned(), v.into_owned())).collect();
+        let route = match api::route(req.method().as_ref(), url.path(), &query, now) {
+            Ok(r) => r,
+            Err(e) => return respond(e.status, &json!({ "error": e.message })),
+        };
+        if let Some((boxes, circle)) = route.view() {
+            self.tracker.borrow_mut().note_view(boxes, circle, now);
+        }
+        match route {
+            Route::Tick => self.tick().await,
+            Route::Health => {
+                let t = self.tracker.borrow();
+                respond(
+                    200,
+                    &json!({
+                        "ok": true,
+                        "now_ms": now,
+                        "tracked": t.crafts().count(),
+                        "live": api::live_count(&t, now),
+                        "stationary": api::open_stay_count(&t),
+                        "ticking": self.ticking.get(),
+                        "last_tick": *self.last_tick.borrow(),
+                    }),
+                )
+            }
+            Route::Aircraft { boxes } => respond(200, &api::aircraft(&self.tracker.borrow(), &boxes, now)),
+            Route::Stationary { boxes } => respond(200, &api::stationary(&self.tracker.borrow(), &boxes, now)),
+            Route::One { icao } => {
+                let stays = self.stays(
+                    &format!("SELECT {STAY_COLUMNS} FROM stays WHERE icao = ? ORDER BY started_ms DESC LIMIT 10"),
+                    vec![i64::from(icao.0).into()],
+                )?;
+                match api::one(&self.tracker.borrow(), icao, &stays, now) {
+                    Some(body) => respond(200, &body),
+                    None => respond(404, &json!({ "error": format!("{icao} has not been seen") })),
+                }
+            }
+            Route::History { icao, from_ms, to_ms } => {
+                let sql = self.state.storage().sql();
+                let key = i64::from(icao.0);
+                let stays = self.stays(
+                    &format!(
+                        "SELECT {STAY_COLUMNS} FROM stays WHERE icao = ? AND started_ms <= ? \
+                         AND (ended_ms IS NULL OR ended_ms >= ?) ORDER BY started_ms"
+                    ),
+                    vec![key.into(), to_ms.into(), from_ms.into()],
+                )?;
+                let segments: Vec<api::SegmentRow> = sql
+                    .exec(
+                        "SELECT started_ms, ended_ms, points FROM segments WHERE icao = ? AND started_ms <= ? \
+                         AND ended_ms >= ? ORDER BY started_ms",
+                        vec![key.into(), to_ms.into(), from_ms.into()],
+                    )?
+                    .to_array()?;
+                respond(200, &api::history(&self.tracker.borrow(), icao, from_ms, to_ms, &stays, &segments))
+            }
+            Route::Sources => {
+                let rows: Vec<SourceHourRow> = self
+                    .state
+                    .storage()
+                    .sql()
+                    .exec(
+                        &format!(
+                            "SELECT {HOUR_COLUMNS} FROM source_hours WHERE hour_ms >= ? ORDER BY hour_ms DESC, source"
+                        ),
+                        vec![(now - DAY_MS).into()],
+                    )?
+                    .to_array()?;
+                respond(200, &api::sources(&self.tracker.borrow(), &rows, now))
+            }
+            Route::Views => respond(200, &api::views(&self.tracker.borrow(), now)),
+            Route::V2Point { lat, lon, radius_nm, .. } => {
+                respond(200, &api::v2_point(&self.tracker.borrow(), lat, lon, radius_nm, now))
+            }
+            Route::V2Hex { icaos } => respond(200, &api::v2_hex(&self.tracker.borrow(), &icaos, now)),
+            Route::V2Callsign { callsign } => respond(200, &api::v2_callsign(&self.tracker.borrow(), &callsign, now)),
+            Route::V2Reg { reg } => respond(200, &api::v2_reg(&self.tracker.borrow(), &reg, now)),
+        }
+    }
+}
+
+impl Hub {
+    fn stays(&self, query: &str, bindings: Vec<SqlStorageValue>) -> Result<Vec<StayRow>> {
+        self.state.storage().sql().exec(query, bindings)?.to_array()
+    }
+
+    fn text(&self, name: &str) -> Option<String> {
+        let v = self.env.secret(name).map(|s| s.to_string()).or_else(|_| self.env.var(name).map(|v| v.to_string()));
+        v.ok().filter(|s| !s.trim().is_empty())
+    }
+
+    fn config(&self) -> Config {
+        Config {
+            opensky_auth: self.text("OPENSKY_CLIENT_ID").is_some() && self.text("OPENSKY_CLIENT_SECRET").is_some(),
+            opensky_every_s: self.text("OPENSKY_EVERY_S").and_then(|s| s.trim().parse().ok()).filter(|s| *s > 0),
+            flyitaly_key: self.text("FLYITALY_API_KEY").is_some(),
+        }
+    }
+
+    async fn tick(&self) -> Result<Response> {
+        if self.ticking.replace(true) {
+            return respond(409, &json!({ "error": "a tick is already running" }));
+        }
+        let _guard = Ticking(&self.ticking);
+        stay_in_memory();
+        let log = self.run_tick().await?;
+        console_log!("{}", log);
+        *self.last_tick.borrow_mut() = log.clone();
+        respond(200, &log)
+    }
+
+    async fn run_tick(&self) -> Result<Value> {
+        let started = now_ms();
+        let cfg = self.config();
+        let slots = self.tracker.borrow_mut().claim(started, &cfg);
+        let mut stopped = [false; SourceId::COUNT];
+        let mut counts = [(0usize, 0usize); SourceId::COUNT];
+        let mut errors: [Vec<String>; SourceId::COUNT] = std::array::from_fn(|_| Vec::new());
+        let mut rows_written = 0;
+        let mut cut_short = 0usize;
+        for source in slots {
+            let i = source.index();
+            if stopped[i] {
+                continue;
+            }
+            // A tick still running when the next cron fires makes that cron a no-op, so a
+            // slow tick drops its last calls instead of costing the whole next tick.
+            if now_ms() - started > TICK_BUDGET_MS {
+                cut_short += 1;
+                continue;
+            }
+            let wait = self.tracker.borrow().wait_ms(source, now_ms());
+            if wait > 0 {
+                Delay::from(Duration::from_millis(wait as u64)).await;
+            }
+            // Aimed just before the fetch, so the choice sees the fixes of the call before.
+            let call = self.tracker.borrow_mut().aim(source, now_ms());
+            let (outcome, batch, quota) = self.poll(&call).await;
+            counts[i].0 += 1;
+            counts[i].1 += batch.len();
+            let t = now_ms();
+            let (writes, spent) = {
+                let mut tracker = self.tracker.borrow_mut();
+                let spent = quota.is_some_and(|(used, quota)| tracker.note_quota(source, t, used, quota));
+                tracker.note_poll(&call, t, &outcome);
+                tracker.ingest(batch, t);
+                (tracker.settle(t), spent)
+            };
+            rows_written += self.apply(&writes)?;
+            // The rest of a failing source's round waits for its backoff, and the rest of a
+            // source's month waits once its quota is spent.
+            if let PollOutcome::Failed { error, .. } = outcome {
+                errors[i].push(error);
+                stopped[i] = true;
+            }
+            if spent {
+                let tracker = self.tracker.borrow();
+                let st = tracker.schedule(source);
+                let log = json!({
+                    "quota_spent": source.name(),
+                    "used_month": st.used_month,
+                    "quota_month": st.quota_month,
+                    "next_due_ms": st.next_due_ms,
+                });
+                console_log!("{}", log);
+                stopped[i] = true;
+            }
+        }
+        let mut polls = serde_json::Map::new();
+        let round = |v: f64| (v * 10.0).round() / 10.0;
+        for s in SourceId::ALL {
+            let (n, fixes) = counts[s.index()];
+            if n > 0 {
+                let mut entry = json!({ "calls": n, "fixes": fixes, "errors": errors[s.index()] });
+                if matches!(feeds::spec(s).coverage, Coverage::Circles { .. }) {
+                    let tracker = self.tracker.borrow();
+                    let centres: Vec<[f64; 2]> =
+                        tracker.tick_centres(s).iter().map(|&(lat, lon)| [round(lat), round(lon)]).collect();
+                    entry["centres"] = json!(centres);
+                }
+                polls.insert(s.name().into(), entry);
+            }
+        }
+        let t = now_ms();
+        let writes = self.tracker.borrow_mut().sweep(t);
+        rows_written += self.apply(&writes)?;
+        let purged = self.purge(t)?;
+        let tracker = self.tracker.borrow();
+        Ok(json!({
+            "tick_ms": started,
+            "took_ms": now_ms() - started,
+            "cut_short": cut_short,
+            "polls": polls,
+            "tracked": tracker.crafts().count(),
+            "live": api::live_count(&tracker, t),
+            "stationary": api::open_stay_count(&tracker),
+            "rows_written": rows_written,
+            "segments_purged": purged,
+        }))
+    }
+
+    /// Deletes old segments once per UTC day.
+    fn purge(&self, now: i64) -> Result<Option<usize>> {
+        let day = now.div_euclid(DAY_MS);
+        if self.purged_day.get() == day {
+            return Ok(None);
+        }
+        self.purged_day.set(day);
+        let cursor = self
+            .state
+            .storage()
+            .sql()
+            .exec("DELETE FROM segments WHERE ended_ms < ?", vec![(now - SEGMENT_RETAIN_MS).into()])?;
+        Ok(Some(cursor.rows_written()))
+    }
+
+    /// Fetches one call. Also returns the monthly use and quota when the reply reports them.
+    async fn poll(&self, call: &Call) -> (PollOutcome, Vec<Fix>, Option<(u64, u64)>) {
+        let source = call.source;
+        let failed = |error: String, retry_after_ms: Option<i64>| {
+            (PollOutcome::Failed { error, retry_after_ms }, Vec::new(), None)
+        };
+        let headers = Headers::new();
+        let _ = headers.set("user-agent", USER_AGENT);
+        let _ = headers.set("accept", "application/json");
+        if source == SourceId::OpenSky && self.config().opensky_auth {
+            match self.opensky_token().await {
+                Ok(token) => {
+                    let _ = headers.set("authorization", &format!("Bearer {token}"));
+                }
+                Err(e) => return failed(format!("token: {e}"), None),
+            }
+        }
+        if source == SourceId::FlyItaly {
+            let Some(key) = self.text("FLYITALY_API_KEY") else { return failed("no FLYITALY_API_KEY".into(), None) };
+            let _ = headers.set("x-api-key", key.trim());
+        }
+        let mut init = RequestInit::new();
+        init.with_headers(headers);
+        let req = match Request::new_with_init(&call.url, &init) {
+            Ok(r) => r,
+            Err(e) => return failed(e.to_string(), None),
+        };
+        let reply = match fetch_text(req).await {
+            Ok(reply) => reply,
+            Err(e) => return failed(e, None),
+        };
+        let (outcome, fixes) = if !(200..300).contains(&reply.status) {
+            (
+                PollOutcome::Failed { error: format!("HTTP {}", reply.status), retry_after_ms: reply.retry_after_ms },
+                vec![],
+            )
+        } else {
+            match (feeds::spec(source).parse)(&reply.body) {
+                Ok(fixes) => (PollOutcome::Ok { fixes: fixes.len() }, fixes),
+                Err(e) => (PollOutcome::Failed { error: e.to_string(), retry_after_ms: None }, vec![]),
+            }
+        };
+        (outcome, fixes, reply.month_quota)
+    }
+
+    async fn opensky_token(&self) -> std::result::Result<String, String> {
+        let now = now_ms();
+        if let Some((token, expires)) = &*self.token.borrow()
+            && now < expires - TOKEN_EARLY_MS
+        {
+            return Ok(token.clone());
+        }
+        let id = self.text("OPENSKY_CLIENT_ID").ok_or("no client id")?;
+        let secret = self.text("OPENSKY_CLIENT_SECRET").ok_or("no client secret")?;
+        let headers = Headers::new();
+        let _ = headers.set("content-type", "application/x-www-form-urlencoded");
+        let _ = headers.set("user-agent", USER_AGENT);
+        let mut init = RequestInit::new();
+        init.with_method(Method::Post)
+            .with_headers(headers)
+            .with_body(Some(feeds::opensky_token_body(&id, &secret).into()));
+        let req = Request::new_with_init(OPENSKY_TOKEN_URL, &init).map_err(|e| e.to_string())?;
+        let reply = fetch_text(req).await?;
+        if reply.status != 200 {
+            return Err(format!("HTTP {}", reply.status));
+        }
+        let v: Value = serde_json::from_str(&reply.body).map_err(|e| e.to_string())?;
+        let token = v["access_token"].as_str().ok_or("no access_token")?.to_string();
+        let expires_in = v["expires_in"].as_f64().unwrap_or(300.0);
+        *self.token.borrow_mut() = Some((token.clone(), now + (expires_in * 1000.0) as i64));
+        Ok(token)
+    }
+
+    /// Runs the writes and returns the rows SQLite reports as written.
+    fn apply(&self, writes: &[Write]) -> Result<usize> {
+        let sql = self.state.storage().sql();
+        let mut rows = 0;
+        for w in writes {
+            let cursor = match w {
+                Write::UpsertStay { icao, started_ms, lat, lon, ground, last_seen_ms, ended_ms, callsign } => sql.exec(
+                    "INSERT INTO stays (icao, started_ms, lat, lon, ground, last_seen_ms, ended_ms, callsign) \
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (icao, started_ms) DO UPDATE SET \
+                     lat = excluded.lat, lon = excluded.lon, ground = excluded.ground, \
+                     last_seen_ms = excluded.last_seen_ms, ended_ms = excluded.ended_ms, \
+                     callsign = COALESCE(excluded.callsign, stays.callsign)",
+                    vec![
+                        key(*icao),
+                        (*started_ms).into(),
+                        (*lat).into(),
+                        (*lon).into(),
+                        i64::from(*ground).into(),
+                        (*last_seen_ms).into(),
+                        (*ended_ms).into(),
+                        callsign.clone().into(),
+                    ],
+                )?,
+                Write::UpsertSegment { icao, started_ms, ended_ms, points_json } => sql.exec(
+                    "INSERT INTO segments (icao, started_ms, ended_ms, points) VALUES (?, ?, ?, ?) \
+                     ON CONFLICT (icao, started_ms) DO UPDATE SET ended_ms = excluded.ended_ms, points = excluded.points",
+                    vec![key(*icao), (*started_ms).into(), (*ended_ms).into(), points_json.as_str().into()],
+                )?,
+                Write::UpsertSourceHour {
+                    hour_ms,
+                    source,
+                    polls,
+                    errors,
+                    fixes,
+                    compared,
+                    outliers,
+                    dev_p50_m,
+                    dev_p90_m,
+                    age_p50_s,
+                } => sql.exec(
+                    &format!(
+                        "INSERT INTO source_hours ({HOUR_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+                         ON CONFLICT (hour_ms, source) DO UPDATE SET polls = excluded.polls, \
+                         errors = excluded.errors, fixes = excluded.fixes, compared = excluded.compared, \
+                         outliers = excluded.outliers, dev_p50_m = excluded.dev_p50_m, \
+                         dev_p90_m = excluded.dev_p90_m, age_p50_s = excluded.age_p50_s"
+                    ),
+                    vec![
+                        (*hour_ms).into(),
+                        source.name().into(),
+                        i64::from(*polls).into(),
+                        i64::from(*errors).into(),
+                        i64::from(*fixes).into(),
+                        i64::from(*compared).into(),
+                        i64::from(*outliers).into(),
+                        (*dev_p50_m).into(),
+                        (*dev_p90_m).into(),
+                        (*age_p50_s).into(),
+                    ],
+                )?,
+            };
+            rows += cursor.rows_written();
+        }
+        Ok(rows)
+    }
+}
+
+/// All state lives in memory, and an idle Durable Object with nothing pending is
+/// hibernated after about 10 s, which discards it. Ticks leave 10 to 15 s idle each
+/// minute. A pending timer makes the object non-hibernateable, and those are kept for
+/// 70 to 140 s of inactivity, which spans the gap to the next cron tick.
+fn stay_in_memory() {
+    const HOLD_MS: i32 = 75_000;
+    let global = js_sys::global();
+    let Ok(set_timeout) = js_sys::Reflect::get(&global, &"setTimeout".into()) else { return };
+    let Ok(set_timeout) = set_timeout.dyn_into::<js_sys::Function>() else { return };
+    let noop = wasm_bindgen::closure::Closure::once_into_js(|| {});
+    let _ = set_timeout.call2(&global, &noop, &HOLD_MS.into());
+}
+
+fn key(icao: Icao) -> SqlStorageValue {
+    i64::from(icao.0).into()
+}
+
+/// What a fetch returned.
+struct Reply {
+    status: u16,
+    retry_after_ms: Option<i64>,
+    /// This month's use and quota, from FlyItalyADSB's `x-fia-used-month` and
+    /// `x-fia-quota-month`, read whatever the status.
+    month_quota: Option<(u64, u64)>,
+    body: String,
+}
+
+/// Fetches with a deadline that covers the body too.
+async fn fetch_text(req: Request) -> std::result::Result<Reply, String> {
+    let controller = AbortController::default();
+    let signal = controller.signal();
+    let work = async {
+        let mut resp = Fetch::Request(req).send_with_signal(&signal).await.map_err(|e| e.to_string())?;
+        let status = resp.status_code();
+        let header = |name: &str| resp.headers().get(name).ok().flatten();
+        let retry_after_ms = feeds::retry_after_ms(
+            header("x-rate-limit-retry-after-seconds").as_deref(),
+            header("retry-after").as_deref(),
+        );
+        let month_quota =
+            feeds::month_quota(header("x-fia-used-month").as_deref(), header("x-fia-quota-month").as_deref());
+        let body = resp.text().await.map_err(|e| e.to_string())?;
+        Ok(Reply { status, retry_after_ms, month_quota, body })
+    };
+    let timer = Delay::from(Duration::from_millis(FETCH_TIMEOUT_MS as u64));
+    match select(std::pin::pin!(work), std::pin::pin!(timer)).await {
+        Either::Left((result, _)) => result,
+        Either::Right(_) => {
+            controller.abort();
+            Err("timeout".into())
+        }
+    }
+}

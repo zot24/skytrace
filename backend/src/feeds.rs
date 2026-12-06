@@ -1,0 +1,852 @@
+//! The boundary with the feeds: URLs, wire formats, cadence and backoff. Parsers are pure.
+
+use std::fmt;
+
+use serde_json::Value;
+
+use crate::model::{Fix, FixKind, Icao, MPS_PER_KT, SourceId, epu_m};
+
+/// Sent with every request. FlyItalyADSB's Cloudflare blocks requests without a user agent.
+pub const USER_AGENT: &str = "skytrace-backend (github.com/zot24/skytrace)";
+pub const FETCH_TIMEOUT_MS: i64 = 10_000;
+pub const OPENSKY_TOKEN_URL: &str =
+    "https://auth.opensky-network.org/auth/realms/opensky-network/protocol/openid-connect/token";
+/// A cached OpenSky token is replaced this long before it expires.
+pub const TOKEN_EARLY_MS: i64 = 60_000;
+
+/// readsb rows whose position is older than this are dropped at the parser.
+const MAX_SEEN_POS_S: f64 = 60.0;
+const FT_PER_M: f64 = 3.280_84;
+
+/// Cron ticks drift by a second or two. Without this slack a source due every 120 s
+/// would slip to 180 s whenever a tick starts a little early.
+pub const DUE_SLACK_MS: i64 = 5_000;
+const BACKOFF_BASE_MS: i64 = 60_000;
+const BACKOFF_CAP_MS: i64 = 30 * 60_000;
+const DAY_MS: i64 = 24 * 3_600_000;
+/// A feed that reports its monthly use stops for the rest of the month once the use
+/// reaches this share of its quota, in percent.
+const QUOTA_STOP_PERCENT: u64 = 95;
+/// A provider's month may turn later than the UTC one. In the first days of a UTC month a
+/// feed whose quota still reads as spent tries again the next UTC day, not the next month.
+const QUOTA_RETRY_DAILY_DAYS: i64 = 3;
+
+/// Seeds for exploring, as `(lat, lon)`: the busiest regions. Same grid as `worker/index.ts`.
+#[rustfmt::skip]
+pub const TILES: [(f64, f64); 40] = [
+    (40.6, -73.8), (33.6, -84.4), (41.9, -87.6), (32.9, -97.0), (39.8, -104.7),
+    (34.0, -118.2), (47.5, -122.3), (25.8, -80.3), (43.7, -79.4), (61.2, -150.0),
+    (21.3, -157.9), (19.4, -99.1), (4.7, -74.1), (-23.4, -46.6), (-34.8, -58.4),
+    (51.5, -0.5), (50.0, 8.6), (41.9, 12.5), (40.4, -3.7), (59.3, 18.1),
+    (55.8, 37.6), (41.0, 29.0), (25.3, 55.4), (30.1, 31.4), (-26.1, 28.2),
+    (1.4, 103.8), (13.7, 100.5), (28.6, 77.2), (19.1, 72.9), (31.2, 121.5),
+    (39.9, 116.4), (22.3, 114.2), (35.7, 139.8), (37.6, 127.0), (-33.9, 151.2),
+    (-37.7, 145.0), (52.0, -30.0), (48.0, -15.0), (30.0, -45.0), (20.0, 160.0),
+];
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Coverage {
+    /// One call returns the whole world.
+    World,
+    /// Each call returns the aircraft within `radius_km` of a centre that `aim` picks.
+    Circles { radius_km: f64 },
+}
+
+pub struct SourceSpec {
+    pub id: SourceId,
+    /// The request URL for a centre and a radius in km. A world source ignores both.
+    make_url: fn((f64, f64), f64) -> String,
+    pub parse: fn(&str) -> Result<Vec<Fix>, FeedError>,
+    /// Resolution of the feed's position timestamps.
+    pub time_resolution_ms: i64,
+    pub coverage: Coverage,
+    /// Minimum time between the start of one round and the next.
+    pub every_ms: i64,
+    /// Minimum time between request starts inside one round.
+    pub gap_ms: i64,
+    /// Calls per round.
+    pub calls: usize,
+    /// The source whose calls this one is spread between, and whose latest centre it reuses.
+    pub follows: Option<SourceId>,
+    /// Every how many calls one may go to a place someone is watching now, or 0 for never.
+    /// See `aim::ActiveView`.
+    pub view_every: usize,
+}
+
+impl SourceSpec {
+    /// `centre` is `None` only for a world source.
+    pub fn url(&self, centre: Option<(f64, f64)>) -> String {
+        let radius_km = match self.coverage {
+            Coverage::Circles { radius_km } => radius_km,
+            Coverage::World => 0.0,
+        };
+        (self.make_url)(centre.unwrap_or_default(), radius_km)
+    }
+
+    /// A disabled source gets no calls.
+    pub fn enabled(&self, cfg: &Config) -> bool {
+        match self.id {
+            SourceId::FlyItaly => cfg.flyitaly_key,
+            _ => true,
+        }
+    }
+}
+
+fn nautical_miles(km: f64) -> i64 {
+    (km / 1.852).round() as i64
+}
+
+/// Indexed by `SourceId::index()`.
+pub static SOURCES: [SourceSpec; SourceId::COUNT] = [
+    SourceSpec {
+        id: SourceId::OpenSky,
+        make_url: |_, _| "https://opensky-network.org/api/states/all".to_string(),
+        parse: parse_opensky,
+        time_resolution_ms: 1_000,
+        coverage: Coverage::World,
+        every_ms: OPENSKY_ANON_EVERY_MS,
+        gap_ms: 0,
+        calls: 1,
+        follows: None,
+        view_every: 0,
+    },
+    // 250 nm, the most adsb.fi and adsb.lol allow. 44 calls 1.1 s apart end before the next cron tick.
+    // Every second call after the first may go to a place someone is watching now.
+    SourceSpec {
+        id: SourceId::AdsbFi,
+        make_url: |(lat, lon), km| {
+            format!("https://opendata.adsb.fi/api/v3/lat/{lat}/lon/{lon}/dist/{}", nautical_miles(km))
+        },
+        parse: parse_adsbfi,
+        time_resolution_ms: 100,
+        coverage: Coverage::Circles { radius_km: 463.0 },
+        every_ms: 0,
+        gap_ms: 1_100,
+        calls: 44,
+        follows: None,
+        view_every: 2,
+    },
+    SourceSpec {
+        id: SourceId::AdsbLol,
+        make_url: |(lat, lon), km| format!("https://api.adsb.lol/v2/point/{lat}/{lon}/{}", nautical_miles(km)),
+        parse: parse_adsblol,
+        time_resolution_ms: 100,
+        coverage: Coverage::Circles { radius_km: 463.0 },
+        every_ms: 180_000,
+        gap_ms: 0,
+        calls: 1,
+        follows: Some(SourceId::AdsbFi),
+        view_every: 0,
+    },
+    // The Free plan allows 30 calls a minute, 300,000 a month, and 500 km. 6 calls a tick are
+    // 267,840 in a 31-day month. Only enabled when FLYITALY_API_KEY is set. Each call goes to
+    // a watched place that is due, if there is one, and follows adsb.fi otherwise.
+    SourceSpec {
+        id: SourceId::FlyItaly,
+        make_url: |(lat, lon), km| format!("https://api.flyitalyadsb.com/v2/lat/{lat}/lon/{lon}/dist/{km}"),
+        parse: parse_flyitaly,
+        // Measured against adsb.fi over New York, Tokyo and Frankfurt: the same aircraft sit
+        // 0.3 to 0.6 s behind along their track and 0 to 4 m off across it, so its position
+        // times are that much later than the positions. 1.2 s covers 0.6 s either way.
+        time_resolution_ms: 1_200,
+        coverage: Coverage::Circles { radius_km: 500.0 },
+        every_ms: 0,
+        gap_ms: 2_000,
+        calls: 6,
+        follows: Some(SourceId::AdsbFi),
+        view_every: 1,
+    },
+];
+
+const OPENSKY_AUTH_EVERY_MS: i64 = 120_000;
+const OPENSKY_ANON_EVERY_MS: i64 = 900_000;
+
+pub fn spec(id: SourceId) -> &'static SourceSpec {
+    &SOURCES[id.index()]
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub enum FeedError {
+    Json(String),
+    Shape(&'static str),
+}
+
+impl fmt::Display for FeedError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            FeedError::Json(e) => write!(f, "bad JSON: {e}"),
+            FeedError::Shape(e) => write!(f, "unexpected shape: {e}"),
+        }
+    }
+}
+
+/// The unit of a readsb body's `now`, which differs between feeds.
+#[derive(Clone, Copy)]
+enum NowUnit {
+    Millis,
+    Seconds,
+}
+
+pub fn parse_adsbfi(body: &str) -> Result<Vec<Fix>, FeedError> {
+    parse_readsb(SourceId::AdsbFi, NowUnit::Millis, body)
+}
+
+pub fn parse_adsblol(body: &str) -> Result<Vec<Fix>, FeedError> {
+    parse_readsb(SourceId::AdsbLol, NowUnit::Millis, body)
+}
+
+pub fn parse_flyitaly(body: &str) -> Result<Vec<Fix>, FeedError> {
+    parse_readsb(SourceId::FlyItaly, NowUnit::Seconds, body)
+}
+
+fn parse_readsb(source: SourceId, unit: NowUnit, body: &str) -> Result<Vec<Fix>, FeedError> {
+    let doc: Value = serde_json::from_str(body).map_err(|e| FeedError::Json(e.to_string()))?;
+    let now = num(&doc["now"]).ok_or(FeedError::Shape("no `now`"))?;
+    let now = match unit {
+        NowUnit::Millis => now,
+        NowUnit::Seconds => now * 1000.0,
+    };
+    let rows = doc.get("ac").or_else(|| doc.get("aircraft")).ok_or(FeedError::Shape("no `ac` array"))?;
+    let rows = match rows {
+        Value::Array(rows) => rows.as_slice(),
+        Value::Null => &[],
+        _ => return Err(FeedError::Shape("`ac` is not an array")),
+    };
+    Ok(rows.iter().filter_map(|row| readsb_fix(source, now, row)).collect())
+}
+
+fn readsb_fix(source: SourceId, now_ms: f64, row: &Value) -> Option<Fix> {
+    let icao = Icao::parse(row["hex"].as_str()?)?;
+    let (lat, lon) = (num(&row["lat"])?, num(&row["lon"])?);
+    if !in_range(lat, lon) {
+        return None;
+    }
+    let seen_pos = num(&row["seen_pos"])?.max(0.0);
+    if seen_pos > MAX_SEEN_POS_S {
+        return None;
+    }
+    let kind = row["type"].as_str().map_or(FixKind::Other, FixKind::from_readsb);
+    let nac_p = row["nac_p"].as_u64().and_then(|n| u8::try_from(n).ok());
+    let ground = row["alt_baro"].as_str() == Some("ground");
+    let alt = num(&row["alt_baro"]).or_else(|| num(&row["alt_geom"]));
+    Some(Fix {
+        source,
+        icao,
+        at_ms: (now_ms - seen_pos * 1000.0).round() as i64,
+        lat,
+        lon,
+        alt_ft: alt.map(|a| a.round() as i32),
+        ground,
+        gs_kt: num(&row["gs"]).map(|v| v as f32),
+        track_deg: num(&row["track"]).or_else(|| num(&row["true_heading"])).map(|v| v as f32),
+        kind,
+        epu_m: epu_m(kind, nac_p),
+        callsign: text(&row["flight"]),
+        reg: text(&row["r"]),
+        type_code: text(&row["t"]),
+        category: text(&row["category"]),
+    })
+}
+
+pub fn parse_opensky(body: &str) -> Result<Vec<Fix>, FeedError> {
+    let doc: Value = serde_json::from_str(body).map_err(|e| FeedError::Json(e.to_string()))?;
+    let states = match &doc["states"] {
+        Value::Array(states) => states.as_slice(),
+        Value::Null if doc.get("time").is_some() => &[],
+        _ => return Err(FeedError::Shape("no `states` array")),
+    };
+    Ok(states.iter().filter_map(opensky_fix).collect())
+}
+
+fn opensky_fix(state: &Value) -> Option<Fix> {
+    let s = state.as_array()?;
+    let at = |i: usize| s.get(i).unwrap_or(&Value::Null);
+    let icao = Icao::parse(at(0).as_str()?)?;
+    let time_position = num(at(3))?;
+    let (lon, lat) = (num(at(5))?, num(at(6))?);
+    if !in_range(lat, lon) {
+        return None;
+    }
+    let kind = at(16).as_i64().map_or(FixKind::Other, FixKind::from_opensky);
+    let alt_m = num(at(7)).or_else(|| num(at(13)));
+    Some(Fix {
+        source: SourceId::OpenSky,
+        icao,
+        at_ms: (time_position * 1000.0).round() as i64,
+        lat,
+        lon,
+        alt_ft: alt_m.map(|m| (m * FT_PER_M).round() as i32),
+        ground: at(8).as_bool().unwrap_or(false),
+        gs_kt: num(at(9)).map(|mps| (mps / MPS_PER_KT) as f32),
+        track_deg: num(at(10)).map(|v| v as f32),
+        kind,
+        epu_m: epu_m(kind, None),
+        callsign: text(at(1)),
+        reg: None,
+        type_code: None,
+        // OpenSky sends a category only with `extended=1`. Over Frankfurt on 6 December 2026 it
+        // was 0 or 1, no information, for all 30 aircraft, so the backend does not ask for it.
+        category: None,
+    })
+}
+
+fn num(v: &Value) -> Option<f64> {
+    v.as_f64().filter(|x| x.is_finite())
+}
+
+fn text(v: &Value) -> Option<String> {
+    let s = v.as_str()?.trim();
+    (!s.is_empty()).then(|| s.to_string())
+}
+
+fn in_range(lat: f64, lon: f64) -> bool {
+    lat.abs() <= 90.0 && lon.abs() <= 180.0
+}
+
+/// Runtime settings that change the cadence.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Config {
+    pub opensky_auth: bool,
+    /// `OPENSKY_EVERY_S`, when set.
+    pub opensky_every_s: Option<i64>,
+    /// `FLYITALY_API_KEY` is set. FlyItalyADSB gets no calls without it.
+    pub flyitaly_key: bool,
+}
+
+pub fn every_ms(spec: &SourceSpec, cfg: &Config) -> i64 {
+    match spec.id {
+        SourceId::OpenSky => match cfg.opensky_every_s {
+            Some(s) => s * 1000,
+            None if cfg.opensky_auth => OPENSKY_AUTH_EVERY_MS,
+            None => OPENSKY_ANON_EVERY_MS,
+        },
+        _ => spec.every_ms,
+    }
+}
+
+/// How many of the lead's `lead_calls` come before call `i` of a follower that makes
+/// `calls` calls, so the follower's calls fall evenly between the lead's.
+fn spread(i: usize, calls: usize, lead_calls: usize) -> usize {
+    (((i as f64 + 0.5) * lead_calls as f64 / calls as f64).round() as usize).min(lead_calls)
+}
+
+/// `prior_failures` counts the consecutive failures before this one, so the first
+/// failure waits 60 s.
+pub fn backoff_ms(prior_failures: u32, retry_after_ms: Option<i64>) -> i64 {
+    let exp = BACKOFF_BASE_MS.saturating_mul(1i64 << prior_failures.min(20)).min(BACKOFF_CAP_MS);
+    exp.max(retry_after_ms.unwrap_or(0))
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub enum PollOutcome {
+    Ok { fixes: usize },
+    Failed { error: String, retry_after_ms: Option<i64> },
+}
+
+/// One request in a tick.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Call {
+    pub source: SourceId,
+    pub url: String,
+    /// Where a circles call is aimed, as `(lat, lon)`. `None` for a world call.
+    pub centre: Option<(f64, f64)>,
+}
+
+#[derive(Clone, Default, Debug, serde::Serialize)]
+pub struct SourceSchedule {
+    pub next_due_ms: i64,
+    pub failures: u32,
+    pub last_ok_ms: Option<i64>,
+    pub last_error: Option<String>,
+    pub last_error_ms: Option<i64>,
+    /// When the last call started. The next starts `gap_ms` later at the earliest, also
+    /// across ticks.
+    pub last_start_ms: Option<i64>,
+    /// This month's calls and quota, as the feed's last reply reported them.
+    pub used_month: Option<u64>,
+    pub quota_month: Option<u64>,
+}
+
+#[derive(Clone, Default, Debug)]
+pub struct Scheduler {
+    pub sources: [SourceSchedule; SourceId::COUNT],
+}
+
+impl Scheduler {
+    /// Returns the sources of this tick's calls, in order, and pushes each due source's
+    /// `next_due_ms` forward before anything is fetched, so an overlapping tick cannot
+    /// claim it again. The calls get their centres later, one at a time, from `aim`.
+    ///
+    /// World calls come first. A follower's calls are spread evenly between its lead's
+    /// calls and reuse the lead's latest centre. Fixes are compared after dead reckoning,
+    /// and two fixes taken 45 s apart in a turn disagree by kilometres, so two feeds should
+    /// see a circle at nearly the same time. A follower whose lead has no calls this tick
+    /// runs on its own.
+    pub fn claim(&mut self, now_ms: i64, cfg: &Config) -> Vec<SourceId> {
+        let mut due: Vec<&SourceSpec> = Vec::new();
+        for spec in SOURCES.iter().filter(|s| s.enabled(cfg)) {
+            let st = &mut self.sources[spec.id.index()];
+            if now_ms + DUE_SLACK_MS < st.next_due_ms {
+                continue;
+            }
+            st.next_due_ms = now_ms + every_ms(spec, cfg);
+            due.push(spec);
+        }
+        let mut slots = Vec::new();
+        for spec in due.iter().filter(|s| s.coverage == Coverage::World) {
+            slots.extend(std::iter::repeat_n(spec.id, spec.calls));
+        }
+        let leads: Vec<&SourceSpec> =
+            due.iter().copied().filter(|s| s.coverage != Coverage::World && s.follows.is_none()).collect();
+        for lead in &leads {
+            // (lead calls before it, source) for each follower call.
+            let mut followers: Vec<(usize, SourceId)> = due
+                .iter()
+                .filter(|f| f.follows == Some(lead.id))
+                .flat_map(|f| (0..f.calls).map(|i| (spread(i, f.calls, lead.calls), f.id)))
+                .collect();
+            followers.sort_unstable();
+            let mut followers = followers.into_iter().peekable();
+            for n in 0..=lead.calls {
+                while let Some((_, id)) = followers.next_if(|&(after, _)| after == n) {
+                    slots.push(id);
+                }
+                if n < lead.calls {
+                    slots.push(lead.id);
+                }
+            }
+        }
+        for spec in due.iter().filter(|s| s.follows.is_some_and(|lead| !leads.iter().any(|l| l.id == lead))) {
+            slots.extend(std::iter::repeat_n(spec.id, spec.calls));
+        }
+        slots
+    }
+
+    /// How long the next call of `source` must wait to start `gap_ms` after the last one.
+    pub fn wait_ms(&self, source: SourceId, now_ms: i64) -> i64 {
+        let last = self.sources[source.index()].last_start_ms;
+        last.map_or(0, |at| (at + spec(source).gap_ms - now_ms).max(0))
+    }
+
+    /// Records that a call of `source` starts now.
+    pub fn started(&mut self, source: SourceId, now_ms: i64) {
+        self.sources[source.index()].last_start_ms = Some(now_ms);
+    }
+
+    /// Records the monthly use that a reply reported. Returns true when the use reached 95%
+    /// of the quota. The source then makes no more calls until `quota_resume_ms`.
+    pub fn note_quota(&mut self, source: SourceId, now_ms: i64, used: u64, quota: u64) -> bool {
+        let st = &mut self.sources[source.index()];
+        (st.used_month, st.quota_month) = (Some(used), Some(quota));
+        let spent = used.saturating_mul(100) >= quota.saturating_mul(QUOTA_STOP_PERCENT);
+        if spent {
+            st.next_due_ms = st.next_due_ms.max(quota_resume_ms(now_ms));
+        }
+        spent
+    }
+
+    pub fn record(&mut self, source: SourceId, now_ms: i64, outcome: &PollOutcome) {
+        let st = &mut self.sources[source.index()];
+        match outcome {
+            PollOutcome::Ok { .. } => {
+                st.failures = 0;
+                st.last_ok_ms = Some(now_ms);
+            }
+            PollOutcome::Failed { error, retry_after_ms } => {
+                let wait = backoff_ms(st.failures, *retry_after_ms);
+                st.next_due_ms = st.next_due_ms.max(now_ms + wait);
+                st.failures += 1;
+                st.last_error = Some(error.clone());
+                st.last_error_ms = Some(now_ms);
+            }
+        }
+    }
+}
+
+/// This month's use and quota from FlyItalyADSB's `x-fia-used-month` and
+/// `x-fia-quota-month` headers. `None` unless both are whole numbers and the quota is above 0.
+pub fn month_quota(used: Option<&str>, quota: Option<&str>) -> Option<(u64, u64)> {
+    let num = |v: Option<&str>| v?.trim().parse::<u64>().ok();
+    Some((num(used)?, num(quota)?)).filter(|&(_, quota)| quota > 0)
+}
+
+/// When a source whose monthly quota is spent may call again: the start of the next UTC
+/// month. In the first `QUOTA_RETRY_DAILY_DAYS` days of a month the provider's month may
+/// not have turned yet, so the source then tries again at the start of the next UTC day.
+pub fn quota_resume_ms(now_ms: i64) -> i64 {
+    let day = now_ms.div_euclid(DAY_MS);
+    let (year, month, mday) = civil_from_days(day);
+    if mday <= QUOTA_RETRY_DAILY_DAYS {
+        return (day + 1) * DAY_MS;
+    }
+    let (year, month) = if month == 12 { (year + 1, 1) } else { (year, month + 1) };
+    days_from_civil(year, month, 1) * DAY_MS
+}
+
+/// Days since 1970-01-01 of a proleptic Gregorian date, after Howard Hinnant's
+/// `days_from_civil`.
+fn days_from_civil(year: i64, month: i64, mday: i64) -> i64 {
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = year.div_euclid(400);
+    let yoe = year - era * 400;
+    let doy = (153 * ((month + 9) % 12) + 2) / 5 + mday - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// `(year, month, day)` of a day counted from 1970-01-01, after Howard Hinnant's
+/// `civil_from_days`.
+fn civil_from_days(days: i64) -> (i64, i64, i64) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let mday = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    (yoe + era * 400 + i64::from(month <= 2), month, mday)
+}
+
+/// `application/x-www-form-urlencoded` body for the OpenSky client-credentials grant.
+pub fn opensky_token_body(client_id: &str, client_secret: &str) -> String {
+    format!(
+        "grant_type=client_credentials&client_id={}&client_secret={}",
+        form_encode(client_id),
+        form_encode(client_secret)
+    )
+}
+
+fn form_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// Seconds to wait from `X-Rate-Limit-Retry-After-Seconds` or `Retry-After` (delta form).
+pub fn retry_after_ms(opensky_header: Option<&str>, retry_after: Option<&str>) -> Option<i64> {
+    [opensky_header, retry_after]
+        .into_iter()
+        .flatten()
+        .find_map(|v| v.trim().parse::<f64>().ok())
+        .filter(|s| s.is_finite() && *s >= 0.0)
+        .map(|s| (s * 1000.0) as i64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture(name: &str) -> String {
+        std::fs::read_to_string(format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"))).unwrap()
+    }
+
+    fn find(fixes: &[Fix], hex: &str) -> Fix {
+        let icao = Icao::parse(hex).unwrap();
+        fixes.iter().find(|f| f.icao == icao).cloned().unwrap()
+    }
+
+    #[test]
+    fn readsb_counts() {
+        assert_eq!(parse_adsbfi(&fixture("fra-adsbfi.json")).unwrap().len(), 8);
+        assert_eq!(parse_adsblol(&fixture("fra-adsblol.json")).unwrap().len(), 8);
+        assert_eq!(parse_adsbfi(&fixture("lon-adsbfi.json")).unwrap().len(), 25);
+        assert_eq!(parse_adsblol(&fixture("lon-adsblol.json")).unwrap().len(), 25);
+    }
+
+    #[test]
+    fn opensky_counts() {
+        assert_eq!(parse_opensky(&fixture("fra-opensky.json")).unwrap().len(), 6);
+        let world = parse_opensky(&fixture("world-opensky-300.json")).unwrap();
+        // Two of the 300 states have no position.
+        assert_eq!(world.len(), 298);
+        assert_eq!(world.iter().filter(|f| f.ground).count(), 150);
+    }
+
+    #[test]
+    fn readsb_fields_of_one_aircraft() {
+        let f = find(&parse_adsbfi(&fixture("fra-adsbfi.json")).unwrap(), "45cf24");
+        assert_eq!(f.source, SourceId::AdsbFi);
+        assert_eq!(f.at_ms, 1_795_826_660_001 - 28);
+        assert_eq!((f.lat, f.lon), (50.823778, 7.805862));
+        assert_eq!(f.alt_ft, Some(13_875));
+        assert!(!f.ground);
+        assert_eq!(f.gs_kt, Some(331.2));
+        assert_eq!(f.track_deg, Some(340.42));
+        assert_eq!(f.kind, FixKind::Adsb);
+        assert_eq!(f.epu_m, 3.0);
+        assert_eq!(f.callsign.as_deref(), Some("SRR6401"));
+        assert_eq!(f.reg.as_deref(), Some("OY-SYD"));
+        assert_eq!(f.type_code.as_deref(), Some("B763"));
+        assert_eq!(f.category.as_deref(), Some("A5"));
+        let lol = find(&parse_adsblol(&fixture("fra-adsblol.json")).unwrap(), "45cf24");
+        assert_eq!(lol.category.as_deref(), Some("A5"));
+    }
+
+    #[test]
+    fn readsb_ground_mlat_and_fallbacks() {
+        let lon = parse_adsbfi(&fixture("lon-adsbfi.json")).unwrap();
+        let parked = find(&lon, "40649f");
+        assert!(parked.ground);
+        assert_eq!(parked.alt_ft, None);
+        assert_eq!(parked.track_deg, None);
+        assert_eq!(parked.epu_m, 30.0);
+        // On the ground alt_baro is "ground", so altitude falls back to alt_geom.
+        assert_eq!(find(&lon, "4d228f").alt_ft, Some(550));
+        // No `track`, so `true_heading` is used.
+        assert_eq!(find(&lon, "346319").track_deg, Some(222.19));
+        let heli = find(&lon, "400f2a");
+        assert_eq!(heli.kind, FixKind::Mlat);
+        assert_eq!(heli.epu_m, 250.0);
+        // NACp 0 means the transmitter does not trust its own position.
+        assert_eq!(find(&lon, "424a66").epu_m, 18_520.0);
+        // Blank callsign.
+        assert_eq!(find(&lon, "407994").callsign, None);
+        // Ground vehicles say C2. MLAT rows carry no emitter category.
+        assert_eq!(find(&lon, "42592e").category.as_deref(), Some("C2"));
+        assert_eq!(heli.category, None);
+    }
+
+    #[test]
+    fn readsb_skips_bad_rows() {
+        let body = r#"{"now": 1000000, "ac": [
+            {"hex": "~abcdef", "lat": 1, "lon": 1, "seen_pos": 1},
+            {"hex": "abcdeg", "lat": 1, "lon": 1, "seen_pos": 1},
+            {"hex": "abcdef", "lon": 1, "seen_pos": 1},
+            {"hex": "abcdef", "lat": 91, "lon": 1, "seen_pos": 1},
+            {"hex": "abcdef", "lat": 1, "lon": -181, "seen_pos": 1},
+            {"hex": "abcdef", "lat": 1, "lon": 1, "seen_pos": 61},
+            {"hex": "abcdef", "lat": 1, "lon": 1, "seen_pos": 60, "type": "tisb_icao"}
+        ]}"#;
+        let fixes = parse_adsblol(body).unwrap();
+        assert_eq!(fixes.len(), 1);
+        assert_eq!(fixes[0].at_ms, 1_000_000 - 60_000);
+        assert_eq!(fixes[0].kind, FixKind::Tisb);
+        assert_eq!(fixes[0].epu_m, 500.0);
+    }
+
+    #[test]
+    fn flyitaly_rows_with_now_in_seconds() {
+        let fixes = parse_flyitaly(&fixture("flyitaly.json")).unwrap();
+        // The fourth aircraft's position is 75 s old.
+        assert_eq!(fixes.len(), 3);
+        let f = find(&fixes, "300789");
+        assert_eq!(f.source, SourceId::FlyItaly);
+        assert_eq!(f.at_ms, 1_792_670_400_100 - 800);
+        assert_eq!((f.alt_ft, f.gs_kt, f.track_deg), (Some(12_000), Some(310.4), Some(182.3)));
+        assert_eq!((f.kind, f.epu_m), (FixKind::Adsb, 100.0), "no nac_p, so the ADS-B default");
+        assert_eq!(
+            (f.callsign.as_deref(), f.reg.as_deref(), f.type_code.as_deref()),
+            (Some("AZA1234"), Some("EI-DTF"), Some("A320"))
+        );
+        assert_eq!(f.category.as_deref(), Some("A3"));
+        let parked = find(&fixes, "33ff12");
+        assert!(parked.ground);
+        assert_eq!(parked.alt_ft, None);
+        let mlat = find(&fixes, "3c6dd4");
+        assert_eq!((mlat.kind, mlat.epu_m), (FixKind::Mlat, 250.0));
+    }
+
+    #[test]
+    fn opensky_fields_of_one_aircraft() {
+        let f = find(&parse_opensky(&fixture("fra-opensky.json")).unwrap(), "45cf24");
+        assert_eq!(f.source, SourceId::OpenSky);
+        assert_eq!(f.at_ms, 1_795_826_656_000);
+        assert_eq!((f.lat, f.lon), (50.8179, 7.8092));
+        assert_eq!(f.alt_ft, Some(14_025));
+        assert!((f.gs_kt.unwrap() - 331.15).abs() < 0.01);
+        assert_eq!(f.track_deg, Some(340.42));
+        assert_eq!(f.kind, FixKind::Adsb);
+        assert_eq!(f.epu_m, 100.0);
+        assert_eq!(f.callsign.as_deref(), Some("SRR6401"));
+        assert_eq!(f.category, None);
+    }
+
+    #[test]
+    fn feed_errors() {
+        assert!(matches!(parse_adsbfi("<html>"), Err(FeedError::Json(_))));
+        assert!(matches!(parse_adsbfi(r#"{"ac": []}"#), Err(FeedError::Shape(_))));
+        assert!(matches!(parse_opensky(r#"{"x": 1}"#), Err(FeedError::Shape(_))));
+        assert_eq!(parse_opensky(r#"{"time": 1, "states": null}"#).unwrap(), vec![]);
+    }
+
+    #[test]
+    fn backoff_doubles_to_a_cap_and_honours_retry_after() {
+        assert_eq!(backoff_ms(0, None), 60_000);
+        assert_eq!(backoff_ms(1, None), 120_000);
+        assert_eq!(backoff_ms(4, None), 960_000);
+        assert_eq!(backoff_ms(5, None), 1_800_000);
+        assert_eq!(backoff_ms(40, None), 1_800_000);
+        assert_eq!(backoff_ms(0, Some(3_600_000)), 3_600_000);
+        assert_eq!(backoff_ms(3, Some(1_000)), 480_000);
+        assert_eq!(retry_after_ms(Some("42"), Some("7")), Some(42_000));
+        assert_eq!(retry_after_ms(None, Some("7")), Some(7_000));
+        assert_eq!(retry_after_ms(None, Some("Wed, 21 Oct 2026 07:28:00 GMT")), None);
+    }
+
+    /// One letter per slot: O OpenSky, f adsb.fi, l adsb.lol, y FlyItalyADSB.
+    fn plan(slots: &[SourceId]) -> String {
+        slots
+            .iter()
+            .map(|s| match s {
+                SourceId::OpenSky => 'O',
+                SourceId::AdsbFi => 'f',
+                SourceId::AdsbLol => 'l',
+                SourceId::FlyItaly => 'y',
+            })
+            .collect()
+    }
+
+    #[test]
+    fn cadence() {
+        let anon = Config::default();
+        let auth = Config { opensky_auth: true, ..anon };
+        let forced = Config { opensky_every_s: Some(120), ..anon };
+        let os = spec(SourceId::OpenSky);
+        assert_eq!(every_ms(os, &anon), 900_000);
+        assert_eq!(every_ms(os, &auth), 120_000);
+        assert_eq!(every_ms(os, &forced), 120_000);
+
+        let mut s = Scheduler::default();
+        let t0 = 1_000_000_000;
+        let (fi, half) = ("f".repeat(44), "f".repeat(22));
+        // OpenSky first, then adsb.fi's 44 calls with adsb.lol's one call in the middle.
+        assert_eq!(plan(&s.claim(t0, &forced)), format!("O{half}l{half}"));
+        // A minute later only adsb.fi is due. A tick that starts 2 s early still counts.
+        assert_eq!(plan(&s.claim(t0 + 60_000, &forced)), fi);
+        assert_eq!(plan(&s.claim(t0 + 118_000, &forced)), format!("O{fi}"));
+        assert_eq!(plan(&s.claim(t0 + 180_000, &forced)), format!("{half}l{half}"));
+        // With adsb.fi backing off, adsb.lol runs on its own.
+        s.sources[SourceId::AdsbFi.index()].next_due_ms = t0 + 3_600_000;
+        assert_eq!(plan(&s.claim(t0 + 360_000, &forced)), "Ol");
+    }
+
+    #[test]
+    fn flyitaly_spreads_six_calls_between_adsb_fi_calls_only_with_a_key() {
+        let keyed = Config { flyitaly_key: true, ..Config::default() };
+        let mut s = Scheduler::default();
+        let t0 = 1_000_000_000;
+        // After adsb.fi calls 4, 11, 18, 26, 33 and 40, and adsb.lol after call 22.
+        let f = |n: usize| "f".repeat(n);
+        let spread = format!("{}y{}y{}y{}l{}y{}y{}y{}", f(4), f(7), f(7), f(4), f(4), f(7), f(7), f(4));
+        assert_eq!(plan(&s.claim(t0, &keyed)), format!("O{spread}"));
+        assert_eq!(plan(&s.claim(t0 + 60_000, &keyed)), spread.replace('l', ""));
+        assert_eq!(plan(&s.claim(t0 + 120_000, &Config::default())), f(44));
+        // Without adsb.fi, FlyItalyADSB makes its six calls on its own.
+        s.sources[SourceId::AdsbFi.index()].next_due_ms = t0 + 3_600_000;
+        assert_eq!(plan(&s.claim(t0 + 180_000, &keyed)), "lyyyyyy");
+    }
+
+    #[test]
+    fn urls_carry_the_centre_and_the_spec_radius() {
+        assert_eq!(spec(SourceId::OpenSky).url(None), "https://opensky-network.org/api/states/all");
+        assert_eq!(
+            spec(SourceId::AdsbFi).url(Some((41.0, -73.0))),
+            "https://opendata.adsb.fi/api/v3/lat/41/lon/-73/dist/250"
+        );
+        assert_eq!(spec(SourceId::AdsbLol).url(Some((50.0, 8.6))), "https://api.adsb.lol/v2/point/50/8.6/250");
+        assert_eq!(
+            spec(SourceId::FlyItaly).url(Some((45.0, 9.0))),
+            "https://api.flyitalyadsb.com/v2/lat/45/lon/9/dist/500"
+        );
+    }
+
+    #[test]
+    fn a_failure_never_pulls_the_next_poll_earlier() {
+        let mut s = Scheduler::default();
+        let t0 = 1_000_000_000;
+        s.claim(t0, &Config::default());
+        let fail = PollOutcome::Failed { error: "429".into(), retry_after_ms: None };
+        s.record(SourceId::OpenSky, t0, &fail);
+        assert_eq!(s.sources[0].next_due_ms, t0 + 900_000);
+        s.record(SourceId::AdsbFi, t0, &fail);
+        s.record(SourceId::AdsbFi, t0, &fail);
+        assert_eq!(s.sources[1].next_due_ms, t0 + 120_000);
+        assert_eq!(s.sources[1].failures, 2);
+        s.record(SourceId::AdsbFi, t0, &PollOutcome::Ok { fixes: 3 });
+        assert_eq!(s.sources[1].failures, 0);
+        assert_eq!(s.sources[1].last_error.as_deref(), Some("429"));
+    }
+
+    #[test]
+    fn calls_of_one_source_start_at_least_its_gap_apart_across_ticks() {
+        let mut s = Scheduler::default();
+        let t0 = 1_000_000_000;
+        assert_eq!(s.wait_ms(SourceId::AdsbFi, t0), 0);
+        s.started(SourceId::AdsbFi, t0);
+        assert_eq!(s.wait_ms(SourceId::AdsbFi, t0 + 400), 700);
+        assert_eq!(s.wait_ms(SourceId::AdsbFi, t0 + 1_100), 0);
+        assert_eq!(s.wait_ms(SourceId::FlyItaly, t0 + 400), 0, "each source has its own gap");
+        s.started(SourceId::FlyItaly, t0);
+        assert_eq!(s.wait_ms(SourceId::FlyItaly, t0 + 1_100), 900);
+        // A new tick does not reset the gap.
+        s.claim(t0 + 500, &Config { flyitaly_key: true, ..Config::default() });
+        assert_eq!(s.wait_ms(SourceId::FlyItaly, t0 + 500), 1_500);
+    }
+
+    #[test]
+    fn a_spent_monthly_quota_stops_the_source_until_the_next_month() {
+        assert_eq!(month_quota(Some("1234"), Some(" 300000 ")), Some((1_234, 300_000)));
+        assert_eq!(month_quota(Some("1234"), None), None);
+        assert_eq!(month_quota(Some("-1"), Some("300000")), None);
+        assert_eq!(month_quota(Some("0"), Some("0")), None, "no quota is no guard");
+
+        let keyed = Config { flyitaly_key: true, ..Config::default() };
+        let nov_30 = 1_796_040_000_000; // 2026-11-30 12:00 UTC
+        let dec_1 = 1_796_083_200_000;
+        let mut s = Scheduler::default();
+        s.claim(nov_30, &keyed);
+        assert!(!s.note_quota(SourceId::FlyItaly, nov_30, 284_999, 300_000));
+        assert!(s.note_quota(SourceId::FlyItaly, nov_30, 285_000, 300_000), "95% of 300,000");
+        let st = &s.sources[SourceId::FlyItaly.index()];
+        assert_eq!((st.used_month, st.quota_month, st.next_due_ms), (Some(285_000), Some(300_000), dec_1));
+        // No FlyItalyADSB call in any tick before December. adsb.fi keeps its 44.
+        for t in (nov_30 + 60_000..dec_1 - DUE_SLACK_MS).step_by(60_000) {
+            let slots = s.claim(t, &keyed);
+            assert!(!slots.contains(&SourceId::FlyItaly), "called at {t}");
+            assert_eq!(slots.iter().filter(|&&id| id == SourceId::AdsbFi).count(), 44);
+        }
+        assert!(s.claim(dec_1, &keyed).contains(&SourceId::FlyItaly));
+        // A failure's backoff never shortens the stop, and the stop never shortens a backoff.
+        s.note_quota(SourceId::FlyItaly, dec_1 + 5 * DAY_MS, 299_000, 300_000);
+        s.record(
+            SourceId::FlyItaly,
+            dec_1 + 5 * DAY_MS,
+            &PollOutcome::Failed { error: "HTTP 429".into(), retry_after_ms: Some(60_000) },
+        );
+        assert_eq!(s.sources[SourceId::FlyItaly.index()].next_due_ms, 1_798_761_600_000, "2027-01-01");
+    }
+
+    #[test]
+    fn a_quota_spent_early_in_a_month_is_checked_again_daily() {
+        let at = |iso_ms: i64| quota_resume_ms(iso_ms);
+        // 2026-12-31 23:59:59 to 2027-01-01.
+        assert_eq!(at(1_798_761_599_000), 1_798_761_600_000);
+        // 2027-01-01 00:00 and 2027-01-02 05:00 are early in the month: the next UTC day.
+        assert_eq!(at(1_798_761_600_000), 1_798_761_600_000 + DAY_MS);
+        assert_eq!(at(1_798_866_000_000), 1_798_934_400_000);
+        // 2027-01-03 23:59:59 is still early; 2027-01-04 00:00 waits for February.
+        assert_eq!(at(1_799_020_799_000), 1_799_020_800_000);
+        assert_eq!(at(1_799_020_800_000), 1_801_440_000_000);
+        // 2028-02-29 10:00 to 2028-03-01, a leap day.
+        assert_eq!(at(1_835_431_200_000), 1_835_481_600_000);
+        for days in [-1, 0, 59, 10_957, 20_788, 2_932_896] {
+            let (y, m, d) = civil_from_days(days);
+            assert_eq!(days_from_civil(y, m, d), days, "{y}-{m}-{d}");
+        }
+    }
+
+    #[test]
+    fn token_body_is_form_encoded() {
+        assert_eq!(
+            opensky_token_body("me@x", "a b&c"),
+            "grant_type=client_credentials&client_id=me%40x&client_secret=a%20b%26c"
+        );
+    }
+}

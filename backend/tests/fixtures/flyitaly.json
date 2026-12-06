@@ -1,0 +1,69 @@
+{
+  "_comment": "Hand-written from FlyItalyADSB's documented fields, not captured from the API: https://flyitalyadsb.com/data/api/docs/fields/",
+  "now": 1792670400.1,
+  "count": 4,
+  "total": 4,
+  "ac": [
+    {
+      "hex": "300789",
+      "flight": "AZA1234 ",
+      "r": "EI-DTF",
+      "t": "A320",
+      "lat": 45.6301,
+      "lon": 8.7231,
+      "alt_baro": 12000,
+      "alt_geom": 12450,
+      "gs": 310.4,
+      "track": 182.3,
+      "baro_rate": -1216,
+      "squawk": "1000",
+      "category": "A3",
+      "type": "adsb_icao",
+      "seen_pos": 0.8,
+      "seen": 0.3
+    },
+    {
+      "hex": "33ff12",
+      "flight": "ITY2025 ",
+      "r": "EI-EIA",
+      "t": "A21N",
+      "lat": 41.8003,
+      "lon": 12.2389,
+      "alt_baro": "ground",
+      "gs": 0.0,
+      "squawk": "2000",
+      "category": "A3",
+      "type": "adsb_icao",
+      "seen_pos": 2.1,
+      "seen": 0.9
+    },
+    {
+      "hex": "3c6dd4",
+      "flight": "DLH1MW  ",
+      "r": "D-AINY",
+      "t": "A20N",
+      "lat": 44.4953,
+      "lon": 11.2911,
+      "alt_baro": 23000,
+      "gs": 420.7,
+      "track": 330.0,
+      "baro_rate": 1536,
+      "category": "A3",
+      "type": "mlat",
+      "seen_pos": 4.6,
+      "seen": 1.2
+    },
+    {
+      "hex": "4b1a2c",
+      "flight": "SWR17C  ",
+      "lat": 46.2381,
+      "lon": 8.9911,
+      "alt_baro": 37000,
+      "gs": 455.0,
+      "track": 141.0,
+      "type": "adsb_icao",
+      "seen_pos": 75.0,
+      "seen": 60.4
+    }
+  ]
+}
