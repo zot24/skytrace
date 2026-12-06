@@ -616,7 +616,8 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
         val t0 = android.os.SystemClock.elapsedRealtime()
         val base = fleet.snapshot()
         val rested = fleet.restingSnapshot()
-        val keep = favouriteAircraft.value
+        // The selected aircraft stays too: after a jump to it, the reply for the place the camera left can land first.
+        val keep = favouriteAircraft.value + listOfNotNull(selected)
         val t1 = android.os.SystemClock.elapsedRealtime()
         val next = withContext(Dispatchers.Default) { merge(base, rows, now, keep, rested) }
         val t2 = android.os.SystemClock.elapsedRealtime()
