@@ -185,6 +185,19 @@ class AreaFeedTest {
     }
 
     @Test
+    fun aReplyForThePlaceJustLeftDoesNotUseUpTheNewPlacesRetries() = runTest {
+        val stale = AreaResult.Answered(42_000L)
+        val rig = Rig(this, listOf(stale, stale, stale, fresh), nyc)
+        rig.at(50L) { jumpTo(mexico) }
+        rig.at(1_400L) { cameraIdle(mexico) }
+        rig.at(12_000L)
+        // New York's stale reply lands after the jump. Mexico City still gets both quick retries.
+        assertEquals(listOf(0L, 1_000L, 3_100L, 6_200L, 11_300L), rig.starts)
+        assertEquals(listOf(nyc, mexico, mexico, mexico, mexico), rig.views)
+        rig.stop()
+    }
+
+    @Test
     fun aFirstReplyOfOnlyParkedAircraftIsAskedAgainSoon() = runTest {
         val rig = Rig(this, listOf(AreaResult.Answered(null), fresh), nyc)
         rig.at(8_000L)

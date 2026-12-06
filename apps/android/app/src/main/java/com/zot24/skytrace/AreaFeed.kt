@@ -100,6 +100,8 @@ class AreaFeed(
     /** The next reply is the first for its place, so a stale one is asked again soon. */
     private var probeNext = true
     private var staleRetries = 0
+    /** Counts new places, so a reply that comes back after the user moved on is not taken for the new place's. */
+    private var place = 0
 
     fun viewDrawn(view: ViewBox) {
         this.view = view
@@ -152,6 +154,7 @@ class AreaFeed(
             }
             val target = jumpView?.takeIf { now < jumpUntilMs } ?: view ?: fallback()
             val probe = probeNext
+            val askedPlace = place
             probeNext = false
             earlyWanted = false
             if (refreshWanted) {
@@ -171,11 +174,12 @@ class AreaFeed(
                 }
                 throw stop
             }
-            finish(clock(), result, probe)
+            finish(clock(), result, probe && askedPlace == place)
         }
     }
 
     private fun newPlace() {
+        place += 1
         earlyWanted = true
         probeNext = true
         staleRetries = 0
