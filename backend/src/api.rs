@@ -23,6 +23,12 @@ pub const LIVE_MAX_AGE_MS: i64 = 180_000;
 const V2_POSITION_MAX_AGE_MS: i64 = 60_000;
 /// adsb.lol's largest point radius.
 const V2_MAX_RADIUS_NM: f64 = 250.0;
+/// A point query lists at most this many parked aircraft, the nearest first. On 6 December
+/// 2026 the most parked aircraft within 5 nm of one place, the app's smallest radius, were
+/// 143 around Tokyo Haneda, so the airport in view is listed whole. Within 250 nm of Los
+/// Angeles there were 835. A full row is about 230 bytes of JSON, so 200 add about 45 KB to a
+/// reply. They are half of the 400 resting aircraft the app keeps.
+const V2_PARKED_MAX: usize = 200;
 const M_PER_NM: f64 = 1_852.0;
 /// `/v1/views` lists at most this many cells.
 const VIEWED_CELLS: usize = 100;
@@ -452,18 +458,24 @@ fn put(row: &mut Map<String, Value>, key: &str, value: Value) {
     }
 }
 
-/// One aircraft in adsb.lol's v2 shape, from its served fix, with only the fields the
-/// backend holds. `None` once the fix is older than `LIVE_MAX_AGE_MS`. `alt_baro` is the
-/// altitude the feed gave, which falls back to geometric altitude when it had no
-/// barometric one.
-fn v2_row(c: &Craft, now_ms: i64) -> Option<Map<String, Value>> {
-    let f = c.served().filter(|f| f.at_ms >= now_ms - LIVE_MAX_AGE_MS)?;
+/// The fields that name an aircraft, those the backend holds.
+fn v2_names(c: &Craft) -> Map<String, Value> {
     let mut row = Map::new();
     put(&mut row, "hex", json!(c.icao));
     put(&mut row, "flight", json!(c.callsign));
     put(&mut row, "r", json!(c.reg));
     put(&mut row, "t", json!(c.type_code));
     put(&mut row, "category", json!(c.category));
+    row
+}
+
+/// One aircraft in adsb.lol's v2 shape, from its served fix, with only the fields the
+/// backend holds. `None` once the fix is older than `LIVE_MAX_AGE_MS`. `alt_baro` is the
+/// altitude the feed gave, which falls back to geometric altitude when it had no
+/// barometric one.
+fn v2_row(c: &Craft, now_ms: i64) -> Option<Map<String, Value>> {
+    let f = c.served().filter(|f| f.at_ms >= now_ms - LIVE_MAX_AGE_MS)?;
+    let mut row = v2_names(c);
     put(&mut row, "alt_baro", if f.ground { json!("ground") } else { json!(f.alt_ft) });
     put(&mut row, "gs", json!(f.gs_kt.map(round1)));
     put(&mut row, "track", json!(f.track_deg.map(round1)));
@@ -494,25 +506,72 @@ fn range_and_bearing(a: (f64, f64), b: (f64, f64)) -> (f64, f64) {
     (nm, y.atan2(x).to_degrees().rem_euclid(360.0))
 }
 
+/// Where an aircraft stands parked on the ground.
+struct Stand {
+    anchor: (f64, f64),
+    since_ms: i64,
+    last_seen_ms: i64,
+}
+
+fn parked_stand(c: &Craft) -> Option<Stand> {
+    match c.motion {
+        Motion::Stationary { anchor, since_ms, last_seen_ms, ground: true } => {
+            Some(Stand { anchor, since_ms, last_seen_ms })
+        }
+        _ => None,
+    }
+}
+
+/// An aircraft parked on the ground and silent for more than 60 s, in the same shape. Its
+/// stand is under `lastPosition`, where readsb puts an old position, with `seen_pos` the
+/// time since it was last heard, so a client that reads only `lat` and `lon` skips it.
+/// `parked_since` is when the stay began, in Unix milliseconds like the body's `now`.
+fn v2_parked_row(c: &Craft, stand: &Stand, now_ms: i64) -> Map<String, Value> {
+    let mut row = v2_names(c);
+    row.insert("alt_baro".into(), json!("ground"));
+    put(&mut row, "track", json!(c.served().and_then(|f| f.track_deg).map(round1)));
+    let age_ms = (now_ms - stand.last_seen_ms).max(0);
+    let (lat, lon) = stand.anchor;
+    row.insert("lastPosition".into(), json!({ "lat": lat, "lon": lon, "seen_pos": age_ms as f64 / 1000.0 }));
+    row.insert("parked_since".into(), json!(stand.since_ms));
+    row
+}
+
 /// adsb.lol's `/v2/point`: aircraft whose served position is at most 60 s old and within
-/// `radius_nm` of the point, with readsb's `dst` and `dir` from the point.
+/// `radius_nm` of the point, with readsb's `dst` and `dir` from the point. Then, as
+/// `v2_parked_row`, the `V2_PARKED_MAX` nearest aircraft parked on the ground whose last
+/// fix is older than that. An aircraft is listed once: a fix younger than 60 s makes it a
+/// live row again.
 pub fn v2_point(t: &Tracker, lat: f64, lon: f64, radius_nm: f64, now_ms: i64) -> Value {
-    let mut rows: Vec<(Icao, Map<String, Value>)> = t
-        .crafts()
-        .filter_map(|c| {
-            let f = c.served().filter(|f| f.at_ms >= now_ms - V2_POSITION_MAX_AGE_MS)?;
+    let mut rows: Vec<(Icao, Map<String, Value>)> = Vec::new();
+    let mut parked: Vec<(f64, f64, &Craft, Stand)> = Vec::new();
+    for c in t.crafts() {
+        if let Some(f) = c.served().filter(|f| f.at_ms >= now_ms - V2_POSITION_MAX_AGE_MS) {
             let (nm, bearing) = range_and_bearing((lat, lon), (f.lat, f.lon));
-            if nm > radius_nm {
-                return None;
+            if nm <= radius_nm
+                && let Some(row) = v2_row(c, now_ms)
+            {
+                rows.push((c.icao, with_point(row, nm, bearing)));
             }
-            let mut row = v2_row(c, now_ms)?;
-            row.insert("dst".into(), json!((nm * 1000.0).round() / 1000.0));
-            row.insert("dir".into(), json!((bearing * 10.0).round() / 10.0));
-            Some((c.icao, row))
-        })
-        .collect();
+        } else if let Some(stand) = parked_stand(c) {
+            let (nm, bearing) = range_and_bearing((lat, lon), stand.anchor);
+            if nm <= radius_nm {
+                parked.push((nm, bearing, c, stand));
+            }
+        }
+    }
+    parked.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.2.icao.cmp(&b.2.icao)));
+    for (nm, bearing, c, stand) in parked.into_iter().take(V2_PARKED_MAX) {
+        rows.push((c.icao, with_point(v2_parked_row(c, &stand, now_ms), nm, bearing)));
+    }
     rows.sort_unstable_by_key(|r| r.0);
     v2_body(rows.into_iter().map(|r| r.1).collect(), now_ms)
+}
+
+fn with_point(mut row: Map<String, Value>, nm: f64, bearing: f64) -> Map<String, Value> {
+    row.insert("dst".into(), json!((nm * 1000.0).round() / 1000.0));
+    row.insert("dir".into(), json!((bearing * 10.0).round() / 10.0));
+    row
 }
 
 /// adsb.lol's `/v2/hex`, in the order asked. An aircraft that is not live is left out, so
@@ -702,6 +761,7 @@ mod tests {
         reg: String,
         category: String,
         seen_pos: f64,
+        parked_since: i64,
     }
 
     fn app_rows(body: &Value) -> Vec<AppRow> {
@@ -717,6 +777,7 @@ mod tests {
                         "alt_baro" => v == "ground" || v.is_i64(),
                         "gs" | "track" | "lat" | "lon" | "seen_pos" | "dst" | "dir" => v.is_f64() || v.is_i64(),
                         "lastPosition" => v.is_object(),
+                        "parked_since" => v.is_i64(),
                         _ => false,
                     };
                     assert!(ok, "{k}: {v}");
@@ -745,6 +806,7 @@ mod tests {
                     reg: text("r"),
                     category: text("category"),
                     seen_pos: pos.get("seen_pos").and_then(Value::as_f64).unwrap_or(0.0),
+                    parked_since: row.get("parked_since").and_then(Value::as_i64).unwrap_or(0),
                 }
             })
             .collect()
@@ -797,6 +859,7 @@ mod tests {
                 reg: "G-EUYK".into(),
                 category: "A3".into(),
                 seen_pos: 0.63,
+                parked_since: 0,
             }
         );
         assert_eq!((baw["dst"].as_f64().unwrap(), baw["dir"].as_f64().unwrap()), (0.99, 280.2));
@@ -871,5 +934,134 @@ mod tests {
         assert_eq!(app_rows(&by_reg).iter().map(|r| r.hex.as_str()).collect::<Vec<_>>(), ["40649f"]);
         assert_eq!(v2_reg(&t, "G-EUYK", now + LIVE_MAX_AGE_MS + 1_000)["total"], 0);
         assert_eq!(v2_callsign(&t, "NOPE1", now)["ac"], json!([]));
+    }
+
+    const MIN: i64 = 60_000;
+
+    fn open_stay(icao: u32, lat: f64, lon: f64, ground: bool, since_ms: i64, last_seen_ms: i64) -> StayRow {
+        StayRow {
+            icao: i64::from(icao),
+            started_ms: since_ms,
+            lat,
+            lon,
+            ground: i64::from(ground),
+            last_seen_ms,
+            ended_ms: None,
+            callsign: Some("BAW5GU".into()),
+        }
+    }
+
+    #[test]
+    fn v2_point_lists_aircraft_parked_on_the_ground_after_they_go_quiet() {
+        let (mut t, now) = london();
+        // Three minutes of silence after a still fix on the ground parks an aircraft.
+        let later = now + 4 * MIN;
+        t.sweep(later);
+        let body = v2_point(&t, 51.47, -0.4543, 5.0, later);
+        let rows = app_rows(&body);
+        let hexes: Vec<&str> = rows.iter().map(|r| r.hex.as_str()).collect();
+        // Those that stood still on the ground: two airliners, two tower transmitters and a
+        // vehicle. 407994 and 424a66 were taxiing at 10 and 11 kt.
+        assert_eq!(hexes, ["40649f", "4081bc", "42584b", "42584c", "425957"]);
+        let ac = body["ac"].as_array().unwrap();
+        let baw = ac.iter().find(|r| r["hex"] == "40649f").unwrap();
+        let keys: Vec<&str> = baw.as_object().unwrap().keys().map(String::as_str).collect();
+        assert_eq!(
+            keys,
+            ["hex", "flight", "r", "t", "category", "alt_baro", "lastPosition", "parked_since", "dst", "dir"]
+        );
+        assert_eq!(baw["alt_baro"], "ground");
+        assert_eq!(
+            rows.iter().find(|r| r.hex == "40649f").unwrap(),
+            &AppRow {
+                hex: "40649f".into(),
+                callsign: "BAW5GU".into(),
+                lat: 51.472914,
+                lon: -0.480347,
+                alt_ft: 0.0,
+                gs_kt: 0.0,
+                track: 0.0,
+                type_code: "A320".into(),
+                reg: "G-EUYK".into(),
+                category: "A3".into(),
+                seen_pos: 240.63,
+                parked_since: now - 630,
+            }
+        );
+        assert_eq!((baw["dst"].as_f64().unwrap(), baw["dir"].as_f64().unwrap()), (0.99, 280.2));
+        // Lookups list only live aircraft.
+        assert_eq!(v2_hex(&t, &[Icao(0x40649f)], later)["total"], 0);
+        assert_eq!(v2_callsign(&t, "BAW5GU", later)["total"], 0);
+    }
+
+    #[test]
+    fn a_parked_aircraft_is_listed_once_and_turns_live_when_it_moves() {
+        let t0 = 1_800_000_000_000;
+        let mut t = Tracker::new();
+        // As after a restart: the stay is back, with its callsign and no fix.
+        t.restore_open_stays(vec![open_stay(0x40649f, 51.4745, -0.4803, true, t0, t0 + MIN)]);
+        let now = t0 + 3 * 60 * MIN;
+        let at = |t: &Tracker, ms: i64| app_rows(&v2_point(t, 51.47, -0.45, 10.0, ms));
+        let rows = at(&t, now);
+        assert_eq!(rows.len(), 1);
+        let r = &rows[0];
+        assert_eq!((r.lat, r.lon, r.alt_ft, r.callsign.as_str()), (51.4745, -0.4803, 0.0, "BAW5GU"));
+        assert_eq!((r.seen_pos, r.parked_since), (((now - t0 - MIN) / 1000) as f64, t0));
+
+        let fix = |at_ms: i64, gs: f32| Fix {
+            source: SourceId::AdsbFi,
+            icao: Icao(0x40649f),
+            at_ms,
+            lat: 51.4745,
+            lon: -0.4803,
+            alt_ft: None,
+            ground: true,
+            gs_kt: Some(gs),
+            track_deg: Some(270.0),
+            kind: crate::model::FixKind::Adsb,
+            epu_m: 10.0,
+            callsign: Some("BAW5GU".into()),
+            reg: Some("G-EUYK".into()),
+            type_code: Some("A320".into()),
+            category: Some("A3".into()),
+        };
+        // The transponder comes on at the stand: one live row, without `parked_since`.
+        t.ingest(vec![fix(now, 0.0)], now);
+        t.settle(now);
+        let rows = at(&t, now + 1_000);
+        assert_eq!(rows.len(), 1);
+        assert_eq!((rows[0].lat, rows[0].seen_pos, rows[0].parked_since), (51.4745, 1.0, 0));
+        // Quiet again: the same stay, now with its type and heading.
+        let rows = at(&t, now + 61_000);
+        assert_eq!(rows.len(), 1);
+        let r = &rows[0];
+        assert_eq!((r.parked_since, r.seen_pos, r.track), (t0, 61.0, 270.0));
+        assert_eq!((r.type_code.as_str(), r.reg.as_str(), r.category.as_str()), ("A320", "G-EUYK", "A3"));
+        // Pushback closes the stay: one live row.
+        t.ingest(vec![fix(now + 2 * MIN, 8.0)], now + 2 * MIN);
+        t.settle(now + 2 * MIN);
+        let rows = at(&t, now + 2 * MIN + 1_000);
+        assert_eq!(rows.len(), 1);
+        assert_eq!((rows[0].gs_kt, rows[0].parked_since), (8.0, 0));
+        // Moving and silent past 60 s: neither live nor parked.
+        assert_eq!(at(&t, now + 3 * MIN + 1_000), []);
+    }
+
+    #[test]
+    fn a_point_lists_only_the_nearest_200_aircraft_parked_on_the_ground() {
+        let t0 = 1_800_000_000_000;
+        let mut t = Tracker::new();
+        // 205 aircraft 0.6 nm apart going north, the farthest 123 nm out.
+        let mut stays: Vec<StayRow> =
+            (0..205).map(|i| open_stay(0x400000 + i, 51.0 + f64::from(i) * 0.01, 0.0, true, t0, t0)).collect();
+        // A stay in the air, such as a hovering helicopter's, and one 300 nm away.
+        stays.push(open_stay(0x500000, 51.0, 0.001, false, t0, t0));
+        stays.push(open_stay(0x500001, 56.0, 0.0, true, t0, t0));
+        t.restore_open_stays(stays);
+        let body = v2_point(&t, 51.0, 0.0, 250.0, t0 + 60 * MIN);
+        let hexes: Vec<String> = app_rows(&body).into_iter().map(|r| r.hex).collect();
+        let nearest: Vec<String> = (0..200).map(|i| Icao(0x400000 + i).to_string()).collect();
+        assert_eq!(hexes, nearest);
+        assert_eq!(body["total"], 200);
     }
 }

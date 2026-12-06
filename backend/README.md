@@ -71,14 +71,27 @@ The app calls adsb.lol. These routes answer the same URLs in adsb.lol's shape, s
 
 | Route | Returns |
 |---|---|
-| `GET /v2/point/{lat}/{lon}/{radius}` | Aircraft within `radius` nautical miles of the point, sorted by `hex`. The radius must be above 0 and at most 250, as on adsb.lol. |
+| `GET /v2/point/{lat}/{lon}/{radius}` | Aircraft within `radius` nautical miles of the point, sorted by `hex`, and up to 200 aircraft parked there. The radius must be above 0 and at most 250, as on adsb.lol. |
 | `GET /v2/hex/{hex,hex,...}` | The aircraft asked for, in the order asked. An address that is not 6 hex digits is skipped. |
 | `GET /v2/callsign/{callsign}` | Aircraft with that callsign, ignoring case. |
 | `GET /v2/reg/{reg}` | Aircraft with that registration, ignoring case. |
 
 The body is `{"ac": [...], "msg": "No error", "now", "total", "ctime"}`, with `now` and `ctime` in Unix milliseconds. Each row comes from the aircraft's served fix: `hex`, `flight`, `r`, `t`, `category`, `alt_baro` in feet or `"ground"`, `gs` in knots, `track` in degrees, `lat`, `lon`, and `seen_pos`, the fix's age in seconds. `category` is the ADS-B emitter category, such as `A3` or `A7` for a rotorcraft. It is the first one any readsb feed gave for the aircraft, and a later fix without one does not clear it. The app draws an aircraft by its category when its type code is missing or unknown. OpenSky sends a category only with `extended=1`, and over Frankfurt on 6 December 2026 it was 0 or 1, no information, for all 30 aircraft, so the backend does not ask for it. A point query adds `dst` in nautical miles and `dir` in degrees from the point. A field the backend does not hold is left out, never guessed: `alt_geom`, `seen`, `type`, `nac_p`, and the rest of readsb's fields. `alt_baro` falls back to the geometric altitude when a feed gave no barometric one. adsb.lol's `ptime` is left out too.
 
-readsb, which serves adsb.lol, drops a position after 60 s. So a point query lists only served fixes up to 60 s old. A lookup lists fixes up to 180 s old, like `/v1/aircraft`, and puts a position older than 60 s under `lastPosition`, as readsb does. An aircraft that is not live gets `200` with an empty `ac` and `total` 0, which is what adsb.lol answers for an aircraft it does not hear. The app then parks a favourite at its last fix. Bad point parameters get a `400` with `{"error": ...}`; adsb.lol answers a radius above 250 with a `403` in plain text.
+readsb, which serves adsb.lol, drops a position after 60 s. So a point query lists only served fixes up to 60 s old, and then parked aircraft, below. A lookup lists fixes up to 180 s old, like `/v1/aircraft`, and puts a position older than 60 s under `lastPosition`, as readsb does. An aircraft that is not live gets `200` with an empty `ac` and `total` 0, which is what adsb.lol answers for an aircraft it does not hear. The app then parks a favourite at its last fix. Bad point parameters get a `400` with `{"error": ...}`; adsb.lol answers a radius above 250 with a `403` in plain text.
+
+### Parked aircraft in a point query
+
+A point query also lists the aircraft the backend holds as parked on the ground, as in `/v1/stationary` with `ground` true, whose last fix is older than 60 s. Transponders usually go off at the gate, so without them a parked aircraft would drop off the map a minute after it went quiet. Only `/v2/point` lists them, the 200 nearest to the point, so the airport in view is listed whole. On 6 December 2026 the backend held 7,919 parked aircraft. The most within 5 nm of one place, the app's smallest radius, were 143 around Tokyo Haneda, and the most within 250 nm were 835 around Los Angeles. A parked row has about 230 bytes of JSON, so 200 add about 45 KB to a reply.
+
+A parked row keeps adsb.lol's shape and adds one field:
+
+- `alt_baro` is `"ground"`.
+- Its position, where it stopped, is under `lastPosition` with `seen_pos`, the seconds since the aircraft was last heard, as readsb gives an old position. A client that reads only `lat` and `lon` skips the row.
+- `parked_since` is when the stay began, in Unix milliseconds like `now`.
+- `hex`, `flight`, `r`, `t`, `category`, and `track` from its last fix, when the backend holds them, and `dst` and `dir`. A stay put back after a restart has only its callsign until the aircraft is heard again.
+
+An aircraft is listed once. A fix younger than 60 s makes it a live row again, without `parked_since`, and the stay goes on until a fix leaves the stand. The app reads `parked_since`, draws the aircraft as resting, and says how long it has stood there. A release of the app that does not read it takes the row as an old position on the ground: it draws the aircraft resting at its last fix with the time since its last signal, until that is 18 hours old.
 
 A served fix is only as new as the backend's last poll of that place, while adsb.lol serves positions as it hears them. On 30 November 2026, for `/v2/point/40.720/-73.980/250` right after the second of two local ticks, the backend listed 421 aircraft and adsb.lol 437, with 417 in both. The median `seen_pos` was 4.8 s from the backend and 0.27 s from adsb.lol. Moved to the same instant, the two positions of the same aircraft were 9 m apart at the median and 37 m at p90. Of the 20 aircraft only adsb.lol listed, 19 were on the ground. In a run where the place was last polled earlier in the tick, the median `seen_pos` was 34 s. The app draws an aircraft faded once its fix is 30 s old. A place someone watches gets an adsb.fi call about every 11 s. See [Places watched now](#places-watched-now) for how old its positions were.
 
@@ -218,7 +231,7 @@ Check Cloudflare's current Durable Objects pricing before you rely on these numb
 
 ## Known limits
 
-- All state lives in memory. A restart, a deploy, or an eviction keeps only the open stays and the current hour's counters. Open segments and the motion of aircraft that are not stationary start again.
+- All state lives in memory. A restart, a deploy, or an eviction keeps only the open stays and the current hour's counters. Open segments and the motion of aircraft that are not stationary start again. `stays` keeps the callsign but not the registration, type, or category, so a parked aircraft put back after a restart is listed without them until it is heard again. On 6 December 2026, 47 of 60 parked aircraft sampled had none.
 - Cloudflare hibernates an idle Durable Object after about 10 s, and hibernation discards memory. Each tick leaves about 10 s idle, so `Hub` keeps a 75 s timer pending. A pending timer makes it non-hibernateable, and those are evicted after 70 to 140 s of inactivity, which spans the gap between ticks. Cloudflare documents both figures as current behaviour, not as guarantees.
 - `/v1/aircraft` keeps a served fix for 180 s, which bridges OpenSky's 2-minute cycle with an account. Without an account OpenSky polls every 15 minutes, so an aircraft that only OpenSky sees appears for 3 minutes after each poll and is then missing until the next one.
 - adsb.fi aims only at aircraft that some feed already reported, at seeds, and at viewed cells. It does not find traffic elsewhere that OpenSky misses. Where adsb.fi hears nothing, only OpenSky reports, 2 to 15 minutes apart.
@@ -226,6 +239,6 @@ Check Cloudflare's current Durable Objects pricing before you rely on these numb
 - adsb.fi's 22 calls a tick for watched places keep about 4 separate places within 10 s, since each is due about 5 times a tick. People who watch the same area share calls. With more separate places, each is served in turn, so each waits longer. A client that requests many places can take all 22 calls, but never more, so demand keeps the other half. With 2 places watched, the rest of the world's median fix age rose about 4 s. With 5 or more, demand gets half of adsb.fi's calls. `view_every` in `src/feeds.rs` sets the share.
 - A watched place gets its calls even when demand already keeps it fresh, as it did New York. Skipping a place while its served fixes are young would leave more calls to demand.
 - A tick takes about 50 s, mostly adsb.fi's 44 calls. If a round runs past a minute, the next cron tick gets a `409` and is skipped.
-- A parked aircraft that leaves where no feed sees it keeps an open stay. The stay closes at the first fix that arrives afterwards, which can be days later and far away.
+- A parked aircraft that leaves where no feed sees it keeps an open stay, and `/v2/point` lists it as parked there. The stay closes at the first fix that arrives afterwards, which can be days later and far away.
 - The error model's age terms are guesses. Two old fixes that dead-reckon the same old track can agree with each other and outvote a fresh one. Polling the followers' circles right after adsb.fi's avoids the case where it was common.
 - `segments.points` is a few hundred bytes of JSON. SQLite suggests rowid tables for rows that large, but a `WITHOUT ROWID` table writes one row per upsert instead of two.
