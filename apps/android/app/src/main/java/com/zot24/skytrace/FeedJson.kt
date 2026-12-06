@@ -12,6 +12,8 @@ data class FeedBody(
 /**
  * An adsb.lol v2 response. A plane's age is its `seen_pos` plus however long the response sat in caches
  * since adsb.lol's `now`, capped so a fast phone clock cannot age everything out.
+ * A Skytrace backend adds `parked_since` to an aircraft parked on the ground, in the server's epoch ms. It is
+ * read as a time before `now`, so it lines up with the fix times on a phone whose clock is off.
  */
 fun parseFeed(json: String, receivedAt: Long = System.currentTimeMillis()): FeedBody? {
     val body = try {
@@ -20,7 +22,8 @@ fun parseFeed(json: String, receivedAt: Long = System.currentTimeMillis()): Feed
         return null
     }
     val list = body.optJSONArray("ac") ?: return null
-    val transitMs = body.optLong("now", 0L).let { if (it > 0L) (receivedAt - it).coerceIn(0L, MAX_TRANSIT_MS) else 0L }
+    val serverNow = body.optLong("now", 0L)
+    val transitMs = if (serverNow > 0L) (receivedAt - serverNow).coerceIn(0L, MAX_TRANSIT_MS) else 0L
     val rows = ArrayList<PlaneRow>(list.length())
     for (i in 0 until list.length()) {
         val ac = list.optJSONObject(i) ?: continue
@@ -33,6 +36,7 @@ fun parseFeed(json: String, receivedAt: Long = System.currentTimeMillis()): Feed
         if (!lat.isFinite() || !lon.isFinite()) continue
         val seenPos = (if (hasPos) ac.optDouble("seen_pos", 0.0) else last?.optDouble("seen_pos", 0.0) ?: 0.0)
         val baro = ac.opt("alt_baro")
+        val parkedSince = ac.optLong("parked_since", 0L)
         rows.add(
             PlaneRow(
                 hex = hex,
@@ -46,6 +50,11 @@ fun parseFeed(json: String, receivedAt: Long = System.currentTimeMillis()): Feed
                 reg = ac.optString("r").trim(),
                 category = ac.optString("category").trim(),
                 fixAtMs = receivedAt - transitMs - (seenPos * 1000).toLong(),
+                parkedSinceMs = when {
+                    parkedSince <= 0L -> 0L
+                    serverNow > 0L -> receivedAt - transitMs - (serverNow - parkedSince).coerceAtLeast(0L)
+                    else -> parkedSince
+                },
             ),
         )
     }
