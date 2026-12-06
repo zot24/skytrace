@@ -151,6 +151,8 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
     private var locateJob: Job? = null
     private var locateNoteJob: Job? = null
     private val locator by lazy { Locator(getApplication()) }
+    /** A quiet flight that a search pick put on the map at its last fix. It goes when the selection moves on. */
+    private var searchRested: String? = null
     private var favAttempt = 0
     private var lastTrail = 0L
     private var lastSavedCamera: String? = null
@@ -183,6 +185,14 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
             }
             prefsLoaded.complete(Unit)
         }
+        viewModelScope.launch {
+            snapshotFlow { selected }.collect { hex ->
+                val rested = searchRested ?: return@collect
+                if (hex == rested) return@collect
+                searchRested = null
+                if (rested !in favouriteAircraft.value) fleet.forgetResting(rested)
+            }
+        }
         viewModelScope.launch(Dispatchers.IO) {
             val text = getApplication<Application>().assets.open("airports.json").bufferedReader().use { it.readText() }
             val parsed = parseAirports(text)
@@ -213,13 +223,29 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
         openAirport(airport.icao)
     }
 
-    fun focusAircraft(hex: String) {
+    fun focusAircraft(hex: String, zoom: Double = 7.0) {
         val plane = fleet.one(hex, System.currentTimeMillis()) ?: return
         detailExpanded = false
         detailHidden = false
         selected = hex
         detail = toDetail(plane)
-        jump(CameraJump(plane.lat, plane.lon, 7.0))
+        jump(CameraJump(plane.lat, plane.lon, zoom))
+    }
+
+    /**
+     * Puts a search result on the map, selects it and moves there, wherever it is. A parked one rests at its stand. A
+     * quiet one, too old for the map to draw as flying, rests at its last fix until the selection moves on.
+     */
+    fun openResult(result: SearchResult) {
+        val row = result.row
+        val now = System.currentTimeMillis()
+        val drawable = row.parkedSinceMs > 0L || now - row.fixAtMs < DROP_MS
+        val held = fleet.fixAt(row.hex)
+        if (held == null || held < row.fixAtMs) {
+            fleet.upsert(listOf(row), now, if (drawable) emptySet() else setOf(row.hex))
+            if (!drawable && row.hex !in favouriteAircraft.value) searchRested = row.hex
+        }
+        focusAircraft(row.hex, if (isOnGround(row.altFt, row.gsKt)) 11.0 else 7.0)
     }
 
     fun onPlaneHit(hexes: List<String>, now: Long) {
@@ -831,9 +857,23 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /** A Skytrace backend's search over every aircraft it holds. Null on any failure, such as a backend without it. */
+    private suspend fun fetchSearch(query: String): SearchReply? = withContext(Dispatchers.IO) {
+        try {
+            val request = Request.Builder().url(searchUrl(baseUrl, query)).header("Accept", "application/json").header("User-Agent", USER_AGENT).build()
+            http.newCall(request).execute().use { response ->
+                if (response.isSuccessful) parseSearch(response.body?.string().orEmpty()) else null
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     /**
-     * Local matches across callsign, registration, hex, type code, and aircraft names.
-     * A type name such as 737 filters the map. A flight, registration, or hex also asks adsb.lol.
+     * A type name such as 737 filters the map. Anything else, on a Skytrace backend, is one search over every aircraft
+     * it holds, which also reads a flight number such as FR1234. On adsb.lol, or when that search fails, a flight,
+     * registration, or hex is one exact adsb.lol lookup, and the rest are local matches across callsign,
+     * registration, hex, type code, and aircraft names.
      */
     suspend fun searchAircraft(query: String) {
         val needle = query.trim()
@@ -844,10 +884,24 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
         }
         val match = typeMatch(needle)
         focusType(match)
-        val kind = if (match == null) lookupKind(needle) else null
+        if (match == null && feedName(baseUrl) == "skytrace" && backendSearchable(needle)) {
+            val reply = fetchSearch(needle)
+            if (reply != null) {
+                val now = System.currentTimeMillis()
+                val sightings = lastSeen.value.values
+                    .filter { sightingScore(it, needle) > 0 }
+                    .sortedByDescending { sightingScore(it, needle) }
+                aircraftHits = searchHits(needle, reply, searchPlanes(fleet.visible(now), needle), sightings, now) { lat, lon ->
+                    nearestAirport(airports, lat, lon)
+                }
+                return
+            }
+        }
+        val spaceless = needle.replace(" ", "")
+        val kind = if (match == null) lookupKind(spaceless) else null
         if (kind != null) {
-            val row = fetchFeed(lookupUrl(baseUrl, kind, needle))?.second?.rows?.firstOrNull()
-            if (row != null) fleet.upsert(listOf(row), System.currentTimeMillis(), emptySet())
+            val rows = fetchFeed(lookupUrl(baseUrl, kind, spaceless))?.second?.rows.orEmpty().take(SEARCH_ROWS)
+            if (rows.isNotEmpty()) fleet.upsert(rows, System.currentTimeMillis(), emptySet())
         }
         val now = System.currentTimeMillis()
         val planes = searchPlanes(fleet.visible(now), needle)
@@ -966,7 +1020,7 @@ fun declutter(planes: List<VisiblePlane>, view: ViewBox, zoom: Double, pins: Set
 internal fun isHelicopter(kind: Silhouette): Boolean =
     kind == Silhouette.HELI_LIGHT || kind == Silhouette.HELI_MEDIUM || kind == Silhouette.HELI_HEAVY
 
-private fun describeHit(plane: VisiblePlane): String {
+internal fun describeHit(plane: VisiblePlane): String {
     val state = when {
         plane.resting -> "resting"
         isHelicopter(plane.silhouette) -> "helicopter"

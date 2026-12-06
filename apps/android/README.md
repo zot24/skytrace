@@ -21,6 +21,8 @@ The location button asks for coarse location on its first tap. It takes one fix 
 
 Airport search reads `public/airports.json`. The Gradle build copies that file into the app assets.
 
+Aircraft search asks the Skytrace backend's `/v1/search` once the box has been still for 250 ms. It finds an aircraft anywhere the backend holds it, flying, parked, or no longer heard, by callsign, registration, or hex, ignoring case, spaces, and hyphens. A flight number with the airline's IATA code, such as `FR 1234`, finds the ICAO callsign `RYR1234`. The list shows up to 8 aircraft from the backend, then aircraft in view that only the phone matches, such as by type, then favourites this phone saw, and says how many more the backend matched. Picking an aircraft selects it and moves the map there. A parked aircraft rests at its stand, and one no feed has heard for over a minute rests at its last fix until something else is selected. When a flight number matches nothing, the list says no aircraft is transmitting that callsign right now. If at least a fifth of the airline's callsigns on the air end in letters, such as `RYR10KN`, it says how many, since such a callsign differs from the ticket's flight number. The backend counts them as it searches. A type such as 737 filters the map instead. With `https://api.adsb.lol` as the feed URL, or a backend without `/v1/search`, a flight, registration, or hex is one exact lookup, and a flight number with an IATA code finds nothing.
+
 Favourites for airports and aircraft stay on the device in DataStore. There is no account.
 
 ## Aircraft icons

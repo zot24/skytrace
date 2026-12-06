@@ -61,7 +61,7 @@ fun parseFeed(json: String, receivedAt: Long = System.currentTimeMillis()): Feed
     return FeedBody(src = "adsb.lol", stale = false, retryAfterMs = 0L, rows = rows)
 }
 
-private const val MAX_TRANSIT_MS = 10_000L
+internal const val MAX_TRANSIT_MS = 10_000L
 
 /** The circle a point query asks for. */
 data class AreaCircle(val lat: Double, val lon: Double, val radiusNm: Double)

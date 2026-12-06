@@ -317,4 +317,13 @@ sealed interface AircraftHit {
     data class Live(val hex: String, val title: String, val line: String = "live now") : AircraftHit
     data class LastSeen(val sighting: Sighting) : AircraftHit
     data class Unknown(val query: String) : AircraftHit
+
+    /** An aircraft a Skytrace backend found, anywhere in the world. */
+    data class Found(val result: SearchResult, val title: String, val line: String) : AircraftHit
+
+    /** A Skytrace backend found nothing. Not a link: there is nowhere to go. */
+    data class NotFound(val title: String, val hint: String?) : AircraftHit
+
+    /** The backend matched [count] more aircraft than the list shows. */
+    data class More(val count: Int) : AircraftHit
 }

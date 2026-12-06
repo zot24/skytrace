@@ -385,6 +385,18 @@ private fun AircraftHitRow(vm: SkyViewModel, hit: AircraftHit, dismissSearch: ()
             vm.lastSeenText(hit.sighting, System.currentTimeMillis()),
         ) { vm.showLastSeen(hit.sighting); dismissSearch() }
         is AircraftHit.Unknown -> AircraftRow(hit.query.uppercase(Locale.US), "not live right now, and this phone hasn't seen it") {}
+        is AircraftHit.Found -> AircraftRow(hit.title, hit.line) { vm.openResult(hit.result); dismissSearch() }
+        is AircraftHit.NotFound -> NoteRow(hit.title, hit.hint)
+        is AircraftHit.More -> NoteRow(null, moreLine(hit.count))
+    }
+}
+
+/** A line of text in the results that is not a link. */
+@Composable
+private fun NoteRow(title: String?, line: String?) {
+    Column(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 8.dp)) {
+        title?.let { Text(it, color = Paper, fontSize = 13.sp, fontWeight = FontWeight.Bold) }
+        line?.let { Text(it, color = Muted, fontSize = 12.sp, lineHeight = 16.sp) }
     }
 }
 

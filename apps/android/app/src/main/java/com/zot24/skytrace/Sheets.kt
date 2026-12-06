@@ -443,6 +443,7 @@ fun Credits(style: MapStyle, feed: String?, feedLicences: String, onAbout: () ->
                 "Map: ${style.credit}" + if (style == MapStyle.SATELLITE) " · CC BY-NC-SA 4.0, non-commercial" else "",
                 feedLicences,
                 "Routes: VRS standing data (CC0)" + RouteSource.snapshotLabel.let { if (it.isBlank()) "" else ", snapshot $it" },
+                "Airline codes for flight numbers: VRS standing data (CC0)",
                 "Airports: OurAirports (public domain)",
                 "METAR: NOAA Aviation Weather Center (public domain)",
                 "Aircraft icons based on Pinhead by Quincy Morgan (CC0 1.0)",

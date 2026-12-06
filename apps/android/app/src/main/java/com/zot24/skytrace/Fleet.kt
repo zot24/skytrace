@@ -118,6 +118,11 @@ class Fleet {
         return parked
     }
 
+    /** Drops [hex] when it rests at a last fix, such as a quiet flight a search put on the map. A live one stays. */
+    fun forgetResting(hex: String) {
+        resting.remove(hex)
+    }
+
     /** Main thread. A shallow copy, so a background merge never reads a map the frame loop is pruning. */
     internal fun snapshot(): Map<String, Craft> = HashMap(craft)
 

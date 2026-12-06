@@ -261,7 +261,7 @@ fun restingLine(parkedSinceMs: Long, lastSignalMs: Long?, nowMs: Long, zone: Tim
         "last signal ${agoLabel((nowMs - (lastSignalMs ?: nowMs)).coerceAtLeast(0L))}"
     }
 
-private fun span(ms: Long): String {
+internal fun span(ms: Long): String {
     val minutes = (ms / 60_000L).coerceAtLeast(0L)
     return when {
         minutes >= 48 * 60 -> "${minutes / (24 * 60)} d ${minutes % (24 * 60) / 60} h"
