@@ -1,0 +1,207 @@
+package com.zot24.skytrace
+
+import android.os.SystemClock
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.rotate
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.delay
+import kotlin.math.cos
+import kotlin.math.sin
+
+/** Room the map buttons need between the header and the bottom sheet, margins included. */
+val MAP_BUTTONS_HEIGHT: Dp = 48.dp + 16.dp
+
+/** How long a failure note stays up. The button keeps its gold ring until a reply comes. */
+private const val NOTE_MS = 5_000L
+
+/** The line beside the refresh button, or null for none. [nowMs] is on [SystemClock.elapsedRealtime]. */
+fun refreshNote(state: RefreshState, nowMs: Long): String? = when (state) {
+    is RefreshState.Held -> {
+        val seconds = (state.atMs - nowMs + 999L) / 1_000L
+        if (seconds > 0L) "Retrying in $seconds s" else "Retrying…"
+    }
+    RefreshState.Failed -> "Couldn't load aircraft"
+    else -> null
+}
+
+/** Round buttons over the map, bottom right, above whatever sheet is open. */
+@Composable
+fun MapButtons(refresh: RefreshState, onRefresh: () -> Unit, modifier: Modifier = Modifier) {
+    Column(modifier, horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        RefreshRow(refresh, onRefresh)
+    }
+}
+
+@Composable
+private fun RefreshRow(state: RefreshState, onRefresh: () -> Unit) {
+    var now by remember { mutableLongStateOf(SystemClock.elapsedRealtime()) }
+    var failedNote by remember { mutableStateOf(false) }
+    LaunchedEffect(state) {
+        if (state == RefreshState.Failed) {
+            failedNote = true
+            delay(NOTE_MS)
+            failedNote = false
+        }
+        while (state is RefreshState.Held) {
+            now = SystemClock.elapsedRealtime()
+            delay(250L)
+        }
+    }
+    val note = refreshNote(state, now)?.takeIf { state != RefreshState.Failed || failedNote }
+    val busy = state == RefreshState.Busy
+    val spin = rememberInfiniteTransition(label = "refresh")
+    val angle by spin.animateFloat(0f, 360f, infiniteRepeatable(tween(900, easing = LinearEasing)), label = "refresh-angle")
+    val failed = state == RefreshState.Failed
+    ButtonRow(note, null, null) {
+        RoundButton(
+            description = "Refresh aircraft",
+            state = when (state) {
+                RefreshState.Busy -> "Loading"
+                is RefreshState.Held -> "Waiting"
+                RefreshState.Failed -> "Failed"
+                RefreshState.Idle -> null
+            },
+            ring = if (failed) SheetGold else SheetLine,
+            onClick = onRefresh,
+        ) {
+            val tint = when {
+                busy || failed -> SheetGold
+                state is RefreshState.Held -> SheetMuted
+                else -> SheetPaper
+            }
+            if (busy) rotate(angle) { refreshGlyph(tint) } else refreshGlyph(tint)
+        }
+    }
+}
+
+/** A note pill, with an optional action, to the left of a button. */
+@Composable
+internal fun ButtonRow(note: String?, action: String?, onAction: (() -> Unit)?, button: @Composable () -> Unit) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        if (note != null) {
+            Row(
+                Modifier
+                    .widthIn(max = 260.dp)
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(SheetPanel)
+                    .border(1.dp, SheetLine, RoundedCornerShape(999.dp))
+                    .padding(horizontal = 12.dp, vertical = 7.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(note, color = SheetPaper, fontSize = 12.sp, maxLines = 2)
+                if (action != null && onAction != null) {
+                    Text(
+                        action,
+                        color = SheetGold,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.padding(start = 10.dp).clickable(onClick = onAction),
+                    )
+                }
+            }
+            Spacer(Modifier.width(8.dp))
+        }
+        button()
+    }
+}
+
+@Composable
+internal fun RoundButton(
+    description: String,
+    state: String?,
+    ring: Color,
+    onClick: () -> Unit,
+    glyph: DrawScope.() -> Unit,
+) {
+    Box(
+        Modifier
+            .size(48.dp)
+            .clip(CircleShape)
+            .background(SheetPanel)
+            .border(1.dp, ring, CircleShape)
+            .clickable(onClick = onClick)
+            .semantics {
+                contentDescription = description
+                role = Role.Button
+                if (state != null) stateDescription = state
+            },
+        contentAlignment = Alignment.Center,
+    ) {
+        Canvas(Modifier.size(24.dp)) { glyph() }
+    }
+}
+
+/** A circular arrow, open at the top right. */
+private fun DrawScope.refreshGlyph(tint: Color) {
+    val r = 7.dp.toPx()
+    val stroke = 2.dp.toPx()
+    val start = 30f
+    val sweep = 290f
+    drawArc(
+        tint,
+        startAngle = start,
+        sweepAngle = sweep,
+        useCenter = false,
+        topLeft = Offset(center.x - r, center.y - r),
+        size = androidx.compose.ui.geometry.Size(2 * r, 2 * r),
+        style = Stroke(stroke, cap = StrokeCap.Round),
+    )
+    val end = Math.toRadians((start + sweep).toDouble())
+    val tip = Offset(center.x + r * cos(end).toFloat(), center.y + r * sin(end).toFloat())
+    // Clockwise along the arc, and out from the centre.
+    val along = Offset(-sin(end).toFloat(), cos(end).toFloat())
+    val out = Offset(cos(end).toFloat(), sin(end).toFloat())
+    val head = 3.6.dp.toPx()
+    val arrow = Path().apply {
+        moveTo(tip.x + along.x * head, tip.y + along.y * head)
+        lineTo(tip.x + out.x * head - along.x * head * 0.2f, tip.y + out.y * head - along.y * head * 0.2f)
+        lineTo(tip.x - out.x * head - along.x * head * 0.2f, tip.y - out.y * head - along.y * head * 0.2f)
+        close()
+    }
+    drawPath(arrow, tint)
+}
