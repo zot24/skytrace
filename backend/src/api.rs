@@ -463,6 +463,7 @@ fn v2_row(c: &Craft, now_ms: i64) -> Option<Map<String, Value>> {
     put(&mut row, "flight", json!(c.callsign));
     put(&mut row, "r", json!(c.reg));
     put(&mut row, "t", json!(c.type_code));
+    put(&mut row, "category", json!(c.category));
     put(&mut row, "alt_baro", if f.ground { json!("ground") } else { json!(f.alt_ft) });
     put(&mut row, "gs", json!(f.gs_kt.map(round1)));
     put(&mut row, "track", json!(f.track_deg.map(round1)));
@@ -699,6 +700,7 @@ mod tests {
         track: f64,
         type_code: String,
         reg: String,
+        category: String,
         seen_pos: f64,
     }
 
@@ -711,7 +713,7 @@ mod tests {
                 let row = row.as_object().unwrap();
                 for (k, v) in row {
                     let ok = match k.as_str() {
-                        "hex" | "flight" | "r" | "t" => v.as_str().is_some_and(|s| !s.is_empty()),
+                        "hex" | "flight" | "r" | "t" | "category" => v.as_str().is_some_and(|s| !s.is_empty()),
                         "alt_baro" => v == "ground" || v.is_i64(),
                         "gs" | "track" | "lat" | "lon" | "seen_pos" | "dst" | "dir" => v.is_f64() || v.is_i64(),
                         "lastPosition" => v.is_object(),
@@ -741,6 +743,7 @@ mod tests {
                     track: num("track").or(num("true_heading")).unwrap_or(0.0),
                     type_code: text("t"),
                     reg: text("r"),
+                    category: text("category"),
                     seen_pos: pos.get("seen_pos").and_then(Value::as_f64).unwrap_or(0.0),
                 }
             })
@@ -775,7 +778,10 @@ mod tests {
         let ac = heathrow["ac"].as_array().unwrap();
         let baw = &ac[0];
         let keys: Vec<&str> = baw.as_object().unwrap().keys().map(String::as_str).collect();
-        assert_eq!(keys, ["hex", "flight", "r", "t", "alt_baro", "gs", "lat", "lon", "seen_pos", "dst", "dir"]);
+        assert_eq!(
+            keys,
+            ["hex", "flight", "r", "t", "category", "alt_baro", "gs", "lat", "lon", "seen_pos", "dst", "dir"]
+        );
         assert_eq!(baw["alt_baro"], "ground");
         assert_eq!(
             rows[0],
@@ -789,6 +795,7 @@ mod tests {
                 track: 0.0,
                 type_code: "A320".into(),
                 reg: "G-EUYK".into(),
+                category: "A3".into(),
                 seen_pos: 0.63,
             }
         );
@@ -798,8 +805,10 @@ mod tests {
             (east["hex"].as_str(), east["dst"].as_f64(), east["dir"].as_f64()),
             (Some("42584b"), Some(0.274), Some(82.7))
         );
-        // No callsign in the feed: `flight` is left out, and the app reads "".
+        // No callsign or category in the feed: `flight` and `category` are left out, and the
+        // app reads "".
         assert!(!east.as_object().unwrap().contains_key("flight"));
+        assert!(!east.as_object().unwrap().contains_key("category"));
         // A flying one has a number for `alt_baro`, and its speed and track.
         let flying = app_rows(&wide).into_iter().find(|r| r.hex == "407477").unwrap();
         assert_eq!(

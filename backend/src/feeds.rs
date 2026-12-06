@@ -244,6 +244,7 @@ fn readsb_fix(source: SourceId, now_ms: f64, row: &Value) -> Option<Fix> {
         callsign: text(&row["flight"]),
         reg: text(&row["r"]),
         type_code: text(&row["t"]),
+        category: text(&row["category"]),
     })
 }
 
@@ -283,6 +284,9 @@ fn opensky_fix(state: &Value) -> Option<Fix> {
         callsign: text(at(1)),
         reg: None,
         type_code: None,
+        // OpenSky sends a category only with `extended=1`. Over Frankfurt on 6 December 2026 it
+        // was 0 or 1, no information, for all 30 aircraft, so the backend does not ask for it.
+        category: None,
     })
 }
 
@@ -580,6 +584,9 @@ mod tests {
         assert_eq!(f.callsign.as_deref(), Some("SRR6401"));
         assert_eq!(f.reg.as_deref(), Some("OY-SYD"));
         assert_eq!(f.type_code.as_deref(), Some("B763"));
+        assert_eq!(f.category.as_deref(), Some("A5"));
+        let lol = find(&parse_adsblol(&fixture("fra-adsblol.json")).unwrap(), "45cf24");
+        assert_eq!(lol.category.as_deref(), Some("A5"));
     }
 
     #[test]
@@ -601,6 +608,9 @@ mod tests {
         assert_eq!(find(&lon, "424a66").epu_m, 18_520.0);
         // Blank callsign.
         assert_eq!(find(&lon, "407994").callsign, None);
+        // Ground vehicles say C2. MLAT rows carry no emitter category.
+        assert_eq!(find(&lon, "42592e").category.as_deref(), Some("C2"));
+        assert_eq!(heli.category, None);
     }
 
     #[test]
@@ -635,6 +645,7 @@ mod tests {
             (f.callsign.as_deref(), f.reg.as_deref(), f.type_code.as_deref()),
             (Some("AZA1234"), Some("EI-DTF"), Some("A320"))
         );
+        assert_eq!(f.category.as_deref(), Some("A3"));
         let parked = find(&fixes, "33ff12");
         assert!(parked.ground);
         assert_eq!(parked.alt_ft, None);
@@ -654,6 +665,7 @@ mod tests {
         assert_eq!(f.kind, FixKind::Adsb);
         assert_eq!(f.epu_m, 100.0);
         assert_eq!(f.callsign.as_deref(), Some("SRR6401"));
+        assert_eq!(f.category, None);
     }
 
     #[test]

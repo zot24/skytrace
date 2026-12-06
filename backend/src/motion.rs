@@ -152,6 +152,7 @@ mod tests {
             callsign: None,
             reg: None,
             type_code: None,
+            category: None,
         }
     }
 

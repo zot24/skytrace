@@ -132,6 +132,8 @@ pub struct Fix {
     pub callsign: Option<String>,
     pub reg: Option<String>,
     pub type_code: Option<String>,
+    /// The ADS-B emitter category, such as `A3` or `A7` for a rotorcraft.
+    pub category: Option<String>,
 }
 
 /// Position uncertainty in metres. NACp is the 95% containment radius that an ADS-B

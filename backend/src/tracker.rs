@@ -236,6 +236,9 @@ pub struct Craft {
     pub callsign: Option<String>,
     pub reg: Option<String>,
     pub type_code: Option<String>,
+    /// The first emitter category any feed gave. It does not change in flight, and a feed
+    /// without one does not clear it.
+    pub category: Option<String>,
     dirty: bool,
     /// `last_seen_ms` of the open stay as last written.
     stay_written_ms: i64,
@@ -252,6 +255,7 @@ impl Craft {
             callsign: None,
             reg: None,
             type_code: None,
+            category: None,
             dirty: false,
             stay_written_ms: i64::MIN,
         }
@@ -471,6 +475,9 @@ impl Tracker {
                 if new.is_some() {
                     held.clone_from(new);
                 }
+            }
+            if craft.category.is_none() {
+                craft.category.clone_from(&fix.category);
             }
             let h = self.stats.get(fix.source, now_ms);
             h.fixes += 1;
@@ -738,6 +745,7 @@ mod tests {
             callsign: Some("BAW5GU".into()),
             reg: None,
             type_code: None,
+            category: None,
         }
     }
 
@@ -790,6 +798,23 @@ mod tests {
             .collect();
         assert_eq!(segments, [(0, 10 * MIN)]);
         assert!(t.craft(Icao(0x40649f)).unwrap().segment.is_some());
+    }
+
+    #[test]
+    fn the_first_emitter_category_stays_when_later_feeds_lack_one() {
+        let t0 = 1_800_000_000_000;
+        let mut t = Tracker::new();
+        let heli = |at_ms: i64, source: SourceId, category: Option<&str>| Fix {
+            source,
+            category: category.map(str::to_string),
+            ..ground_fix(at_ms, 0.0, 51.47)
+        };
+        t.ingest(vec![heli(t0, SourceId::OpenSky, None)], t0);
+        assert_eq!(t.craft(Icao(0x40649f)).unwrap().category, None);
+        t.ingest(vec![heli(t0 + 1_000, SourceId::AdsbFi, Some("A7"))], t0 + 1_000);
+        t.ingest(vec![heli(t0 + 2_000, SourceId::OpenSky, None)], t0 + 2_000);
+        t.ingest(vec![heli(t0 + 3_000, SourceId::AdsbLol, Some("A1"))], t0 + 3_000);
+        assert_eq!(t.craft(Icao(0x40649f)).unwrap().category.as_deref(), Some("A7"));
     }
 
     #[test]
