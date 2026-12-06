@@ -214,6 +214,7 @@ impl DurableObject for Hub {
             Route::V2Hex { icaos } => respond(200, &api::v2_hex(&self.tracker.borrow(), &icaos, now)),
             Route::V2Callsign { callsign } => respond(200, &api::v2_callsign(&self.tracker.borrow(), &callsign, now)),
             Route::V2Reg { reg } => respond(200, &api::v2_reg(&self.tracker.borrow(), &reg, now)),
+            Route::Search { query, limit } => respond(200, &api::search(&self.tracker.borrow(), &query, limit, now)),
         }
     }
 }

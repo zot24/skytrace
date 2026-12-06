@@ -58,6 +58,7 @@ Every response is JSON with `access-control-allow-origin: *`. Bad input gets a `
 | `GET /v1/aircraft/{icao}` | `live` (the row above, or `null` when the fix is older than 180 s), `last` (the last served row at any age), `motion`, each feed's latest fix with its `deviation_m` from the served fix and whether it was an `outlier`, and the last 10 `stays`. `404` when the aircraft is unknown. |
 | `GET /v1/aircraft/{icao}/history?from=&to=` | `stays` and `segments` that overlap the window, the open in-memory segment included. `from` and `to` are Unix milliseconds. The default window is the last 24 hours, and the longest is 7 days. |
 | `GET /v1/sources` | For each feed: `next_due_ms`, `failures`, `last_error`, `used_month` and `quota_month` when the feed reports them, and this hour's counters. Then `hours`, the stored `source_hours` rows of the last 24 hours. |
+| `GET /v1/search?q=&limit=` | Aircraft whose callsign, registration or ICAO address matches `q`, live, parked or quiet, with what a result row and a map need. A flight number such as `FR1234` also finds `RYR1234`. See [Search](#search). |
 | `GET /v1/views` | `active_views`, how many places were requested in the last 30 s, and `cells`, the 100 most viewed 2° cells with their centre `lat` and `lon`, their view `weight`, and whether they are `active`, viewed in the last 30 s. It lists cells only, never the points requested, since a point can be where someone stands. |
 | `GET /health` | Aircraft counts and the last tick's log line. |
 
@@ -94,6 +95,37 @@ A parked row keeps adsb.lol's shape and adds one field:
 An aircraft is listed once. A fix younger than 60 s makes it a live row again, without `parked_since`, and the stay goes on until a fix leaves the stand. The app reads `parked_since`, draws the aircraft as resting, and says how long it has stood there. A release of the app that does not read it takes the row as an old position on the ground: it draws the aircraft resting at its last fix with the time since its last signal, until that is 18 hours old.
 
 A served fix is only as new as the backend's last poll of that place, while adsb.lol serves positions as it hears them. On 30 November 2026, for `/v2/point/40.720/-73.980/250` right after the second of two local ticks, the backend listed 421 aircraft and adsb.lol 437, with 417 in both. The median `seen_pos` was 4.8 s from the backend and 0.27 s from adsb.lol. Moved to the same instant, the two positions of the same aircraft were 9 m apart at the median and 37 m at p90. Of the 20 aircraft only adsb.lol listed, 19 were on the ground. In a run where the place was last polled earlier in the tick, the median `seen_pos` was 34 s. The app draws an aircraft faded once its fix is 30 s old. A place someone watches gets an adsb.fi call about every 11 s. See [Places watched now](#places-watched-now) for how old its positions were.
+
+## Search
+
+`/v1/search` looks through every aircraft the backend holds: live ones, parked ones, and quiet ones that no feed has heard for over 180 s. It matches `q` against the callsign, the registration and the ICAO address. Case and everything other than letters and digits are ignored, so `ec mxv` finds `EC-MXV`. Zeros at the start of a callsign's number count as nothing, as VRS standing data normalises callsigns, so `IBE317` finds `IBE0317` and the reverse. `q` must have 2 to 16 letters and digits. `limit` is 10 by default and at most 25.
+
+Exact matches come first, then values that start with `q`, then, when `q` has 3 or more letters and digits, values that contain it. Within each, a match on `q` as typed comes before one on a flight number, a callsign before a registration before an address, live before parked before quiet, and shorter values first.
+
+A flight number with the airline's IATA code, such as `FR1234`, `FR 1234` or `ba 117`, is also read as the callsign the airline's ICAO code gives: `RYR1234`, `BAW117`. An IATA code can belong to more than one airline, and each is tried: `BA117` tries `BAW117` and `SHT117`, British Airways Shuttle. A flight number is a 2-character code, then 1 to 4 digits after any leading zeros, then at most 2 letters. The codes are the 1,375 airlines with both codes in the airlines table of [VRS standing data](https://github.com/vradarserver/standing-data) (CC0), kept in `data/airlines.tsv`. `scripts/update-airlines.sh` rebuilds that file. The mapping lives here rather than in the app, so it changes without an app release and serves every client, and the same pass over the aircraft counts each airline's callsigns, below.
+
+The body is `{"now_ms", "q", "tried", "airlines", "total", "results"}`. `q` is the query as matched, `tried` is `q` and the callsigns its flight number stands for, `total` counts every match, and `results` holds the first `limit`. Each row has `icao`, `callsign`, `reg`, `type`, `category`, `state`, `lat`, `lon`, `alt_ft`, `ground`, `gs_kt`, `track`, `fix_ms`, `age_s`, `match` (`exact`, `prefix` or `contains`), `field` (`callsign`, `reg` or `icao`), and `via`, the IATA code, when the match was on a flight number. `state` is one of:
+
+- `live`: the served fix is at most 180 s old, as in `/v1/aircraft`.
+- `parked`: on the ground in an open stay and not live, as a point query lists it. The position is where it stopped, `fix_ms` is when it was last heard, and `parked_since_ms` is when the stay began. `alt_ft` and `gs_kt` are null.
+- `quiet`: neither, such as a flight beyond every feed's reach. The position is its served fix, `age_s` old. The tracker drops an aircraft that is not parked after 30 minutes of silence.
+
+Parked aircraft are listed because people look for a flight that has landed, and for an airframe by its registration. `/v2/callsign` answers as adsb.lol does, live aircraft only, so a parked aircraft with its transponder off is not found there: on 6 December 2026, `/v2/callsign/IBE04BH` was empty while IBE04BH stood parked at Barcelona. A parked aircraft keeps the callsign of the flight that brought it, which can be days old, so its row says `parked` and since when, and it comes after a live aircraft with the same match. That evening 7,453 of the 7,656 parked aircraft that were not live had a callsign. A stay put back after a restart has only its callsign, so its registration finds it only once a feed hears it again.
+
+`airlines` lists each airline that `q` names, by an IATA code or by an ICAO code followed by a digit, with `icao`, and `iata` and `name` when VRS lists them. `live` counts its live aircraft whose callsign is the code and digits, perhaps with letters after them. `alphanumeric` counts those with letters after the digits, and `example` is the first in alphabetical order. Such a callsign, like easyJet's `EZY12KP`, does not carry the flight number on the ticket, so no flight number finds it. On 6 December 2026 at 21:00 UTC, 1,559 of the 7,246 live airline callsigns with an IATA code were alphanumeric: 295 of Ryanair's 320, 103 of easyJet's 105, 48 of Vueling's 56 and 27 of Iberia's 41, while Delta, American, United and Southwest had none. VRS standing data keys its routes by callsign, and its flight number column is the callsign's own digits, so it does not say which flight number an alphanumeric callsign carries. Matching routes instead would be a guess: of all 1,600 live alphanumeric callsigns, 579 had no VRS route, and 737 shared their route with two or more numeric callsigns of the same airline.
+
+The IATA code on a ticket belongs to the airline that sells the flight. When another airline of the group flies it, such as easyJet Europe for some `U2` flights, the callsign carries that airline's ICAO code, which the table does not link to the ticket's code.
+
+On a copy of the backend's aircraft from 6 December 2026, 11,204 live and 7,656 parked:
+
+| Typed | Queries | Found in the first 10 | Listed first |
+|---|---|---|---|
+| A numeric airline callsign's flight number with its IATA code, as `FR1234` and as `fr 1234` | 11,374 | 11,374 | 11,350 |
+| A live callsign, in lower case | 11,070 | | 11,017 |
+| A live registration, without its hyphen, in lower case | 11,154 | 10,970 | |
+| A parked aircraft's callsign | 7,345 | 7,307 | |
+
+Each aircraft keeps its callsign and registration in the form a search compares, built again only when a feed changes them. A search reads every aircraft once, as a point query does. On that copy, in a native release build, a search took about 1.7 ms and `/v2/point` around London at 250 nm 7.9 ms. `cargo test --release search_cost -- --ignored --nocapture` times one over 23,000 made-up aircraft.
 
 ## How one fix is chosen
 

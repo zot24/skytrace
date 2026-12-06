@@ -9,6 +9,7 @@ use crate::feeds;
 use crate::fuse;
 use crate::model::{Bbox, EARTH_RADIUS_M, Fix, Icao, SourceId};
 use crate::motion::Motion;
+use crate::search::{self, Found, Key, Query};
 use crate::tracker::{Craft, SourceHourRow, StayRow, Tracker};
 
 const DAY_MS: i64 = 24 * 3_600_000;
@@ -32,6 +33,10 @@ const V2_PARKED_MAX: usize = 200;
 const M_PER_NM: f64 = 1_852.0;
 /// `/v1/views` lists at most this many cells.
 const VIEWED_CELLS: usize = 100;
+/// `/v1/search` lists this many aircraft unless `limit` asks for fewer or more, up to
+/// `SEARCH_MAX`. A row is about 330 bytes of JSON, so 25 rows are about 8 KB.
+const SEARCH_DEFAULT: usize = 10;
+const SEARCH_MAX: usize = 25;
 
 /// The `V2` routes answer adsb.lol's URLs in its shape. `V2Point::boxes` bound the circle,
 /// for views. `V2Hex` drops addresses that do not parse, which adsb.lol answers with no
@@ -50,6 +55,7 @@ pub enum Route {
     V2Hex { icaos: Vec<Icao> },
     V2Callsign { callsign: String },
     V2Reg { reg: String },
+    Search { query: Query, limit: usize },
 }
 
 impl Route {
@@ -99,6 +105,18 @@ pub fn route(method: &str, path: &str, query: &[(String, String)], now_ms: i64) 
         }
         ["v1", "sources"] => Route::Sources,
         ["v1", "views"] => Route::Views,
+        ["v1", "search"] => {
+            let query = Query::parse(param("q").ok_or_else(|| bad("q is required"))?).map_err(bad)?;
+            let limit = match param("limit") {
+                None => SEARCH_DEFAULT,
+                Some(v) => v
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|n| (1..=SEARCH_MAX).contains(n))
+                    .ok_or_else(|| bad(format!("limit must be a whole number from 1 to {SEARCH_MAX}")))?,
+            };
+            Route::Search { query, limit }
+        }
         ["v2", "point", lat, lon, radius] => parse_point(lat, lon, radius)?,
         ["v2", "hex", list] => {
             let mut icaos: Vec<Icao> = Vec::new();
@@ -597,6 +615,165 @@ pub fn v2_reg(t: &Tracker, reg: &str, now_ms: i64) -> Value {
     v2_matching(t, now_ms, |c| c.reg.as_deref(), reg.trim())
 }
 
+/// What `/v1/search` says an aircraft is doing, in the order it lists them.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+enum SearchState {
+    /// Its served fix is at most `LIVE_MAX_AGE_MS` old.
+    Live,
+    /// Parked on the ground, as `/v2/point` lists it, and not live.
+    Parked,
+    /// Held but neither: silent for over 180 s and not parked, such as a flight out of reach
+    /// of every feed. The tracker drops one after `LOST_MS` of silence.
+    Quiet,
+}
+
+impl SearchState {
+    fn name(self) -> &'static str {
+        match self {
+            SearchState::Live => "live",
+            SearchState::Parked => "parked",
+            SearchState::Quiet => "quiet",
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct SearchRow<'a> {
+    icao: Icao,
+    callsign: Option<&'a str>,
+    reg: Option<&'a str>,
+    #[serde(rename = "type")]
+    type_code: Option<&'a str>,
+    category: Option<&'a str>,
+    state: &'static str,
+    lat: f64,
+    lon: f64,
+    alt_ft: Option<i32>,
+    ground: bool,
+    gs_kt: Option<f64>,
+    track: Option<f64>,
+    fix_ms: i64,
+    age_s: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    parked_since_ms: Option<i64>,
+    #[serde(rename = "match")]
+    tier: &'static str,
+    field: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    via: Option<&'static str>,
+}
+
+/// A parked aircraft is where it stopped, as of when it was last heard. Any other is at its
+/// served fix, or where a stay put back after a restart stood. `None` without a position.
+fn search_row<'a>(c: &'a Craft, state: SearchState, found: Found, query: &Query, now_ms: i64) -> Option<SearchRow<'a>> {
+    let mut row = SearchRow {
+        icao: c.icao,
+        callsign: c.callsign.as_deref(),
+        reg: c.reg.as_deref(),
+        type_code: c.type_code.as_deref(),
+        category: c.category.as_deref(),
+        state: state.name(),
+        lat: 0.0,
+        lon: 0.0,
+        alt_ft: None,
+        ground: true,
+        gs_kt: None,
+        track: c.served().and_then(|f| f.track_deg).map(round1),
+        fix_ms: 0,
+        age_s: 0.0,
+        parked_since_ms: None,
+        tier: found.tier.name(),
+        field: found.field.name(),
+        via: found.via.map(|i| query.flights[i].airline.iata),
+    };
+    match (state, parked_stand(c), c.served(), c.motion) {
+        (SearchState::Parked, Some(stand), _, _) => {
+            (row.lat, row.lon) = stand.anchor;
+            row.fix_ms = stand.last_seen_ms;
+            row.parked_since_ms = Some(stand.since_ms);
+        }
+        (_, _, Some(f), _) => {
+            (row.lat, row.lon, row.alt_ft, row.ground) = (f.lat, f.lon, f.alt_ft, f.ground);
+            row.gs_kt = f.gs_kt.map(round1);
+            row.fix_ms = f.at_ms;
+        }
+        (_, _, None, Motion::Stationary { anchor, last_seen_ms, ground, .. }) => {
+            (row.lat, row.lon, row.ground, row.fix_ms) = (anchor.0, anchor.1, ground, last_seen_ms);
+        }
+        _ => return None,
+    }
+    row.age_s = ((now_ms - row.fix_ms).max(0) as f64 / 100.0).round() / 10.0;
+    Some(row)
+}
+
+/// Every aircraft the tracker holds whose callsign, registration or ICAO address matches
+/// `query`: exact matches, then prefixes, then values that contain it. Within each, a match
+/// on the query as typed comes before one on a flight number's callsign, then callsign before
+/// registration before address, live before parked before quiet, and shorter values first.
+/// `total` counts every match, `results` holds the first `limit`. `airlines` counts, for each
+/// airline the query names, its live aircraft and those that send an alphanumeric callsign.
+pub fn search(t: &Tracker, query: &Query, limit: usize, now_ms: i64) -> Value {
+    struct Hit<'a> {
+        rank: (search::Tier, bool, search::Field),
+        state: SearchState,
+        value: Key,
+        row: SearchRow<'a>,
+    }
+    let order = |a: &Hit, b: &Hit| {
+        (a.rank, a.state, a.value.len(), a.value.as_bytes(), a.row.icao).cmp(&(
+            b.rank,
+            b.state,
+            b.value.len(),
+            b.value.as_bytes(),
+            b.row.icao,
+        ))
+    };
+    let mut counts = query.airline_counts();
+    let mut hits: Vec<Hit> = Vec::new();
+    for c in t.crafts() {
+        search::count_callsign(&mut counts, &c.names, || is_live(c, now_ms));
+        let Some(found) = query.find(&c.names) else { continue };
+        let live = is_live(c, now_ms);
+        let state = match (live, parked_stand(c)) {
+            (true, _) => SearchState::Live,
+            (false, Some(_)) => SearchState::Parked,
+            (false, None) => SearchState::Quiet,
+        };
+        if let Some(row) = search_row(c, state, found, query, now_ms) {
+            hits.push(Hit { rank: found.rank(), state, value: c.names.value(found.field), row });
+        }
+    }
+    let total = hits.len();
+    if hits.len() > limit {
+        hits.select_nth_unstable_by(limit, order);
+        hits.truncate(limit);
+    }
+    hits.sort_unstable_by(order);
+    let tried: Vec<&str> =
+        std::iter::once(query.typed()).chain(query.flights.iter().map(search::Flight::callsign)).collect();
+    let airlines: Vec<Value> = counts
+        .iter()
+        .map(|n| {
+            json!({
+                "icao": std::str::from_utf8(&n.icao).unwrap_or(""),
+                "iata": n.airline.map(|a| a.iata),
+                "name": n.airline.map(|a| a.name),
+                "live": n.live,
+                "alphanumeric": n.alphanumeric,
+                "example": n.example.as_ref().map(Key::as_str),
+            })
+        })
+        .collect();
+    json!({
+        "now_ms": now_ms,
+        "q": query.typed(),
+        "tried": tried,
+        "airlines": airlines,
+        "total": total,
+        "results": hits.into_iter().map(|h| h.row).collect::<Vec<_>>(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1045,6 +1222,202 @@ mod tests {
         assert_eq!((rows[0].gs_kt, rows[0].parked_since), (8.0, 0));
         // Moving and silent past 60 s: neither live nor parked.
         assert_eq!(at(&t, now + 3 * MIN + 1_000), []);
+    }
+
+    #[test]
+    fn search_routes_take_a_query_and_a_limit() {
+        let now = 1_800_000_000_000;
+        let get = |query: &[(&str, &str)]| route("GET", "/v1/search", &q(query), now);
+        let Ok(Route::Search { query, limit }) = get(&[("q", "FR 1234")]) else { panic!("a search route") };
+        assert_eq!((query.typed(), limit), ("FR1234", SEARCH_DEFAULT));
+        let Ok(Route::Search { limit, .. }) = get(&[("q", "FR1234"), ("limit", "25")]) else { panic!() };
+        assert_eq!(limit, 25);
+        for (query, message) in [
+            (vec![], "q is required"),
+            (vec![("q", "F")], "q must have at least 2 letters or digits"),
+            (vec![("q", "ABCDEFGHIJKLMNOPQ")], "q must have at most 16 letters or digits"),
+            (vec![("q", "FR1"), ("limit", "0")], "limit must be a whole number from 1 to 25"),
+            (vec![("q", "FR1"), ("limit", "26")], "limit must be a whole number from 1 to 25"),
+            (vec![("q", "FR1"), ("limit", "x")], "limit must be a whole number from 1 to 25"),
+        ] {
+            assert_eq!(get(&query).unwrap_err(), bad(message), "{query:?}");
+        }
+        assert_eq!(route("POST", "/v1/search", &q(&[("q", "FR1")]), now).unwrap_err().status, 405);
+    }
+
+    fn found(t: &Tracker, q: &str, limit: usize, now: i64) -> Value {
+        search(t, &Query::parse(q).unwrap(), limit, now)
+    }
+
+    fn callsigns(body: &Value) -> Vec<&str> {
+        body["results"].as_array().unwrap().iter().map(|r| r["callsign"].as_str().unwrap_or("")).collect()
+    }
+
+    #[test]
+    fn search_finds_a_flight_number_anywhere_with_what_the_map_needs() {
+        let (t, now) = london();
+        let body = found(&t, "fr 922", 10, now);
+        let keys: Vec<&str> = body.as_object().unwrap().keys().map(String::as_str).collect();
+        assert_eq!(keys, ["now_ms", "q", "tried", "airlines", "total", "results"]);
+        assert_eq!((body["q"].as_str(), body["tried"].clone()), (Some("FR922"), json!(["FR922", "RYR922"])));
+        assert_eq!(
+            body["airlines"],
+            json!([{ "icao": "RYR", "iata": "FR", "name": "Ryanair", "live": 3, "alphanumeric": 1, "example": "RYR46ZG" }])
+        );
+        assert_eq!(body["total"], 1);
+        let row = &body["results"][0];
+        let keys: Vec<&str> = row.as_object().unwrap().keys().map(String::as_str).collect();
+        assert_eq!(
+            keys,
+            [
+                "icao", "callsign", "reg", "type", "category", "state", "lat", "lon", "alt_ft", "ground", "gs_kt",
+                "track", "fix_ms", "age_s", "match", "field", "via"
+            ]
+        );
+        assert_eq!(
+            (&row["icao"], &row["callsign"], &row["reg"], &row["type"], &row["state"], &row["alt_ft"], &row["ground"]),
+            (
+                &json!("4ca6fb"),
+                &json!("RYR922"),
+                &json!("EI-DYX"),
+                &json!("B738"),
+                &json!("live"),
+                &json!(32650),
+                &json!(false)
+            )
+        );
+        assert_eq!((&row["match"], &row["field"], &row["via"]), (&json!("exact"), &json!("callsign"), &json!("FR")));
+
+        // Zeros in the number, a registration without its hyphen, and an address.
+        assert_eq!(callsigns(&found(&t, "UKP13", 10, now)), ["UKP013"]);
+        assert_eq!(callsigns(&found(&t, "geuyk", 10, now)), ["BAW5GU"]);
+        let by_hex = found(&t, "40649F", 10, now);
+        assert_eq!((&by_hex["results"][0]["field"], by_hex["total"].as_u64()), (&json!("icao"), Some(1)));
+        assert!(!by_hex["results"][0].as_object().unwrap().contains_key("via"));
+        // A flight that is not on the air: no rows, and what was tried.
+        let none = found(&t, "FR923", 10, now);
+        assert_eq!((none["total"].as_u64(), none["results"].clone()), (Some(0), json!([])));
+    }
+
+    #[test]
+    fn search_ranks_exact_then_shorter_and_caps_the_rows() {
+        let (t, now) = london();
+        // RYR922, RYR2236 and RYR46ZG start with RYR: the shortest first, then in order.
+        let body = found(&t, "RYR", 2, now);
+        assert_eq!((body["total"].as_u64(), callsigns(&body)), (Some(3), vec!["RYR922", "RYR2236"]));
+        assert_eq!(callsigns(&found(&t, "RYR", 10, now)), ["RYR922", "RYR2236", "RYR46ZG"]);
+        // 2236 is RYR2236 exactly by its number with FR, and BCS2234 only contains 223.
+        let body = found(&t, "223", 10, now);
+        assert_eq!(callsigns(&body), ["BCS2234", "RYR2236"]);
+        assert!(body["results"].as_array().unwrap().iter().all(|r| r["match"] == "contains"));
+    }
+
+    #[test]
+    fn search_lists_parked_and_quiet_aircraft_after_the_live_ones() {
+        let (mut t, now) = london();
+        let later = now + 4 * MIN;
+        t.sweep(later);
+        // Parked: where it stopped, since when, and when it was last heard.
+        let body = found(&t, "BAW5GU", 10, later);
+        let row = &body["results"][0];
+        assert_eq!((&row["state"], &row["ground"], &row["gs_kt"]), (&json!("parked"), &json!(true), &json!(null)));
+        assert_eq!((row["lat"].as_f64(), row["lon"].as_f64()), (Some(51.472914), Some(-0.480347)));
+        assert_eq!((row["parked_since_ms"].as_i64(), row["age_s"].as_f64()), (Some(now - 630), Some(240.6)));
+        // Quiet: an airborne aircraft no feed has heard for 4 minutes, at its last fix.
+        let row = &found(&t, "NPT3E", 10, later)["results"][0];
+        assert_eq!((&row["state"], &row["alt_ft"], row["age_s"].as_f64()), (&json!("quiet"), &json!(250), Some(240.5)));
+        assert!(!row.as_object().unwrap().contains_key("parked_since_ms"));
+        // A live aircraft comes before a parked one with the same match.
+        let fix = Fix {
+            source: SourceId::AdsbFi,
+            icao: Icao(0x4ca000),
+            at_ms: later,
+            lat: 53.0,
+            lon: -6.0,
+            alt_ft: Some(30_000),
+            ground: false,
+            gs_kt: Some(450.0),
+            track_deg: Some(90.0),
+            kind: crate::model::FixKind::Adsb,
+            epu_m: 10.0,
+            callsign: Some("BAW5GU".into()),
+            reg: None,
+            type_code: None,
+            category: None,
+        };
+        t.ingest(vec![fix], later);
+        t.settle(later);
+        let body = found(&t, "BAW5GU", 10, later);
+        let states: Vec<&str> =
+            body["results"].as_array().unwrap().iter().map(|r| r["state"].as_str().unwrap()).collect();
+        assert_eq!(states, ["live", "parked"]);
+    }
+
+    #[test]
+    fn search_finds_a_stay_put_back_after_a_restart_by_its_callsign() {
+        let t0 = 1_800_000_000_000;
+        let mut t = Tracker::new();
+        let mut stay = open_stay(0x342091, 41.290283, 2.070358, true, t0, t0 + MIN);
+        stay.callsign = Some("IBE04BH".into());
+        t.restore_open_stays(vec![stay]);
+        let now = t0 + 60 * MIN;
+        // `/v2/callsign` answers as adsb.lol does, live aircraft only.
+        assert_eq!(v2_callsign(&t, "IBE04BH", now)["total"], 0);
+        let body = found(&t, "ibe4bh", 10, now);
+        let row = &body["results"][0];
+        assert_eq!((&row["callsign"], &row["state"], &row["reg"]), (&json!("IBE04BH"), &json!("parked"), &json!(null)));
+        assert_eq!((row["fix_ms"].as_i64(), row["parked_since_ms"].as_i64()), (Some(t0 + MIN), Some(t0)));
+        assert_eq!(body["airlines"][0]["live"], 0);
+    }
+
+    #[test]
+    #[ignore = "timing: cargo test --release search_cost -- --ignored --nocapture"]
+    fn search_cost() {
+        // 13,000 live aircraft with airline callsigns and 10,000 parked, as the backend held on
+        // 6 December 2026.
+        let t0 = 1_800_000_000_000;
+        let mut t = Tracker::new();
+        let codes = ["RYR", "EZY", "BAW", "IBE", "DAL", "AAL", "UAL", "SWA", "DLH", "AFR"];
+        let fixes: Vec<Fix> = (0..13_000u32)
+            .map(|i| Fix {
+                source: SourceId::AdsbFi,
+                icao: Icao(0x100000 + i),
+                at_ms: t0,
+                lat: f64::from(i % 160) - 80.0,
+                lon: f64::from(i % 360) - 180.0,
+                alt_ft: Some(30_000),
+                ground: false,
+                gs_kt: Some(450.0),
+                track_deg: Some(90.0),
+                kind: crate::model::FixKind::Adsb,
+                epu_m: 10.0,
+                callsign: Some(format!("{}{}", codes[i as usize % codes.len()], i % 9_000)),
+                reg: Some(format!("N{}AB", i)),
+                type_code: Some("B738".into()),
+                category: Some("A3".into()),
+            })
+            .collect();
+        t.ingest(fixes, t0);
+        t.settle(t0);
+        let stays: Vec<StayRow> = (0..10_000u32)
+            .map(|i| {
+                let mut s = open_stay(0x300000 + i, 40.0, f64::from(i % 300) - 150.0, true, t0 - MIN, t0 - MIN);
+                s.callsign = Some(format!("{}{}", codes[i as usize % codes.len()], i));
+                s
+            })
+            .collect();
+        t.restore_open_stays(stays);
+        assert_eq!(t.crafts().count(), 23_000);
+        for q in ["FR1234", "RYR1", "N12", "4CA7B5", "123"] {
+            let query = Query::parse(q).unwrap();
+            let n = 20;
+            let started = std::time::Instant::now();
+            for _ in 0..n {
+                std::hint::black_box(search(&t, &query, 10, t0));
+            }
+            let total = search(&t, &query, 10, t0)["total"].clone();
+            println!("search {q:>7} over 23,000 aircraft, {total} matches: {:?} per call", started.elapsed() / n);
+        }
     }
 
     #[test]
