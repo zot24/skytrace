@@ -185,6 +185,14 @@ class AreaFeedTest {
     }
 
     @Test
+    fun aFirstReplyOfOnlyParkedAircraftIsAskedAgainSoon() = runTest {
+        val rig = Rig(this, listOf(AreaResult.Answered(null), fresh), nyc)
+        rig.at(8_000L)
+        assertEquals(listOf(0L, 2_100L, 7_200L), rig.starts)
+        rig.stop()
+    }
+
+    @Test
     fun anEmptyFirstReplyIsAskedAgainSoon() = runTest {
         val rig = Rig(this, listOf(AreaResult.Empty, fresh), nyc)
         rig.at(8_000L)
@@ -422,10 +430,15 @@ class AreaGeometryTest {
     }
 
     @Test
-    fun medianAgeOfAReply() {
-        fun row(age: Long) = PlaneRow("a", "", 0.0, 0.0, 0.0, 0.0, 0.0, "", "", "", fixAtMs = 100_000L - age)
+    fun medianAgeOfAReplyLeavesOutParkedAircraft() {
+        fun row(age: Long, parked: Boolean = false) =
+            PlaneRow("a", "", 0.0, 0.0, 0.0, 0.0, 0.0, "", "", "", fixAtMs = 100_000L - age, parkedSinceMs = if (parked) 1L else 0L)
         assertEquals(5_000L, medianAgeMs(listOf(row(42_000L), row(1_000L), row(5_000L)), 100_000L))
         assertEquals(42_000L, medianAgeMs(listOf(row(42_000L), row(1_000L)), 100_000L))
+        // Around a big airport most rows can be parked, hours old. Measured at New York: median 23 min with them.
+        val airport = List(30) { row(7_200_000L, parked = true) } + listOf(row(2_000L), row(4_000L), row(9_000L))
+        assertEquals(4_000L, medianAgeMs(airport, 100_000L))
+        assertNull(medianAgeMs(listOf(row(7_200_000L, parked = true)), 100_000L))
         assertNull(medianAgeMs(emptyList(), 100_000L))
     }
 

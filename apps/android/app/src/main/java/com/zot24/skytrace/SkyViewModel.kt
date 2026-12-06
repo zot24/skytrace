@@ -575,7 +575,7 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
             refreshDetail(now)
             recordFavourites(now)
             logCount(body.rows.size, false)
-            return AreaResult.Answered(medianAgeMs(body.rows, now) ?: 0L)
+            return AreaResult.Answered(medianAgeMs(body.rows, now))
         }
         fleet.accept(body.rows, now, fresh = false)
         val label = body.src.takeIf { it.isNotBlank() && it != "none" } ?: source

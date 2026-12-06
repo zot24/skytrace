@@ -32,8 +32,11 @@ const val JUMP_VIEW_MS = 3_000L
 
 /** How one area request went, as far as the schedule cares. */
 sealed interface AreaResult {
-    /** A 2xx reply with aircraft. */
-    data class Answered(val medianAgeMs: Long) : AreaResult
+    /**
+     * A 2xx reply with aircraft. [medianAgeMs] is over the flying ones, or null when every row is parked:
+     * a Skytrace backend lists parked aircraft from its own store, even for a place it has not polled yet.
+     */
+    data class Answered(val medianAgeMs: Long?) : AreaResult
 
     /** A 2xx reply with no aircraft: an empty place, or one the backend has only started to watch. */
     data object Empty : AreaResult
@@ -221,7 +224,8 @@ class AreaFeed(
             retryAfterUntilMs = 0L
         }
         attempt = if (result is AreaResult.Answered) 0 else attempt + 1
-        val stale = result is AreaResult.Empty || (result is AreaResult.Answered && result.medianAgeMs > STALE_MEDIAN_MS)
+        val stale = result is AreaResult.Empty ||
+            (result is AreaResult.Answered && (result.medianAgeMs == null || result.medianAgeMs > STALE_MEDIAN_MS))
         val wait = when {
             probe && stale && staleRetries < STALE_REFETCH_MS.size -> {
                 probeNext = true
@@ -296,12 +300,14 @@ private fun mercatorY(lat: Double): Double = ln(tan(PI / 4.0 + Math.toRadians(la
 
 private fun latitudeOf(y: Double): Double = Math.toDegrees(2.0 * atan(exp(y)) - PI / 2.0)
 
-/** The median age of the positions in a reply, or null when it has none. */
+/**
+ * The median age of the positions in a reply, leaving out parked aircraft, or null when none is left.
+ * A parked aircraft's position can be hours old and still right, and it never fades, so it says nothing
+ * about how fresh the reply is.
+ */
 fun medianAgeMs(rows: List<PlaneRow>, receivedAt: Long): Long? {
-    if (rows.isEmpty()) return null
-    val ages = LongArray(rows.size) { (receivedAt - rows[it].fixAtMs).coerceAtLeast(0L) }
-    ages.sort()
-    return ages[ages.size / 2]
+    val ages = rows.filter { it.parkedSinceMs <= 0L }.map { (receivedAt - it.fixAtMs).coerceAtLeast(0L) }.sorted()
+    return if (ages.isEmpty()) null else ages[ages.size / 2]
 }
 
 /** Retry-After in its seconds form, capped at 10 minutes. The date form is rare for APIs and is ignored. */
