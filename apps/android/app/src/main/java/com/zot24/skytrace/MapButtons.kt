@@ -50,11 +50,12 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.delay
+import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.sin
 
 /** Room the map buttons need between the header and the bottom sheet, margins included. */
-val MAP_BUTTONS_HEIGHT: Dp = 48.dp + 16.dp
+val MAP_BUTTONS_HEIGHT: Dp = 48.dp + 10.dp + 48.dp + 16.dp
 
 /** How long a failure note stays up. The button keeps its gold ring until a reply comes. */
 private const val NOTE_MS = 5_000L
@@ -69,12 +70,65 @@ fun refreshNote(state: RefreshState, nowMs: Long): String? = when (state) {
     else -> null
 }
 
-/** Round buttons over the map, bottom right, above whatever sheet is open. */
+/** Round buttons over the map, bottom right, above whatever sheet is open. The location button is nearest the thumb. */
 @Composable
-fun MapButtons(refresh: RefreshState, onRefresh: () -> Unit, modifier: Modifier = Modifier) {
+fun MapButtons(
+    refresh: RefreshState,
+    onRefresh: () -> Unit,
+    locate: LocateState,
+    onLocate: () -> Unit,
+    onLocateSettings: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
     Column(modifier, horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(10.dp)) {
         RefreshRow(refresh, onRefresh)
+        LocateRow(locate, onLocate, onLocateSettings)
     }
+}
+
+@Composable
+private fun LocateRow(state: LocateState, onLocate: () -> Unit, onSettings: () -> Unit) {
+    val note = locateNote(state)
+    val centred = state is LocateState.Centred
+    val alpha = if (state == LocateState.Finding) pulse() else 1f
+    ButtonRow(note?.first, note?.second, onSettings.takeIf { note?.second != null }) {
+        RoundButton(
+            description = "Show my location",
+            state = when (state) {
+                LocateState.Finding -> "Finding"
+                is LocateState.Centred -> "Centred"
+                LocateState.NotAllowed -> "Not allowed"
+                LocateState.Off -> "Location off"
+                LocateState.NoFix -> "No fix"
+                LocateState.Idle -> null
+            },
+            ring = if (centred) SheetGold else SheetLine,
+            onClick = onLocate,
+        ) {
+            val tint = when (state) {
+                is LocateState.Centred -> SheetGold
+                LocateState.Finding -> SheetPaper.copy(alpha = alpha)
+                LocateState.Idle -> SheetPaper
+                else -> SheetMuted
+            }
+            locateGlyph(tint, filled = centred)
+        }
+    }
+}
+
+/** Composed only while something runs, so an idle button asks for no frames. */
+@Composable
+private fun spin(): Float {
+    val transition = rememberInfiniteTransition(label = "spin")
+    val angle by transition.animateFloat(0f, 360f, infiniteRepeatable(tween(900, easing = LinearEasing)), label = "spin-angle")
+    return angle
+}
+
+@Composable
+private fun pulse(): Float {
+    val transition = rememberInfiniteTransition(label = "pulse")
+    val alpha by transition.animateFloat(1f, 0.3f, infiniteRepeatable(tween(600), RepeatMode.Reverse), label = "pulse-alpha")
+    return alpha
 }
 
 @Composable
@@ -94,8 +148,7 @@ private fun RefreshRow(state: RefreshState, onRefresh: () -> Unit) {
     }
     val note = refreshNote(state, now)?.takeIf { state != RefreshState.Failed || failedNote }
     val busy = state == RefreshState.Busy
-    val spin = rememberInfiniteTransition(label = "refresh")
-    val angle by spin.animateFloat(0f, 360f, infiniteRepeatable(tween(900, easing = LinearEasing)), label = "refresh-angle")
+    val angle = if (busy) spin() else 0f
     val failed = state == RefreshState.Failed
     ButtonRow(note, null, null) {
         RoundButton(
@@ -133,14 +186,18 @@ internal fun ButtonRow(note: String?, action: String?, onAction: (() -> Unit)?, 
                     .padding(horizontal = 12.dp, vertical = 7.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text(note, color = SheetPaper, fontSize = 12.sp, maxLines = 2)
+                Text(note, color = SheetPaper, fontSize = 12.sp, maxLines = 2, modifier = Modifier.weight(1f, fill = false))
                 if (action != null && onAction != null) {
                     Text(
                         action,
                         color = SheetGold,
                         fontSize = 12.sp,
                         fontWeight = FontWeight.Bold,
-                        modifier = Modifier.padding(start = 10.dp).clickable(onClick = onAction),
+                        modifier = Modifier
+                            .padding(start = 4.dp)
+                            .clip(RoundedCornerShape(999.dp))
+                            .clickable(onClick = onAction)
+                            .padding(horizontal = 6.dp, vertical = 4.dp),
                     )
                 }
             }
@@ -174,6 +231,21 @@ internal fun RoundButton(
     ) {
         Canvas(Modifier.size(24.dp)) { glyph() }
     }
+}
+
+/** A crosshair: a ring with four ticks, and a dot in it once the map is centred on the phone. */
+private fun DrawScope.locateGlyph(tint: Color, filled: Boolean) {
+    val stroke = 2.dp.toPx()
+    drawCircle(tint, radius = 6.5.dp.toPx(), center = center, style = Stroke(stroke))
+    val inner = 8.5.dp.toPx()
+    val outer = 11.dp.toPx()
+    for (k in 0 until 4) {
+        val a = k * PI / 2.0
+        val dx = cos(a).toFloat()
+        val dy = sin(a).toFloat()
+        drawLine(tint, Offset(center.x + dx * inner, center.y + dy * inner), Offset(center.x + dx * outer, center.y + dy * outer), stroke, StrokeCap.Round)
+    }
+    if (filled) drawCircle(tint, radius = 3.dp.toPx(), center = center)
 }
 
 /** A circular arrow, open at the top right. */

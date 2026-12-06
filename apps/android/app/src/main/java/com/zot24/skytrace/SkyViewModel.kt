@@ -16,6 +16,8 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.repeatOnLifecycle
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -143,6 +145,12 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
     private val area = AreaFeed({ SystemClock.elapsedRealtime() })
     /** The refresh button's state. Its times are on [SystemClock.elapsedRealtime]. */
     val refreshState: StateFlow<RefreshState> get() = area.refresh
+    var locate by mutableStateOf<LocateState>(LocateState.Idle)
+    /** The phone's position from the last tap on the location button. In memory only: not saved, not sent. */
+    var myFix by mutableStateOf<DeviceFix?>(null)
+    private var locateJob: Job? = null
+    private var locateNoteJob: Job? = null
+    private val locator by lazy { Locator(getApplication()) }
     private var favAttempt = 0
     private var lastTrail = 0L
     private var lastSavedCamera: String? = null
@@ -493,6 +501,15 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
                 area.run({ opening.value.let { boxAround(it.lat, it.lon) } }, ::fetchArea)
             }
         }
+        launch {
+            lifecycle.repeatOnLifecycle(androidx.lifecycle.Lifecycle.State.STARTED) {
+                try {
+                    awaitCancellation()
+                } finally {
+                    stopLocating()
+                }
+            }
+        }
         launch { pollWhileStarted(lifecycle) { fetchFavourites() } }
         launch {
             snapshotFlow { selected }.collectLatest { hex ->
@@ -705,14 +722,72 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Moves the camera, and asks for the destination's aircraft at once instead of after the flight. */
     private fun jump(to: CameraJump) {
+        if (locate is LocateState.Centred) locate = LocateState.Idle
         area.jumpTo(viewForJump(box, boxZoom, to))
         camera.tryEmit(to)
     }
 
     /** The camera stopped. A view that has moved somewhere new is fetched once it stays still [SETTLE_MS]. */
-    fun cameraIdle(view: ViewBox) = area.cameraIdle(view)
+    fun cameraIdle(view: ViewBox, targetLat: Double, targetLon: Double) {
+        area.cameraIdle(view)
+        val fix = myFix
+        if (locate is LocateState.Centred && (fix == null || !nearCentre(view, targetLat, targetLon, fix.lat, fix.lon))) {
+            locate = LocateState.Idle
+        }
+    }
 
-    fun cameraMoving(byUser: Boolean) = area.cameraMoving(byUser)
+    fun cameraMoving(byUser: Boolean) {
+        area.cameraMoving(byUser)
+        if (byUser && locate is LocateState.Centred) locate = LocateState.Idle
+    }
+
+    /**
+     * Finds the phone once and centres the map on it. The position only becomes the camera's target, so the
+     * next area request is centred near it, as for any other view. Call with location permission granted.
+     */
+    fun locateMe() {
+        if (locateJob?.isActive == true) return
+        locateNoteJob?.cancel()
+        locate = LocateState.Finding
+        locateJob = viewModelScope.launch {
+            when (val outcome = locator.locate()) {
+                is LocateOutcome.Found -> {
+                    val fix = outcome.fix
+                    myFix = fix
+                    jump(CameraJump(fix.lat, fix.lon, locateZoom(boxZoom)))
+                    val minutes = ((SystemClock.elapsedRealtime() - fix.atElapsedMs) / 60_000L).toInt()
+                    locate = LocateState.Centred(minutes)
+                    if (minutes >= 2) {
+                        locateNoteJob = launch {
+                            delay(LOCATE_NOTE_MS)
+                            if (locate is LocateState.Centred) locate = LocateState.Centred()
+                        }
+                    }
+                }
+                LocateOutcome.NotAllowed -> showLocateNote(LocateState.NotAllowed)
+                LocateOutcome.Off -> showLocateNote(LocateState.Off)
+                LocateOutcome.NoFix -> showLocateNote(LocateState.NoFix)
+            }
+        }
+    }
+
+    /** The permission dialog was declined, or Android no longer shows it. Said once per tap. */
+    fun locationRefused() = showLocateNote(LocateState.NotAllowed)
+
+    private fun showLocateNote(state: LocateState) {
+        locate = state
+        locateNoteJob?.cancel()
+        locateNoteJob = viewModelScope.launch {
+            delay(LOCATE_NOTE_MS)
+            if (locate == state) locate = LocateState.Idle
+        }
+    }
+
+    /** Nothing asks for the phone's position while the app is in the background. */
+    private fun stopLocating() {
+        locateJob?.cancel()
+        if (locate == LocateState.Finding) locate = LocateState.Idle
+    }
 
     /** Asks for the aircraft in view now, unless the server asked to wait or is failing. */
     fun refresh() = area.refresh()
