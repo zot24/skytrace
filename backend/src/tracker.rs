@@ -10,6 +10,7 @@ use crate::feeds::{self, Call, Config, PollOutcome, Scheduler, SourceSchedule};
 use crate::fuse::{self, Decision, fuse};
 use crate::model::{Bbox, Fix, Icao, SourceId};
 use crate::motion::{self, Motion, StayEvent};
+use crate::search::Names;
 use crate::track::{Point, Segment};
 
 /// No fix for this long, while not stationary, means the aircraft is gone.
@@ -239,6 +240,8 @@ pub struct Craft {
     /// The first emitter category any feed gave. It does not change in flight, and a feed
     /// without one does not clear it.
     pub category: Option<String>,
+    /// The callsign, registration and address as a search matches them.
+    pub names: Names,
     dirty: bool,
     /// `last_seen_ms` of the open stay as last written.
     stay_written_ms: i64,
@@ -256,6 +259,7 @@ impl Craft {
             reg: None,
             type_code: None,
             category: None,
+            names: Names::new(None, None, icao),
             dirty: false,
             stay_written_ms: i64::MIN,
         }
@@ -467,6 +471,8 @@ impl Tracker {
             if slot.as_ref().is_some_and(|old| old.at_ms >= fix.at_ms) {
                 continue;
             }
+            let renamed = (fix.callsign.is_some() && fix.callsign != craft.callsign)
+                || (fix.reg.is_some() && fix.reg != craft.reg);
             for (held, new) in [
                 (&mut craft.callsign, &fix.callsign),
                 (&mut craft.reg, &fix.reg),
@@ -475,6 +481,9 @@ impl Tracker {
                 if new.is_some() {
                     held.clone_from(new);
                 }
+            }
+            if renamed {
+                craft.names = Names::new(craft.callsign.as_deref(), craft.reg.as_deref(), craft.icao);
             }
             if craft.category.is_none() {
                 craft.category.clone_from(&fix.category);
@@ -559,6 +568,7 @@ impl Tracker {
             };
             craft.stay_written_ms = r.last_seen_ms;
             craft.callsign = r.callsign;
+            craft.names = Names::new(craft.callsign.as_deref(), craft.reg.as_deref(), craft.icao);
         }
     }
 
