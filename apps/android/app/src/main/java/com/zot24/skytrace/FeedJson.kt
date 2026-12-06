@@ -63,14 +63,33 @@ fun parseFeed(json: String, receivedAt: Long = System.currentTimeMillis()): Feed
 
 private const val MAX_TRANSIT_MS = 10_000L
 
-/** adsb.lol's point query around the view's centre, wide enough for its corners; 250 nm is their maximum. */
-fun planesUrl(base: String, south: Double, north: Double, west: Double, east: Double): String {
-    val lat = (south + north) / 2.0
-    val lon = (west + east) / 2.0
-    val dLat = (north - south) / 2.0 * 60.0
-    val dLon = kotlin.math.abs(east - west) / 2.0 * 60.0 * kotlin.math.cos(Math.toRadians(lat))
+/** The circle a point query asks for. */
+data class AreaCircle(val lat: Double, val lon: Double, val radiusNm: Double)
+
+/**
+ * The view's centre, and a radius that reaches its corners; 250 nm is adsb.lol's maximum.
+ * A view across the antimeridian comes as west > east, or with a longitude past ±180.
+ */
+fun requestCircle(view: ViewBox): AreaCircle {
+    val span = lonSpan(view)
+    val lat = (view.south + view.north) / 2.0
+    val lon = wrapLon(view.west + span / 2.0)
+    val dLat = (view.north - view.south) / 2.0 * 60.0
+    val dLon = span / 2.0 * 60.0 * kotlin.math.cos(Math.toRadians(lat))
     val radius = kotlin.math.sqrt(dLat * dLat + dLon * dLon).coerceIn(5.0, 250.0)
-    return "%s/v2/point/%.3f/%.3f/%.0f".format(java.util.Locale.US, base.trimEnd('/'), lat, lon, kotlin.math.ceil(radius))
+    return AreaCircle(lat, lon, kotlin.math.ceil(radius))
+}
+
+/** Degrees of longitude from the view's west edge east to its east edge. */
+internal fun lonSpan(view: ViewBox): Double {
+    val span = if (view.east >= view.west) view.east - view.west else 360.0 - view.west + view.east
+    return span.coerceAtMost(360.0)
+}
+
+/** adsb.lol's point query around the view's centre, wide enough for its corners. */
+fun planesUrl(base: String, south: Double, north: Double, west: Double, east: Double): String {
+    val circle = requestCircle(ViewBox(south, north, west, east))
+    return "%s/v2/point/%.3f/%.3f/%.0f".format(java.util.Locale.US, base.trimEnd('/'), circle.lat, circle.lon, circle.radiusNm)
 }
 
 fun nextPollDelay(fresh: Boolean, attempt: Int, retryAfterMs: Long): Long {

@@ -841,7 +841,7 @@ private fun padView(view: ViewBox): ViewBox {
     return ViewBox(south, north, wrapLon(view.west - lonM), wrapLon(view.east + lonM))
 }
 
-private fun wrapLon(lon: Double): Double {
+internal fun wrapLon(lon: Double): Double {
     var value = lon
     while (value > 180.0) value -= 360.0
     while (value < -180.0) value += 360.0

@@ -44,6 +44,18 @@ class FeedJsonTest {
     }
 
     @Test
+    fun thePointQuerySitsOnTheViewsCentre() {
+        assertEquals("https://x/v2/point/51.500/-0.250/42", planesUrl("https://x/", 51.0, 52.0, -1.0, 0.5))
+        // Across the antimeridian the centre is on it, not at Greenwich, in either form the map gives.
+        assertEquals("https://x/v2/point/-17.000/180.000/250", planesUrl("https://x", -20.0, -14.0, 175.0, -175.0))
+        assertEquals("https://x/v2/point/-17.000/-178.000/250", planesUrl("https://x", -20.0, -14.0, 177.0, 187.0))
+        val circle = requestCircle(ViewBox(-20.0, -14.0, 179.0, -179.0))
+        assertEquals(180.0, kotlin.math.abs(circle.lon), 1e-9)
+        // 2 degrees wide, not 358.
+        assertEquals(189.0, circle.radiusNm, 0.0)
+    }
+
+    @Test
     fun parkedSinceFollowsThePhoneClockLikeTheFixTimes() {
         // The phone is 5 minutes ahead. Transit is capped at 10 s, and the rest is taken as the clocks' offset.
         val receivedAt = serverNow + 5 * 60_000L
