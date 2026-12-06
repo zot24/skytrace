@@ -758,7 +758,8 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
                     val minutes = ((SystemClock.elapsedRealtime() - fix.atElapsedMs) / 60_000L).toInt()
                     locate = LocateState.Centred(minutes)
                     if (minutes >= 2) {
-                        locateNoteJob = launch {
+                        // Not a child of this job, so a new tap is not blocked while the note shows.
+                        locateNoteJob = viewModelScope.launch {
                             delay(LOCATE_NOTE_MS)
                             if (locate is LocateState.Centred) locate = LocateState.Centred()
                         }
