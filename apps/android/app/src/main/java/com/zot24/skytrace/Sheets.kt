@@ -432,7 +432,7 @@ fun StyleSwitch(vm: SkyViewModel, current: MapStyle) {
 
 /** One short credit line. The (i) opens every credit. */
 @Composable
-fun Credits(style: MapStyle, feed: String?, onAbout: () -> Unit) {
+fun Credits(style: MapStyle, feed: String?, feedLicences: String, onAbout: () -> Unit) {
     var open by remember { mutableStateOf(false) }
     BackHandler(enabled = open) { open = false }
     if (open) {
@@ -441,7 +441,7 @@ fun Credits(style: MapStyle, feed: String?, onAbout: () -> Unit) {
             Spacer(Modifier.height(4.dp))
             val lines = listOf(
                 "Map: ${style.credit}" + if (style == MapStyle.SATELLITE) " · CC BY-NC-SA 4.0, non-commercial" else "",
-                "ADS-B: © adsb.lol contributors (ODbL)",
+                feedLicences,
                 "Routes: VRS standing data (CC0)" + RouteSource.snapshotLabel.let { if (it.isBlank()) "" else ", snapshot $it" },
                 "Airports: OurAirports (public domain)",
                 "METAR: NOAA Aviation Weather Center (public domain)",

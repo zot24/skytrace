@@ -302,7 +302,7 @@ fun SkyScreen(vm: SkyViewModel = viewModel()) {
                 detail != null -> FlightSheet(vm, detail, favAircraft.contains(detail.hex))
             }
             Spacer(Modifier.height(8.dp))
-            Credits(mapStyle, feedCredit(vm.source)) { about = true }
+            Credits(mapStyle, feedCredit(vm.source), feedLicences(vm.source)) { about = true }
         }
 
         if (about) {

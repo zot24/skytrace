@@ -15,7 +15,7 @@ cd apps/android
 
 The debug APK is `app/build/outputs/apk/debug/app-debug.apk`.
 
-The app talks to adsb.lol directly (`https://api.adsb.lol/v2/point/{lat}/{lon}/{nm}` around the view, about every 5 s, backing off on errors). It does not use the worker. Tap the credit line to open About and change the feed URL. Cleartext HTTP is allowed only for `10.0.2.2`, `localhost`, and `127.0.0.1`.
+The app talks to the Skytrace backend (`https://skytrace.skylog.lat/v2/point/{lat}/{lon}/{nm}` around the view, about every 5 s, backing off on errors). The backend answers in adsb.lol's shape, so `https://api.adsb.lol` also works as the feed URL, without flight tracks or take-off times. An address saved earlier in About is kept. Tap the credit line to open About and change the feed URL. Cleartext HTTP is allowed only for `10.0.2.2`, `localhost`, and `127.0.0.1`.
 
 Airport search reads `public/airports.json`. The Gradle build copies that file into the app assets.
 
