@@ -1,6 +1,7 @@
 package com.zot24.skytrace
 
 import android.app.Application
+import android.os.SystemClock
 import android.util.Log
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -12,11 +13,15 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
@@ -135,7 +140,17 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
     val opening = MutableStateFlow(BUSY_OPENING)
 
     private var box: ViewBox? = null
-    private var attempt = 0
+    private var boxZoom: Double? = null
+    /** When to ask for the aircraft in view: polls, plus early requests when the camera settles somewhere new. */
+    private val area = AreaFeed({ SystemClock.elapsedRealtime() })
+    /** The refresh button's state. Its times are on [SystemClock.elapsedRealtime]. */
+    val refreshState: StateFlow<RefreshState> get() = area.refresh
+    var locate by mutableStateOf<LocateState>(LocateState.Idle)
+    /** The phone's position from the last tap on the location button. In memory only: not saved, not sent. */
+    var myFix by mutableStateOf<DeviceFix?>(null)
+    private var locateJob: Job? = null
+    private var locateNoteJob: Job? = null
+    private val locator by lazy { Locator(getApplication()) }
     private var favAttempt = 0
     private var lastTrail = 0L
     private var lastSavedCamera: String? = null
@@ -194,7 +209,7 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
     fun toggleAirport(icao: String) = toggle(keyAirports, icao)
 
     fun focusAirport(airport: Airport) {
-        camera.tryEmit(CameraJump(airport.lat, airport.lon, 11.0))
+        jump(CameraJump(airport.lat, airport.lon, 11.0))
         openAirport(airport.icao)
     }
 
@@ -204,7 +219,7 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
         detailHidden = false
         selected = hex
         detail = toDetail(plane)
-        camera.tryEmit(CameraJump(plane.lat, plane.lon, 7.0))
+        jump(CameraJump(plane.lat, plane.lon, 7.0))
     }
 
     fun onPlaneHit(hexes: List<String>, now: Long) {
@@ -414,6 +429,8 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
 
     fun prepareFrame(now: Long, view: ViewBox, zoom: Double): FramePicture {
         box = view
+        boxZoom = zoom
+        area.viewDrawn(view)
         val hex = selected
         val padded = padView(view)
         val favourites = favouriteAircraft.value
@@ -478,7 +495,21 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
     /** Called from the screen, so planes and the in-app widget refresh run only while it is visible. */
     suspend fun poll(lifecycle: androidx.lifecycle.Lifecycle) = kotlinx.coroutines.coroutineScope {
         prefsLoaded.await()
-        launch { pollWhileStarted(lifecycle) { fetchOnce() } }
+        launch {
+            lifecycle.repeatOnLifecycle(androidx.lifecycle.Lifecycle.State.STARTED) {
+                // Before the map reports its view, load the place the app opens on: the last one used.
+                area.run({ opening.value.let { boxAround(it.lat, it.lon) } }, ::fetchArea)
+            }
+        }
+        launch {
+            lifecycle.repeatOnLifecycle(androidx.lifecycle.Lifecycle.State.STARTED) {
+                try {
+                    awaitCancellation()
+                } finally {
+                    stopLocating()
+                }
+            }
+        }
         launch { pollWhileStarted(lifecycle) { fetchFavourites() } }
         launch {
             snapshotFlow { selected }.collectLatest { hex ->
@@ -496,7 +527,8 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    private suspend fun fetchOnce(): Long {
+    /** One request for the aircraft in [view]. [AreaFeed] decides when, and what comes next. */
+    private suspend fun fetchArea(view: ViewBox): AreaResult {
         if (BuildConfig.DEBUG && SyntheticTraffic.planes > 0) {
             val now = System.currentTimeMillis()
             val rows = withContext(Dispatchers.Default) { SyntheticTraffic.rows(now) }
@@ -506,20 +538,17 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
             count = fleet.freshCount(now)
             refreshDetail(now)
             logCount(rows.size, false)
-            return 5_000L
+            return AreaResult.Answered(0L)
         }
         val base = baseUrl
-        val view = box
-        // Before the map reports its view, load the place the app opens on: the last one used.
-        val start = opening.value
-        val v = view ?: ViewBox(start.lat - 4.0, start.lat + 4.0, start.lon - 5.0, start.lon + 5.0)
-        val url = planesUrl(base, v.south, v.north, v.west, v.east)
+        val url = planesUrl(base, view.south, view.north, view.west, view.east)
         val fetched = withContext(Dispatchers.IO) {
             try {
                 val request = Request.Builder().url(url).header("Accept", "application/json").header("User-Agent", USER_AGENT).build()
                 http.newCall(request).execute().use { response ->
                     val text = response.body?.string().orEmpty()
-                    response.code to parseFeed(text)?.copy(src = feedName(base))
+                    val retryAfter = if (response.isSuccessful) 0L else parseRetryAfter(response.header("Retry-After"))
+                    Triple(response.code, retryAfter, parseFeed(text)?.copy(src = feedName(base)))
                 }
             } catch (_: Exception) {
                 null
@@ -527,36 +556,32 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
         }
         val now = System.currentTimeMillis()
         if (fetched == null) {
-            attempt += 1
             markStale(source, now)
             logCount(0, true)
-            return nextPollDelay(false, attempt, 0L)
+            return AreaResult.Failed()
         }
-        val (code, body) = fetched
+        val (code, retryAfter, body) = fetched
         if (body == null) {
-            attempt += 1
             markStale(source, now)
             logCount(0, true)
-            return nextPollDelay(false, attempt, 0L)
+            return AreaResult.Failed(retryAfter)
         }
-        val fresh = code in 200..299 && !body.stale && body.src != "none" && body.rows.isNotEmpty()
-        if (fresh) {
+        val answered = code in 200..299 && !body.stale
+        if (answered && body.src != "none" && body.rows.isNotEmpty()) {
             acceptFresh(body.rows, now)
             applyPendingLink()
-            attempt = 0
             source = body.src.ifBlank { "adsb.lol" }
             count = fleet.freshCount(now)
             refreshDetail(now)
             recordFavourites(now)
             logCount(body.rows.size, false)
-            return nextPollDelay(true, 0, 0L)
+            return AreaResult.Answered(medianAgeMs(body.rows, now))
         }
         fleet.accept(body.rows, now, fresh = false)
-        attempt += 1
         val label = body.src.takeIf { it.isNotBlank() && it != "none" } ?: source
         markStale(label, now)
         logCount(body.rows.size, true)
-        return nextPollDelay(false, attempt, body.retryAfterMs)
+        return if (answered) AreaResult.Empty else AreaResult.Failed(retryAfter)
     }
 
     /**
@@ -692,8 +717,81 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
 
     fun showLastSeen(s: Sighting) {
         closeDetail()
-        camera.tryEmit(CameraJump(s.lat, s.lon, 11.0))
+        jump(CameraJump(s.lat, s.lon, 11.0))
     }
+
+    /** Moves the camera, and asks for the destination's aircraft at once instead of after the flight. */
+    private fun jump(to: CameraJump) {
+        if (locate is LocateState.Centred) locate = LocateState.Idle
+        area.jumpTo(viewForJump(box, boxZoom, to))
+        camera.tryEmit(to)
+    }
+
+    /** The camera stopped. A view that has moved somewhere new is fetched once it stays still [SETTLE_MS]. */
+    fun cameraIdle(view: ViewBox, targetLat: Double, targetLon: Double) {
+        area.cameraIdle(view)
+        val fix = myFix
+        if (locate is LocateState.Centred && (fix == null || !nearCentre(view, targetLat, targetLon, fix.lat, fix.lon))) {
+            locate = LocateState.Idle
+        }
+    }
+
+    fun cameraMoving(byUser: Boolean) {
+        area.cameraMoving(byUser)
+        if (byUser && locate is LocateState.Centred) locate = LocateState.Idle
+    }
+
+    /**
+     * Finds the phone once and centres the map on it. The position only becomes the camera's target, so the
+     * next area request is centred near it, as for any other view. Call with location permission granted.
+     */
+    fun locateMe() {
+        if (locateJob?.isActive == true) return
+        locateNoteJob?.cancel()
+        locate = LocateState.Finding
+        locateJob = viewModelScope.launch {
+            when (val outcome = locator.locate()) {
+                is LocateOutcome.Found -> {
+                    val fix = outcome.fix
+                    myFix = fix
+                    jump(CameraJump(fix.lat, fix.lon, locateZoom(boxZoom)))
+                    val minutes = ((SystemClock.elapsedRealtime() - fix.atElapsedMs) / 60_000L).toInt()
+                    locate = LocateState.Centred(minutes)
+                    if (minutes >= 2) {
+                        // Not a child of this job, so a new tap is not blocked while the note shows.
+                        locateNoteJob = viewModelScope.launch {
+                            delay(LOCATE_NOTE_MS)
+                            if (locate is LocateState.Centred) locate = LocateState.Centred()
+                        }
+                    }
+                }
+                LocateOutcome.NotAllowed -> showLocateNote(LocateState.NotAllowed)
+                LocateOutcome.Off -> showLocateNote(LocateState.Off)
+                LocateOutcome.NoFix -> showLocateNote(LocateState.NoFix)
+            }
+        }
+    }
+
+    /** The permission dialog was declined, or Android no longer shows it. Said once per tap. */
+    fun locationRefused() = showLocateNote(LocateState.NotAllowed)
+
+    private fun showLocateNote(state: LocateState) {
+        locate = state
+        locateNoteJob?.cancel()
+        locateNoteJob = viewModelScope.launch {
+            delay(LOCATE_NOTE_MS)
+            if (locate == state) locate = LocateState.Idle
+        }
+    }
+
+    /** Nothing asks for the phone's position while the app is in the background. */
+    private fun stopLocating() {
+        locateJob?.cancel()
+        if (locate == LocateState.Finding) locate = LocateState.Idle
+    }
+
+    /** Asks for the aircraft in view now, unless the server asked to wait or is failing. */
+    fun refresh() = area.refresh()
 
     /**
      * Favourites are one batched hex lookup, on a shorter period than the area feed.
@@ -841,7 +939,7 @@ private fun padView(view: ViewBox): ViewBox {
     return ViewBox(south, north, wrapLon(view.west - lonM), wrapLon(view.east + lonM))
 }
 
-private fun wrapLon(lon: Double): Double {
+internal fun wrapLon(lon: Double): Double {
     var value = lon
     while (value > 180.0) value -= 360.0
     while (value < -180.0) value += 360.0

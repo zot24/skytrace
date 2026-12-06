@@ -1,12 +1,19 @@
 package com.zot24.skytrace
 
+import android.Manifest
+import android.content.Intent
+import android.net.Uri
+import android.provider.Settings
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -38,6 +45,8 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.graphics.SolidColor
@@ -303,6 +312,39 @@ fun SkyScreen(vm: SkyViewModel = viewModel()) {
             }
             Spacer(Modifier.height(8.dp))
             Credits(mapStyle, feedCredit(vm.source), feedLicences(vm.source)) { about = true }
+        }
+
+        // Bottom right, where a thumb reaches, just above whatever the bottom column shows. They stay out of
+        // the map insets, so the camera centres as before, and hide when the header and a tall sheet leave no room.
+        val refresh by vm.refreshState.collectAsState()
+        val context = LocalContext.current
+        // Coarse only: a 2 km fix is plenty to centre a map of aircraft. Asked on the first tap, never on its own.
+        val askLocation = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+            if (granted) vm.locateMe() else vm.locationRefused()
+        }
+        val density = LocalDensity.current
+        BoxWithConstraints(Modifier.fillMaxSize()) {
+            val top = with(density) { vm.mapInsets.top.toDp() }
+            val bottom = with(density) { vm.mapInsets.bottom.toDp() }
+            if (maxHeight - top - bottom >= MAP_BUTTONS_HEIGHT) {
+                MapButtons(
+                    refresh,
+                    onRefresh = vm::refresh,
+                    locate = vm.locate,
+                    onLocate = {
+                        if (hasLocationPermission(context)) vm.locateMe() else askLocation.launch(Manifest.permission.ACCESS_COARSE_LOCATION)
+                    },
+                    onLocateSettings = {
+                        val intent = if (vm.locate == LocateState.Off) {
+                            Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS)
+                        } else {
+                            Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", context.packageName, null))
+                        }
+                        runCatching { context.startActivity(intent) }
+                    },
+                    modifier = Modifier.align(Alignment.BottomEnd).padding(end = 12.dp, bottom = bottom),
+                )
+            }
         }
 
         if (about) {

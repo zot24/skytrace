@@ -38,6 +38,7 @@ import org.maplibre.android.style.layers.PropertyFactory
 import org.maplibre.android.style.layers.SymbolLayer
 import org.maplibre.android.style.sources.GeoJsonSource
 import java.util.Locale
+import kotlin.math.pow
 
 private const val EMPTY = """{"type":"FeatureCollection","features":[]}"""
 private const val FPS_TAG = "skytrace-fps"
@@ -136,6 +137,10 @@ fun SkyMap(
     }
 
     LaunchedEffect(mapView) {
+        snapshotFlow { vm.myFix }.collect { fix -> holder.style?.let { showMe(it, fix) } }
+    }
+
+    LaunchedEffect(mapView) {
         snapshotFlow { vm.selected to vm.detailExpanded }.collect { (hex, _) ->
             val map = holder.map
             if (hex != null && map != null && vm.followHex == null) fitPlaneAndTrail(map, vm, hex, 48 * context.resources.displayMetrics.density)
@@ -163,6 +168,7 @@ fun SkyMap(
                 holder.map = map
                 padTo(map, vm.mapInsets)
                 map.addOnCameraMoveStartedListener { reason ->
+                    vm.cameraMoving(byUser = reason == MapLibreMap.OnCameraMoveStartedListener.REASON_API_GESTURE)
                     if (reason == MapLibreMap.OnCameraMoveStartedListener.REASON_API_GESTURE) {
                         holder.userMoved = true
                         vm.stopFollow()
@@ -177,6 +183,12 @@ fun SkyMap(
                     if (!holder.appliedOpening) return@addOnCameraIdleListener
                     if (holder.loadedStyle == MapStyle.SATELLITE) SatellitePrefetch.maybePrefetch(mapView.context, map)
                     val target = map.cameraPosition.target ?: return@addOnCameraIdleListener
+                    val bounds = map.projection.visibleRegion.latLngBounds
+                    vm.cameraIdle(
+                        ViewBox(bounds.latitudeSouth, bounds.latitudeNorth, bounds.longitudeWest, bounds.longitudeEast),
+                        target.latitude,
+                        target.longitude,
+                    )
                     vm.rememberView(
                         target.latitude,
                         target.longitude,
@@ -499,6 +511,7 @@ private fun applyStyle(map: MapLibreMap, holder: MapHolder, vm: SkyViewModel, ma
         if (holder.loadedStyle != wanted || !holder.alive) return@setStyle
         if (wanted == MapStyle.TERRAIN) addTerrain(style)
         vm.planeSymbols = install(style, vm.airports, mapView.context)
+        showMe(style, vm.myFix)
         holder.airportsSent = vm.airports.isNotEmpty()
         holder.planesSource = style.getSourceAs("planes")
         holder.trailSource = style.getSourceAs("trail")
@@ -589,6 +602,7 @@ private fun install(style: Style, airports: List<Airport>, context: Context): Pl
     style.addSource(GeoJsonSource("route", EMPTY))
     style.addSource(GeoJsonSource("trail-gap", EMPTY))
     style.addSource(GeoJsonSource("trail", EMPTY))
+    style.addSource(GeoJsonSource("me", EMPTY))
     style.addSource(GeoJsonSource("planes", EMPTY))
 
     val large = CircleLayer("airports-large", "airports").withFilter(
@@ -743,9 +757,55 @@ private fun install(style: Style, airports: List<Airport>, context: Context): Pl
         PropertyFactory.textOptional(true),
     )
     groundLabels.minZoom = GROUND_ZOOM.toFloat()
+    // The phone's position under the aircraft: a blue dot in a white ring, in a halo as wide as the fix is uncertain.
+    style.addLayer(
+        CircleLayer(ME_HALO_ID, "me").withProperties(
+            PropertyFactory.circleColor(ME_BLUE),
+            PropertyFactory.circleOpacity(0.14f),
+            PropertyFactory.circleStrokeColor(ME_BLUE),
+            PropertyFactory.circleStrokeOpacity(0.45f),
+            PropertyFactory.circleStrokeWidth(1f),
+            PropertyFactory.circlePitchAlignment(Property.CIRCLE_PITCH_ALIGNMENT_MAP),
+        ),
+    )
+    style.addLayer(
+        CircleLayer("me-dot", "me").withProperties(
+            PropertyFactory.circleColor(ME_BLUE),
+            PropertyFactory.circleRadius(6f),
+            PropertyFactory.circleStrokeColor("#FFFFFF"),
+            PropertyFactory.circleStrokeWidth(2f),
+        ),
+    )
     style.addLayer(planes)
     style.addLayer(groundLabels)
     return PlaneSymbols(planes)
+}
+
+private const val ME_HALO_ID = "me-halo"
+private const val ME_BLUE = "#4C8DF6"
+
+/** Draws [fix] on [style], or clears it. The halo's radius follows the zoom, so it covers the same ground. */
+private fun showMe(style: Style, fix: DeviceFix?) {
+    val source = style.getSourceAs<GeoJsonSource>("me") ?: return
+    if (fix == null) {
+        source.setGeoJson(EMPTY)
+        return
+    }
+    source.setGeoJson(
+        "{\"type\":\"FeatureCollection\",\"features\":[{\"type\":\"Feature\",\"properties\":{}," +
+            "\"geometry\":{\"type\":\"Point\",\"coordinates\":[${fix.lon},${fix.lat}]}}]}",
+    )
+    val r0 = haloRadiusAtZoom0(fix.accuracyM, fix.lat)
+    style.getLayerAs<CircleLayer>(ME_HALO_ID)?.setProperties(
+        PropertyFactory.circleRadius(
+            Expression.interpolate(
+                Expression.exponential(2),
+                Expression.zoom(),
+                Expression.stop(0, r0),
+                Expression.stop(22, r0 * 2.0.pow(22)),
+            ),
+        ),
+    )
 }
 
 class PlaneSymbols(private val layer: SymbolLayer) {

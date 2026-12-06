@@ -15,7 +15,9 @@ cd apps/android
 
 The debug APK is `app/build/outputs/apk/debug/app-debug.apk`.
 
-The app talks to the Skytrace backend (`https://skytrace.skylog.lat/v2/point/{lat}/{lon}/{nm}` around the view, about every 5 s, backing off on errors). The backend answers in adsb.lol's shape, so `https://api.adsb.lol` also works as the feed URL, without flight tracks or take-off times. An address saved earlier in About is kept. Tap the credit line to open About and change the feed URL. Cleartext HTTP is allowed only for `10.0.2.2`, `localhost`, and `127.0.0.1`.
+The app talks to the Skytrace backend (`https://skytrace.skylog.lat/v2/point/{lat}/{lon}/{nm}` around the view, about every 5 s, backing off on errors and honouring `Retry-After`). It also asks at once when the map settles somewhere new (more than 15% of the area it would ask for was not in the last request), when a search or the location button moves the camera, and when the refresh button is tapped. Those early requests keep 1 s apart, wait out the backoff while the server is failing, and reach a failing server at most every 5 s from the refresh button. The backend only starts watching a place when someone asks for it, so a first reply that is empty, or whose flying aircraft have a median position age over 15 s, is asked again after 2 s and 3 s. Parked aircraft are left out of that median: their positions can be hours old and still right. The backend answers in adsb.lol's shape, so `https://api.adsb.lol` also works as the feed URL, without flight tracks or take-off times. An address saved earlier in About is kept. Tap the credit line to open About and change the feed URL. Cleartext HTTP is allowed only for `10.0.2.2`, `localhost`, and `127.0.0.1`.
+
+The location button asks for coarse location on its first tap. It takes one fix from Android's `LocationManager`, centres the map there and marks it with a dot. Nothing listens afterwards, the fix is kept in memory only, and it reaches the network only as the centre of the usual area request.
 
 Airport search reads `public/airports.json`. The Gradle build copies that file into the app assets.
 
