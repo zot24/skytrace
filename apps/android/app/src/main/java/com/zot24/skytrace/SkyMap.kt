@@ -107,15 +107,32 @@ fun SkyMap(
     LaunchedEffect(mapView) {
         vm.camera.collect { jump ->
             holder.followJump = true
+            holder.jump = jump
+            holder.jumpEndsAtMs = SystemClock.elapsedRealtime() + JUMP_MS
             holder.map?.animateCamera(
                 CameraUpdateFactory.newLatLngZoom(LatLng(jump.lat, jump.lon), jump.zoom),
-                1400,
+                JUMP_MS.toInt(),
             )
         }
     }
 
     LaunchedEffect(mapView) {
-        snapshotFlow { vm.mapInsets }.collect { holder.map?.let { map -> padTo(map, it) } }
+        snapshotFlow { vm.mapInsets }.collect { insets ->
+            val map = holder.map ?: return@collect
+            padTo(map, insets)
+            // Setting the padding stops a camera move in flight. Picking a search result closes the
+            // dropdown and opens a sheet, which both change the padding, so the jump is started again.
+            val jump = holder.jump ?: return@collect
+            val left = holder.jumpEndsAtMs - SystemClock.elapsedRealtime()
+            if (left < -JUMP_SETTLE_MS) {
+                holder.jump = null
+                return@collect
+            }
+            map.animateCamera(
+                CameraUpdateFactory.newLatLngZoom(LatLng(jump.lat, jump.lon), jump.zoom),
+                left.coerceAtLeast(JUMP_MIN_MS).toInt(),
+            )
+        }
     }
 
     LaunchedEffect(mapView) {
@@ -136,6 +153,7 @@ fun SkyMap(
                     holder.touchX = event.x
                     holder.touchY = event.y
                     holder.touchAtMs = SystemClock.elapsedRealtime()
+                    holder.jump = null
                 }
                 false
             }
@@ -369,6 +387,12 @@ fun SkyMap(
     )
 }
 
+private const val JUMP_MS = 1400L
+/** The shortest restarted jump, so a late padding change still glides. */
+private const val JUMP_MIN_MS = 400L
+/** Layout keeps settling this long after a jump lands: the sheet grows as its weather loads. */
+private const val JUMP_SETTLE_MS = 1500L
+
 private fun padTo(map: MapLibreMap, insets: MapInsets) {
     map.moveCamera(CameraUpdateFactory.paddingTo(0.0, insets.top.toDouble(), 0.0, insets.bottom.toDouble()))
 }
@@ -418,6 +442,9 @@ private class MapHolder {
     var appliedOpening: Boolean = false
     var userMoved: Boolean = false
     var followJump: Boolean = false
+    /** The search jump still owed to the user, until it lands or they touch the map. */
+    var jump: CameraJump? = null
+    var jumpEndsAtMs: Long = 0L
     var trailClear: Boolean = true
     var routeClear: Boolean = true
     var gapClear: Boolean = true

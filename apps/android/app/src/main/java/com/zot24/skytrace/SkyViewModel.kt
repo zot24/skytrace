@@ -36,7 +36,8 @@ import kotlin.math.pow
 import kotlin.math.roundToInt
 import kotlin.math.sin
 
-const val DEFAULT_BASE = "https://api.adsb.lol"
+/** The Skytrace backend. It fuses several feeds and keeps each aircraft's track and parked stops. */
+const val DEFAULT_BASE = "https://skytrace.skylog.lat"
 const val USER_AGENT = "skytrace-android (github.com/zot24/skytrace)"
 
 private const val COUNT_TAG = "skytrace-count"
@@ -108,6 +109,8 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
         }
     var followHex by mutableStateOf<String?>(null)
     var detailExpanded by mutableStateOf(false)
+    /** The sheet is put away but the aircraft stays selected, with its trail on the map. */
+    var detailHidden by mutableStateOf(false)
 
     /** Pixels hidden behind the header and the bottom sheet; the camera centres and fits within what is left. */
     var mapInsets by mutableStateOf(MapInsets(0, 0))
@@ -198,6 +201,7 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
     fun focusAircraft(hex: String) {
         val plane = fleet.one(hex, System.currentTimeMillis()) ?: return
         detailExpanded = false
+        detailHidden = false
         selected = hex
         detail = toDetail(plane)
         camera.tryEmit(CameraJump(plane.lat, plane.lon, 7.0))
@@ -228,6 +232,7 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
         airportSheet = null
         if (followHex != null && followHex != hex) followHex = null
         detailExpanded = false
+        detailHidden = false
         selected = hex
         detail = toDetail(plane)
     }
@@ -372,8 +377,19 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /** Puts the sheet away to show the map. The aircraft stays selected. */
+    fun hideDetail() {
+        detailExpanded = false
+        detailHidden = true
+    }
+
+    fun showDetail() {
+        detailHidden = false
+    }
+
     fun closeDetail() {
         detailExpanded = false
+        detailHidden = false
         selected = null
         detail = null
         followHex = null
@@ -494,14 +510,16 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
         }
         val base = baseUrl
         val view = box
-        val v = view ?: ViewBox(BUSY_OPENING.lat - 4.0, BUSY_OPENING.lat + 4.0, BUSY_OPENING.lon - 5.0, BUSY_OPENING.lon + 5.0)
+        // Before the map reports its view, load the place the app opens on: the last one used.
+        val start = opening.value
+        val v = view ?: ViewBox(start.lat - 4.0, start.lat + 4.0, start.lon - 5.0, start.lon + 5.0)
         val url = planesUrl(base, v.south, v.north, v.west, v.east)
         val fetched = withContext(Dispatchers.IO) {
             try {
                 val request = Request.Builder().url(url).header("Accept", "application/json").header("User-Agent", USER_AGENT).build()
                 http.newCall(request).execute().use { response ->
                     val text = response.body?.string().orEmpty()
-                    response.code to parseFeed(text)
+                    response.code to parseFeed(text)?.copy(src = feedName(base))
                 }
             } catch (_: Exception) {
                 null
@@ -981,11 +999,28 @@ fun isOnGround(altFt: Double, gsKt: Double): Boolean = altFt < 50 || (altFt < 30
 fun isParked(altFt: Double, gsKt: Double): Boolean = isOnGround(altFt, gsKt) || (altFt < 1_000 && gsKt <= 160)
 
 /** Credit only the feed whose planes are on screen: none for synthetic traffic or before any data. */
+/** The name shown for the server at [base]: adsb.lol itself, or a Skytrace backend. */
+fun feedName(base: String): String {
+    val host = base.substringAfter("://").substringBefore('/').substringBefore(':').lowercase(Locale.US)
+    return if (host == "adsb.lol" || host.endsWith(".adsb.lol")) "adsb.lol" else "skytrace"
+}
+
+/** The feeds behind [source], for the line under the map. */
 fun feedCredit(source: String): String? {
     val base = source.removeSuffix(" · stale")
     return when {
+        base == "skytrace" -> "adsb.fi · adsb.lol · FlyItalyADSB · OpenSky"
         base.contains("adsb", ignoreCase = true) -> "adsb.lol"
         else -> null
+    }
+}
+
+/** The same feeds with their licences, for the credits sheet. */
+fun feedLicences(source: String): String {
+    return if (source.removeSuffix(" · stale") == "skytrace") {
+        "ADS-B: adsb.fi · © adsb.lol contributors (ODbL) · FlyItalyADSB (CC BY-SA 4.0) · The OpenSky Network"
+    } else {
+        "ADS-B: © adsb.lol contributors (ODbL)"
     }
 }
 
