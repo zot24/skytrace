@@ -198,6 +198,26 @@ class FlightTraceTest {
     }
 
     @Test
+    fun parkedLineSaysSinceWhenAndHowLong() {
+        // t0 is Friday 08:00 UTC.
+        assertEquals("Parked since 04:50 · 3 h 10 min", parkedLine(t0 - 190 * min, t0, utc))
+        assertEquals("Parked since 07:58 · 2 min", parkedLine(t0 - 2 * min, t0, utc))
+        // A stay from an earlier day names the weekday; from two days on, the span is in days.
+        assertEquals("Parked since Thu 21:00 · 11 h 0 min", parkedLine(t0 - 11 * 60 * min, t0, utc))
+        assertEquals("Parked since Tue 06:00 · 3 d 2 h", parkedLine(t0 - (3 * 24 + 2) * 60 * min, t0, utc))
+        // In the phone's zone: 04:50 UTC is 13:50 in Tokyo.
+        assertEquals("Parked since 13:50 · 3 h 10 min", parkedLine(t0 - 190 * min, t0, TimeZone.getTimeZone("Asia/Tokyo")))
+    }
+
+    @Test
+    fun aRestingAircraftSaysHowLongItIsParkedOrWhenItWasLastHeard() {
+        assertEquals("Parked since 04:50 · 3 h 10 min", restingLine(t0 - 190 * min, t0 - 30 * min, t0, utc))
+        // Without the backend's word, as from api.adsb.lol or an aircraft seen landing.
+        assertEquals("last signal 30m ago", restingLine(0L, t0 - 30 * min, t0, utc))
+        assertEquals("last signal just now", restingLine(0L, null, t0, utc))
+    }
+
+    @Test
     fun historyUrlTakesOnlyIcaoHex() {
         assertEquals("https://x.dev/v1/aircraft/a4ca6a/history?from=1000", historyUrl("https://x.dev/", "A4CA6A", 1000L))
         assertNull(historyUrl("https://x.dev", "~a4ca6a", 1000L))

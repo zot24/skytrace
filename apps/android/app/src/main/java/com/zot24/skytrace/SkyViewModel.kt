@@ -785,8 +785,7 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
             speed = "${numbers.format(plane.gsKt.roundToInt())} kt",
             heading = "%03d°".format(Locale.US, heading.roundToInt() % 360),
             seen = if (plane.resting) {
-                val at = fleet.fixAt(plane.hex) ?: System.currentTimeMillis()
-                "last signal ${agoLabel((System.currentTimeMillis() - at).coerceAtLeast(0L))}"
+                restingLine(plane.parkedSinceMs, fleet.fixAt(plane.hex), System.currentTimeMillis())
             } else {
                 fleet.freshness(plane.hex, System.currentTimeMillis())?.let { seenLabel(it) }.orEmpty()
             },
