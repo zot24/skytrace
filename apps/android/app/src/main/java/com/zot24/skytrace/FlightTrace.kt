@@ -242,7 +242,30 @@ fun flightLine(times: FlightTimes, nowMs: Long, zone: TimeZone = TimeZone.getDef
     }
 }
 
+/**
+ * The sheet line of an aircraft the backend holds as parked, such as "Parked since 14:02 · 3 h 10 min".
+ * A stay that began on an earlier day names the weekday. Times are in [zone], the phone's own by default.
+ */
+fun parkedLine(sinceMs: Long, nowMs: Long, zone: TimeZone = TimeZone.getDefault()): String {
+    val day = SimpleDateFormat("yyyyMMdd", Locale.US).apply { timeZone = zone }
+    val today = day.format(Date(sinceMs)) == day.format(Date(nowMs))
+    val clock = SimpleDateFormat(if (today) "HH:mm" else "EEE HH:mm", Locale.US).apply { timeZone = zone }
+    return "Parked since ${clock.format(Date(sinceMs))} · ${span(nowMs - sinceMs)}"
+}
+
+/** The sheet line of a resting aircraft: how long it has been parked when the backend says, else its last signal. */
+fun restingLine(parkedSinceMs: Long, lastSignalMs: Long?, nowMs: Long, zone: TimeZone = TimeZone.getDefault()): String =
+    if (parkedSinceMs > 0L) {
+        parkedLine(parkedSinceMs, nowMs, zone)
+    } else {
+        "last signal ${agoLabel((nowMs - (lastSignalMs ?: nowMs)).coerceAtLeast(0L))}"
+    }
+
 private fun span(ms: Long): String {
     val minutes = (ms / 60_000L).coerceAtLeast(0L)
-    return if (minutes >= 60) "${minutes / 60} h ${minutes % 60} min" else "$minutes min"
+    return when {
+        minutes >= 48 * 60 -> "${minutes / (24 * 60)} d ${minutes % (24 * 60) / 60} h"
+        minutes >= 60 -> "${minutes / 60} h ${minutes % 60} min"
+        else -> "$minutes min"
+    }
 }

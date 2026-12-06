@@ -20,6 +20,8 @@ data class PlaneRow(
     val category: String,
     /** When the feed fixed this position, epoch ms; 0 means "as of this poll". */
     val fixAtMs: Long = 0L,
+    /** Since when a Skytrace backend has held this aircraft parked on the ground, epoch ms; 0 when it does not say. */
+    val parkedSinceMs: Long = 0L,
 )
 
 data class TrailPoint(val lon: Double, val lat: Double, val altFt: Double)
@@ -38,6 +40,8 @@ data class VisiblePlane(
     val silhouette: Silhouette,
     /** Last fix, held in place. The aircraft stopped emitting. */
     val resting: Boolean = false,
+    /** Set on a resting aircraft that the backend holds as parked, epoch ms; 0 otherwise. */
+    val parkedSinceMs: Long = 0L,
 )
 
 fun project(lat0: Double, lon0: Double, gsKt: Double, trackDeg: Double, dtSec: Double): Pair<Double, Double> {
@@ -88,22 +92,8 @@ class Fleet {
             }
             return
         }
-        val seen = HashSet<String>(rows.size)
-        for (row in rows) {
-            if (row.hex.isEmpty()) continue
-            seen.add(row.hex)
-            resting.remove(row.hex)
-            craft[row.hex] = absorb(craft[row.hex], row, now)
-        }
-        val gone = craft.keys.filter { it !in seen }
-        for (hex in gone) {
-            val item = craft[hex] ?: continue
-            if (hex in kept) continue
-            craft.remove(hex)
-            trails.remove(hex)
-            if (isOnGround(item.row.altFt, item.row.gsKt)) resting[hex] = freeze(item)
-        }
-        trimResting(now)
+        val next = merge(craft, rows, now, kept, resting)
+        install(next.live, next.resting)
     }
 
     /**
@@ -208,18 +198,7 @@ class Fleet {
         trimResting(now)
     }
 
-    private fun trimResting(now: Long) {
-        val it = resting.entries.iterator()
-        while (it.hasNext()) {
-            val entry = it.next()
-            if (entry.key in kept) continue
-            if (now - entry.value.fixAtMs >= REST_KEEP_MS) it.remove()
-        }
-        while (resting.size > REST_CAP) {
-            val oldest = resting.entries.firstOrNull { it.key !in kept } ?: break
-            resting.remove(oldest.key)
-        }
-    }
+    private fun trimResting(now: Long) = trimRestingMap(resting, now, kept)
 
     fun noteTrail(hex: String, lon: Double, lat: Double, altFt: Double, now: Long) {
         val path = trails.getOrPut(hex) { ArrayDeque() }
@@ -316,6 +295,7 @@ private fun pose(item: Craft, now: Long, resting: Boolean = false): VisiblePlane
             opacity = REST_OPACITY,
             silhouette = silhouetteFor(item.row.typeCode, item.row.category),
             resting = true,
+            parkedSinceMs = item.row.parkedSinceMs,
         )
     }
     val opacity = freshness(now - item.fixAtMs)?.opacity ?: return null
@@ -392,7 +372,13 @@ private fun splitAntimeridian(points: List<TrailPoint>): List<List<TrailPoint>> 
 
 internal data class Merged(val live: LinkedHashMap<String, Craft>, val resting: LinkedHashMap<String, Craft>)
 
-/** Any thread. The fresh-poll half of [Fleet.accept], built from a [Fleet.snapshot]. */
+/**
+ * Any thread. The fresh-poll half of [Fleet.accept], built from a [Fleet.snapshot].
+ *
+ * A row the backend marks parked rests at once, however old its last signal. It stays while the area polls list it,
+ * since the backend lists every parked aircraft near the view, nearest first. One it stops listing has left, or is
+ * out of view, so it goes unless it is a favourite.
+ */
 internal fun merge(
     base: Map<String, Craft>,
     rows: List<PlaneRow>,
@@ -402,19 +388,27 @@ internal fun merge(
 ): Merged {
     val live = LinkedHashMap<String, Craft>(rows.size * 2)
     val rest = LinkedHashMap(resting)
+    val parked = HashSet<String>()
     for (row in rows) {
         if (row.hex.isEmpty()) continue
-        val existing = base[row.hex] ?: rest.remove(row.hex)
-        live[row.hex] = absorb(existing, row, now)
+        val existing = base[row.hex] ?: rest[row.hex]
+        rest.remove(row.hex)
+        if (row.parkedSinceMs > 0L) {
+            parked.add(row.hex)
+            rest[row.hex] = freeze(absorb(existing, row, now))
+        } else {
+            live[row.hex] = absorb(existing, row, now)
+        }
     }
     for ((hex, item) in base) {
-        if (hex in live) continue
+        if (hex in live || hex in parked) continue
         if (hex in keep) {
             live[hex] = item
             continue
         }
         if (isOnGround(item.row.altFt, item.row.gsKt)) rest[hex] = freeze(item)
     }
+    rest.entries.removeAll { (hex, item) -> item.row.parkedSinceMs > 0L && hex !in parked && hex !in keep }
     trimRestingMap(rest, now, keep)
     return Merged(live, rest)
 }
@@ -432,6 +426,12 @@ private fun absorb(existing: Craft?, row: PlaneRow, now: Long): Craft {
         typeCode = row.typeCode.ifBlank { existing.row.typeCode },
         reg = row.reg.ifBlank { existing.row.reg },
         category = row.category.ifBlank { existing.row.category },
+        // Only a fix new enough to draw says a parked aircraft was heard again, such as a lookup's old row.
+        parkedSinceMs = when {
+            row.parkedSinceMs > 0L -> row.parkedSinceMs
+            now - fixOf(row, now) >= DROP_MS -> existing.row.parkedSinceMs
+            else -> 0L
+        },
     )
     return if (posed == null) {
         Craft(merged, fixOf(row, now), row.lat, row.lon, row.trackDeg, Long.MIN_VALUE)
@@ -442,11 +442,12 @@ private fun absorb(existing: Craft?, row: PlaneRow, now: Long): Craft {
 
 private fun freeze(item: Craft): Craft = item.copy(row = item.row.copy(gsKt = 0.0))
 
+/** A parked aircraft the backend lists is kept however long ago it was last heard; [merge] drops it once unlisted. */
 private fun trimRestingMap(rest: LinkedHashMap<String, Craft>, now: Long, keep: Set<String>) {
     val it = rest.entries.iterator()
     while (it.hasNext()) {
         val entry = it.next()
-        if (entry.key in keep) continue
+        if (entry.key in keep || entry.value.row.parkedSinceMs > 0L) continue
         if (now - entry.value.fixAtMs >= REST_KEEP_MS) it.remove()
     }
     while (rest.size > REST_CAP) {
