@@ -108,6 +108,8 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
         }
     var followHex by mutableStateOf<String?>(null)
     var detailExpanded by mutableStateOf(false)
+    /** The sheet is put away but the aircraft stays selected, with its trail on the map. */
+    var detailHidden by mutableStateOf(false)
 
     /** Pixels hidden behind the header and the bottom sheet; the camera centres and fits within what is left. */
     var mapInsets by mutableStateOf(MapInsets(0, 0))
@@ -198,6 +200,7 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
     fun focusAircraft(hex: String) {
         val plane = fleet.one(hex, System.currentTimeMillis()) ?: return
         detailExpanded = false
+        detailHidden = false
         selected = hex
         detail = toDetail(plane)
         camera.tryEmit(CameraJump(plane.lat, plane.lon, 7.0))
@@ -228,6 +231,7 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
         airportSheet = null
         if (followHex != null && followHex != hex) followHex = null
         detailExpanded = false
+        detailHidden = false
         selected = hex
         detail = toDetail(plane)
     }
@@ -372,8 +376,19 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /** Puts the sheet away to show the map. The aircraft stays selected. */
+    fun hideDetail() {
+        detailExpanded = false
+        detailHidden = true
+    }
+
+    fun showDetail() {
+        detailHidden = false
+    }
+
     fun closeDetail() {
         detailExpanded = false
+        detailHidden = false
         selected = null
         detail = null
         followHex = null

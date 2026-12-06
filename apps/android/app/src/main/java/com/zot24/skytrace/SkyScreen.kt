@@ -116,7 +116,7 @@ fun SkyScreen(vm: SkyViewModel = viewModel()) {
             listOpen -> clearQuery()
             vm.picker.isNotEmpty() -> vm.closePicker()
             vm.airportSheet != null -> vm.closeAirport()
-            vm.detail != null -> vm.closeDetail()
+            vm.detail != null -> if (vm.detailHidden) vm.closeDetail() else vm.hideDetail()
             else -> clearQuery()
         }
     }
@@ -298,6 +298,7 @@ fun SkyScreen(vm: SkyViewModel = viewModel()) {
             when {
                 vm.picker.isNotEmpty() -> PickerSheet(vm)
                 airport != null -> AirportSheet(vm, airport, favAirports.contains(airport.icao))
+                detail != null && vm.detailHidden -> SelectedPill(detail.title, vm::showDetail, vm::closeDetail)
                 detail != null -> FlightSheet(vm, detail, favAircraft.contains(detail.hex))
             }
             Spacer(Modifier.height(8.dp))
