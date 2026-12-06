@@ -828,6 +828,22 @@ mod tests {
     }
 
     #[test]
+    fn search_names_follow_a_new_callsign_and_keep_the_old_registration() {
+        let t0 = 1_800_000_000_000;
+        let mut t = Tracker::new();
+        let named = |t: &Tracker, q: &str| {
+            crate::search::Query::parse(q).unwrap().find(&t.craft(Icao(0x40649f)).unwrap().names).is_some()
+        };
+        t.ingest(vec![Fix { reg: Some("G-EUYK".into()), ..ground_fix(t0, 0.0, 51.47) }], t0);
+        assert!(named(&t, "BAW5GU") && named(&t, "GEUYK"));
+        t.ingest(vec![Fix { callsign: Some("BAW6HX".into()), ..ground_fix(t0 + 1_000, 0.0, 51.47) }], t0 + 1_000);
+        assert!(named(&t, "BAW6HX") && !named(&t, "BAW5GU") && named(&t, "G-EUYK"));
+        // A feed without a callsign keeps the one held.
+        t.ingest(vec![Fix { callsign: None, ..ground_fix(t0 + 2_000, 0.0, 51.47) }], t0 + 2_000);
+        assert!(named(&t, "BAW6HX"));
+    }
+
+    #[test]
     fn a_lost_aircraft_closes_its_segment_and_is_dropped() {
         let t0 = 1_800_000_000_000;
         let mut t = Tracker::new();
