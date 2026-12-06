@@ -6,6 +6,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.core.stringSetPreferencesKey
@@ -16,6 +17,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -34,7 +36,8 @@ import kotlin.math.pow
 import kotlin.math.roundToInt
 import kotlin.math.sin
 
-const val DEFAULT_BASE = "https://api.adsb.lol"
+/** The Skytrace backend. It fuses several feeds and keeps each aircraft's track and parked stops. */
+const val DEFAULT_BASE = "https://skytrace.skylog.lat"
 const val USER_AGENT = "skytrace-android (github.com/zot24/skytrace)"
 
 private const val COUNT_TAG = "skytrace-count"
@@ -67,6 +70,10 @@ data class FramePicture(
     val pinsDrawn: Int = 0,
     /** Great-circle segments of the selected flight's scheduled route. Empty when the route is unknown. */
     val route: List<List<Pair<Double, Double>>> = emptyList(),
+    /** Great-circle lines over silences in the selected flight's track from the backend. */
+    val gaps: List<List<Pair<Double, Double>>> = emptyList(),
+    /** Changes when a history refetch brings new points, so the map redraws the trail. */
+    val trackStamp: Int = 0,
 )
 
 data class PickerRow(val hex: String, val callsign: String, val type: String, val altitude: String)
@@ -88,6 +95,10 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
     private var routeResult: RouteResult? = null
     private var routeLineKey: List<String>? = null
     private var routeLineCache: List<List<Pair<Double, Double>>> = emptyList()
+    /** The open flight's track from a Skytrace backend. Null on any other server, or before the first reply. */
+    private var flightTrack: FlightTrack? = null
+    /** "Took off 14:02 · flying 2 h 14 min" and the like, under the route card. Null without a track. */
+    var trackLine by mutableStateOf<String?>(null)
     private var airportGrid = AirportGrid(emptyList())
     private val airportsByIcao by lazy { airports.associateBy { it.icao } }
     var baseUrl by mutableStateOf(DEFAULT_BASE)
@@ -98,6 +109,8 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
         }
     var followHex by mutableStateOf<String?>(null)
     var detailExpanded by mutableStateOf(false)
+    /** The sheet is put away but the aircraft stays selected, with its trail on the map. */
+    var detailHidden by mutableStateOf(false)
 
     /** Pixels hidden behind the header and the bottom sheet; the camera centres and fits within what is left. */
     var mapInsets by mutableStateOf(MapInsets(0, 0))
@@ -188,6 +201,7 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
     fun focusAircraft(hex: String) {
         val plane = fleet.one(hex, System.currentTimeMillis()) ?: return
         detailExpanded = false
+        detailHidden = false
         selected = hex
         detail = toDetail(plane)
         camera.tryEmit(CameraJump(plane.lat, plane.lon, 7.0))
@@ -218,6 +232,7 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
         airportSheet = null
         if (followHex != null && followHex != hex) followHex = null
         detailExpanded = false
+        detailHidden = false
         selected = hex
         detail = toDetail(plane)
     }
@@ -362,8 +377,19 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /** Puts the sheet away to show the map. The aircraft stays selected. */
+    fun hideDetail() {
+        detailExpanded = false
+        detailHidden = true
+    }
+
+    fun showDetail() {
+        detailHidden = false
+    }
+
     fun closeDetail() {
         detailExpanded = false
+        detailHidden = false
         selected = null
         detail = null
         followHex = null
@@ -379,6 +405,11 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
         } else {
             detail = toDetail(plane)
         }
+        refreshTrackLine(now)
+    }
+
+    private fun refreshTrackLine(now: Long) {
+        trackLine = flightTrack?.takeIf { it.hex == selected }?.times?.let { flightLine(it, now) }
     }
 
     fun prepareFrame(now: Long, view: ViewBox, zoom: Double): FramePicture {
@@ -397,6 +428,7 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
         val kept = planesForFrame(inView, chips, typeFocus, held, favourites)
         val showGround = typeFocus == null && TypeChip.GROUND in chips
         val planes = spreadGround(declutter(kept, padded, zoom, pins, airportGrid, showGround), zoom)
+        val track = flightTrack?.takeIf { it.hex == hex }
         val trails = if (hex == null) {
             emptyList()
         } else {
@@ -405,7 +437,7 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
                 fleet.noteTrail(hex, plane.lon, plane.lat, plane.altFt, now)
                 lastTrail = now
             }
-            fleet.trailSegments(hex, now)
+            fleet.trailSegments(hex, now, track)
         }
         return FramePicture(
             planes,
@@ -415,6 +447,8 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
             pinsInView = inView.count { it.hex in pins },
             pinsDrawn = planes.count { it.hex in pins },
             route = selectedRoute(),
+            gaps = track?.gaps.orEmpty(),
+            trackStamp = track?.stamp ?: 0,
         )
     }
 
@@ -447,6 +481,13 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
         launch { pollWhileStarted(lifecycle) { fetchOnce() } }
         launch { pollWhileStarted(lifecycle) { fetchFavourites() } }
         launch {
+            snapshotFlow { selected }.collectLatest { hex ->
+                flightTrack = null
+                trackLine = null
+                if (hex != null) pollWhileStarted(lifecycle) { fetchHistory(hex) }
+            }
+        }
+        launch {
             pollWhileStarted(lifecycle) {
                 delay(5_000L)
                 WidgetSync.refresh(getApplication(), fleet.snapshotFor(fleet.snapshot().keys, System.currentTimeMillis()))
@@ -469,14 +510,16 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
         }
         val base = baseUrl
         val view = box
-        val v = view ?: ViewBox(BUSY_OPENING.lat - 4.0, BUSY_OPENING.lat + 4.0, BUSY_OPENING.lon - 5.0, BUSY_OPENING.lon + 5.0)
+        // Before the map reports its view, load the place the app opens on: the last one used.
+        val start = opening.value
+        val v = view ?: ViewBox(start.lat - 4.0, start.lat + 4.0, start.lon - 5.0, start.lon + 5.0)
         val url = planesUrl(base, v.south, v.north, v.west, v.east)
         val fetched = withContext(Dispatchers.IO) {
             try {
                 val request = Request.Builder().url(url).header("Accept", "application/json").header("User-Agent", USER_AGENT).build()
                 http.newCall(request).execute().use { response ->
                     val text = response.body?.string().orEmpty()
-                    response.code to parseFeed(text)
+                    response.code to parseFeed(text)?.copy(src = feedName(base))
                 }
             } catch (_: Exception) {
                 null
@@ -514,6 +557,33 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
         markStale(label, now)
         logCount(body.rows.size, true)
         return nextPollDelay(false, attempt, body.retryAfterMs)
+    }
+
+    /**
+     * The open flight's track over the last day, refetched every minute while it stays open.
+     * A 4xx or a body that is not a history reply means this server has no history, so it stops until
+     * the next selection: adsb.lol answers 404. A network or server error keeps what is drawn and retries.
+     */
+    private suspend fun fetchHistory(hex: String): Long {
+        val url = historyUrl(baseUrl, hex, System.currentTimeMillis() - HISTORY_SPAN_MS) ?: return Long.MAX_VALUE
+        val reply = withContext(Dispatchers.IO) {
+            try {
+                val request = Request.Builder().url(url).header("Accept", "application/json").header("User-Agent", USER_AGENT).build()
+                http.newCall(request).execute().use { response ->
+                    response.code to if (response.isSuccessful) parseHistory(response.body?.string().orEmpty()) else null
+                }
+            } catch (_: Exception) {
+                null
+            }
+        } ?: return HISTORY_POLL_MS
+        val (code, history) = reply
+        if (code >= 500) return HISTORY_POLL_MS
+        val track = history?.let { withContext(Dispatchers.Default) { flightTrack(hex, it) } }
+        if (selected == hex) {
+            flightTrack = track
+            refreshTrackLine(System.currentTimeMillis())
+        }
+        return if (history == null) Long.MAX_VALUE else HISTORY_POLL_MS
     }
 
     /** The merge runs on Default. The main thread only copies the map and swaps the result in. */
@@ -929,11 +999,28 @@ fun isOnGround(altFt: Double, gsKt: Double): Boolean = altFt < 50 || (altFt < 30
 fun isParked(altFt: Double, gsKt: Double): Boolean = isOnGround(altFt, gsKt) || (altFt < 1_000 && gsKt <= 160)
 
 /** Credit only the feed whose planes are on screen: none for synthetic traffic or before any data. */
+/** The name shown for the server at [base]: adsb.lol itself, or a Skytrace backend. */
+fun feedName(base: String): String {
+    val host = base.substringAfter("://").substringBefore('/').substringBefore(':').lowercase(Locale.US)
+    return if (host == "adsb.lol" || host.endsWith(".adsb.lol")) "adsb.lol" else "skytrace"
+}
+
+/** The feeds behind [source], for the line under the map. */
 fun feedCredit(source: String): String? {
     val base = source.removeSuffix(" · stale")
     return when {
+        base == "skytrace" -> "adsb.fi · adsb.lol · FlyItalyADSB · OpenSky"
         base.contains("adsb", ignoreCase = true) -> "adsb.lol"
         else -> null
+    }
+}
+
+/** The same feeds with their licences, for the credits sheet. */
+fun feedLicences(source: String): String {
+    return if (source.removeSuffix(" · stale") == "skytrace") {
+        "ADS-B: adsb.fi · © adsb.lol contributors (ODbL) · FlyItalyADSB (CC BY-SA 4.0) · The OpenSky Network"
+    } else {
+        "ADS-B: © adsb.lol contributors (ODbL)"
     }
 }
 

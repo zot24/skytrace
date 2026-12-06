@@ -106,15 +106,16 @@ fun FlightSheet(vm: SkyViewModel, detail: PlaneDetail, favourite: Boolean) {
     val expanded = vm.detailExpanded
     SwipeSheet(
         detail.hex,
-        onDismiss = { if (expanded) vm.detailExpanded = false else vm.closeDetail() },
+        onDismiss = { if (expanded) vm.detailExpanded = false else vm.hideDetail() },
         onExpand = { vm.detailExpanded = true }.takeUnless { expanded },
     ) {
-        SheetTitle(detail.title, favourite, { vm.toggleAircraft(detail.hex) }, { vm.closeDetail() })
+        SheetTitle(detail.title, favourite, { vm.toggleAircraft(detail.hex) }, { vm.hideDetail() })
         flightSubtitle(detail.title, detail.type, detail.reg)?.let { line ->
             Text(line, color = SheetPaper, fontSize = 13.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
         }
         Spacer(Modifier.height(8.dp))
         RouteCard(vm.route, vm.routeLookedUp, detail.title)
+        vm.trackLine?.let { Text(it, color = SheetMuted, fontSize = 12.sp, modifier = Modifier.padding(top = 4.dp)) }
         Spacer(Modifier.height(10.dp))
         FlightNumbers(detail)
         if (detail.seen.isNotEmpty()) {
@@ -143,6 +144,29 @@ fun FlightSheet(vm: SkyViewModel, detail: PlaneDetail, favourite: Boolean) {
                 .border(1.dp, SheetGold, RoundedCornerShape(999.dp))
                 .clickable { vm.toggleFollow() }
                 .padding(horizontal = 16.dp, vertical = 8.dp),
+        )
+    }
+}
+
+/** What is left of the flight sheet once it is put away: tap to bring it back, × to let the aircraft go. */
+@Composable
+fun SelectedPill(title: String, onOpen: () -> Unit, onClose: () -> Unit) {
+    Row(
+        Modifier
+            .clip(RoundedCornerShape(999.dp))
+            .background(SheetPanel)
+            .border(1.dp, SheetGold, RoundedCornerShape(999.dp))
+            .clickable(onClick = onOpen)
+            .padding(start = 14.dp, end = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(title, color = SheetPaper, fontSize = 14.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Text("▴", color = SheetGold, fontSize = 12.sp, modifier = Modifier.padding(start = 8.dp))
+        Text(
+            "×",
+            color = SheetMuted,
+            fontSize = 22.sp,
+            modifier = Modifier.clickable(onClick = onClose).padding(horizontal = 10.dp, vertical = 4.dp),
         )
     }
 }
@@ -408,7 +432,7 @@ fun StyleSwitch(vm: SkyViewModel, current: MapStyle) {
 
 /** One short credit line. The (i) opens every credit. */
 @Composable
-fun Credits(style: MapStyle, feed: String?, onAbout: () -> Unit) {
+fun Credits(style: MapStyle, feed: String?, feedLicences: String, onAbout: () -> Unit) {
     var open by remember { mutableStateOf(false) }
     BackHandler(enabled = open) { open = false }
     if (open) {
@@ -417,7 +441,7 @@ fun Credits(style: MapStyle, feed: String?, onAbout: () -> Unit) {
             Spacer(Modifier.height(4.dp))
             val lines = listOf(
                 "Map: ${style.credit}" + if (style == MapStyle.SATELLITE) " · CC BY-NC-SA 4.0, non-commercial" else "",
-                "ADS-B: © adsb.lol contributors (ODbL)",
+                feedLicences,
                 "Routes: VRS standing data (CC0)" + RouteSource.snapshotLabel.let { if (it.isBlank()) "" else ", snapshot $it" },
                 "Airports: OurAirports (public domain)",
                 "METAR: NOAA Aviation Weather Center (public domain)",

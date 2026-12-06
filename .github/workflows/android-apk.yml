@@ -33,6 +33,10 @@ jobs:
           yes | "$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null
           "$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --install "platforms;android-35" "build-tools;35.0.0"
 
+      - name: Run unit tests
+        working-directory: apps/android
+        run: ./gradlew testDebugUnitTest --stacktrace --no-daemon
+
       - name: Assemble release APK
         working-directory: apps/android
         run: ./gradlew assembleRelease --stacktrace --no-daemon -PversionCode=${{ github.run_number }}
@@ -46,8 +50,15 @@ jobs:
           tag="android-v${version}-${short}"
           apk="skytrace-v${version}-${short}.apk"
           cp apps/android/app/build/outputs/apk/release/app-release.apk "$apk"
-          gh release create "$tag" \
+          # A run started by hand on another branch makes a pre-release, so it never becomes Latest.
+          extra=()
+          title="Android v${version} (${short})"
+          if [ "$GITHUB_REF_NAME" != "main" ]; then
+            extra=(--prerelease)
+            title="Android v${version} (${short}, ${GITHUB_REF_NAME}, test build)"
+          fi
+          gh release create "$tag" "${extra[@]}" \
             --target "$GITHUB_SHA" \
-            --title "Android v${version} (${short})" \
+            --title "$title" \
             --notes "Install the .apk from this release. It is signed with the shared Skytrace debug key. If an older Skytrace is already installed and Android reports a signature problem, uninstall that copy once, then install this one. Later releases update over this one." \
             "$apk"
