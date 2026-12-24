@@ -69,6 +69,11 @@ val copyAirports = tasks.register<Copy>("copyAirports") {
 
 tasks.named("preBuild").configure { dependsOn(copyAirports) }
 
+// ContractTest reads the backend's replies from here, so a changed file runs the tests again.
+tasks.withType<Test>().configureEach {
+    inputs.dir(rootProject.layout.projectDirectory.dir("../../contract")).withPathSensitivity(PathSensitivity.RELATIVE)
+}
+
 dependencies {
     val composeBom = platform("androidx.compose:compose-bom:2024.12.01")
     implementation(composeBom)

@@ -1,0 +1,188 @@
+package com.zot24.skytrace
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.File
+
+/**
+ * The app's parsers on replies the backend itself wrote. The files in `contract/fixtures` come from the backend's
+ * `contract` test, which fails when a reply changes until they are written again. A field the backend renames
+ * then fails here.
+ */
+class ContractTest {
+    private fun fixture(name: String): String {
+        var dir: File? = File(System.getProperty("user.dir")!!).absoluteFile
+        while (dir != null && !File(dir, "contract/fixtures").isDirectory) dir = dir.parentFile
+        return File(dir ?: error("no contract/fixtures above ${System.getProperty("user.dir")}"), "contract/fixtures/$name.json").readText()
+    }
+
+    @Test
+    fun aPointReplyGivesLiveRows() {
+        val now = 1_795_826_476_001L
+        val rows = parseFeed(fixture("v2_point"), now)!!.rows
+        assertEquals(8, rows.size)
+        val row = rows.first { it.hex == "40649f" }
+        assertEquals(listOf("BAW5GU", "G-EUYK", "A320", "A3"), listOf(row.callsign, row.reg, row.typeCode, row.category))
+        assertEquals(0.0, row.altFt, 0.0)
+        assertEquals(0L, row.parkedSinceMs)
+        assertTrue(rows.all { it.lat in 51.0..52.0 && it.lon in -1.0..0.5 && it.fixAtMs in (now - 60_000L)..now })
+        assertTrue(rows.any { it.altFt > 0.0 && it.gsKt > 0.0 && it.trackDeg > 0.0 })
+        assertTrue(rows.any { it.squawk.length == 4 })
+        assertTrue(rows.any { it.vertRateFpm != null })
+    }
+
+    @Test
+    fun aPointReplyGivesParkedRowsAndAHexLookupTheOneAircraft() {
+        val now = 1_795_826_716_001L
+        val parked = parseFeed(fixture("v2_point_parked"), now)!!.rows
+        assertEquals(listOf("40649f", "4081bc"), parked.map { it.hex })
+        assertEquals(1_795_826_475_371L, parked[0].parkedSinceMs)
+        assertEquals(51.472914, parked[0].lat, 1e-9)
+        assertEquals(now - 240_630L, parked[0].fixAtMs)
+        assertEquals("", parked[1].callsign)
+
+        val one = parseFeed(fixture("v2_hex"), 1_795_826_476_001L)!!.rows.single()
+        assertEquals(listOf("4ca6fb", "RYR922", "EI-DYX", "B738"), listOf(one.hex, one.callsign, one.reg, one.typeCode))
+        assertEquals(32_650.0, one.altFt, 0.0)
+        assertEquals("7661", one.squawk)
+        assertEquals(-1024.0, one.vertRateFpm!!, 0.0)
+        assertEquals("", one.emergency)
+    }
+
+    @Test
+    fun aSearchReplyGivesALiveAndAParkedAircraft() {
+        val now = 1_795_826_716_001L
+        val reply = parseSearch(fixture("v1_search"), now)!!
+        assertEquals(2, reply.total)
+        assertEquals(listOf("BAW5GU"), reply.tried)
+        assertEquals(AirlineCount("BAW", "BA", "British Airways", 1, 1, "BAW5GU"), reply.airlines.single())
+        val (live, parked) = reply.results
+        assertEquals(ResultState.LIVE, live.state)
+        assertEquals(listOf("4ca000", "BAW5GU", "", ""), listOf(live.row.hex, live.row.callsign, live.row.reg, live.row.typeCode))
+        assertEquals(listOf(53.0, -6.0, 30_000.0, 450.0, 90.0), listOf(live.row.lat, live.row.lon, live.row.altFt, live.row.gsKt, live.row.trackDeg))
+        assertEquals(now, live.row.fixAtMs)
+        assertEquals(ResultState.PARKED, parked.state)
+        assertEquals(listOf("40649f", "G-EUYK", "A320", "A3"), listOf(parked.row.hex, parked.row.reg, parked.row.typeCode, parked.row.category))
+        assertEquals(1_795_826_475_371L, parked.row.parkedSinceMs)
+        assertEquals(now - 240_600L, parked.row.fixAtMs)
+        assertEquals(0.0, parked.row.altFt, 0.0)
+        assertNull(parked.via)
+    }
+
+    @Test
+    fun anEmergenciesReplyGivesRowsTheListShows() {
+        val now = 1_795_826_481_001L
+        val rows = parseEmergencies(fixture("v1_emergencies"), now)!!
+        assertEquals(listOf("4ca001", "4ca002", "4ca003"), rows.map { it.hex })
+        assertEquals(listOf("7700", "7600", "1000"), rows.map { it.squawk })
+        assertEquals(listOf("general", "nordo", "lifeguard"), rows.map { it.emergency })
+        val first = rows[0]
+        assertEquals(listOf("EIN1AB", "EI-DVM", "A320"), listOf(first.callsign, first.reg, first.typeCode))
+        assertEquals(listOf(9_000.0, 250.0, 95.0, -2_500.0), listOf(first.altFt, first.gsKt, first.trackDeg, first.vertRateFpm))
+        assertEquals(now - 1_000L, first.fixAtMs)
+        // A medical flight asking for priority is not an emergency in the list.
+        assertEquals(listOf("EIN1AB", "4CA002"), emergencyRows(rows).map { it.title })
+    }
+
+    private fun assertTheFlight(leg: FlightLeg) {
+        assertEquals("4ca6fb-1800000000000", leg.id)
+        assertEquals(listOf("4ca6fb", "RYR922", "EI-DYX", "B738"), listOf(leg.hex, leg.callsign, leg.reg, leg.type))
+        assertEquals(LegStatus.LANDED, leg.status)
+        assertEquals(1_800_000_000_000L, leg.firstSeenMs)
+        assertEquals(1_800_000_060_000L, leg.takeoffMs)
+        assertEquals(1_800_007_500_000L, leg.landedMs)
+        assertEquals(1_800_007_500_000L, leg.lastSeenMs)
+        assertEquals(LegAirport("EGLL", "LHR", 51.4707, -0.4599), leg.origin)
+        assertEquals(LegAirport("LEBL", "BCN", 41.2971, 2.0785), leg.destination)
+        assertEquals(36_000, leg.maxAltFt)
+        assertEquals(1147.9, leg.distanceKm, 0.0)
+    }
+
+    @Test
+    fun aFlightsReplyAndAFlightWithItsTrackAreRead() {
+        assertTheFlight(parseFlights(fixture("v1_flights"))!!.single())
+        val track = parseLegTrack(fixture("v1_flight"))!!
+        assertTheFlight(track.leg)
+        assertEquals(44, track.points.size)
+        assertEquals(TimedPoint(1_800_000_000_000L, 51.4707, -0.4599, 0.0, 15.0), track.points.first())
+        assertEquals(1_800_007_500_000L, track.points.last().tMs)
+        assertTrue(track.points.last().onGround)
+        assertEquals(36_000.0, track.points.maxOf { it.altFt }, 0.0)
+        assertTrue(track.points.zipWithNext().all { (a, b) -> a.tMs < b.tMs })
+    }
+
+    @Test
+    fun aHistoryReplyGivesStaysAndEveryPointOnce() {
+        val history = parseHistory(fixture("v1_history"))!!
+        assertEquals(listOf(Stay(1_799_982_000_000L, 1_799_999_940_000L, true)), history.stays)
+        assertEquals(5, history.segments.size)
+        assertEquals(51, history.segments.sumOf { it.size })
+        assertEquals(47, history.points.size)
+        assertEquals(36_000.0, history.points.maxOf { it.altFt }, 0.0)
+        assertTrue(history.points.any { it.gsKt > 250.0 })
+    }
+
+    @Test
+    fun aBoardReplyGivesArrivalsAndWhoIsOnTheGround() {
+        val board = parseBoard(fixture("v1_board"), "LEBL")!!
+        assertEquals(12 * 3_600_000L, board.windowMs)
+        assertEquals(listOf(1, 0, 1), listOf(board.arrivalCount, board.departureCount, board.groundCount))
+        assertTheFlight(board.arrivals.single())
+        assertTrue(board.departures.isEmpty())
+        val moving = board.ground.single()
+        assertEquals(listOf("4ca6fb", "RYR922", "EI-DYX", "B738"), listOf(moving.hex, moving.callsign, moving.reg, moving.type))
+        assertFalse(moving.parked)
+        assertNull(moving.sinceMs)
+        assertEquals(15.0, moving.gsKt!!, 0.0)
+        assertTheFlight(moving.flight!!)
+
+        val parked = parseBoard(fixture("v1_board_parked"), "LEBL")!!.ground.single()
+        assertTrue(parked.parked)
+        assertEquals(1_800_007_740_000L, parked.sinceMs)
+        assertEquals(1_800_007_740_000L, parked.lastSeenMs)
+        assertNull(parked.gsKt)
+        assertTheFlight(parked.flight!!)
+    }
+
+    @Test
+    fun aStatsReplyGivesTheCountsAndEachFeed() {
+        val stats = parseStats(fixture("v1_stats"))!!
+        assertEquals(1_800_007_740_000L, stats.nowMs)
+        assertEquals(listOf(1, 1, 0, 1, 0), listOf(stats.tracked, stats.live, stats.airborne, stats.onGround, stats.parked))
+        assertEquals(listOf(1, 0), listOf(stats.flightsToday, stats.flightsAirborne))
+        assertEquals(
+            listOf(
+                FeedHealth("opensky", false, null, 0),
+                FeedHealth("adsb.fi", true, 1_800_007_740_000L, 1),
+                FeedHealth("adsb.lol", false, null, 0),
+                FeedHealth("flyitaly", false, null, 0),
+            ),
+            stats.feeds,
+        )
+    }
+
+    @Test
+    fun theUrlsTheAppBuildsAreTheOnesTheBackendRoutes() {
+        var dir: File? = File(System.getProperty("user.dir")!!).absoluteFile
+        while (dir != null && !File(dir, "contract/urls.json").isFile) dir = dir.parentFile
+        val listed = org.json.JSONObject(File(dir!!, "contract/urls.json").readText()).getJSONArray("android")
+        val base = "https://backend.test/"
+        val built = listOf(
+            planesUrl(base, 51.4, 51.54, -0.55, -0.35),
+            hexesUrl(base, listOf("4CA6FB", "40649f")),
+            lookupUrl(base, lookupKind("g-euyk")!!, "g-euyk"),
+            lookupUrl(base, lookupKind("ryr922")!!, "ryr922"),
+            searchUrl(base, "fr 922"),
+            historyUrl(base, "4CA6FB", 1_800_007_740_000L - HISTORY_SPAN_MS)!!,
+            flightsUrl(base, "4CA6FB")!!,
+            flightUrl(base, "4ca6fb-1800000000000")!!,
+            boardUrl(base, "lebl")!!,
+            emergenciesUrl(base),
+            statsUrl(base),
+        )
+        assertEquals((0 until listed.length()).map { "https://backend.test" + listed.getString(it) }, built)
+    }
+}
