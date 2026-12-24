@@ -186,6 +186,10 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
     val favouriteAircraft = MutableStateFlow<Set<String>>(emptySet())
     val favouriteAirports = MutableStateFlow<Set<String>>(emptySet())
     val lastSeen = MutableStateFlow<Map<String, Sighting>>(emptyMap())
+    /** Notifications when a starred aircraft takes off or lands. Off until turned on in About. */
+    var alertsOn by mutableStateOf(false)
+    /** Whether the background check is scheduled, as last told to WorkManager. Null before the settings are read. */
+    private var alertsScheduled: Boolean? = null
     var aircraftHits by mutableStateOf<List<AircraftHit>>(emptyList())
     /** Set while the search box names a kind of aircraft, such as 737 or helicopter. */
     var typeFocusLabel by mutableStateOf<String?>(null)
@@ -220,7 +224,7 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
     init {
         viewModelScope.launch {
             val prefs = getApplication<Application>().skyStore.data.first()
-            applyPrefs(prefs[keyUrl], prefs[keyAircraft], prefs[keyAirports])
+            applyPrefs(prefs[keyUrl], prefs[keyAircraft], prefs[keyAirports], prefs[keyAlerts])
             mapStyle.value = prefs[keyStyle]?.let { name -> MapStyle.entries.firstOrNull { it.name == name } } ?: MapStyle.DARK
             setChips(prefs[keyChips].orEmpty().mapNotNull { name -> TypeChip.entries.firstOrNull { it.name == name } }.toSet(), save = false)
             labelsOn.value = prefs[keyLabels] ?: true
@@ -236,7 +240,7 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
             opening.value = cam
             launch {
                 getApplication<Application>().skyStore.data.collect { next ->
-                    applyPrefs(next[keyUrl], next[keyAircraft], next[keyAirports])
+                    applyPrefs(next[keyUrl], next[keyAircraft], next[keyAirports], next[keyAlerts])
                     lastSeen.value = next.asMap().mapNotNull { (key, value) ->
                         val hex = key.name.removePrefix(SIGHTING_PREFIX)
                         if (hex == key.name || value !is String) null else decodeSighting(hex, value)?.let { hex to it }
@@ -682,11 +686,31 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    private fun applyPrefs(url: String?, aircraft: Set<String>?, airports: Set<String>?) {
+    private fun applyPrefs(url: String?, aircraft: Set<String>?, airports: Set<String>?, alerts: Boolean?) {
         baseUrl = url?.ifBlank { DEFAULT_BASE } ?: DEFAULT_BASE
         favouriteAircraft.value = aircraft ?: emptySet()
         favouriteAirports.value = airports ?: emptySet()
         fleet.keep(favouriteAircraft.value)
+        alertsOn = alerts ?: false
+        // The settings are written often, for every sighting. WorkManager is told only when the answer changes.
+        val wanted = alertsWanted(alertsOn, favouriteAircraft.value, baseUrl)
+        if (wanted != alertsScheduled) {
+            alertsScheduled = wanted
+            FavouriteAlerts.sync(getApplication(), wanted)
+        }
+    }
+
+    /**
+     * Turns favourite alerts on or off. Turning them off forgets what the last check saw, so turning them on
+     * again starts from a clean first check instead of announcing whatever changed in between.
+     */
+    fun setAlerts(on: Boolean) {
+        viewModelScope.launch {
+            getApplication<Application>().skyStore.edit {
+                it[keyAlerts] = on
+                if (!on) it.remove(keyAlertMemory)
+            }
+        }
     }
 
     private val prefsLoaded = kotlinx.coroutines.CompletableDeferred<Unit>()

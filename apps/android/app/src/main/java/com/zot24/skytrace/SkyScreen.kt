@@ -27,6 +27,8 @@ import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.findRootCoordinates
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
@@ -391,7 +393,7 @@ fun SkyScreen(vm: SkyViewModel = viewModel()) {
         }
 
         if (about) {
-            AboutSheet(vm.baseUrl, onSave = { vm.saveBaseUrl(it); about = false }, onClose = { about = false })
+            AboutSheet(vm, favAircraft.isNotEmpty(), onSave = { vm.saveBaseUrl(it); about = false }, onClose = { about = false })
         }
     }
 }
@@ -515,8 +517,71 @@ private fun Fact(label: String, value: String) {
     }
 }
 
+/**
+ * The switch for favourite alerts. The notification permission of Android 13 and later is asked for here, when
+ * the switch is turned on, and nowhere else. The text says how late an alert can be and what it costs.
+ */
 @Composable
-private fun AboutSheet(baseUrl: String, onSave: (String) -> Unit, onClose: () -> Unit) {
+private fun AlertSetting(vm: SkyViewModel, hasFavourites: Boolean) {
+    val context = LocalContext.current
+    var refused by remember { mutableStateOf(false) }
+    val ask = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        refused = !granted
+        if (granted) vm.setAlerts(true)
+    }
+    val on = vm.alertsOn
+    Row(
+        Modifier.fillMaxWidth().clickable {
+            when {
+                on -> vm.setAlerts(false)
+                FavouriteAlerts.canNotify(context) -> {
+                    refused = false
+                    vm.setAlerts(true)
+                }
+                android.os.Build.VERSION.SDK_INT >= 33 -> ask.launch(Manifest.permission.POST_NOTIFICATIONS)
+                else -> refused = true
+            }
+        },
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text("Favourite alerts", color = Paper, fontSize = 14.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+        Text(
+            if (on) "On" else "Off",
+            color = if (on) Ink else Paper,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.Bold,
+            modifier = Modifier
+                .clip(RoundedCornerShape(999.dp))
+                .background(if (on) Gold else Color.Transparent)
+                .border(1.dp, if (on) Gold else Line, RoundedCornerShape(999.dp))
+                .padding(horizontal = 14.dp, vertical = 5.dp),
+        )
+    }
+    Text(
+        "A notification when a starred aircraft takes off or lands, as the Skytrace backend observes it. " +
+            "Android checks in the background about every 15 minutes at best, so an alert is usually up to 15 minutes late. " +
+            "In battery saver, when the phone is idle, or if Android restricts this app's background use, it can be hours late or not come at all. " +
+            "A flight that takes off and lands between two checks gives one alert, for the landing. " +
+            "Each check is one small request per starred aircraft, 20 at most, and needs a network connection. " +
+            "Nothing runs while this is off or nothing is starred.",
+        color = Muted,
+        fontSize = 12.sp,
+        lineHeight = 16.sp,
+        modifier = Modifier.padding(top = 4.dp),
+    )
+    val note = when {
+        refused -> "Notifications are not allowed for Skytrace. Allow them in Android's settings, then turn this on."
+        on && !FavouriteAlerts.canNotify(context) -> "On, but notifications are blocked for Skytrace in Android's settings, so none will show."
+        on && feedName(vm.baseUrl) != "skytrace" -> "On, but this feed keeps no flights. Alerts need a Skytrace backend."
+        on && !hasFavourites -> "On. Star an aircraft to get alerts for it."
+        else -> null
+    }
+    note?.let { Text(it, color = Gold, fontSize = 12.sp, lineHeight = 16.sp, modifier = Modifier.padding(top = 4.dp)) }
+}
+
+@Composable
+private fun AboutSheet(vm: SkyViewModel, hasFavourites: Boolean, onSave: (String) -> Unit, onClose: () -> Unit) {
+    val baseUrl = vm.baseUrl
     var draft by remember(baseUrl) { mutableStateOf(baseUrl) }
     Box(Modifier.fillMaxSize().background(Color(0xCC000000)).clickable { onClose() }) {
         Column(
@@ -527,10 +592,13 @@ private fun AboutSheet(baseUrl: String, onSave: (String) -> Unit, onClose: () ->
                 .background(Color(0xFF10141B))
                 .border(1.dp, Line, RoundedCornerShape(16.dp))
                 .clickable { }
+                .verticalScroll(rememberScrollState())
                 .padding(18.dp),
         ) {
             Text("About", color = Paper, fontSize = 18.sp, fontWeight = FontWeight.Bold)
             Spacer(Modifier.height(8.dp))
+            AlertSetting(vm, hasFavourites)
+            Spacer(Modifier.height(12.dp))
             Text(
                 "Aircraft icons based on Pinhead by Quincy Morgan (CC0 1.0), https://github.com/waysidemapping/pinhead",
                 color = Paper,
