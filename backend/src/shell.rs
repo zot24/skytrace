@@ -13,8 +13,9 @@ use crate::api::{self, Route};
 use crate::feeds::{
     self, Call, Config, Coverage, FETCH_TIMEOUT_MS, OPENSKY_TOKEN_URL, PollOutcome, TOKEN_EARLY_MS, USER_AGENT,
 };
+use crate::flight::{self, FlightRow};
 use crate::model::{Fix, Icao, SourceId};
-use crate::store::{self, HOUR_COLUMNS, SEGMENT_RETAIN_MS, STAY_COLUMNS, STAY_RETAIN_MS};
+use crate::store::{self, FLIGHT_RETAIN_MS, HOUR_COLUMNS, SEGMENT_RETAIN_MS, STAY_COLUMNS, STAY_RETAIN_MS};
 use crate::tracker::{SourceHourRow, StayRow, Tracker, Write};
 
 const DAY_MS: i64 = 24 * 3_600_000;
@@ -25,6 +26,12 @@ const TICK_BUDGET_MS: i64 = 53_000;
 #[derive(serde::Deserialize)]
 struct ColumnInfo {
     name: String,
+}
+
+/// The row of `store::COUNT_FLIGHTS_SINCE`.
+#[derive(serde::Deserialize)]
+struct Count {
+    n: i64,
 }
 
 /// Creates the tables and adds the columns that an older `stays` table lacks. When the
@@ -109,7 +116,7 @@ impl DurableObject for Hub {
     fn new(state: State, env: Env) -> Self {
         let sql = state.storage().sql();
         let mut tracker = Tracker::new();
-        let restored = (|| -> Result<(usize, usize, usize)> {
+        let restored = (|| -> Result<(usize, usize, usize, usize)> {
             let added = migrate(&sql)?;
             let stays: Vec<StayRow> =
                 sql.exec(&format!("SELECT {STAY_COLUMNS} FROM stays WHERE ended_ms IS NULL"), None)?.to_array()?;
@@ -118,14 +125,27 @@ impl DurableObject for Hub {
             let hours: Vec<SourceHourRow> = sql
                 .exec(&format!("SELECT {HOUR_COLUMNS} FROM source_hours WHERE hour_ms = ?"), vec![hour.into()])?
                 .to_array()?;
-            let counts = (stays.len(), hours.len(), added);
+            // Both read the whole `flights` table once: the legs in the air or ended in the
+            // last 12 hours go back in memory, and today's legs are counted.
+            let flights: Vec<FlightRow> =
+                sql.exec(store::RESTORE_FLIGHTS, vec![(now - flight::RECENT_MS).into()])?.to_array()?;
+            let today: Vec<Count> =
+                sql.exec(store::COUNT_FLIGHTS_SINCE, vec![(now - now.rem_euclid(DAY_MS)).into()])?.to_array()?;
+            let today = today.first().map_or(0, |c| u32::try_from(c.n).unwrap_or(0));
+            let counts = (stays.len(), hours.len(), added, flights.len());
             tracker.restore_open_stays(stays);
             tracker.restore_source_hours(hours, now);
+            tracker.flights.restore(flights, today, now);
             Ok(counts)
         })();
         match restored {
-            Ok((stays, hours, added)) => {
-                let log = json!({ "restored_open_stays": stays, "restored_source_hours": hours, "stay_columns_added": added });
+            Ok((stays, hours, added, flights)) => {
+                let log = json!({
+                    "restored_open_stays": stays,
+                    "restored_source_hours": hours,
+                    "stay_columns_added": added,
+                    "restored_flights": flights,
+                });
                 console_log!("{}", log)
             }
             Err(e) => console_error!("{}", json!({ "restore_error": e.to_string() })),
@@ -269,6 +289,8 @@ impl Hub {
         let mut counts = [(0usize, 0usize); SourceId::COUNT];
         let mut errors: [Vec<String>; SourceId::COUNT] = std::array::from_fn(|_| Vec::new());
         let mut rows_written = 0;
+        let mut flight_writes = 0;
+        let flight_count = |w: &[Write]| w.iter().filter(|w| matches!(w, Write::UpsertFlight { .. })).count();
         let mut cut_short = 0usize;
         for source in slots {
             let i = source.index();
@@ -299,6 +321,7 @@ impl Hub {
                 (tracker.settle(t), spent)
             };
             rows_written += self.apply(&writes)?;
+            flight_writes += flight_count(&writes);
             // The rest of a failing source's round waits for its backoff, and the rest of a
             // source's month waits once its quota is spent.
             if let PollOutcome::Failed { error, .. } = outcome {
@@ -337,6 +360,7 @@ impl Hub {
         let writes = self.tracker.borrow_mut().sweep(t);
         let expired = writes.iter().filter(|w| matches!(w, Write::UpsertStay { expired: true, .. })).count();
         rows_written += self.apply(&writes)?;
+        flight_writes += flight_count(&writes);
         let purged = self.purge(t)?;
         let tracker = self.tracker.borrow();
         Ok(json!({
@@ -348,15 +372,19 @@ impl Hub {
             "live": api::live_count(&tracker, t),
             "stationary": api::open_stay_count(&tracker),
             "rows_written": rows_written,
+            "flight_writes": flight_writes,
+            "flights_today": tracker.flights.opened_today(t),
             "stays_expired": expired,
             "segments_purged": purged.map(|p| p.0),
             "stays_purged": purged.map(|p| p.1),
+            "flights_purged": purged.map(|p| p.2),
         }))
     }
 
-    /// Once per UTC day, deletes the segments and the closed stays that ended longer ago than
-    /// they are kept. Returns how many of each, or `None` when it already ran today.
-    fn purge(&self, now: i64) -> Result<Option<(usize, usize)>> {
+    /// Once per UTC day, deletes the segments, the closed stays and the flight legs that ended
+    /// longer ago than they are kept. Returns the rows each delete wrote, or `None` when it
+    /// already ran today.
+    fn purge(&self, now: i64) -> Result<Option<(usize, usize, usize)>> {
         let day = now.div_euclid(DAY_MS);
         if self.purged_day.get() == day {
             return Ok(None);
@@ -365,7 +393,8 @@ impl Hub {
         let sql = self.state.storage().sql();
         let segments = sql.exec(store::PURGE_SEGMENTS, vec![(now - SEGMENT_RETAIN_MS).into()])?.rows_written();
         let stays = sql.exec(store::PURGE_STAYS, vec![(now - STAY_RETAIN_MS).into()])?.rows_written();
-        Ok(Some((segments, stays)))
+        let flights = sql.exec(store::PURGE_FLIGHTS, vec![(now - FLIGHT_RETAIN_MS).into()])?.rows_written();
+        Ok(Some((segments, stays, flights)))
     }
 
     /// Fetches one call. Also returns the monthly use and quota when the reply reports them.
@@ -480,6 +509,28 @@ impl Hub {
                 Write::UpsertSegment { icao, started_ms, ended_ms, points_json } => sql.exec(
                     store::UPSERT_SEGMENT,
                     vec![key(*icao), (*started_ms).into(), (*ended_ms).into(), points_json.as_str().into()],
+                )?,
+                Write::UpsertFlight { row: r, renamed } => sql.exec(
+                    &store::upsert_flight(*renamed),
+                    vec![
+                        r.icao.into(),
+                        r.started_ms.into(),
+                        r.callsign.clone().into(),
+                        r.reg.clone().into(),
+                        r.type_code.clone().into(),
+                        r.takeoff_ms.into(),
+                        r.landed_ms.into(),
+                        r.status.into(),
+                        r.origin.clone().into(),
+                        r.dest.clone().into(),
+                        r.max_alt_ft.into(),
+                        r.dist_km.into(),
+                        r.last_ms.into(),
+                        r.last_lat.into(),
+                        r.last_lon.into(),
+                        r.last_alt_ft.into(),
+                        r.touch_and_goes.into(),
+                    ],
                 )?,
                 Write::UpsertSourceHour {
                     hour_ms,

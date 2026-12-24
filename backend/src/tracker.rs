@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::aim::{ActiveView, Aim, Circle, ServedFix, ViewedCell};
 use crate::feeds::{self, Call, Config, PollOutcome, Scheduler, SourceSchedule};
+use crate::flight::{self, FlightRow, Flights, GroundRef, Who};
 use crate::fuse::{self, Decision, fuse};
 use crate::model::{Bbox, Class, Fix, Icao, SourceId, Telemetry};
 use crate::motion::{self, Motion, StayEvent};
@@ -14,7 +15,7 @@ use crate::search::Names;
 use crate::track::{Point, Segment};
 
 /// No fix for this long, while not stationary, means the aircraft is gone.
-pub const LOST_MS: i64 = 30 * 60_000;
+pub const LOST_MS: i64 = flight::LOST_MS;
 /// An open stay is written again at most this often to refresh `last_seen_ms`.
 pub const STAY_REFRESH_MS: i64 = 30 * 60_000;
 /// An open stay is closed as expired once the aircraft has not been heard for this long,
@@ -67,6 +68,12 @@ pub enum Write {
         started_ms: i64,
         ended_ms: i64,
         points_json: String,
+    },
+    /// `renamed` is true when the row exists and its callsign changed, so the write must
+    /// set the callsign too. Any other write leaves it, and with it the callsign index, alone.
+    UpsertFlight {
+        row: Box<FlightRow>,
+        renamed: bool,
     },
     UpsertSourceHour {
         hour_ms: i64,
@@ -334,6 +341,23 @@ impl Craft {
         Class::of(self.type_code.as_deref(), self.category.as_deref())
     }
 
+    fn who(&self) -> Who<'_> {
+        Who { callsign: self.callsign.as_deref(), reg: self.reg.as_deref(), type_code: self.type_code.as_deref() }
+    }
+
+    /// Where the aircraft is known to be on the ground: at its served fix, or parked.
+    pub fn ground_ref(&self) -> Option<GroundRef> {
+        match (self.served(), self.motion) {
+            (Some(f), _) if f.ground && f.gs_kt.is_none_or(|gs| gs <= flight::GROUND_MAX_KT) => {
+                Some(GroundRef { at_ms: f.at_ms, lat: f.lat, lon: f.lon })
+            }
+            (None, Motion::Stationary { anchor, last_seen_ms, ground: true, .. }) => {
+                Some(GroundRef { at_ms: last_seen_ms, lat: anchor.0, lon: anchor.1 })
+            }
+            _ => None,
+        }
+    }
+
     fn last_heard_ms(&self) -> i64 {
         let newest = self.latest.iter().flatten().map(|f| f.at_ms).max();
         newest.unwrap_or(i64::MIN).max(self.motion.last_ms())
@@ -441,6 +465,7 @@ pub struct Tracker {
     stats: Stats,
     pub sched: Scheduler,
     aim: Aim,
+    pub flights: Flights,
 }
 
 impl Default for Tracker {
@@ -457,6 +482,7 @@ impl Tracker {
             stats: Stats { hours: std::array::from_fn(|_| HourStats::new(0)), pending: Vec::new() },
             sched: Scheduler::default(),
             aim: Aim::default(),
+            flights: Flights::default(),
         }
     }
 
@@ -571,8 +597,8 @@ impl Tracker {
         accepted
     }
 
-    /// Decides the served fix of every aircraft that got a new fix, and steps its motion
-    /// and track.
+    /// Decides the served fix of every aircraft that got a new fix, and steps its motion,
+    /// its track and its flight legs. Surface vehicles and fixed transmitters fly no legs.
     pub fn settle(&mut self, now_ms: i64) -> Vec<Write> {
         let mut out = Vec::new();
         for icao in std::mem::take(&mut self.dirty) {
@@ -582,14 +608,18 @@ impl Tracker {
             let Some(d) = fuse(&cands, craft.served(), now_ms) else { continue };
             self.stats.record(&d, now_ms);
             let fix = d.fix.clone();
+            let ground = craft.ground_ref();
             craft.decision = Some(d);
             craft.advance(&fix, &mut out);
+            if craft.class() == Class::Aircraft {
+                self.flights.on_fix(&craft.who(), ground, &fix, &mut out);
+            }
         }
         out
     }
 
     /// Applies silence to every aircraft, expires stays not heard for `PARKED_EXPIRE_MS`,
-    /// drops lost aircraft, and flushes source counters.
+    /// drops lost aircraft, closes the flight legs gone silent, and flushes source counters.
     /// Call once per tick.
     pub fn sweep(&mut self, now_ms: i64) -> Vec<Write> {
         let mut out = std::mem::take(&mut self.stats.pending);
@@ -619,6 +649,7 @@ impl Tracker {
                 self.crafts.remove(&icao);
             }
         }
+        self.flights.sweep(now_ms, &mut out);
         for source in SourceId::ALL {
             let h = &mut self.stats.hours[source.index()];
             if h.dirty {
@@ -966,10 +997,11 @@ mod tests {
         for i in 0..5 {
             let f = Fix { gs_kt: Some(200.0), ground: false, ..ground_fix(t0 + i * MIN, 0.0, 51.4 + i as f64 * 0.05) };
             t.ingest(vec![f], t0 + i * MIN);
-            assert_eq!(t.settle(t0 + i * MIN), []);
+            assert!(t.settle(t0 + i * MIN).iter().all(|w| matches!(w, Write::UpsertFlight { .. })));
         }
         assert!(t.sweep(t0 + 4 * MIN + LOST_MS - 1).iter().all(|w| !matches!(w, Write::UpsertSegment { .. })));
-        let w = t.sweep(t0 + 4 * MIN + LOST_MS);
+        let mut w = t.sweep(t0 + 4 * MIN + LOST_MS);
+        w.retain(|w| !matches!(w, Write::UpsertFlight { .. }));
         assert!(
             matches!(w.as_slice(), [Write::UpsertSegment { started_ms, ended_ms, .. }] if *started_ms == t0 && *ended_ms == t0 + 4 * MIN)
         );

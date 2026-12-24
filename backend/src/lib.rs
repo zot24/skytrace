@@ -4,8 +4,10 @@
 //! Everything except `shell` is plain Rust and is tested natively with `cargo test`.
 
 pub mod aim;
+pub mod airports;
 pub mod api;
 pub mod feeds;
+pub mod flight;
 pub mod fuse;
 pub mod model;
 pub mod motion;

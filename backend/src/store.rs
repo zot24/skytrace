@@ -9,10 +9,12 @@ pub const SEGMENT_RETAIN_MS: i64 = 30 * DAY_MS;
 /// stay is there for as long as the flights before and after it. Open stays are never
 /// deleted.
 pub const STAY_RETAIN_MS: i64 = SEGMENT_RETAIN_MS;
+/// A flight leg is deleted this long after its last fix: as long as its track is kept.
+pub const FLIGHT_RETAIN_MS: i64 = SEGMENT_RETAIN_MS;
 
 /// Creates the tables of a new database. An existing `stays` table keeps the columns it
 /// was made with, and `stay_migrations` adds the rest.
-pub const SCHEMA: [&str; 3] = [
+pub const SCHEMA: [&str; 5] = [
     "CREATE TABLE IF NOT EXISTS stays (
         icao INTEGER NOT NULL, started_ms INTEGER NOT NULL, lat REAL NOT NULL, lon REAL NOT NULL,
         ground INTEGER NOT NULL, last_seen_ms INTEGER NOT NULL, ended_ms INTEGER, callsign TEXT,
@@ -26,6 +28,16 @@ pub const SCHEMA: [&str; 3] = [
         fixes INTEGER NOT NULL, compared INTEGER NOT NULL, outliers INTEGER NOT NULL,
         dev_p50_m REAL, dev_p90_m REAL, age_p50_s REAL,
         PRIMARY KEY (hour_ms, source)) WITHOUT ROWID",
+    "CREATE TABLE IF NOT EXISTS flights (
+        icao INTEGER NOT NULL, started_ms INTEGER NOT NULL, callsign TEXT, reg TEXT, type_code TEXT,
+        takeoff_ms INTEGER, landed_ms INTEGER, status INTEGER NOT NULL, origin TEXT, dest TEXT,
+        max_alt_ft INTEGER, dist_km REAL NOT NULL, last_ms INTEGER NOT NULL, last_lat REAL NOT NULL,
+        last_lon REAL NOT NULL, last_alt_ft INTEGER, touch_and_goes INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (icao, started_ms)) WITHOUT ROWID",
+    // The one index: a flight number's history is asked by callsign, and a scan would read
+    // every leg of 30 days. It costs one more row written per leg. The boards and the
+    // statistics are answered from memory instead, and a start scans the table once.
+    "CREATE INDEX IF NOT EXISTS flights_callsign ON flights (callsign, started_ms) WHERE callsign IS NOT NULL",
 ];
 
 /// Lists the columns of `stays`, one row each, with the column's name under `name`.
@@ -58,6 +70,57 @@ pub const STAY_COLUMNS: &str =
 pub const HOUR_COLUMNS: &str =
     "hour_ms, source, polls, errors, fixes, compared, outliers, dev_p50_m, dev_p90_m, age_p50_s";
 
+pub const FLIGHT_COLUMNS: &str = "icao, started_ms, callsign, reg, type_code, takeoff_ms, landed_ms, status, \
+    origin, dest, max_alt_ft, dist_km, last_ms, last_lat, last_lon, last_alt_ft, touch_and_goes";
+
+const INSERT_FLIGHT: &str = "INSERT INTO flights \
+    (icao, started_ms, callsign, reg, type_code, takeoff_ms, landed_ms, status, origin, dest, max_alt_ft, \
+    dist_km, last_ms, last_lat, last_lon, last_alt_ft, touch_and_goes) \
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (icao, started_ms) DO UPDATE SET \
+    reg = excluded.reg, type_code = excluded.type_code, takeoff_ms = excluded.takeoff_ms, \
+    landed_ms = excluded.landed_ms, status = excluded.status, origin = excluded.origin, dest = excluded.dest, \
+    max_alt_ft = excluded.max_alt_ft, dist_km = excluded.dist_km, last_ms = excluded.last_ms, \
+    last_lat = excluded.last_lat, last_lon = excluded.last_lon, last_alt_ft = excluded.last_alt_ft, \
+    touch_and_goes = excluded.touch_and_goes";
+
+/// The statement that writes a flight leg. Binds `FLIGHT_COLUMNS` in order. A new row takes
+/// every column. An existing row keeps its callsign unless `renamed`, because SQLite rewrites
+/// an index entry whenever its column is in the `SET` list, changed or not, and each index
+/// entry written counts as a row.
+pub fn upsert_flight(renamed: bool) -> String {
+    if renamed { format!("{INSERT_FLIGHT}, callsign = excluded.callsign") } else { INSERT_FLIGHT.to_string() }
+}
+
+/// An aircraft's legs, newest first. Binds the address and how many.
+pub const FLIGHTS_OF_AIRCRAFT: &str = "SELECT icao, started_ms, callsign, reg, type_code, takeoff_ms, landed_ms, \
+    status, origin, dest, max_alt_ft, dist_km, last_ms, last_lat, last_lon, last_alt_ft, touch_and_goes \
+    FROM flights WHERE icao = ? ORDER BY started_ms DESC LIMIT ?";
+
+/// One leg. Binds the address and `started_ms`.
+pub const FLIGHT_BY_KEY: &str = "SELECT icao, started_ms, callsign, reg, type_code, takeoff_ms, landed_ms, \
+    status, origin, dest, max_alt_ft, dist_km, last_ms, last_lat, last_lon, last_alt_ft, touch_and_goes \
+    FROM flights WHERE icao = ? AND started_ms = ?";
+
+/// The legs flown under any of `callsigns` callsigns, newest first, through the callsign
+/// index. Binds each callsign, then how many.
+pub fn flights_of_callsigns(callsigns: usize) -> String {
+    let marks = vec!["?"; callsigns.max(1)].join(", ");
+    format!("SELECT {FLIGHT_COLUMNS} FROM flights WHERE callsign IN ({marks}) ORDER BY started_ms DESC, icao LIMIT ?")
+}
+
+/// The legs to put back in memory at a start: those in the air, and those whose last fix
+/// is not older than the time bound. It reads the whole table.
+pub const RESTORE_FLIGHTS: &str = "SELECT icao, started_ms, callsign, reg, type_code, takeoff_ms, landed_ms, \
+    status, origin, dest, max_alt_ft, dist_km, last_ms, last_lat, last_lon, last_alt_ft, touch_and_goes \
+    FROM flights WHERE status = 0 OR last_ms >= ?";
+
+/// How many legs started at or after the time bound, under `n`. It reads the whole table.
+pub const COUNT_FLIGHTS_SINCE: &str = "SELECT count(*) AS n FROM flights WHERE started_ms >= ?";
+
+/// The stored track of an aircraft between two times. Binds the address, the end and the start.
+pub const SEGMENTS_BETWEEN: &str = "SELECT started_ms, ended_ms, points FROM segments \
+    WHERE icao = ? AND started_ms <= ? AND ended_ms >= ? ORDER BY started_ms";
+
 /// Binds `STAY_COLUMNS` in order. A name the write does not have keeps the stored one.
 pub const UPSERT_STAY: &str = "INSERT INTO stays \
     (icao, started_ms, lat, lon, ground, last_seen_ms, ended_ms, callsign, reg, type_code, category, expired) \
@@ -85,6 +148,100 @@ pub const PURGE_SEGMENTS: &str = "DELETE FROM segments WHERE ended_ms < ?";
 /// Binds the time before which a stay's end makes it old: now less `STAY_RETAIN_MS`. An
 /// open stay has no end and stays.
 pub const PURGE_STAYS: &str = "DELETE FROM stays WHERE ended_ms IS NOT NULL AND ended_ms < ?";
+
+/// Binds the time before which a leg's last fix makes it old: now less `FLIGHT_RETAIN_MS`.
+pub const PURGE_FLIGHTS: &str = "DELETE FROM flights WHERE last_ms < ?";
+
+/// A real SQLite for tests, with the flight statements run as the shell runs them.
+#[cfg(test)]
+pub mod testing {
+    use rusqlite::{Connection, Row, ToSql, params, params_from_iter};
+
+    use super::*;
+    use crate::flight::FlightRow;
+    use crate::tracker::Write;
+
+    pub fn open() -> Connection {
+        let db = Connection::open_in_memory().unwrap();
+        for ddl in SCHEMA {
+            db.execute(ddl, []).unwrap();
+        }
+        db
+    }
+
+    /// Runs the flight and segment writes, as `shell::apply` does, and skips the rest.
+    pub fn apply(db: &Connection, writes: &[Write]) {
+        for w in writes {
+            match w {
+                Write::UpsertFlight { row: r, renamed } => {
+                    let sql = upsert_flight(*renamed);
+                    db.execute(
+                        &sql,
+                        params![
+                            r.icao,
+                            r.started_ms,
+                            r.callsign,
+                            r.reg,
+                            r.type_code,
+                            r.takeoff_ms,
+                            r.landed_ms,
+                            r.status,
+                            r.origin,
+                            r.dest,
+                            r.max_alt_ft,
+                            r.dist_km,
+                            r.last_ms,
+                            r.last_lat,
+                            r.last_lon,
+                            r.last_alt_ft,
+                            r.touch_and_goes
+                        ],
+                    )
+                    .unwrap();
+                }
+                Write::UpsertSegment { icao, started_ms, ended_ms, points_json } => {
+                    db.execute(UPSERT_SEGMENT, params![icao.0, started_ms, ended_ms, points_json]).unwrap();
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn flight(r: &Row) -> rusqlite::Result<FlightRow> {
+        Ok(FlightRow {
+            icao: r.get("icao")?,
+            started_ms: r.get("started_ms")?,
+            callsign: r.get("callsign")?,
+            reg: r.get("reg")?,
+            type_code: r.get("type_code")?,
+            takeoff_ms: r.get("takeoff_ms")?,
+            landed_ms: r.get("landed_ms")?,
+            status: r.get("status")?,
+            origin: r.get("origin")?,
+            dest: r.get("dest")?,
+            max_alt_ft: r.get("max_alt_ft")?,
+            dist_km: r.get("dist_km")?,
+            last_ms: r.get("last_ms")?,
+            last_lat: r.get("last_lat")?,
+            last_lon: r.get("last_lon")?,
+            last_alt_ft: r.get("last_alt_ft")?,
+            touch_and_goes: r.get("touch_and_goes")?,
+        })
+    }
+
+    pub fn flights(db: &Connection, sql: &str, binds: &[&dyn ToSql]) -> Vec<FlightRow> {
+        let mut q = db.prepare(sql).unwrap();
+        q.query_map(params_from_iter(binds), flight).unwrap().map(Result::unwrap).collect()
+    }
+
+    /// SQLite's plan for a statement, one line per step.
+    pub fn plan(db: &Connection, sql: &str, binds: &[&dyn ToSql]) -> String {
+        let mut q = db.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+        let steps: Vec<String> =
+            q.query_map(params_from_iter(binds), |r| r.get::<_, String>(3)).unwrap().map(Result::unwrap).collect();
+        steps.join("\n")
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -198,6 +355,95 @@ mod tests {
             .query_row(&format!("SELECT {HOUR_COLUMNS} FROM source_hours"), [], |r| Ok((r.get(2)?, r.get(4)?)))
             .unwrap();
         assert_eq!(hour, (2, 9));
+    }
+
+    fn leg(icao: i64, started_ms: i64, callsign: Option<&str>, status: i64, last_ms: i64) -> crate::flight::FlightRow {
+        crate::flight::FlightRow {
+            icao,
+            started_ms,
+            callsign: callsign.map(str::to_string),
+            reg: Some("EI-DYX".into()),
+            type_code: Some("B738".into()),
+            takeoff_ms: Some(started_ms + 20_000),
+            landed_ms: None,
+            status,
+            origin: Some("EGLL".into()),
+            dest: None,
+            max_alt_ft: Some(36_000),
+            dist_km: 812.4,
+            last_ms,
+            last_lat: 48.1,
+            last_lon: 2.5,
+            last_alt_ft: Some(12_000),
+            touch_and_goes: 0,
+        }
+    }
+
+    #[test]
+    fn flight_rows_round_trip_and_a_plain_write_keeps_the_callsign() {
+        use crate::tracker::Write;
+        let db = testing::open();
+        let write = |row: &crate::flight::FlightRow, renamed: bool| {
+            testing::apply(&db, &[Write::UpsertFlight { row: Box::new(row.clone()), renamed }]);
+        };
+        let opened = leg(0x4ca6fb, 1_000, Some("RYR922"), 0, 21_000);
+        write(&opened, false);
+        let all = format!("SELECT {FLIGHT_COLUMNS} FROM flights ORDER BY icao, started_ms");
+        assert_eq!(testing::flights(&db, &all, &[]), std::slice::from_ref(&opened));
+        // Closing writes every column but the callsign, which only a rename sets.
+        let mut closed = crate::flight::FlightRow {
+            status: 1,
+            landed_ms: Some(90_000),
+            dest: Some("LEBL".into()),
+            last_ms: 90_000,
+            last_alt_ft: Some(0),
+            touch_and_goes: 1,
+            callsign: Some("RYR9ZZ".into()),
+            ..opened.clone()
+        };
+        write(&closed, false);
+        let stored = testing::flights(&db, &all, &[]);
+        assert_eq!(stored, [crate::flight::FlightRow { callsign: Some("RYR922".into()), ..closed.clone() }]);
+        write(&closed, true);
+        assert_eq!(testing::flights(&db, &all, &[]), [closed.clone()]);
+        closed.callsign = None;
+        write(&leg(0x4ca6fb, 500, None, 2, 700), false);
+        assert_eq!(
+            testing::flights(&db, FLIGHTS_OF_AIRCRAFT, &[&0x4ca6fb, &1]),
+            [testing::flights(&db, &all, &[])[1].clone()]
+        );
+        assert_eq!(testing::flights(&db, FLIGHT_BY_KEY, &[&0x4ca6fb, &500]).len(), 1);
+        assert_eq!(testing::flights(&db, FLIGHT_BY_KEY, &[&0x4ca6fb, &501]).len(), 0);
+    }
+
+    #[test]
+    fn a_callsign_is_found_through_its_index_and_an_aircraft_through_the_key() {
+        use crate::tracker::Write;
+        let db = testing::open();
+        for (i, callsign) in [Some("RYR922"), Some("BAW117"), None, Some("RYR922"), Some("SHT117")].iter().enumerate() {
+            let row = leg(0x400000 + i as i64, 1_000 * i as i64, *callsign, 1, 5_000);
+            testing::apply(&db, &[Write::UpsertFlight { row: Box::new(row), renamed: false }]);
+        }
+        let two = flights_of_callsigns(2);
+        let found = testing::flights(&db, &two, &[&"BAW117", &"SHT117", &10]);
+        assert_eq!(found.iter().map(|f| f.started_ms).collect::<Vec<_>>(), [4_000, 1_000]);
+        let one = flights_of_callsigns(1);
+        assert_eq!(testing::flights(&db, &one, &[&"RYR922", &1])[0].started_ms, 3_000);
+        for (sql, plan) in [
+            (two.as_str(), testing::plan(&db, &two, &[&"BAW117", &"SHT117", &10])),
+            (one.as_str(), testing::plan(&db, &one, &[&"RYR922", &1])),
+        ] {
+            assert!(plan.contains("USING INDEX flights_callsign"), "{sql}: {plan}");
+        }
+        let plan = testing::plan(&db, FLIGHTS_OF_AIRCRAFT, &[&1, &1]);
+        assert!(plan.contains("SEARCH flights USING PRIMARY KEY (icao=?)"), "{plan}");
+        // A start reads the legs in the air and the recent ones, and counts today's.
+        assert_eq!(testing::flights(&db, RESTORE_FLIGHTS, &[&5_001]).len(), 0);
+        assert_eq!(testing::flights(&db, RESTORE_FLIGHTS, &[&5_000]).len(), 5);
+        let n: i64 = db.query_row(COUNT_FLIGHTS_SINCE, [2_000], |r| r.get("n")).unwrap();
+        assert_eq!(n, 3);
+        assert_eq!(db.execute(PURGE_FLIGHTS, [5_000]).unwrap(), 0);
+        assert_eq!(db.execute(PURGE_FLIGHTS, [5_001]).unwrap(), 5);
     }
 
     #[test]
