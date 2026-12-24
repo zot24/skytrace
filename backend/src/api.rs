@@ -364,6 +364,10 @@ pub fn emergencies(t: &Tracker, now_ms: i64) -> Value {
 struct OpenStay<'a> {
     icao: Icao,
     callsign: Option<&'a str>,
+    reg: Option<&'a str>,
+    #[serde(rename = "type")]
+    type_code: Option<&'a str>,
+    category: Option<&'a str>,
     lat: f64,
     lon: f64,
     ground: bool,
@@ -379,6 +383,9 @@ pub fn stationary(t: &Tracker, boxes: &[Bbox], now_ms: i64) -> Value {
                 Some(OpenStay {
                     icao: c.icao,
                     callsign: c.callsign.as_deref(),
+                    reg: c.reg.as_deref(),
+                    type_code: c.type_code.as_deref(),
+                    category: c.category.as_deref(),
                     lat: anchor.0,
                     lon: anchor.1,
                     ground,
@@ -410,6 +417,10 @@ fn stay_json(r: &StayRow) -> Value {
         "lon": r.lon,
         "ground": r.ground != 0,
         "callsign": r.callsign,
+        "reg": r.reg,
+        "type": r.type_code,
+        "category": r.category,
+        "expired": r.expired != 0,
     })
 }
 
@@ -1318,6 +1329,10 @@ mod tests {
             last_seen_ms,
             ended_ms: None,
             callsign: Some("BAW5GU".into()),
+            reg: None,
+            type_code: None,
+            category: None,
+            expired: 0,
         }
     }
 

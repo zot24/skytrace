@@ -14,30 +14,38 @@ use crate::feeds::{
     self, Call, Config, Coverage, FETCH_TIMEOUT_MS, OPENSKY_TOKEN_URL, PollOutcome, TOKEN_EARLY_MS, USER_AGENT,
 };
 use crate::model::{Fix, Icao, SourceId};
+use crate::store::{self, HOUR_COLUMNS, SEGMENT_RETAIN_MS, STAY_COLUMNS};
 use crate::tracker::{SourceHourRow, StayRow, Tracker, Write};
 
-const SEGMENT_RETAIN_MS: i64 = 30 * 24 * 3_600_000;
 const DAY_MS: i64 = 24 * 3_600_000;
 /// No call starts later than this into a tick. A call may take `FETCH_TIMEOUT_MS` more.
 const TICK_BUDGET_MS: i64 = 53_000;
 
-const SCHEMA: [&str; 3] = [
-    "CREATE TABLE IF NOT EXISTS stays (
-        icao INTEGER NOT NULL, started_ms INTEGER NOT NULL, lat REAL NOT NULL, lon REAL NOT NULL,
-        ground INTEGER NOT NULL, last_seen_ms INTEGER NOT NULL, ended_ms INTEGER, callsign TEXT,
-        PRIMARY KEY (icao, started_ms)) WITHOUT ROWID",
-    "CREATE TABLE IF NOT EXISTS segments (
-        icao INTEGER NOT NULL, started_ms INTEGER NOT NULL, ended_ms INTEGER NOT NULL, points TEXT NOT NULL,
-        PRIMARY KEY (icao, started_ms)) WITHOUT ROWID",
-    "CREATE TABLE IF NOT EXISTS source_hours (
-        hour_ms INTEGER NOT NULL, source TEXT NOT NULL, polls INTEGER NOT NULL, errors INTEGER NOT NULL,
-        fixes INTEGER NOT NULL, compared INTEGER NOT NULL, outliers INTEGER NOT NULL,
-        dev_p50_m REAL, dev_p90_m REAL, age_p50_s REAL,
-        PRIMARY KEY (hour_ms, source)) WITHOUT ROWID",
-];
+/// One row of `store::STAY_TABLE_INFO`.
+#[derive(serde::Deserialize)]
+struct ColumnInfo {
+    name: String,
+}
 
-const STAY_COLUMNS: &str = "icao, started_ms, lat, lon, ground, last_seen_ms, ended_ms, callsign";
-const HOUR_COLUMNS: &str = "hour_ms, source, polls, errors, fixes, compared, outliers, dev_p50_m, dev_p90_m, age_p50_s";
+/// Creates the tables and adds the columns that an older `stays` table lacks. When the
+/// column list cannot be read, every column is tried, and one the table already has is fine.
+fn migrate(sql: &SqlStorage) -> Result<usize> {
+    for ddl in store::SCHEMA {
+        sql.exec(ddl, None)?;
+    }
+    let columns: Vec<ColumnInfo> =
+        sql.exec(store::STAY_TABLE_INFO, None).and_then(|c| c.to_array()).unwrap_or_default();
+    let names: Vec<&str> = columns.iter().map(|c| c.name.as_str()).collect();
+    let mut added = 0;
+    for step in store::stay_migrations(&names) {
+        match sql.exec(&step, None) {
+            Ok(_) => added += 1,
+            Err(e) if store::is_duplicate_column(&e.to_string()) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(added)
+}
 
 fn now_ms() -> i64 {
     Date::now().as_millis() as i64
@@ -101,10 +109,8 @@ impl DurableObject for Hub {
     fn new(state: State, env: Env) -> Self {
         let sql = state.storage().sql();
         let mut tracker = Tracker::new();
-        let restored = (|| -> Result<(usize, usize)> {
-            for ddl in SCHEMA {
-                sql.exec(ddl, None)?;
-            }
+        let restored = (|| -> Result<(usize, usize, usize)> {
+            let added = migrate(&sql)?;
             let stays: Vec<StayRow> =
                 sql.exec(&format!("SELECT {STAY_COLUMNS} FROM stays WHERE ended_ms IS NULL"), None)?.to_array()?;
             let now = now_ms();
@@ -112,14 +118,15 @@ impl DurableObject for Hub {
             let hours: Vec<SourceHourRow> = sql
                 .exec(&format!("SELECT {HOUR_COLUMNS} FROM source_hours WHERE hour_ms = ?"), vec![hour.into()])?
                 .to_array()?;
-            let counts = (stays.len(), hours.len());
+            let counts = (stays.len(), hours.len(), added);
             tracker.restore_open_stays(stays);
             tracker.restore_source_hours(hours, now);
             Ok(counts)
         })();
         match restored {
-            Ok((stays, hours)) => {
-                console_log!("{}", json!({ "restored_open_stays": stays, "restored_source_hours": hours }))
+            Ok((stays, hours, added)) => {
+                let log = json!({ "restored_open_stays": stays, "restored_source_hours": hours, "stay_columns_added": added });
+                console_log!("{}", log)
             }
             Err(e) => console_error!("{}", json!({ "restore_error": e.to_string() })),
         }
@@ -347,11 +354,7 @@ impl Hub {
             return Ok(None);
         }
         self.purged_day.set(day);
-        let cursor = self
-            .state
-            .storage()
-            .sql()
-            .exec("DELETE FROM segments WHERE ended_ms < ?", vec![(now - SEGMENT_RETAIN_MS).into()])?;
+        let cursor = self.state.storage().sql().exec(store::PURGE_SEGMENTS, vec![(now - SEGMENT_RETAIN_MS).into()])?;
         Ok(Some(cursor.rows_written()))
     }
 
@@ -434,12 +437,21 @@ impl Hub {
         let mut rows = 0;
         for w in writes {
             let cursor = match w {
-                Write::UpsertStay { icao, started_ms, lat, lon, ground, last_seen_ms, ended_ms, callsign } => sql.exec(
-                    "INSERT INTO stays (icao, started_ms, lat, lon, ground, last_seen_ms, ended_ms, callsign) \
-                     VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (icao, started_ms) DO UPDATE SET \
-                     lat = excluded.lat, lon = excluded.lon, ground = excluded.ground, \
-                     last_seen_ms = excluded.last_seen_ms, ended_ms = excluded.ended_ms, \
-                     callsign = COALESCE(excluded.callsign, stays.callsign)",
+                Write::UpsertStay {
+                    icao,
+                    started_ms,
+                    lat,
+                    lon,
+                    ground,
+                    last_seen_ms,
+                    ended_ms,
+                    callsign,
+                    reg,
+                    type_code,
+                    category,
+                    expired,
+                } => sql.exec(
+                    store::UPSERT_STAY,
                     vec![
                         key(*icao),
                         (*started_ms).into(),
@@ -449,11 +461,14 @@ impl Hub {
                         (*last_seen_ms).into(),
                         (*ended_ms).into(),
                         callsign.clone().into(),
+                        reg.clone().into(),
+                        type_code.clone().into(),
+                        category.clone().into(),
+                        i64::from(*expired).into(),
                     ],
                 )?,
                 Write::UpsertSegment { icao, started_ms, ended_ms, points_json } => sql.exec(
-                    "INSERT INTO segments (icao, started_ms, ended_ms, points) VALUES (?, ?, ?, ?) \
-                     ON CONFLICT (icao, started_ms) DO UPDATE SET ended_ms = excluded.ended_ms, points = excluded.points",
+                    store::UPSERT_SEGMENT,
                     vec![key(*icao), (*started_ms).into(), (*ended_ms).into(), points_json.as_str().into()],
                 )?,
                 Write::UpsertSourceHour {
@@ -468,13 +483,7 @@ impl Hub {
                     dev_p90_m,
                     age_p50_s,
                 } => sql.exec(
-                    &format!(
-                        "INSERT INTO source_hours ({HOUR_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
-                         ON CONFLICT (hour_ms, source) DO UPDATE SET polls = excluded.polls, \
-                         errors = excluded.errors, fixes = excluded.fixes, compared = excluded.compared, \
-                         outliers = excluded.outliers, dev_p50_m = excluded.dev_p50_m, \
-                         dev_p90_m = excluded.dev_p90_m, age_p50_s = excluded.age_p50_s"
-                    ),
+                    store::UPSERT_SOURCE_HOUR,
                     vec![
                         (*hour_ms).into(),
                         source.name().into(),

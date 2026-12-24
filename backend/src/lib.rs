@@ -10,6 +10,7 @@ pub mod fuse;
 pub mod model;
 pub mod motion;
 pub mod search;
+pub mod store;
 pub mod track;
 pub mod tracker;
 

@@ -40,6 +40,12 @@ pub enum Write {
         last_seen_ms: i64,
         ended_ms: Option<i64>,
         callsign: Option<String>,
+        reg: Option<String>,
+        type_code: Option<String>,
+        category: Option<String>,
+        /// The stay was closed because the aircraft was not heard for too long, not because
+        /// it was seen to leave. `ended_ms` is then when the tracker gave up.
+        expired: bool,
     },
     UpsertSegment {
         icao: Icao,
@@ -72,6 +78,16 @@ pub struct StayRow {
     pub last_seen_ms: i64,
     pub ended_ms: Option<i64>,
     pub callsign: Option<String>,
+    /// Null in a row written before these were stored, until the aircraft is heard again.
+    #[serde(default)]
+    pub reg: Option<String>,
+    #[serde(default)]
+    pub type_code: Option<String>,
+    #[serde(default)]
+    pub category: Option<String>,
+    /// 1 when the stay was closed for silence. See `Write::UpsertStay::expired`.
+    #[serde(default)]
+    pub expired: i64,
 }
 
 /// A `source_hours` row as read back from storage.
@@ -330,6 +346,10 @@ impl Craft {
             last_seen_ms,
             ended_ms,
             callsign: self.callsign.clone(),
+            reg: self.reg.clone(),
+            type_code: self.type_code.clone(),
+            category: self.category.clone(),
+            expired: false,
         }
     }
 
@@ -601,7 +621,7 @@ impl Tracker {
                 ground: r.ground != 0,
             };
             craft.stay_written_ms = r.last_seen_ms;
-            craft.callsign = r.callsign;
+            (craft.callsign, craft.reg, craft.type_code, craft.category) = (r.callsign, r.reg, r.type_code, r.category);
             craft.names = Names::new(craft.callsign.as_deref(), craft.reg.as_deref(), craft.icao);
         }
     }
@@ -943,15 +963,31 @@ mod tests {
             last_seen_ms: t0 + MIN,
             ended_ms: None,
             callsign: Some("BAW5GU".into()),
+            reg: Some("G-EUYK".into()),
+            type_code: Some("A320".into()),
+            category: Some("A3".into()),
+            expired: 0,
         }]);
         assert_eq!(t.sweep(t0 + 48 * 60 * MIN), []);
         let c = t.craft(Icao(0x40649f)).unwrap();
         assert!(c.motion.is_stationary());
+        // What names the aircraft comes back with the stay, and a search finds it by them.
+        assert_eq!(
+            (c.callsign.as_deref(), c.reg.as_deref(), c.type_code.as_deref(), c.category.as_deref()),
+            (Some("BAW5GU"), Some("G-EUYK"), Some("A320"), Some("A3"))
+        );
+        assert!(crate::search::Query::parse("geuyk").unwrap().find(&c.names).is_some());
         let now = t0 + 49 * 60 * MIN;
         t.ingest(vec![ground_fix(now, 12.0, 51.4745)], now);
         let w = t.settle(now);
         assert!(
-            matches!(w.as_slice(), [Write::UpsertStay { ended_ms: Some(e), last_seen_ms, .. }] if *e == now && *last_seen_ms == t0 + MIN)
+            matches!(w.as_slice(), [Write::UpsertStay { ended_ms: Some(e), last_seen_ms, expired: false, .. }] if *e == now && *last_seen_ms == t0 + MIN)
+        );
+        // The fix that closed it had no registration or type: the write carries those held.
+        let [Write::UpsertStay { reg, type_code, category, .. }] = w.as_slice() else { panic!("{w:?}") };
+        assert_eq!(
+            (reg.as_deref(), type_code.as_deref(), category.as_deref()),
+            (Some("G-EUYK"), Some("A320"), Some("A3"))
         );
     }
 
