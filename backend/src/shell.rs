@@ -170,7 +170,9 @@ impl DurableObject for Hub {
                 )
             }
             Route::Aircraft { boxes } => respond(200, &api::aircraft(&self.tracker.borrow(), &boxes, now)),
-            Route::Stationary { boxes } => respond(200, &api::stationary(&self.tracker.borrow(), &boxes, now)),
+            Route::Stationary { boxes, vehicles } => {
+                respond(200, &api::stationary(&self.tracker.borrow(), &boxes, vehicles, now))
+            }
             Route::One { icao } => {
                 let stays = self.stays(
                     &format!("SELECT {STAY_COLUMNS} FROM stays WHERE icao = ? ORDER BY started_ms DESC LIMIT 10"),
@@ -216,13 +218,15 @@ impl DurableObject for Hub {
             }
             Route::Views => respond(200, &api::views(&self.tracker.borrow(), now)),
             Route::Emergencies => respond(200, &api::emergencies(&self.tracker.borrow(), now)),
-            Route::V2Point { lat, lon, radius_nm, .. } => {
-                respond(200, &api::v2_point(&self.tracker.borrow(), lat, lon, radius_nm, now))
+            Route::V2Point { lat, lon, radius_nm, vehicles, .. } => {
+                respond(200, &api::v2_point(&self.tracker.borrow(), lat, lon, radius_nm, vehicles, now))
             }
             Route::V2Hex { icaos } => respond(200, &api::v2_hex(&self.tracker.borrow(), &icaos, now)),
             Route::V2Callsign { callsign } => respond(200, &api::v2_callsign(&self.tracker.borrow(), &callsign, now)),
             Route::V2Reg { reg } => respond(200, &api::v2_reg(&self.tracker.borrow(), &reg, now)),
-            Route::Search { query, limit } => respond(200, &api::search(&self.tracker.borrow(), &query, limit, now)),
+            Route::Search { query, limit, vehicles } => {
+                respond(200, &api::search(&self.tracker.borrow(), &query, limit, vehicles, now))
+            }
         }
     }
 }
