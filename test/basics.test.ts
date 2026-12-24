@@ -5,7 +5,7 @@ import { angleBetween, bearing, deadReckon, distanceNm, queryPath, viewQuery } f
 import { categoryKind, groupOf, kindFor } from '../src/kinds.ts';
 import { altitudeRgb, bandOf } from '../src/altitude.ts';
 import { cellFor, declutter } from '../src/declutter.ts';
-import { nextDelay, retryAfterSeconds } from '../src/poll.ts';
+import { heldUntil, nextDelay, retryAfterSeconds, waitBefore } from '../src/poll.ts';
 import { formatLink, parseLink } from '../src/link.ts';
 import { ageText, compass, rateText } from '../src/format.ts';
 
@@ -126,6 +126,21 @@ test('poll backs off, caps, and honours Retry-After', () => {
   assert.equal(retryAfterSeconds('17'), 17);
   assert.equal(retryAfterSeconds('Wed, 21 Oct 2026 07:28:00 GMT'), null);
   assert.equal(retryAfterSeconds(null), null);
+});
+
+test('a map move does not ask ahead of Retry-After or a backoff', () => {
+  const now = 1_000_000;
+  // A 429 with Retry-After: 300 came 2 s ago. Panning asks for a poll at once.
+  const hold = heldUntil(now - 2000, 300);
+  assert.equal(hold, now + 298_000);
+  assert.equal(waitBefore(0, now, now - 2000, 1, hold), 298_000);
+  // Without the header: the 3 s backoff from the failed request, then at least 1 s between requests.
+  assert.equal(heldUntil(now, null), 0);
+  assert.equal(waitBefore(0, now, now - 2000, 1, 0), 1000);
+  assert.equal(waitBefore(0, now, now - 200, 0, 0), 800);
+  assert.equal(waitBefore(5000, now, now - 200, 0, 0), 5000);
+  // The header is capped at 10 minutes, as in nextDelay.
+  assert.equal(heldUntil(now, 86_400), now + 600_000);
 });
 
 test('links round-trip and reject junk', () => {

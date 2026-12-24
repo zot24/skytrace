@@ -13,7 +13,7 @@ import { GROUPS, KIND_LABEL } from './kinds.ts';
 import { formatLink, parseLink } from './link.ts';
 import { AIRPORT_LAYERS, airportPoints, emptySources, installLayers, mapCredit, setData, STYLE_IDS, styleFor, type StyleId } from './mapview.ts';
 import { PlaneLayer } from './plane-layer.ts';
-import { nextDelay, POINT_EVERY_MS, WIDE_EVERY_MS } from './poll.ts';
+import { heldUntil, nextDelay, POINT_EVERY_MS, WIDE_EVERY_MS, waitBefore } from './poll.ts';
 import { airportsFromRows, type Airport, type AirportRow } from './search.ts';
 import { SearchBox } from './searchbox.ts';
 import { shapePath } from './shapes.ts';
@@ -37,7 +37,6 @@ const syntheticCount = Math.max(0, Math.min(50_000, Math.floor(Number(params.get
 const reduced = matchMedia('(prefers-reduced-motion: reduce)');
 const phone = matchMedia('(max-width: 720px)');
 const START = { center: [8, 47] as [number, number], zoom: 4.2 };
-const MIN_GAP_MS = 1_000;
 const HISTORY_EVERY_MS = 60_000;
 const LOOKUP_EVERY_MS = 15_000;
 
@@ -66,6 +65,8 @@ let failures = 0;
 let timer = 0;
 let inflight: AbortController | null = null;
 let requestAt = 0;
+/** The backend asked for no requests until then, with `Retry-After`. */
+let holdUntil = 0;
 let lastOk = 0;
 let lastError = '';
 let moveTimer = 0;
@@ -231,13 +232,11 @@ function onSettled() {
   if (open?.kind === 'list') paintList();
 }
 
-/** Asks again in `ms`, never sooner than a second after the last request and never ahead of a backoff. */
+/** Asks again in `ms`, never sooner than a second after the last request, and never ahead of a backoff or a `Retry-After`. */
 function schedule(ms: number) {
   window.clearTimeout(timer);
   if (document.hidden) return;
-  const backoff = failures > 0 ? Math.max(0, requestAt + nextDelay(failures, 0) - Date.now()) : 0;
-  const wait = Math.max(ms, backoff, requestAt + MIN_GAP_MS - Date.now(), 0);
-  timer = window.setTimeout(() => void poll(), wait);
+  timer = window.setTimeout(() => void poll(), waitBefore(ms, Date.now(), requestAt, failures, holdUntil));
 }
 
 async function poll() {
@@ -255,6 +254,7 @@ async function poll() {
     const now = Date.now();
     store.replace(parseTraffic(body, now), now, q.kind === 'bbox', layer.animate);
     failures = 0;
+    holdUntil = 0;
     lastOk = now;
     lastError = '';
     window.__skytrace.polls++;
@@ -263,6 +263,7 @@ async function poll() {
     if (control.signal.aborted) return;
     failures++;
     retryAfter = error instanceof ApiError ? error.retryAfterS : null;
+    holdUntil = heldUntil(Date.now(), retryAfter);
     lastError = error instanceof ApiError && error.status ? `Server answered ${error.status}` : navigator.onLine === false ? 'You are offline' : 'No answer from the server';
   }
   if (inflight === control) inflight = null;
@@ -304,7 +305,7 @@ function onTraffic() {
 }
 
 async function lookup(hex: string): Promise<Craft | null> {
-  if (!/^[0-9a-f]{6}$/.test(hex)) return null;
+  if (!/^[0-9a-f]{6}$/.test(hex) || Date.now() < holdUntil) return null;
   lookupAt = Date.now();
   try {
     const body = await getJson(api, `/v2/hex/${hex}`);
@@ -365,7 +366,7 @@ async function openLinkedAircraft(hex: string) {
   const hadView = parseLink(location.hash).zoom !== undefined;
   const craft = store.get(hex) ?? (await lookup(hex)) ?? (await lookupParked(hex));
   if (!craft) {
-    toast(`No aircraft ${hex.toUpperCase()} is being heard right now.`);
+    toast(failures > 0 ? `Aircraft ${hex.toUpperCase()} could not be looked up: the server is not answering.` : `No aircraft ${hex.toUpperCase()} is being heard right now.`);
     return;
   }
   selectAircraft(craft.hex, !hadView);
@@ -373,8 +374,14 @@ async function openLinkedAircraft(hex: string) {
 
 /** A parked aircraft is not in `/v2/hex`. A newer backend's search finds it by its address. */
 async function lookupParked(hex: string): Promise<Craft | null> {
-  const hit = (await search.remote(hex)).find((x) => x.craft.hex === hex);
-  return hit ? store.upsert(hit.craft, Date.now(), layer.animate) : null;
+  if (Date.now() < holdUntil) return null;
+  try {
+    const hit = (await search.remote(hex)).find((x) => x.craft.hex === hex);
+    return hit ? store.upsert(hit.craft, Date.now(), layer.animate) : null;
+  } catch {
+    // The backend did not answer: the caller says the aircraft was not found.
+    return null;
+  }
 }
 
 function selectAirport(airport: Airport, fly: boolean) {
@@ -580,7 +587,7 @@ function tick() {
     else {
       paintAircraft();
       paintTail();
-      if (!document.hidden && now - historyAt > HISTORY_EVERY_MS) void loadHistory(craft.hex, true);
+      if (!document.hidden && now - historyAt > HISTORY_EVERY_MS && now >= holdUntil) void loadHistory(craft.hex, true);
       if (follow && map && !map.isMoving()) {
         const p = positionAt(craft, now, layer.animate);
         map.easeTo({ center: [p.lon, p.lat], duration: reduced.matches ? 0 : 900, easing: (t) => t, offset: offset() });
