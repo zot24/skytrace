@@ -17,6 +17,21 @@ use crate::track::{Point, Segment};
 pub const LOST_MS: i64 = 30 * 60_000;
 /// An open stay is written again at most this often to refresh `last_seen_ms`.
 pub const STAY_REFRESH_MS: i64 = 30 * 60_000;
+/// An open stay is closed as expired once the aircraft has not been heard for this long,
+/// and from then on nothing lists it as parked. A stay otherwise ends only when a feed
+/// sees the aircraft leave, so one that left unheard, or was scrapped, sold or re-registered
+/// under another address, stayed parked for good. On 24 December 2026 the backend held
+/// 21,597 open ground stays in a database 19.8 days old, growing by about 800 a day:
+/// 7,355 last heard under a day ago, 9,889 from 1 to 7 days ago, and 4,353 over 7 days ago.
+/// The count last heard on each day back fell from 2,832 on the first to 936 on the
+/// seventh. Seven days keeps an airliner over a weekend or a short maintenance visit and
+/// drops the fifth of the list that is least likely to still be there. An aircraft that
+/// was there all along parks again within 5 minutes of its next fix, as a new stay.
+pub const PARKED_EXPIRE_MS: i64 = 7 * 24 * HOUR_MS;
+/// At most this many stays expire in one sweep, so the first sweep after a restart that
+/// brought back thousands of old stays does not write them all in one tick. Until a stay's
+/// turn comes, `api` already leaves it out by its age.
+const MAX_EXPIRED_PER_SWEEP: usize = 500;
 /// Fixes this far ahead of our clock are dropped: one would block every real fix after it.
 const MAX_FUTURE_MS: i64 = 10_000;
 const HOUR_MS: i64 = 3_600_000;
@@ -336,6 +351,7 @@ impl Craft {
         ground: bool,
         last_seen_ms: i64,
         ended_ms: Option<i64>,
+        expired: bool,
     ) -> Write {
         Write::UpsertStay {
             icao: self.icao,
@@ -349,7 +365,7 @@ impl Craft {
             reg: self.reg.clone(),
             type_code: self.type_code.clone(),
             category: self.category.clone(),
-            expired: false,
+            expired,
         }
     }
 
@@ -396,19 +412,19 @@ impl Craft {
             Some(StayEvent::Opened { since_ms, anchor, ground }) => {
                 self.track(fix, out);
                 self.close_segment(out);
-                out.push(self.stay_write(since_ms, anchor, ground, fix.at_ms, None));
+                out.push(self.stay_write(since_ms, anchor, ground, fix.at_ms, None, false));
                 self.stay_written_ms = fix.at_ms;
             }
             Some(StayEvent::Closed { since_ms, ended_ms, last_seen_ms }) => {
                 if let Motion::Stationary { anchor, ground, .. } = before {
-                    out.push(self.stay_write(since_ms, anchor, ground, last_seen_ms, Some(ended_ms)));
+                    out.push(self.stay_write(since_ms, anchor, ground, last_seen_ms, Some(ended_ms), false));
                 }
                 self.track(fix, out);
             }
             None => match after {
                 Motion::Stationary { anchor, since_ms, last_seen_ms, ground } => {
                     if last_seen_ms - self.stay_written_ms >= STAY_REFRESH_MS {
-                        out.push(self.stay_write(since_ms, anchor, ground, last_seen_ms, None));
+                        out.push(self.stay_write(since_ms, anchor, ground, last_seen_ms, None, false));
                         self.stay_written_ms = last_seen_ms;
                     }
                 }
@@ -572,12 +588,14 @@ impl Tracker {
         out
     }
 
-    /// Applies silence to every aircraft, drops lost ones, and flushes source counters.
+    /// Applies silence to every aircraft, expires stays not heard for `PARKED_EXPIRE_MS`,
+    /// drops lost aircraft, and flushes source counters.
     /// Call once per tick.
     pub fn sweep(&mut self, now_ms: i64) -> Vec<Write> {
         let mut out = std::mem::take(&mut self.stats.pending);
         let mut icaos: Vec<Icao> = self.crafts.keys().copied().collect();
         icaos.sort_unstable();
+        let mut expired = 0;
         for icao in icaos {
             let craft = self.crafts.get_mut(&icao).expect("listed");
             let (after, event) = motion::silence(craft.motion, now_ms);
@@ -585,8 +603,16 @@ impl Tracker {
             if let Some(StayEvent::Opened { since_ms, anchor, ground }) = event {
                 craft.close_segment(&mut out);
                 let last = after.last_ms();
-                out.push(craft.stay_write(since_ms, anchor, ground, last, None));
+                out.push(craft.stay_write(since_ms, anchor, ground, last, None, false));
                 craft.stay_written_ms = last;
+            }
+            if let Motion::Stationary { anchor, since_ms, last_seen_ms, ground } = craft.motion
+                && now_ms - last_seen_ms >= PARKED_EXPIRE_MS
+                && expired < MAX_EXPIRED_PER_SWEEP
+            {
+                out.push(craft.stay_write(since_ms, anchor, ground, last_seen_ms, Some(now_ms), true));
+                craft.motion = Motion::Moving { last_ms: last_seen_ms };
+                expired += 1;
             }
             if craft.is_lost(now_ms) {
                 craft.close_segment(&mut out);
@@ -989,6 +1015,66 @@ mod tests {
             (reg.as_deref(), type_code.as_deref(), category.as_deref()),
             (Some("G-EUYK"), Some("A320"), Some("A3"))
         );
+    }
+
+    fn silent_stay(icao: u32, since_ms: i64, last_seen_ms: i64) -> StayRow {
+        StayRow {
+            icao: i64::from(icao),
+            started_ms: since_ms,
+            lat: 51.4745,
+            lon: -0.4803,
+            ground: 1,
+            last_seen_ms,
+            ended_ms: None,
+            callsign: Some("BAW5GU".into()),
+            reg: None,
+            type_code: Some("A320".into()),
+            category: None,
+            expired: 0,
+        }
+    }
+
+    #[test]
+    fn a_stay_not_heard_for_7_days_expires_and_the_aircraft_is_dropped() {
+        let t0 = 1_800_000_000_000;
+        let mut t = Tracker::new();
+        // Two aircraft parked at t0. One is heard at its stand on day 3.
+        t.restore_open_stays(vec![silent_stay(0x40649f, t0, t0 + MIN), silent_stay(0x4ca6fb, t0, t0 + MIN)]);
+        let day3 = t0 + 3 * 24 * 60 * MIN;
+        t.ingest(vec![Fix { icao: Icao(0x4ca6fb), ..ground_fix(day3, 0.0, 51.4745) }], day3);
+        t.settle(day3);
+        let silent_for_7_days = t0 + MIN + PARKED_EXPIRE_MS;
+        let stays = |w: Vec<Write>| w.into_iter().filter(|w| matches!(w, Write::UpsertStay { .. })).collect::<Vec<_>>();
+        assert_eq!(stays(t.sweep(silent_for_7_days - 1)), []);
+        let w = stays(t.sweep(silent_for_7_days));
+        // It closes at the sweep that gave up, marked expired, with when it was last heard.
+        let [Write::UpsertStay { icao, started_ms, last_seen_ms, ended_ms, expired, type_code, .. }] = w.as_slice()
+        else {
+            panic!("{w:?}")
+        };
+        assert_eq!((*icao, *started_ms, *last_seen_ms), (Icao(0x40649f), t0, t0 + MIN));
+        assert_eq!((*ended_ms, *expired, type_code.as_deref()), (Some(silent_for_7_days), true, Some("A320")));
+        assert!(t.craft(Icao(0x40649f)).is_none());
+        assert!(t.craft(Icao(0x4ca6fb)).unwrap().motion.is_stationary());
+        assert_eq!(stays(t.sweep(silent_for_7_days + MIN)), []);
+        // The other expires 7 days after it was last heard.
+        assert_eq!(stays(t.sweep(day3 + PARKED_EXPIRE_MS)).len(), 1);
+        assert_eq!(t.crafts().count(), 0);
+    }
+
+    #[test]
+    fn a_restart_with_many_old_stays_expires_500_a_sweep() {
+        let t0 = 1_800_000_000_000;
+        let mut t = Tracker::new();
+        t.restore_open_stays((0..1_200).map(|i| silent_stay(0x400000 + i, t0, t0)).collect());
+        let now = t0 + 2 * PARKED_EXPIRE_MS;
+        let mut sizes = Vec::new();
+        for tick in 0..4 {
+            let w = t.sweep(now + tick * MIN);
+            assert!(w.iter().all(|w| matches!(w, Write::UpsertStay { expired: true, ended_ms: Some(_), .. })));
+            sizes.push((w.len(), t.crafts().count()));
+        }
+        assert_eq!(sizes, [(500, 700), (500, 200), (200, 0), (0, 0)]);
     }
 
     #[test]

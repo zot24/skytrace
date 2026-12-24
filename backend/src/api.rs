@@ -10,7 +10,7 @@ use crate::fuse;
 use crate::model::{Bbox, EARTH_RADIUS_M, Fix, Icao, SourceId, Squawk, Telemetry};
 use crate::motion::Motion;
 use crate::search::{self, Found, Key, Query};
-use crate::tracker::{Craft, SourceHourRow, StayRow, Tracker};
+use crate::tracker::{Craft, PARKED_EXPIRE_MS, SourceHourRow, StayRow, Tracker};
 
 const DAY_MS: i64 = 24 * 3_600_000;
 const MAX_HISTORY_MS: i64 = 7 * DAY_MS;
@@ -379,7 +379,9 @@ pub fn stationary(t: &Tracker, boxes: &[Bbox], now_ms: i64) -> Value {
     let mut rows: Vec<OpenStay> = t
         .crafts()
         .filter_map(|c| match c.motion {
-            Motion::Stationary { anchor, since_ms, last_seen_ms, ground } if inside(boxes, anchor.0, anchor.1) => {
+            Motion::Stationary { anchor, since_ms, last_seen_ms, ground }
+                if inside(boxes, anchor.0, anchor.1) && !stay_is_stale(c, now_ms) =>
+            {
                 Some(OpenStay {
                     icao: c.icao,
                     callsign: c.callsign.as_deref(),
@@ -648,9 +650,16 @@ struct Stand {
     last_seen_ms: i64,
 }
 
-fn parked_stand(c: &Craft) -> Option<Stand> {
+/// An open stay whose aircraft was not heard for `PARKED_EXPIRE_MS`. The tracker closes it
+/// at its next sweep, or a few sweeps later after a restart. Nothing lists it meanwhile.
+fn stay_is_stale(c: &Craft, now_ms: i64) -> bool {
+    matches!(c.motion, Motion::Stationary { last_seen_ms, .. } if now_ms - last_seen_ms >= PARKED_EXPIRE_MS)
+}
+
+/// `None` unless the aircraft is in an open stay on the ground that is not stale.
+fn parked_stand(c: &Craft, now_ms: i64) -> Option<Stand> {
     match c.motion {
-        Motion::Stationary { anchor, since_ms, last_seen_ms, ground: true } => {
+        Motion::Stationary { anchor, since_ms, last_seen_ms, ground: true } if !stay_is_stale(c, now_ms) => {
             Some(Stand { anchor, since_ms, last_seen_ms })
         }
         _ => None,
@@ -688,7 +697,7 @@ pub fn v2_point(t: &Tracker, lat: f64, lon: f64, radius_nm: f64, now_ms: i64) ->
             {
                 rows.push((c.icao, with_point(row, nm, bearing)));
             }
-        } else if let Some(stand) = parked_stand(c) {
+        } else if let Some(stand) = parked_stand(c, now_ms) {
             let (nm, bearing) = range_and_bearing((lat, lon), stand.anchor);
             if nm <= radius_nm {
                 parked.push((nm, bearing, c, stand));
@@ -807,7 +816,7 @@ fn search_row<'a>(c: &'a Craft, state: SearchState, found: Found, query: &Query,
         via: found.via.map(|i| query.flights[i].airline.iata),
         reported: if state == SearchState::Live { Reported::of(&c.telemetry()) } else { Reported::default() },
     };
-    match (state, parked_stand(c), c.served(), c.motion) {
+    match (state, parked_stand(c, now_ms), c.served(), c.motion) {
         (SearchState::Parked, Some(stand), _, _) => {
             (row.lat, row.lon) = stand.anchor;
             row.fix_ms = stand.last_seen_ms;
@@ -855,7 +864,10 @@ pub fn search(t: &Tracker, query: &Query, limit: usize, now_ms: i64) -> Value {
         search::count_callsign(&mut counts, &c.names, || is_live(c, now_ms));
         let Some(found) = query.find(&c.names) else { continue };
         let live = is_live(c, now_ms);
-        let state = match (live, parked_stand(c)) {
+        if !live && stay_is_stale(c, now_ms) {
+            continue;
+        }
+        let state = match (live, parked_stand(c, now_ms)) {
             (true, _) => SearchState::Live,
             (false, Some(_)) => SearchState::Parked,
             (false, None) => SearchState::Quiet,
@@ -1434,6 +1446,38 @@ mod tests {
     }
 
     #[test]
+    fn an_aircraft_not_heard_for_7_days_is_no_longer_listed_as_parked() {
+        let t0 = 1_800_000_000_000;
+        let mut t = Tracker::new();
+        let mut stay = open_stay(0x40649f, 51.4745, -0.4803, true, t0, t0 + MIN);
+        stay.reg = Some("G-EUYK".into());
+        stay.type_code = Some("A320".into());
+        stay.category = Some("A3".into());
+        t.restore_open_stays(vec![stay]);
+        let listed = |t: &Tracker, now: i64| {
+            let point = app_rows(&v2_point(t, 51.47, -0.45, 10.0, now));
+            let open = stationary(t, &[WORLD], now)["count"].as_u64().unwrap();
+            (point.len(), open, found(t, "BAW5GU", 10, now)["total"].as_u64().unwrap())
+        };
+        let last = t0 + MIN + PARKED_EXPIRE_MS - 1;
+        assert_eq!(listed(&t, last), (1, 1, 1));
+        // After a restart the row has the registration, type and category stored with the stay.
+        let row = &app_rows(&v2_point(&t, 51.47, -0.45, 10.0, last))[0];
+        assert_eq!((row.reg.as_str(), row.type_code.as_str(), row.category.as_str()), ("G-EUYK", "A320", "A3"));
+        assert_eq!(found(&t, "geuyk", 10, last)["results"][0]["type"], "A320");
+        let open = stationary(&t, &[WORLD], last);
+        assert_eq!(
+            open["stays"][0],
+            json!({ "icao": "40649f", "callsign": "BAW5GU", "reg": "G-EUYK", "type": "A320", "category": "A3",
+                "lat": 51.4745, "lon": -0.4803, "ground": true, "since_ms": t0, "last_seen_ms": t0 + MIN })
+        );
+        // From 7 days of silence on it is listed nowhere, before the tracker's sweep closes it.
+        assert_eq!(listed(&t, last + 1), (0, 0, 0));
+        t.sweep(last + 1);
+        assert_eq!((listed(&t, last + 1), t.crafts().count()), ((0, 0, 0), 0));
+    }
+
+    #[test]
     fn search_routes_take_a_query_and_a_limit() {
         let now = 1_800_000_000_000;
         let get = |query: &[(&str, &str)]| route("GET", "/v1/search", &q(query), now);
@@ -1614,6 +1658,19 @@ mod tests {
         let body = found(&t, "ibe4bh", 10, now);
         let row = &body["results"][0];
         assert_eq!((&row["callsign"], &row["state"], &row["reg"]), (&json!("IBE04BH"), &json!("parked"), &json!(null)));
+        let stored = json!({ "started_ms": t0, "ended_ms": t0 + 9 * MIN, "last_seen_ms": t0 + MIN, "lat": 41.290283,
+            "lon": 2.070358, "ground": true, "callsign": "IBE04BH", "reg": "EC-MXV", "type": "A359", "category": "A5",
+            "expired": true });
+        let closed = StayRow {
+            ended_ms: Some(t0 + 9 * MIN),
+            reg: Some("EC-MXV".into()),
+            type_code: Some("A359".into()),
+            category: Some("A5".into()),
+            expired: 1,
+            ..open_stay(0x342091, 41.290283, 2.070358, true, t0, t0 + MIN)
+        };
+        let closed = StayRow { callsign: Some("IBE04BH".into()), ..closed };
+        assert_eq!(one(&t, Icao(0x342091), &[closed], now).unwrap()["stays"], json!([stored]));
         assert_eq!((row["fix_ms"].as_i64(), row["parked_since_ms"].as_i64()), (Some(t0 + MIN), Some(t0)));
         assert_eq!(body["airlines"][0]["live"], 0);
     }

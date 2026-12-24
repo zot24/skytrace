@@ -14,7 +14,7 @@ use crate::feeds::{
     self, Call, Config, Coverage, FETCH_TIMEOUT_MS, OPENSKY_TOKEN_URL, PollOutcome, TOKEN_EARLY_MS, USER_AGENT,
 };
 use crate::model::{Fix, Icao, SourceId};
-use crate::store::{self, HOUR_COLUMNS, SEGMENT_RETAIN_MS, STAY_COLUMNS};
+use crate::store::{self, HOUR_COLUMNS, SEGMENT_RETAIN_MS, STAY_COLUMNS, STAY_RETAIN_MS};
 use crate::tracker::{SourceHourRow, StayRow, Tracker, Write};
 
 const DAY_MS: i64 = 24 * 3_600_000;
@@ -331,6 +331,7 @@ impl Hub {
         }
         let t = now_ms();
         let writes = self.tracker.borrow_mut().sweep(t);
+        let expired = writes.iter().filter(|w| matches!(w, Write::UpsertStay { expired: true, .. })).count();
         rows_written += self.apply(&writes)?;
         let purged = self.purge(t)?;
         let tracker = self.tracker.borrow();
@@ -343,19 +344,24 @@ impl Hub {
             "live": api::live_count(&tracker, t),
             "stationary": api::open_stay_count(&tracker),
             "rows_written": rows_written,
-            "segments_purged": purged,
+            "stays_expired": expired,
+            "segments_purged": purged.map(|p| p.0),
+            "stays_purged": purged.map(|p| p.1),
         }))
     }
 
-    /// Deletes old segments once per UTC day.
-    fn purge(&self, now: i64) -> Result<Option<usize>> {
+    /// Once per UTC day, deletes the segments and the closed stays that ended longer ago than
+    /// they are kept. Returns how many of each, or `None` when it already ran today.
+    fn purge(&self, now: i64) -> Result<Option<(usize, usize)>> {
         let day = now.div_euclid(DAY_MS);
         if self.purged_day.get() == day {
             return Ok(None);
         }
         self.purged_day.set(day);
-        let cursor = self.state.storage().sql().exec(store::PURGE_SEGMENTS, vec![(now - SEGMENT_RETAIN_MS).into()])?;
-        Ok(Some(cursor.rows_written()))
+        let sql = self.state.storage().sql();
+        let segments = sql.exec(store::PURGE_SEGMENTS, vec![(now - SEGMENT_RETAIN_MS).into()])?.rows_written();
+        let stays = sql.exec(store::PURGE_STAYS, vec![(now - STAY_RETAIN_MS).into()])?.rows_written();
+        Ok(Some((segments, stays)))
     }
 
     /// Fetches one call. Also returns the monthly use and quota when the reply reports them.
