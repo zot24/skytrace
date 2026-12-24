@@ -35,8 +35,11 @@ import org.maplibre.android.style.layers.CircleLayer
 import org.maplibre.android.style.layers.LineLayer
 import org.maplibre.android.style.layers.Property
 import org.maplibre.android.style.layers.PropertyFactory
+import org.maplibre.android.style.layers.RasterLayer
 import org.maplibre.android.style.layers.SymbolLayer
 import org.maplibre.android.style.sources.GeoJsonSource
+import org.maplibre.android.style.sources.RasterSource
+import org.maplibre.android.style.sources.TileSet
 import java.util.Locale
 import kotlin.math.pow
 
@@ -141,9 +144,14 @@ fun SkyMap(
     }
 
     LaunchedEffect(mapView) {
+        snapshotFlow { vm.radarFrame }.collect { frame -> holder.style?.let { showRadar(it, holder, frame) } }
+    }
+
+    LaunchedEffect(mapView) {
         snapshotFlow { vm.selected to vm.detailExpanded }.collect { (hex, _) ->
             val map = holder.map
-            if (hex != null && map != null && vm.followHex == null) fitPlaneAndTrail(map, vm, hex, 48 * context.resources.displayMetrics.density)
+            // A replay has moved the camera to its own track, which the live aircraft may be far from.
+            if (hex != null && map != null && vm.followHex == null && vm.replay == null) fitPlaneAndTrail(map, vm, hex, 48 * context.resources.displayMetrics.density)
         }
     }
 
@@ -221,6 +229,7 @@ fun SkyMap(
                 val trailJson = StringBuilder(4 * 1024)
                 val routeJson = StringBuilder(4 * 1024)
                 val gapJson = StringBuilder(1024)
+                val labelMetrics = LabelMetrics.forDensity(mapView.resources.displayMetrics.density)
                 holder.onStyleReady = {
                     if (holder.loadedStyle == MapStyle.SATELLITE) SatellitePrefetch.maybePrefetch(mapView.context, map)
                     if (holder.callback == null) {
@@ -267,11 +276,13 @@ fun SkyMap(
                             val held = HashSet<String>(2)
                             selected?.let { held += it }
                             vm.followHex?.let { held += it }
+                            // The replayed aircraft is pinned like the open one, so no type filter hides it.
+                            if (vm.replay != null) held += GHOST_HEX
                             val pins = HashSet<String>(favourites.size + held.size)
                             pins.addAll(favourites)
                             pins.addAll(held)
                             // Chip and type-search changes have to rebuild the source even when nothing has moved.
-                            val signature = trailSignature(picture.trails) * 31 +
+                            val baseSignature = trailSignature(picture.trails) * 31 +
                                 routeSignature(picture.route) +
                                 routeSignature(picture.gaps) * 17 +
                                 picture.trackStamp +
@@ -279,6 +290,13 @@ fun SkyMap(
                                 vm.typeChips.value.hashCode() +
                                 (vm.typeFocusLabel?.hashCode() ?: 0)
                             projectPlanes(map, picture.planes, holder)
+                            val labels = if (zoom >= LABEL_ZOOM && vm.labelsOn.value) {
+                                placeLabels(labelSpots(picture.planes, holder.sx, holder.sy, selected, pins), labelMetrics)
+                            } else {
+                                emptySet()
+                            }
+                            // A label that comes or goes redraws the source even when no aircraft moved a pixel.
+                            val signature = baseSignature * 31 + labels.hashCode()
                             if (holder.drawn.unchanged(picture.planes, holder.sx, holder.sy, selected, signature)) {
                                 val maintained = SystemClock.elapsedRealtime()
                                 if (maintained - holder.lastMaintainMs >= 1_000L) {
@@ -294,7 +312,7 @@ fun SkyMap(
                             try {
                                 geoExecutor.execute {
                                     val built = try {
-                                        appendPlaneJson(planeJson, picture.planes, selected, held, favourites)
+                                        appendPlaneJson(planeJson, picture.planes, selected, held, favourites, labels)
                                         val planeBody = planeJson.toString()
                                         appendTrailJson(trailJson, picture.trails)
                                         appendRouteJson(routeJson, picture.route)
@@ -432,6 +450,8 @@ private class MapHolder {
     var trailSource: GeoJsonSource? = null
     var routeSource: GeoJsonSource? = null
     var gapSource: GeoJsonSource? = null
+    /** The radar source and layer on the loaded style, named after their frame. Null when none is drawn. */
+    var radarId: String? = null
     var loadedStyle: MapStyle? = null
     var wantedStyle: MapStyle = MapStyle.DARK
     var onStyleReady: (() -> Unit)? = null
@@ -511,6 +531,8 @@ private fun applyStyle(map: MapLibreMap, holder: MapHolder, vm: SkyViewModel, ma
         if (holder.loadedStyle != wanted || !holder.alive) return@setStyle
         if (wanted == MapStyle.TERRAIN) addTerrain(style)
         vm.planeSymbols = install(style, vm.airports, mapView.context)
+        holder.radarId = null
+        showRadar(style, holder, vm.radarFrame)
         showMe(style, vm.myFix)
         holder.airportsSent = vm.airports.isNotEmpty()
         holder.planesSource = style.getSourceAs("planes")
@@ -757,6 +779,21 @@ private fun install(style: Style, airports: List<Airport>, context: Context): Pl
         PropertyFactory.textOptional(true),
     )
     groundLabels.minZoom = GROUND_ZOOM.toFloat()
+    // Airborne callsigns. [placeLabels] picks which, so the selected aircraft and favourites win a crowded spot and no
+    // label lands on another aircraft; the map's own collision check stays on behind it.
+    val airLabels = SymbolLayer("air-labels", "planes").withFilter(Expression.eq(Expression.get("lbl"), true)).withProperties(
+        PropertyFactory.textField(Expression.get("cs")),
+        PropertyFactory.textFont(arrayOf("Noto Sans Regular")),
+        PropertyFactory.textSize(10f),
+        PropertyFactory.textColor("#E8ECF2"),
+        PropertyFactory.textHaloColor("rgba(4,6,10,0.9)"),
+        PropertyFactory.textHaloWidth(1.4f),
+        PropertyFactory.textAnchor(Property.TEXT_ANCHOR_TOP),
+        PropertyFactory.textOffset(arrayOf(0f, 1.2f)),
+        PropertyFactory.textAllowOverlap(false),
+        PropertyFactory.textOptional(true),
+    )
+    airLabels.minZoom = LABEL_ZOOM.toFloat()
     // The phone's position under the aircraft: a blue dot in a white ring, in a halo as wide as the fix is uncertain.
     style.addLayer(
         CircleLayer(ME_HALO_ID, "me").withProperties(
@@ -778,7 +815,30 @@ private fun install(style: Style, airports: List<Airport>, context: Context): Pl
     )
     style.addLayer(planes)
     style.addLayer(groundLabels)
+    style.addLayer(airLabels)
     return PlaneSymbols(planes)
+}
+
+/**
+ * Draws [frame] as a raster layer over the base map and under the airports, trails and aircraft, or clears it.
+ * Each frame gets its own source, since a source's tiles cannot be changed in place.
+ */
+private fun showRadar(style: Style, holder: MapHolder, frame: RadarFrame?) {
+    val wanted = frame?.let { "radar-${it.timeS}" }
+    if (wanted == holder.radarId) return
+    holder.radarId?.let { old ->
+        style.removeLayer(old)
+        style.removeSource(old)
+    }
+    holder.radarId = null
+    if (frame == null || wanted == null) return
+    val tiles = TileSet("2.2.0", frame.tiles)
+    tiles.minZoom = 0f
+    tiles.maxZoom = RADAR_MAX_ZOOM.toFloat()
+    style.addSource(RasterSource(wanted, tiles, 256))
+    val layer = RasterLayer(wanted, wanted).withProperties(PropertyFactory.rasterOpacity(0.7f))
+    if (style.getLayer("airports-large") != null) style.addLayerBelow(layer, "airports-large") else style.addLayer(layer)
+    holder.radarId = wanted
 }
 
 private const val ME_HALO_ID = "me-halo"

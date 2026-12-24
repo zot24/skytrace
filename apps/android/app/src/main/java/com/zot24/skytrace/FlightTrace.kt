@@ -70,7 +70,7 @@ fun parseHistory(json: String): History? {
 }
 
 /** `[t_ms, lat, lon, alt_ft, gs_kt, track]` rows. */
-private fun parsePoints(rows: JSONArray): List<TimedPoint> {
+internal fun parsePoints(rows: JSONArray): List<TimedPoint> {
     val out = ArrayList<TimedPoint>(rows.length())
     for (i in 0 until rows.length()) {
         val row = rows.optJSONArray(i) ?: continue
@@ -209,6 +209,8 @@ class FlightTrack(
     val times: FlightTimes?,
     /** Changes when a refetch brings new points. */
     val stamp: Int,
+    /** The same flight as altitude and speed over time, for the sheet's chart. Null for a single fix. */
+    val profile: FlightProfile? = null,
 )
 
 /** Null when the reply holds no flight. */
@@ -223,6 +225,7 @@ fun flightTrack(hex: String, history: History): FlightTrack? {
         lastMs = points.last().tMs,
         times = flightTimes(history),
         stamp = points.size * 31 + points.last().tMs.hashCode(),
+        profile = flightProfile(points),
     )
 }
 

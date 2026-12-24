@@ -27,6 +27,8 @@ import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.findRootCoordinates
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
@@ -78,6 +80,8 @@ fun SkyScreen(vm: SkyViewModel = viewModel()) {
     var resultsOpen by remember { mutableStateOf(false) }
     var about by remember { mutableStateOf(false) }
     var filterOpen by remember { mutableStateOf(false) }
+    var layersOpen by remember { mutableStateOf(false) }
+    var emergenciesOpen by remember { mutableStateOf(false) }
     var fpsLine by remember { mutableStateOf<String?>(null) }
     val hits = if (query.isBlank()) emptyList() else searchAirports(vm.airports, query)
     val showFavs = focused && query.isBlank()
@@ -116,15 +120,21 @@ fun SkyScreen(vm: SkyViewModel = viewModel()) {
     }
     val chips by vm.typeChips.collectAsState()
     val mapStyle by vm.mapStyle.collectAsState()
+    val labelsOn by vm.labelsOn.collectAsState()
+    val radarOn by vm.radarOn.collectAsState()
     val showOverlay = BuildConfig.DEBUG && SyntheticTraffic.overlay
     val listOpen = resultsOpen || (focused && query.isBlank())
-    BackHandler(enabled = about || filterOpen || searchOpen || vm.detail != null || vm.picker.isNotEmpty() || vm.airportSheet != null) {
+    val emergencyList = emergenciesOpen && vm.emergencies.isNotEmpty()
+    BackHandler(enabled = about || emergencyList || layersOpen || filterOpen || searchOpen || vm.detail != null || vm.picker.isNotEmpty() || vm.airportSheet != null || vm.replay != null) {
         when {
             about -> about = false
+            emergencyList -> emergenciesOpen = false
+            layersOpen -> layersOpen = false
             filterOpen -> filterOpen = false
             listOpen -> clearQuery()
             vm.picker.isNotEmpty() -> vm.closePicker()
             vm.airportSheet != null -> vm.closeAirport()
+            vm.replay != null -> vm.closeReplay()
             vm.detail != null -> if (vm.detailHidden) vm.closeDetail() else vm.hideDetail()
             else -> clearQuery()
         }
@@ -180,6 +190,25 @@ fun SkyScreen(vm: SkyViewModel = viewModel()) {
             Spacer(Modifier.height(8.dp))
             Row(verticalAlignment = Alignment.CenterVertically) {
                 StyleSwitch(vm, mapStyle)
+                Spacer(Modifier.width(8.dp))
+                LayersButton(layersOpen) {
+                    layersOpen = !layersOpen
+                    if (layersOpen) {
+                        hideResults()
+                        emergenciesOpen = false
+                    }
+                }
+                // Shown only while a Skytrace backend lists at least one aircraft declaring an emergency.
+                if (vm.emergencies.isNotEmpty()) {
+                    Spacer(Modifier.width(8.dp))
+                    EmergencyPill(vm.emergencies.size, emergenciesOpen) {
+                        emergenciesOpen = !emergenciesOpen
+                        if (emergenciesOpen) {
+                            hideResults()
+                            layersOpen = false
+                        }
+                    }
+                }
                 vm.styleLoading?.let { loading ->
                     Text(
                         "Loading ${loading.label.lowercase()}…",
@@ -187,6 +216,20 @@ fun SkyScreen(vm: SkyViewModel = viewModel()) {
                         fontSize = 12.sp,
                         modifier = Modifier.padding(start = 10.dp).clip(Pill).background(Panel).padding(horizontal = 10.dp, vertical = 5.dp),
                     )
+                }
+            }
+            if (layersOpen) {
+                LayersPanel(
+                    listOf(
+                        LayerChoice("Callsign labels", "Under aircraft in the air, once zoomed in", labelsOn, vm::setLabels),
+                        LayerChoice("Weather radar", "Rain and snow from RainViewer, updated every 10 minutes", radarOn, vm::setRadar),
+                    ),
+                )
+            }
+            if (emergencyList) {
+                EmergencyPanel(vm.emergencies) { picked ->
+                    emergenciesOpen = false
+                    vm.openEmergency(picked.row)
                 }
             }
             Spacer(Modifier.height(8.dp))
@@ -304,14 +347,16 @@ fun SkyScreen(vm: SkyViewModel = viewModel()) {
         ) {
             val detail = vm.detail
             val airport = vm.airportSheet
+            val replay = vm.replay
             when {
                 vm.picker.isNotEmpty() -> PickerSheet(vm)
                 airport != null -> AirportSheet(vm, airport, favAirports.contains(airport.icao))
+                replay != null -> ReplaySheet(vm, replay)
                 detail != null && vm.detailHidden -> SelectedPill(detail.title, vm::showDetail, vm::closeDetail)
                 detail != null -> FlightSheet(vm, detail, favAircraft.contains(detail.hex))
             }
             Spacer(Modifier.height(8.dp))
-            Credits(mapStyle, feedCredit(vm.source), feedLicences(vm.source)) { about = true }
+            Credits(mapStyle, feedCredit(vm.source), feedLicences(vm.source), radarOn) { about = true }
         }
 
         // Bottom right, where a thumb reaches, just above whatever the bottom column shows. They stay out of
@@ -348,7 +393,7 @@ fun SkyScreen(vm: SkyViewModel = viewModel()) {
         }
 
         if (about) {
-            AboutSheet(vm.baseUrl, onSave = { vm.saveBaseUrl(it); about = false }, onClose = { about = false })
+            AboutSheet(vm, favAircraft.isNotEmpty(), onSave = { vm.saveBaseUrl(it); about = false }, onClose = { about = false })
         }
     }
 }
@@ -472,9 +517,99 @@ private fun Fact(label: String, value: String) {
     }
 }
 
+/** What the backend tracks right now, flights today, and whether each of its feeds is working. */
 @Composable
-private fun AboutSheet(baseUrl: String, onSave: (String) -> Unit, onClose: () -> Unit) {
+private fun StatsCard(stats: BackendStats) {
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .background(Color(0xFF07090C))
+            .border(1.dp, Line, RoundedCornerShape(12.dp))
+            .padding(12.dp),
+    ) {
+        Text("This backend, right now", color = Gold, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+        Spacer(Modifier.height(4.dp))
+        for (line in statsLines(stats)) {
+            Row(Modifier.fillMaxWidth().padding(vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
+                if (line.ok != null) {
+                    // Colour is doubled by the words "working" and "failing" beside it.
+                    Text("●", color = if (line.ok) Color(0xFF7CF29A) else SheetAlert, fontSize = 9.sp, modifier = Modifier.padding(end = 6.dp))
+                }
+                Text(line.label, color = Muted, fontSize = 13.sp, modifier = Modifier.weight(1f))
+                Text(line.value, color = if (line.ok == false) SheetAlert else Paper, fontSize = 13.sp)
+            }
+        }
+    }
+}
+
+/**
+ * The switch for favourite alerts. The notification permission of Android 13 and later is asked for here, when
+ * the switch is turned on, and nowhere else. The text says how late an alert can be and what it costs.
+ */
+@Composable
+private fun AlertSetting(vm: SkyViewModel, hasFavourites: Boolean) {
+    val context = LocalContext.current
+    var refused by remember { mutableStateOf(false) }
+    val ask = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        refused = !granted
+        if (granted) vm.setAlerts(true)
+    }
+    val on = vm.alertsOn
+    Row(
+        Modifier.fillMaxWidth().clickable {
+            when {
+                on -> vm.setAlerts(false)
+                FavouriteAlerts.canNotify(context) -> {
+                    refused = false
+                    vm.setAlerts(true)
+                }
+                android.os.Build.VERSION.SDK_INT >= 33 -> ask.launch(Manifest.permission.POST_NOTIFICATIONS)
+                else -> refused = true
+            }
+        },
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text("Favourite alerts", color = Paper, fontSize = 14.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+        Text(
+            if (on) "On" else "Off",
+            color = if (on) Ink else Paper,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.Bold,
+            modifier = Modifier
+                .clip(RoundedCornerShape(999.dp))
+                .background(if (on) Gold else Color.Transparent)
+                .border(1.dp, if (on) Gold else Line, RoundedCornerShape(999.dp))
+                .padding(horizontal = 14.dp, vertical = 5.dp),
+        )
+    }
+    Text(
+        "A notification when a starred aircraft takes off or lands, as the Skytrace backend observes it. " +
+            "Android checks in the background about every 15 minutes at best, so an alert is usually up to 15 minutes late. " +
+            "In battery saver, when the phone is idle, or if Android restricts this app's background use, it can be hours late or not come at all. " +
+            "A flight that takes off and lands between two checks gives one alert, for the landing. " +
+            "Each check is one small request per starred aircraft, 20 at most, and needs a network connection. " +
+            "Nothing runs while this is off or nothing is starred.",
+        color = Muted,
+        fontSize = 12.sp,
+        lineHeight = 16.sp,
+        modifier = Modifier.padding(top = 4.dp),
+    )
+    val note = when {
+        refused -> "Notifications are not allowed for Skytrace. Allow them in Android's settings, then turn this on."
+        on && !FavouriteAlerts.canNotify(context) -> "On, but notifications are blocked for Skytrace in Android's settings, so none will show."
+        on && feedName(vm.baseUrl) != "skytrace" -> "On, but this feed keeps no flights. Alerts need a Skytrace backend."
+        on && !hasFavourites -> "On. Star an aircraft to get alerts for it."
+        else -> null
+    }
+    note?.let { Text(it, color = Gold, fontSize = 12.sp, lineHeight = 16.sp, modifier = Modifier.padding(top = 4.dp)) }
+}
+
+@Composable
+private fun AboutSheet(vm: SkyViewModel, hasFavourites: Boolean, onSave: (String) -> Unit, onClose: () -> Unit) {
+    val baseUrl = vm.baseUrl
     var draft by remember(baseUrl) { mutableStateOf(baseUrl) }
+    LaunchedEffect(baseUrl) { vm.loadStats() }
     Box(Modifier.fillMaxSize().background(Color(0xCC000000)).clickable { onClose() }) {
         Column(
             Modifier
@@ -484,10 +619,17 @@ private fun AboutSheet(baseUrl: String, onSave: (String) -> Unit, onClose: () ->
                 .background(Color(0xFF10141B))
                 .border(1.dp, Line, RoundedCornerShape(16.dp))
                 .clickable { }
+                .verticalScroll(rememberScrollState())
                 .padding(18.dp),
         ) {
             Text("About", color = Paper, fontSize = 18.sp, fontWeight = FontWeight.Bold)
             Spacer(Modifier.height(8.dp))
+            vm.stats?.let { stats ->
+                StatsCard(stats)
+                Spacer(Modifier.height(12.dp))
+            }
+            AlertSetting(vm, hasFavourites)
+            Spacer(Modifier.height(12.dp))
             Text(
                 "Aircraft icons based on Pinhead by Quincy Morgan (CC0 1.0), https://github.com/waysidemapping/pinhead",
                 color = Paper,

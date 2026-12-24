@@ -25,6 +25,20 @@ Aircraft search asks the Skytrace backend's `/v1/search` once the box has been s
 
 Favourites for airports and aircraft stay on the device in DataStore. There is no account.
 
+Five things use routes that only a newer Skytrace backend has. Each is left out, with no error, when the route answers 404, and none is asked of `https://api.adsb.lol`.
+
+| What | Route | When it is asked |
+|---|---|---|
+| Recent flights in the expanded flight sheet, the take-off line, and whether the route shown is scheduled or observed | `/v1/aircraft/{icao}/flights` | every minute while an aircraft is open |
+| Replay of one flight: its track on the map, a scrubber, play, pause and speed | `/v1/flights/{id}` | once, on a tap on a recent flight |
+| The airport sheet's Departures, Arrivals and Ground, with times | `/v1/airports/{icao}/board` | every minute while an airport is open |
+| The mark beside Layers while an aircraft declares an emergency, and its list | `/v1/emergencies` | every minute while the app is open |
+| The statistics card in About | `/v1/stats` | once each time About is opened |
+
+Without them the app does what it did before: the take-off time comes from the track on the phone (`FlightTrace.kt`), the route from VRS standing data, and the airport lists from live positions near the field.
+
+Favourite alerts, a switch in About that is off by default, notify when a starred aircraft takes off or lands. WorkManager asks `/v1/aircraft/{icao}/flights` for each starred aircraft, 20 at most, about every 15 minutes, the shortest period Android allows, and only with a network connection. An alert is therefore up to 15 minutes late, and Android can hold a check back for hours in Doze or battery saver. The first check of an aircraft says nothing, an event over 3 hours old is dropped, and a flight that takes off and lands between two checks gives one alert, for the landing. The notification permission of Android 13 and later is asked for when the switch is turned on. No work is scheduled while the switch is off, nothing is starred, or the feed is not a Skytrace backend.
+
 ## Aircraft icons
 
 Aircraft icons based on Pinhead by Quincy Morgan (CC0 1.0), https://github.com/waysidemapping/pinhead

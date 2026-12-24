@@ -8,6 +8,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.core.stringSetPreferencesKey
@@ -47,6 +48,9 @@ const val USER_AGENT = "skytrace-android (github.com/zot24/skytrace)"
 
 private const val COUNT_TAG = "skytrace-count"
 
+/** A thumbnail is tens of kilobytes; anything far larger is not one. */
+private const val MAX_PHOTO_BYTES = 2 * 1024 * 1024
+
 data class ViewBox(val south: Double, val north: Double, val west: Double, val east: Double)
 
 data class CameraJump(val lat: Double, val lon: Double, val zoom: Double)
@@ -64,6 +68,13 @@ data class PlaneDetail(
     val heading: String,
     val seen: String,
     val resting: Boolean = false,
+    /** "↑ 1,800 ft/min", "Level"; null when the feed row has no vertical rate. */
+    val vertical: String? = null,
+    val squawk: String? = null,
+    /** Set for squawk 7500, 7600 or 7700, or a declared emergency. */
+    val emergency: String? = null,
+    val lat: Double = 0.0,
+    val lon: Double = 0.0,
 )
 
 data class FramePicture(
@@ -79,6 +90,16 @@ data class FramePicture(
     val gaps: List<List<Pair<Double, Double>>> = emptyList(),
     /** Changes when a history refetch brings new points, so the map redraws the trail. */
     val trackStamp: Int = 0,
+)
+
+/** A past flight ready to draw: its solid runs, the lines over its silences, and the aircraft to move along it. */
+class Replay(
+    val leg: FlightLeg,
+    val points: List<TimedPoint>,
+    val runs: List<List<TrailPoint>>,
+    val gaps: List<List<Pair<Double, Double>>>,
+    val silhouette: Silhouette,
+    val stamp: Int,
 )
 
 data class PickerRow(val hex: String, val callsign: String, val type: String, val altitude: String)
@@ -104,6 +125,21 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
     private var flightTrack: FlightTrack? = null
     /** "Took off 14:02 · flying 2 h 14 min" and the like, under the route card. Null without a track. */
     var trackLine by mutableStateOf<String?>(null)
+    /** The open flight's altitude and speed over time. Null without a track, so the chart is left out. */
+    var profile by mutableStateOf<FlightProfile?>(null)
+    /**
+     * The open aircraft's flights as a Skytrace backend observed them, newest first. Null on a server without
+     * the route, such as adsb.lol or an older backend, and before the first reply: everything built on it is then left out.
+     */
+    var flights by mutableStateOf<List<FlightLeg>?>(null)
+    var flightsHex by mutableStateOf<String?>(null)
+    /** A past flight drawn on the map for playback, in place of the open aircraft's live trail. Null when none is open. */
+    var replay by mutableStateOf<Replay?>(null)
+    /** Where the open replay stands. Changes every frame while it plays. */
+    var playback by mutableStateOf<Playback?>(null)
+    /** The id of the flight whose track is being fetched for a replay. */
+    var replayLoading by mutableStateOf<String?>(null)
+    var replayNote by mutableStateOf<String?>(null)
     private var airportGrid = AirportGrid(emptyList())
     private val airportsByIcao by lazy { airports.associateBy { it.icao } }
     var baseUrl by mutableStateOf(DEFAULT_BASE)
@@ -124,14 +160,38 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
     var picker by mutableStateOf<List<PickerRow>>(emptyList())
     var airportSheet by mutableStateOf<Airport?>(null)
     var metar by mutableStateOf<String?>(null)
+    /**
+     * The open airport's board from a Skytrace backend. Null on a server without one, and before the first reply:
+     * the sheet then shows the traffic it infers from the live positions near the field.
+     */
+    var board by mutableStateOf<AirportBoard?>(null)
+    /** Aircraft declaring an emergency anywhere the backend hears. Empty on a server without the route, so nothing is shown. */
+    var emergencies by mutableStateOf<List<EmergencyRow>>(emptyList())
+    /** A Skytrace backend's numbers for the card in About. Null on a server without the route, so the card is left out. */
+    var stats by mutableStateOf<BackendStats?>(null)
+    /** Said in the airport sheet when a board row's aircraft could not be found. */
+    var boardNote by mutableStateOf<String?>(null)
     val mapStyle = MutableStateFlow(MapStyle.DARK)
     val typeChips = MutableStateFlow<Set<TypeChip>>(emptySet())
-    private var pendingLink: String? = null
+    /** Callsigns under airborne aircraft from [LABEL_ZOOM] in. On until turned off in the layers control. */
+    val labelsOn = MutableStateFlow(true)
+    /** The weather radar overlay, off until turned on in the layers control. See [RADAR_INDEX_URL] for its terms. */
+    val radarOn = MutableStateFlow(false)
+    /** The newest radar picture while the overlay is on. Null when it is off, or before the first reply. */
+    var radarFrame by mutableStateOf<RadarFrame?>(null)
+    private var radarAskedAt = 0L
+    private var pendingLink: AppLink? = null
+    /** The aircraft a link named that has been asked for by address, so it is asked once. */
+    private var linkAsked: String? = null
     private val metarCache = HashMap<String, Pair<Long, String>>()
     var airports by mutableStateOf<List<Airport>>(emptyList())
     val favouriteAircraft = MutableStateFlow<Set<String>>(emptySet())
     val favouriteAirports = MutableStateFlow<Set<String>>(emptySet())
     val lastSeen = MutableStateFlow<Map<String, Sighting>>(emptyMap())
+    /** Notifications when a starred aircraft takes off or lands. Off until turned on in About. */
+    var alertsOn by mutableStateOf(false)
+    /** Whether the background check is scheduled, as last told to WorkManager. Null before the settings are read. */
+    private var alertsScheduled: Boolean? = null
     var aircraftHits by mutableStateOf<List<AircraftHit>>(emptyList())
     /** Set while the search box names a kind of aircraft, such as 737 or helicopter. */
     var typeFocusLabel by mutableStateOf<String?>(null)
@@ -158,13 +218,19 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
     private var lastSavedCamera: String? = null
     private var cameraWritable = false
     private val http = OkHttpClient.Builder().callTimeout(20, TimeUnit.SECONDS).build()
+    /** The open aircraft's photo and whose it is. Asked for only once the sheet is expanded. See [AircraftPhoto] for the terms. */
+    var photo by mutableStateOf<AircraftPhoto?>(null)
+    var photoHex by mutableStateOf<String?>(null)
+    private val photoCache = PhotoCache()
 
     init {
         viewModelScope.launch {
             val prefs = getApplication<Application>().skyStore.data.first()
-            applyPrefs(prefs[keyUrl], prefs[keyAircraft], prefs[keyAirports])
+            applyPrefs(prefs[keyUrl], prefs[keyAircraft], prefs[keyAirports], prefs[keyAlerts])
             mapStyle.value = prefs[keyStyle]?.let { name -> MapStyle.entries.firstOrNull { it.name == name } } ?: MapStyle.DARK
             setChips(prefs[keyChips].orEmpty().mapNotNull { name -> TypeChip.entries.firstOrNull { it.name == name } }.toSet(), save = false)
+            labelsOn.value = prefs[keyLabels] ?: true
+            radarOn.value = prefs[keyRadar] ?: false
             if (BuildConfig.DEBUG) {
                 getApplication<Application>().skyStore.edit { it[keyDebugSynthetic] = SyntheticTraffic.planes }
             }
@@ -176,7 +242,7 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
             opening.value = cam
             launch {
                 getApplication<Application>().skyStore.data.collect { next ->
-                    applyPrefs(next[keyUrl], next[keyAircraft], next[keyAirports])
+                    applyPrefs(next[keyUrl], next[keyAircraft], next[keyAirports], next[keyAlerts])
                     lastSeen.value = next.asMap().mapNotNull { (key, value) ->
                         val hex = key.name.removePrefix(SIGHTING_PREFIX)
                         if (hex == key.name || value !is String) null else decodeSighting(hex, value)?.let { hex to it }
@@ -187,6 +253,9 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
         }
         viewModelScope.launch {
             snapshotFlow { selected }.collect { hex ->
+                // A replay belongs to the aircraft it was opened from. It stays if that one only drops off the map.
+                if (hex != null && replay?.leg?.hex != hex) closeReplay()
+                if (hex == null) replayNote = null
                 val rested = searchRested ?: return@collect
                 if (hex == rested) return@collect
                 searchRested = null
@@ -236,8 +305,9 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
      * Puts a search result on the map, selects it and moves there, wherever it is. A parked one rests at its stand. A
      * quiet one, too old for the map to draw as flying, rests at its last fix until the selection moves on.
      */
-    fun openResult(result: SearchResult) {
-        val row = result.row
+    fun openResult(result: SearchResult) = openRow(result.row)
+
+    private fun openRow(row: PlaneRow) {
         val now = System.currentTimeMillis()
         val drawable = row.parkedSinceMs > 0L || now - row.fixAtMs < DROP_MS
         val held = fleet.fixAt(row.hex)
@@ -297,6 +367,7 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
         selected = null
         detail = null
         followHex = null
+        closeReplay()
         airportSheet = airport
         loadMetar(airport.icao)
     }
@@ -308,6 +379,38 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
     fun setStyle(style: MapStyle) {
         mapStyle.value = style
         viewModelScope.launch { getApplication<Application>().skyStore.edit { it[keyStyle] = style.name } }
+    }
+
+    fun setLabels(on: Boolean) {
+        labelsOn.value = on
+        viewModelScope.launch { getApplication<Application>().skyStore.edit { it[keyLabels] = on } }
+    }
+
+    fun setRadar(on: Boolean) {
+        radarOn.value = on
+        viewModelScope.launch { getApplication<Application>().skyStore.edit { it[keyRadar] = on } }
+    }
+
+    /**
+     * The radar index, asked for only while the overlay is on and the app is open, and at most every [RADAR_POLL_MS]:
+     * coming back to the app inside that time keeps the frame it has. A failure keeps it too and tries again in a minute.
+     */
+    private suspend fun fetchRadar(): Long {
+        val since = SystemClock.elapsedRealtime() - radarAskedAt
+        if (radarFrame != null && radarAskedAt != 0L && since < RADAR_POLL_MS) return RADAR_POLL_MS - since
+        val frame = withContext(Dispatchers.IO) {
+            try {
+                val request = Request.Builder().url(RADAR_INDEX_URL).header("Accept", "application/json").header("User-Agent", USER_AGENT).build()
+                http.newCall(request).execute().use { response ->
+                    if (response.isSuccessful) parseRadar(response.body?.string().orEmpty()) else null
+                }
+            } catch (_: Exception) {
+                null
+            }
+        } ?: return 60_000L
+        radarAskedAt = SystemClock.elapsedRealtime()
+        if (radarOn.value && frame != radarFrame) radarFrame = frame
+        return RADAR_POLL_MS
     }
 
     fun toggleChip(chip: TypeChip) {
@@ -349,32 +452,91 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
         planeSymbols?.setPlaneFilter(expression)
     }
 
-    /** skytrace://airport/ICAO or skytrace://aircraft/hex, from the widget. */
+    /** skytrace://airport/ICAO or skytrace://aircraft/hex, from the widget or a shared flight. */
     fun openLink(uri: String?) {
-        if (uri.isNullOrBlank()) return
-        pendingLink = uri
+        pendingLink = parseAppLink(uri) ?: return
+        linkAsked = null
         applyPendingLink()
     }
 
+    /**
+     * Opens the waiting link once what it names is known. A shared aircraft is usually somewhere the map is not
+     * showing, so it is asked for by address once; until that answers, or if it fails, the link waits for the
+     * aircraft to turn up in the area feed, as a widget link always has.
+     */
     private fun applyPendingLink() {
-        val uri = pendingLink ?: return
-        val parts = uri.removePrefix("skytrace://").split('/')
-        if (parts.size != 2) {
-            pendingLink = null
-            return
-        }
-        when (parts[0]) {
-            "airport" -> {
-                val airport = airports.firstOrNull { it.icao == parts[1] } ?: return
+        when (val link = pendingLink ?: return) {
+            is AppLink.AirportLink -> {
+                val airport = airports.firstOrNull { it.icao == link.icao } ?: return
                 pendingLink = null
                 focusAirport(airport)
             }
-            "aircraft" -> {
-                if (fleet.one(parts[1], System.currentTimeMillis()) == null) return
-                pendingLink = null
-                focusAircraft(parts[1])
+            is AppLink.AircraftLink -> {
+                if (fleet.one(link.hex, System.currentTimeMillis()) != null) {
+                    pendingLink = null
+                    focusAircraft(link.hex)
+                    return
+                }
+                if (linkAsked == link.hex) return
+                linkAsked = link.hex
+                viewModelScope.launch {
+                    prefsLoaded.await()
+                    // On a cold start the reply can beat the map, and a camera move nobody collects is lost.
+                    camera.subscriptionCount.first { it > 0 }
+                    val row = fetchFeed(hexesUrl(baseUrl, listOf(link.hex)))?.second?.rows?.firstOrNull { it.hex == link.hex }
+                    if (row != null && pendingLink == link) {
+                        pendingLink = null
+                        openRow(row)
+                    }
+                }
             }
-            else -> pendingLink = null
+        }
+    }
+
+    /** Looks up [hex]'s photo once per selection. The reply stays in memory for a day; nothing is written to storage. */
+    fun loadPhoto(hex: String) {
+        if (photoHex == hex) return
+        photoHex = hex
+        photo = null
+        val url = photoUrl(hex, fleet.one(hex, System.currentTimeMillis())?.reg.orEmpty()) ?: return
+        val cached = photoCache.get(url, System.currentTimeMillis())
+        if (cached != null) {
+            photo = (cached as? PhotoReply.Found)?.photo
+            return
+        }
+        viewModelScope.launch {
+            val reply = withContext(Dispatchers.IO) {
+                try {
+                    val request = Request.Builder().url(url).header("Accept", "application/json").header("User-Agent", PHOTO_USER_AGENT).build()
+                    http.newCall(request).execute().use { response ->
+                        if (response.isSuccessful) parsePhoto(response.body?.string().orEmpty()) else PhotoReply.Failed
+                    }
+                } catch (_: Exception) {
+                    PhotoReply.Failed
+                }
+            }
+            photoCache.put(url, reply, System.currentTimeMillis())
+            if (photoHex != hex) return@launch
+            photo = (reply as? PhotoReply.Found)?.photo
+            // A failed lookup is asked again the next time the sheet is expanded.
+            if (reply == PhotoReply.Failed) photoHex = null
+        }
+    }
+
+    /**
+     * The image itself, fetched by this phone straight from the URL the API returned. It goes from the network
+     * into a bitmap in memory: this client has no cache, and the caller drops the bitmap when the photo leaves the screen.
+     */
+    suspend fun photoImage(photo: AircraftPhoto): androidx.compose.ui.graphics.ImageBitmap? = withContext(Dispatchers.IO) {
+        try {
+            val request = Request.Builder().url(photo.imageUrl).header("User-Agent", PHOTO_USER_AGENT).build()
+            http.newCall(request).execute().use { response ->
+                val bytes = if (response.isSuccessful) response.body?.bytes() else null
+                if (bytes == null || bytes.size > MAX_PHOTO_BYTES) return@use null
+                android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
+            }
+        } catch (_: Exception) {
+            null
         }
     }
 
@@ -434,6 +596,7 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
         selected = null
         detail = null
         followHex = null
+        closeReplay()
     }
 
     fun maintainSelection(now: Long) {
@@ -449,9 +612,15 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
         refreshTrackLine(now)
     }
 
+    /** The backend's flight when it has one that fits, or else what the phone works out from the history. */
     private fun refreshTrackLine(now: Long) {
-        trackLine = flightTrack?.takeIf { it.hex == selected }?.times?.let { flightLine(it, now) }
+        val hex = selected
+        val leg = hex?.let { fleet.one(it, now) }?.let { legFor(it, isOnGround(it.altFt, it.gsKt)) }
+        trackLine = leg?.let { legLine(it, now) } ?: flightTrack?.takeIf { it.hex == hex }?.times?.let { flightLine(it, now) }
     }
+
+    private fun legFor(plane: VisiblePlane, onGround: Boolean): FlightLeg? =
+        currentLeg(flights.takeIf { flightsHex == plane.hex }, airborne = !onGround)
 
     fun prepareFrame(now: Long, view: ViewBox, zoom: Double): FramePicture {
         box = view
@@ -470,9 +639,18 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
         val chips = typeChips.value
         val kept = planesForFrame(inView, chips, typeFocus, held, favourites)
         val showGround = typeFocus == null && TypeChip.GROUND in chips
-        val planes = spreadGround(declutter(kept, padded, zoom, pins, airportGrid, showGround), zoom)
+        val live = spreadGround(declutter(kept, padded, zoom, pins, airportGrid, showGround), zoom)
+        // A replay draws its own track in place of the live trail, and one more aircraft moving along it.
+        val past = replay
+        val ghost = past?.let { replayFrame() }
+        val planes = if (past == null || ghost == null) {
+            live
+        } else {
+            live + VisiblePlane(GHOST_HEX, "", "", "", ghost.altFt, ghost.gsKt, ghost.headingDeg, ghost.lat, ghost.lon, 0.85f, past.silhouette)
+        }
         val track = flightTrack?.takeIf { it.hex == hex }
-        val trails = if (hex == null) {
+        // The live trail keeps being recorded under a replay, so it has no hole when the replay closes.
+        val own = if (hex == null) {
             emptyList()
         } else {
             val plane = fleet.one(hex, now)
@@ -480,8 +658,9 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
                 fleet.noteTrail(hex, plane.lon, plane.lat, plane.altFt, now)
                 lastTrail = now
             }
-            fleet.trailSegments(hex, now, track)
+            if (past != null) emptyList() else fleet.trailSegments(hex, now, track)
         }
+        val trails = past?.runs ?: own
         return FramePicture(
             planes,
             trails,
@@ -489,9 +668,9 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
             inView = inView.size,
             pinsInView = inView.count { it.hex in pins },
             pinsDrawn = planes.count { it.hex in pins },
-            route = selectedRoute(),
-            gaps = track?.gaps.orEmpty(),
-            trackStamp = track?.stamp ?: 0,
+            route = if (past != null) emptyList() else selectedRoute(),
+            gaps = if (past != null) past.gaps else track?.gaps.orEmpty(),
+            trackStamp = past?.stamp ?: track?.stamp ?: 0,
         )
     }
 
@@ -509,11 +688,31 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    private fun applyPrefs(url: String?, aircraft: Set<String>?, airports: Set<String>?) {
+    private fun applyPrefs(url: String?, aircraft: Set<String>?, airports: Set<String>?, alerts: Boolean?) {
         baseUrl = url?.ifBlank { DEFAULT_BASE } ?: DEFAULT_BASE
         favouriteAircraft.value = aircraft ?: emptySet()
         favouriteAirports.value = airports ?: emptySet()
         fleet.keep(favouriteAircraft.value)
+        alertsOn = alerts ?: false
+        // The settings are written often, for every sighting. WorkManager is told only when the answer changes.
+        val wanted = alertsWanted(alertsOn, favouriteAircraft.value, baseUrl)
+        if (wanted != alertsScheduled) {
+            alertsScheduled = wanted
+            FavouriteAlerts.sync(getApplication(), wanted)
+        }
+    }
+
+    /**
+     * Turns favourite alerts on or off. Turning them off forgets what the last check saw, so turning them on
+     * again starts from a clean first check instead of announcing whatever changed in between.
+     */
+    fun setAlerts(on: Boolean) {
+        viewModelScope.launch {
+            getApplication<Application>().skyStore.edit {
+                it[keyAlerts] = on
+                if (!on) it.remove(keyAlertMemory)
+            }
+        }
     }
 
     private val prefsLoaded = kotlinx.coroutines.CompletableDeferred<Unit>()
@@ -538,10 +737,37 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
         }
         launch { pollWhileStarted(lifecycle) { fetchFavourites() } }
         launch {
+            radarOn.collectLatest { on ->
+                if (on) pollWhileStarted(lifecycle) { fetchRadar() } else radarFrame = null
+            }
+        }
+        launch {
             snapshotFlow { selected }.collectLatest { hex ->
                 flightTrack = null
                 trackLine = null
-                if (hex != null) pollWhileStarted(lifecycle) { fetchHistory(hex) }
+                profile = null
+                flights = null
+                flightsHex = null
+                if (hex != null) {
+                    kotlinx.coroutines.coroutineScope {
+                        launch { pollWhileStarted(lifecycle) { fetchHistory(hex) } }
+                        launch { pollWhileStarted(lifecycle) { fetchFlights(hex) } }
+                    }
+                }
+            }
+        }
+        launch {
+            // Asked again from scratch when the feed URL changes: the new server may or may not have the route.
+            snapshotFlow { baseUrl }.collectLatest {
+                emergencies = emptyList()
+                pollWhileStarted(lifecycle) { fetchEmergencies() }
+            }
+        }
+        launch {
+            snapshotFlow { airportSheet?.icao }.collectLatest { icao ->
+                board = null
+                boardNote = null
+                if (icao != null) pollWhileStarted(lifecycle) { fetchBoard(icao) }
             }
         }
         launch {
@@ -632,9 +858,188 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
         val track = history?.let { withContext(Dispatchers.Default) { flightTrack(hex, it) } }
         if (selected == hex) {
             flightTrack = track
+            profile = track?.profile
             refreshTrackLine(System.currentTimeMillis())
         }
         return if (history == null) Long.MAX_VALUE else HISTORY_POLL_MS
+    }
+
+    /**
+     * One GET of a Skytrace backend route: the status and the body. Null when the request itself failed. A route
+     * an older backend lacks answers 404, which every caller takes as "not here" and hides what it would have shown.
+     */
+    private suspend fun getText(url: String): Pair<Int, String>? = withContext(Dispatchers.IO) {
+        try {
+            val request = Request.Builder().url(url).header("Accept", "application/json").header("User-Agent", USER_AGENT).build()
+            http.newCall(request).execute().use { response -> response.code to response.body?.string().orEmpty() }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    /** The routes below exist only on a Skytrace backend, so adsb.lol is never asked for them. */
+    private fun onSkytrace(): Boolean = feedName(baseUrl) == "skytrace" && !(BuildConfig.DEBUG && SyntheticTraffic.planes > 0)
+
+    /**
+     * The open aircraft's recent flights, asked again every minute while it stays open. A 4xx or a body that is
+     * not a flights reply means this backend has no such route, so it stops until the next selection. A network
+     * or server error keeps what is shown and retries.
+     */
+    private suspend fun fetchFlights(hex: String): Long {
+        if (!onSkytrace()) return Long.MAX_VALUE
+        val url = flightsUrl(baseUrl, hex) ?: return Long.MAX_VALUE
+        val (code, body) = getText(url) ?: return FLIGHTS_POLL_MS
+        if (code >= 500) return FLIGHTS_POLL_MS
+        val legs = if (code in 200..299) parseFlights(body) else null
+        if (selected == hex) {
+            flights = legs
+            flightsHex = hex.takeIf { legs != null }
+            val now = System.currentTimeMillis()
+            refreshDetail(now)
+            refreshTrackLine(now)
+        }
+        return if (legs == null) Long.MAX_VALUE else FLIGHTS_POLL_MS
+    }
+
+    /**
+     * Which aircraft declare an emergency, asked every minute while the app is open. A 4xx or a body that is not
+     * the reply means this backend has no such route, so it stops and the indicator never shows. A network or
+     * server error keeps the last list one more minute.
+     */
+    private suspend fun fetchEmergencies(): Long {
+        if (!onSkytrace()) return Long.MAX_VALUE
+        val (code, body) = getText(emergenciesUrl(baseUrl)) ?: return EMERGENCY_POLL_MS
+        if (code >= 500) return EMERGENCY_POLL_MS
+        val rows = if (code in 200..299) parseEmergencies(body) else null
+        emergencies = rows?.let(::emergencyRows).orEmpty()
+        return if (rows == null) Long.MAX_VALUE else EMERGENCY_POLL_MS
+    }
+
+    /** Asked once each time About is opened. Anything but a stats reply, such as a 404, leaves the card out. */
+    fun loadStats() {
+        if (!onSkytrace()) {
+            stats = null
+            return
+        }
+        val base = baseUrl
+        viewModelScope.launch {
+            val reply = getText(statsUrl(base))
+            if (base != baseUrl) return@launch
+            // A request that failed keeps the numbers already shown. An answer that is not stats removes them.
+            if (reply != null) stats = if (reply.first in 200..299) parseStats(reply.second) else null
+        }
+    }
+
+    /** Puts an aircraft from the emergencies list on the map, selects it and moves there. */
+    fun openEmergency(row: PlaneRow) {
+        airportSheet = null
+        picker = emptyList()
+        openRow(row)
+    }
+
+    /**
+     * The open airport's board, asked again every minute. A 4xx or a body that is not a board means this backend
+     * has none, or does not know the airport, so it stops and the sheet keeps its own inferred lists.
+     */
+    private suspend fun fetchBoard(icao: String): Long {
+        if (!onSkytrace()) return Long.MAX_VALUE
+        val url = boardUrl(baseUrl, icao) ?: return Long.MAX_VALUE
+        val (code, body) = getText(url) ?: return BOARD_POLL_MS
+        if (code >= 500) return BOARD_POLL_MS
+        val parsed = if (code in 200..299) withContext(Dispatchers.Default) { parseBoard(body, icao) } else null
+        if (airportSheet?.icao == icao) board = parsed
+        return if (parsed == null) Long.MAX_VALUE else BOARD_POLL_MS
+    }
+
+    /**
+     * Opens an aircraft a board row names. One that left hours ago is nowhere near the map's view, so it is asked
+     * for by address, as a shared link is.
+     */
+    fun openBoardRow(hex: String) {
+        boardNote = null
+        val plane = fleet.one(hex, System.currentTimeMillis())
+        if (plane != null) {
+            airportSheet = null
+            focusAircraft(hex, if (isOnGround(plane.altFt, plane.gsKt)) 11.0 else 7.0)
+            return
+        }
+        val from = airportSheet?.icao
+        viewModelScope.launch {
+            val row = fetchFeed(hexesUrl(baseUrl, listOf(hex)))?.second?.rows?.firstOrNull { it.hex == hex }
+            if (airportSheet?.icao != from) return@launch
+            if (row == null) {
+                boardNote = "That aircraft is not being heard right now."
+                return@launch
+            }
+            airportSheet = null
+            openRow(row)
+        }
+    }
+
+    /**
+     * Fetches [leg]'s track, draws it and opens its replay, paused at the start. The camera moves to show the
+     * whole flight. On an older backend, or for a flight whose track is gone, a line under the list says so.
+     */
+    fun openReplay(leg: FlightLeg) {
+        val url = flightUrl(baseUrl, leg.id) ?: return
+        if (replayLoading == leg.id) return
+        replayLoading = leg.id
+        replayNote = null
+        viewModelScope.launch {
+            val reply = getText(url)
+            if (replayLoading != leg.id) return@launch
+            replayLoading = null
+            val track = reply?.takeIf { it.first in 200..299 }?.let { withContext(Dispatchers.Default) { parseLegTrack(it.second) } }
+            val start = track?.let { playbackFor(it.points) }
+            if (track == null || start == null) {
+                replayNote = if (reply == null) "Couldn't load that flight. Try again." else "That flight's track is not available."
+                return@launch
+            }
+            val split = splitAtGaps(track.points)
+            followHex = null
+            replay = Replay(
+                leg = track.leg,
+                points = track.points,
+                runs = split.runs.flatMap { run -> splitAntimeridian(run.map { TrailPoint(it.lon, it.lat, it.altFt) }) },
+                gaps = split.gaps.flatMap { (a, b) -> routeLine(listOf(a.lat to a.lon, b.lat to b.lon)) },
+                silhouette = fleet.one(leg.hex, System.currentTimeMillis())?.silhouette ?: silhouetteFor(track.leg.type, ""),
+                stamp = track.points.size * 31 + track.leg.id.hashCode(),
+            )
+            playback = start
+            jumpToFit(track.points.map { it.lat to it.lon }, box, boxZoom)?.let { jump(it) }
+        }
+    }
+
+    /** Back to the live aircraft and its own trail. */
+    fun closeReplay() {
+        replay = null
+        playback = null
+        replayLoading = null
+    }
+
+    fun replayToggle() {
+        playback = playback?.toggle()
+    }
+
+    fun replaySeek(fraction: Float) {
+        playback = playback?.seek(fraction)
+    }
+
+    fun replayFaster() {
+        playback = playback?.faster()
+    }
+
+    /** [realMs] of real time passed while the replay sheet was on screen. */
+    fun replayAdvance(realMs: Long) {
+        val now = playback ?: return
+        val next = now.advance(realMs)
+        if (next != now) playback = next
+    }
+
+    /** Where the replayed aircraft is right now, for the sheet and the map. */
+    fun replayFrame(): PlaybackFrame? {
+        val open = replay ?: return null
+        return frameAt(open.points, playback?.positionMs ?: return null)
     }
 
     /** The merge runs on Default. The main thread only copies the map and swaps the result in. */
@@ -690,25 +1095,34 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
         if (callsign != routeCallsign) {
             routeCallsign = callsign
             routeResult = null
-            route = null
-            routeLookedUp = false
-            if (callsign.isEmpty()) { routeLookedUp = true; return }
+            routeLookedUp = callsign.isEmpty()
+            showRoute(plane, onGround)
+            if (callsign.isEmpty()) return
             viewModelScope.launch {
                 val found = withContext(Dispatchers.IO) { RouteSource.lookup(callsign) }
                 if (routeCallsign != callsign) return@launch
                 routeResult = found
                 routeLookedUp = true
-                route = found?.takeIf { airports.isNotEmpty() }?.let { describeRoute(it, airportsByIcao, plane, onGround, System.currentTimeMillis()) }
+                showRoute(plane, onGround)
             }
             return
         }
-        routeResult?.let { route = describeRoute(it, airportsByIcao, plane, onGround, System.currentTimeMillis()) }
+        showRoute(plane, onGround)
     }
 
-    /** The selected flight's scheduled airports, drawn only when every stop is in the airport list. */
+    /** The schedule's route, or the airports the backend saw this flight use where the two differ. See [flightRoute]. */
+    private fun showRoute(plane: VisiblePlane, onGround: Boolean) {
+        route = if (airports.isEmpty()) {
+            null
+        } else {
+            flightRoute(routeResult, legFor(plane, onGround), airportsByIcao, plane, onGround, System.currentTimeMillis())
+        }
+    }
+
+    /** The selected flight's airports, scheduled or observed, drawn only when every stop is in the airport list. */
     private fun selectedRoute(): List<List<Pair<Double, Double>>> {
         if (selected == null || airports.isEmpty()) return emptyList()
-        val codes = routeResult?.airports
+        val codes = route?.stops
         if (codes == null || codes.size < 2) return emptyList()
         if (codes == routeLineKey) return routeLineCache
         val stops = ArrayList<Pair<Double, Double>>(codes.size)
@@ -944,6 +1358,11 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
                 fleet.freshness(plane.hex, System.currentTimeMillis())?.let { seenLabel(it) }.orEmpty()
             },
             resting = plane.resting,
+            vertical = if (plane.resting || isOnGround(plane.altFt, plane.gsKt)) null else verticalRateLabel(plane.vertRateFpm),
+            squawk = squawkLabel(plane.squawk),
+            emergency = emergencyBanner(plane.squawk, plane.emergency),
+            lat = plane.lat,
+            lon = plane.lon,
         )
     }
 
@@ -1101,7 +1520,7 @@ internal fun distanceNm(lat1: Double, lon1: Double, lat2: Double, lon2: Double):
     return 2 * 3440.065 * kotlin.math.atan2(kotlin.math.sqrt(a), kotlin.math.sqrt(1 - a))
 }
 
-private fun bearing(lat1: Double, lon1: Double, lat2: Double, lon2: Double): Double {
+internal fun bearing(lat1: Double, lon1: Double, lat2: Double, lon2: Double): Double {
     val p1 = Math.toRadians(lat1)
     val p2 = Math.toRadians(lat2)
     val dl = Math.toRadians(lon2 - lon1)

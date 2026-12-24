@@ -4,6 +4,8 @@
     <uses-permission android:name="android.permission.INTERNET" />
     <!-- The location button only: one fix on a tap, while the app is open. -->
     <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
+    <!-- Favourite alerts only: asked for when that setting is turned on, never before. -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
     <application
         android:allowBackup="false"
@@ -25,6 +27,8 @@
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
+                <!-- So a shared flight link tapped in a browser or a chat opens here. A link only selects an aircraft or an airport. -->
+                <category android:name="android.intent.category.BROWSABLE" />
                 <data android:scheme="skytrace" />
             </intent-filter>
         </activity>

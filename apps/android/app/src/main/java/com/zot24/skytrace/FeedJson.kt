@@ -14,6 +14,8 @@ data class FeedBody(
  * since adsb.lol's `now`, capped so a fast phone clock cannot age everything out.
  * A Skytrace backend adds `parked_since` to an aircraft parked on the ground, in the server's epoch ms. It is
  * read as a time before `now`, so it lines up with the fix times on a phone whose clock is off.
+ * `baro_rate` (ft/min), `squawk` and `emergency` are read when a row has them; adsb.lol sends them, and a row without them
+ * simply shows no vertical rate or squawk.
  */
 fun parseFeed(json: String, receivedAt: Long = System.currentTimeMillis()): FeedBody? {
     val body = try {
@@ -55,6 +57,9 @@ fun parseFeed(json: String, receivedAt: Long = System.currentTimeMillis()): Feed
                     serverNow > 0L -> receivedAt - transitMs - (serverNow - parkedSince).coerceAtLeast(0L)
                     else -> parkedSince
                 },
+                vertRateFpm = (ac.opt("baro_rate") as? Number ?: ac.opt("geom_rate") as? Number)?.toDouble()?.takeIf { it.isFinite() },
+                squawk = ac.optString("squawk").trim(),
+                emergency = ac.optString("emergency").trim().lowercase().takeUnless { it == "none" }.orEmpty(),
             ),
         )
     }

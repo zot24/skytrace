@@ -1,7 +1,10 @@
 package com.zot24.skytrace
 
+import android.content.Intent
+import android.net.Uri
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.animateContentSize
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -13,6 +16,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.foundation.layout.height
@@ -28,13 +32,20 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -48,6 +59,7 @@ internal val SheetMuted = Color(0xFF93A1B3)
 internal val SheetGold = Color(0xFFE6B15A)
 internal val SheetPanel = Color(0xEB080B10)
 internal val SheetLine = Color(0x1FFFFFFF)
+internal val SheetAlert = Color(0xFFFF6B5E)
 
 /** A bottom card that closes on a downward swipe. Back is handled by the screen. */
 @Composable
@@ -110,6 +122,7 @@ fun FlightSheet(vm: SkyViewModel, detail: PlaneDetail, favourite: Boolean) {
         onExpand = { vm.detailExpanded = true }.takeUnless { expanded },
     ) {
         SheetTitle(detail.title, favourite, { vm.toggleAircraft(detail.hex) }, { vm.hideDetail() })
+        detail.emergency?.let { EmergencyBanner(it) }
         flightSubtitle(detail.title, detail.type, detail.reg)?.let { line ->
             Text(line, color = SheetPaper, fontSize = 13.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
         }
@@ -122,30 +135,114 @@ fun FlightSheet(vm: SkyViewModel, detail: PlaneDetail, favourite: Boolean) {
             Text(detail.seen, color = SheetMuted, fontSize = 12.sp, modifier = Modifier.padding(top = 6.dp))
         }
         if (expanded) {
+            // Looked up only now, so a tap on an aircraft that is never expanded asks the photo API nothing.
+            LaunchedEffect(detail.hex) { vm.loadPhoto(detail.hex) }
             Spacer(Modifier.height(8.dp))
-            SheetFact("Type", detail.type)
-            SheetFact("Registration", detail.reg)
-            SheetFact("Heading", detail.heading)
-            vm.route?.let { route ->
-                if (route.label.count { it == '→' } > 1) SheetFact("Stops", route.label)
-                route.note?.let { Text(it, color = SheetMuted, fontSize = 11.sp) }
-                Text(route.credit.line, color = SheetMuted, fontSize = 10.sp, modifier = Modifier.padding(top = 2.dp))
+            // The photo, chart and facts can be taller than the screen has room for, so they scroll under the header.
+            Column(Modifier.heightIn(max = (LocalConfiguration.current.screenHeightDp * 0.42f).dp).verticalScroll(rememberScrollState())) {
+                vm.photo?.takeIf { vm.photoHex == detail.hex }?.let { photo ->
+                    PhotoBlock(vm, photo)
+                    Spacer(Modifier.height(8.dp))
+                }
+                vm.profile?.let { profile ->
+                    ProfileChart(profile)
+                    Spacer(Modifier.height(8.dp))
+                }
+                vm.flights?.takeIf { vm.flightsHex == detail.hex && it.isNotEmpty() }?.let { RecentFlights(vm, it) }
+                SheetFact("Type", detail.type)
+                SheetFact("Registration", detail.reg)
+                SheetFact("Heading", detail.heading)
+                detail.vertical?.let { SheetFact("Vertical rate", it) }
+                detail.squawk?.let { SheetFact("Squawk", it, if (detail.emergency != null) SheetAlert else SheetPaper) }
+                vm.route?.let { route ->
+                    if (route.label.count { it == '→' } > 1) SheetFact("Stops", route.label)
+                    route.note?.let { Text(it, color = SheetMuted, fontSize = 11.sp) }
+                    Text(route.credit.line, color = SheetMuted, fontSize = 10.sp, modifier = Modifier.padding(top = 2.dp))
+                }
             }
         }
         Spacer(Modifier.height(10.dp))
-        Text(
-            if (following) "Following · tap to stop" else "Follow",
-            color = if (following) SheetInk else SheetGold,
-            fontWeight = FontWeight.Bold,
-            fontSize = 14.sp,
-            modifier = Modifier
-                .clip(RoundedCornerShape(999.dp))
-                .background(if (following) SheetGold else Color.Transparent)
-                .border(1.dp, SheetGold, RoundedCornerShape(999.dp))
-                .clickable { vm.toggleFollow() }
-                .padding(horizontal = 16.dp, vertical = 8.dp),
-        )
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                if (following) "Following · tap to stop" else "Follow",
+                color = if (following) SheetInk else SheetGold,
+                fontWeight = FontWeight.Bold,
+                fontSize = 14.sp,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(if (following) SheetGold else Color.Transparent)
+                    .border(1.dp, SheetGold, RoundedCornerShape(999.dp))
+                    .clickable { vm.toggleFollow() }
+                    .padding(horizontal = 16.dp, vertical = 8.dp),
+            )
+            Spacer(Modifier.width(8.dp))
+            val context = LocalContext.current
+            Text(
+                "Share",
+                color = SheetPaper,
+                fontWeight = FontWeight.Bold,
+                fontSize = 14.sp,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(999.dp))
+                    .border(1.dp, SheetLine, RoundedCornerShape(999.dp))
+                    .clickable {
+                        val send = Intent(Intent.ACTION_SEND)
+                            .setType("text/plain")
+                            .putExtra(Intent.EXTRA_SUBJECT, detail.title)
+                            .putExtra(Intent.EXTRA_TEXT, shareText(detail, vm.route?.label))
+                        runCatching { context.startActivity(Intent.createChooser(send, "Share ${detail.title}")) }
+                    }
+                    .padding(horizontal = 16.dp, vertical = 8.dp),
+            )
+        }
     }
+}
+
+/**
+ * The aircraft's photo from Planespotters.net, shown the way its Photo API terms ask: the photographer is credited in
+ * text right under it, and a tap on the photo opens its page there, at the link the API gave. The bitmap lives in this
+ * composable only, so it is dropped as soon as the photo is off screen, and fetched again the next time.
+ */
+@Composable
+private fun PhotoBlock(vm: SkyViewModel, photo: AircraftPhoto) {
+    val context = LocalContext.current
+    val image by produceState<ImageBitmap?>(null, photo.imageUrl) { value = vm.photoImage(photo) }
+    val shown = image ?: return
+    val open = { runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(photo.link))) }; Unit }
+    Image(
+        shown,
+        contentDescription = "Photo of this aircraft by ${photo.photographer}. Opens it on Planespotters.net.",
+        contentScale = ContentScale.FillWidth,
+        modifier = Modifier
+            .fillMaxWidth()
+            .aspectRatio(photo.width.toFloat() / photo.height.toFloat())
+            .clip(RoundedCornerShape(10.dp))
+            .clickable(onClick = open),
+    )
+    Text(
+        "${photo.credit} · tap the photo to open it",
+        color = SheetMuted,
+        fontSize = 11.sp,
+        maxLines = 2,
+        modifier = Modifier.clickable(onClick = open).padding(top = 3.dp),
+    )
+}
+
+/** Squawk 7500, 7600 or 7700, or an emergency the aircraft declared. Shown whether or not the sheet is expanded. */
+@Composable
+private fun EmergencyBanner(text: String) {
+    Text(
+        text,
+        color = SheetInk,
+        fontSize = 13.sp,
+        fontWeight = FontWeight.Bold,
+        modifier = Modifier
+            .padding(top = 6.dp)
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(8.dp))
+            .background(SheetAlert)
+            .padding(horizontal = 10.dp, vertical = 6.dp),
+    )
 }
 
 /** What is left of the flight sheet once it is put away: tap to bring it back, × to let the aircraft go. */
@@ -173,8 +270,10 @@ fun SelectedPill(title: String, onOpen: () -> Unit, onClose: () -> Unit) {
 
 @Composable
 private fun RouteCard(route: FlightRoute?, lookedUp: Boolean, callsign: String) {
-    val from = route?.from
-    val to = route?.to
+    // An observed route can have one end nobody saw. It is drawn as unknown, not left to the schedule.
+    val unknown = RouteEnd("?", "not observed").takeIf { route?.observed == true }
+    val from = route?.from ?: unknown
+    val to = route?.to ?: unknown
     if (route == null || from == null || to == null) {
         if (route != null && route.label.isNotBlank()) {
             Text(route.label, color = SheetPaper, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -218,6 +317,39 @@ private fun RouteCard(route: FlightRoute?, lookedUp: Boolean, callsign: String) 
     }
     route.progress?.let { Text(it, color = SheetMuted, fontSize = 12.sp, modifier = Modifier.padding(top = 4.dp)) }
     route.eta?.let { Text(it, color = SheetGold, fontSize = 12.sp, modifier = Modifier.padding(top = 2.dp)) }
+    // Says whether the airports above are the schedule's or the ones the flight was seen to use.
+    route.basis?.let {
+        Text(it, color = if (route.observed) SheetGold else SheetMuted, fontSize = 11.sp, maxLines = 2, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 4.dp))
+    }
+}
+
+/**
+ * The aircraft's last flights as the backend observed them. A tap draws that flight's track and opens its replay.
+ * Left out on a server that has no such list.
+ */
+@Composable
+private fun RecentFlights(vm: SkyViewModel, legs: List<FlightLeg>) {
+    val now = System.currentTimeMillis()
+    Text("Recent flights", color = SheetMuted, fontSize = 12.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(top = 6.dp))
+    vm.replayNote?.let { Text(it, color = SheetAlert, fontSize = 11.sp) }
+    for (leg in legs.take(FLIGHT_ROWS)) {
+        val summary = legSummary(leg, now)
+        Row(
+            Modifier.fillMaxWidth().clickable { vm.openReplay(leg) }.padding(vertical = 5.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(Modifier.weight(1f)) {
+                Row {
+                    Text(summary.route, color = SheetGold, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                    Text("  ${summary.date}", color = SheetPaper, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+                Text("${summary.duration} · ${summary.status}", color = SheetMuted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+            Text(if (vm.replayLoading == leg.id) "…" else "▶", color = SheetGold, fontSize = 14.sp, modifier = Modifier.padding(start = 8.dp))
+        }
+    }
+    Text("Observed take-offs and landings. Tap one to replay its track.", color = SheetMuted, fontSize = 10.sp)
+    Spacer(Modifier.height(8.dp))
 }
 
 @Composable
@@ -273,6 +405,8 @@ fun AirportSheet(vm: SkyViewModel, airport: Airport, favourite: Boolean) {
         }
     }
     val traffic = remember(airport.icao, tick) { vm.airportTraffic(airport, System.currentTimeMillis()) }
+    // The backend's board when it has one for this airport, or else what the live positions near the field suggest.
+    val board = vm.board?.takeIf { it.icao == airport.icao }
     SwipeSheet(airport.icao, onDismiss = { vm.closeAirport() }) {
         SheetTitle(
             listOf(airport.iata, airport.icao).filter { it.isNotBlank() }.joinToString(" · "),
@@ -290,7 +424,11 @@ fun AirportSheet(vm: SkyViewModel, airport: Airport, favourite: Boolean) {
         Spacer(Modifier.height(6.dp))
         WeatherBlock(vm.metar)
         Spacer(Modifier.height(8.dp))
-        val tabs = listOf("Departures ${traffic.departures.size}", "Arrivals ${traffic.arrivals.size}", "Ground ${traffic.ground.size}")
+        val tabs = if (board != null) {
+            listOf("Departures ${board.departureCount}", "Arrivals ${board.arrivalCount}", "Ground ${board.groundCount}")
+        } else {
+            listOf("Departures ${traffic.departures.size}", "Arrivals ${traffic.arrivals.size}", "Ground ${traffic.ground.size}")
+        }
         Row(Modifier.horizontalScroll(rememberScrollState())) {
             tabs.forEachIndexed { index, label ->
                 Text(
@@ -307,12 +445,16 @@ fun AirportSheet(vm: SkyViewModel, airport: Airport, favourite: Boolean) {
                 )
             }
         }
+        Spacer(Modifier.height(4.dp))
+        if (board != null) {
+            BoardList(vm, board, tab)
+            return@SwipeSheet
+        }
         val rows = when (tab) {
             0 -> traffic.departures
             1 -> traffic.arrivals
             else -> traffic.ground
         }
-        Spacer(Modifier.height(4.dp))
         if (rows.isEmpty()) Text("Nothing right now", color = SheetMuted, fontSize = 13.sp, modifier = Modifier.padding(vertical = 6.dp))
         for (row in rows.take(5)) {
             Row(Modifier.fillMaxWidth().clickable { vm.pick(row.hex) }.padding(vertical = 5.dp)) {
@@ -324,6 +466,50 @@ fun AirportSheet(vm: SkyViewModel, airport: Airport, favourite: Boolean) {
         }
         Text("Inferred from live positions near the field. No schedule data.", color = SheetMuted, fontSize = 10.sp)
     }
+}
+
+/** How many rows of a board fit in the sheet without scrolling it off the map. */
+private const val BOARD_SHOWN = 6
+
+/** One list of the backend's board: observed flights with their times, or the aircraft on the ground now. */
+@Composable
+private fun ColumnScope.BoardList(vm: SkyViewModel, board: AirportBoard, tab: Int) {
+    val now = System.currentTimeMillis()
+    val rows = when (tab) {
+        0 -> board.departures.map { departureRow(it) }
+        1 -> board.arrivals.map { arrivalRow(it) }
+        else -> board.ground.map { groundRow(it, now) }
+    }
+    val total = when (tab) {
+        0 -> board.departureCount
+        1 -> board.arrivalCount
+        else -> board.groundCount
+    }
+    val hours = board.windowMs / 3_600_000L
+    if (rows.isEmpty()) {
+        Text(if (tab == 2) "Nothing heard on the ground" else "None observed in the last $hours h", color = SheetMuted, fontSize = 13.sp, modifier = Modifier.padding(vertical = 6.dp))
+    }
+    Column(Modifier.heightIn(max = (LocalConfiguration.current.screenHeightDp * 0.3f).dp).verticalScroll(rememberScrollState())) {
+        for (row in rows) {
+            Row(Modifier.fillMaxWidth().clickable { vm.openBoardRow(row.hex) }.padding(vertical = 5.dp)) {
+                Text(row.title, color = SheetGold, fontSize = 13.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.width(84.dp))
+                Text(row.type, color = SheetPaper, fontSize = 13.sp, maxLines = 1, modifier = Modifier.width(48.dp))
+                Text(row.line, color = SheetMuted, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                Text(row.time, color = SheetPaper, fontSize = 13.sp, maxLines = 1)
+            }
+        }
+    }
+    vm.boardNote?.let { Text(it, color = SheetAlert, fontSize = 11.sp) }
+    val more = if (total > rows.size) "Showing ${rows.size} of $total. " else ""
+    Text(
+        more + if (tab == 2) {
+            "Aircraft heard on the ground here. No schedule data."
+        } else {
+            "Take-offs and landings observed in the last $hours h. No schedule data: a flight on its way here is not listed."
+        },
+        color = SheetMuted,
+        fontSize = 10.sp,
+    )
 }
 
 /** One control for aircraft kinds. The list can grow without becoming a horizontal scroll. */
@@ -430,10 +616,111 @@ fun StyleSwitch(vm: SkyViewModel, current: MapStyle) {
     }
 }
 
+/** Opens the list of what is drawn over the map besides the base style. */
+@Composable
+fun LayersButton(open: Boolean, onClick: () -> Unit) {
+    Text(
+        if (open) "Layers ▴" else "Layers ▾",
+        color = SheetPaper,
+        fontSize = 12.sp,
+        fontWeight = FontWeight.Bold,
+        modifier = Modifier
+            .clip(RoundedCornerShape(999.dp))
+            .background(SheetPanel)
+            .border(1.dp, if (open) SheetGold else SheetLine, RoundedCornerShape(999.dp))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 10.dp, vertical = 6.dp),
+    )
+}
+
+/** One switch in the layers list. */
+class LayerChoice(val label: String, val detail: String, val on: Boolean, val onToggle: (Boolean) -> Unit)
+
+@Composable
+fun LayersPanel(choices: List<LayerChoice>) {
+    Column(
+        Modifier
+            .padding(top = 6.dp)
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .background(Color(0xF0080B10))
+            .border(1.dp, SheetLine, RoundedCornerShape(14.dp)),
+    ) {
+        for (choice in choices) {
+            Row(
+                Modifier.fillMaxWidth().clickable { choice.onToggle(!choice.on) }.padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text(choice.label, color = if (choice.on) SheetGold else SheetPaper, fontSize = 14.sp, fontWeight = FontWeight.Bold)
+                    Text(choice.detail, color = SheetMuted, fontSize = 12.sp)
+                }
+                Text(if (choice.on) "✓" else "", color = SheetGold, fontSize = 16.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(start = 8.dp))
+            }
+        }
+    }
+}
+
+/** A small mark beside the layers button while any aircraft declares an emergency. It opens the list. */
+@Composable
+fun EmergencyPill(count: Int, open: Boolean, onClick: () -> Unit) {
+    Text(
+        "⚠ $count",
+        color = if (open) SheetInk else SheetAlert,
+        fontSize = 12.sp,
+        fontWeight = FontWeight.Bold,
+        modifier = Modifier
+            .clip(RoundedCornerShape(999.dp))
+            .background(if (open) SheetAlert else SheetPanel)
+            .border(1.dp, SheetAlert, RoundedCornerShape(999.dp))
+            .clickable(onClick = onClick)
+            .semantics { contentDescription = if (count == 1) "1 aircraft declaring an emergency" else "$count aircraft declaring an emergency" }
+            .padding(horizontal = 10.dp, vertical = 6.dp),
+    )
+}
+
+/** The aircraft declaring an emergency. A tap goes to one, wherever it is. */
+@Composable
+fun EmergencyPanel(rows: List<EmergencyRow>, onPick: (EmergencyRow) -> Unit) {
+    Column(
+        Modifier
+            .padding(top = 6.dp)
+            .fillMaxWidth()
+            .heightIn(max = 280.dp)
+            .clip(RoundedCornerShape(14.dp))
+            .background(Color(0xF0080B10))
+            .border(1.dp, SheetLine, RoundedCornerShape(14.dp))
+            .verticalScroll(rememberScrollState()),
+    ) {
+        Text(
+            "Declaring an emergency now, by transponder code or status",
+            color = SheetMuted,
+            fontSize = 12.sp,
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+        )
+        for (row in rows) {
+            Column(Modifier.fillMaxWidth().clickable { onPick(row) }.padding(horizontal = 12.dp, vertical = 8.dp)) {
+                Row {
+                    Text(row.title, color = SheetPaper, fontSize = 14.sp, fontWeight = FontWeight.Bold)
+                    Text("  ${row.what}", color = SheetAlert, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+                Text(row.line, color = SheetMuted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+        }
+        Text(
+            "Codes are shown as received. A code set by mistake or in a ground test is listed too.",
+            color = SheetMuted,
+            fontSize = 10.sp,
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+        )
+    }
+}
+
 /** One short credit line. The (i) opens every credit. */
 @Composable
-fun Credits(style: MapStyle, feed: String?, feedLicences: String, onAbout: () -> Unit) {
+fun Credits(style: MapStyle, feed: String?, feedLicences: String, radar: Boolean, onAbout: () -> Unit) {
     var open by remember { mutableStateOf(false) }
+    val context = LocalContext.current
     BackHandler(enabled = open) { open = false }
     if (open) {
         SwipeSheet("credits", onDismiss = { open = false }) {
@@ -446,9 +733,20 @@ fun Credits(style: MapStyle, feed: String?, feedLicences: String, onAbout: () ->
                 "Airline codes for flight numbers: VRS standing data (CC0)",
                 "Airports: OurAirports (public domain)",
                 "METAR: NOAA Aviation Weather Center (public domain)",
+                "Aircraft photos: Planespotters.net photo API. Each photo is © its photographer, named under it; tap a photo to open it there",
                 "Aircraft icons based on Pinhead by Quincy Morgan (CC0 1.0)",
             )
             for (line in lines) Text(line, color = SheetPaper, fontSize = 12.sp, lineHeight = 17.sp, modifier = Modifier.padding(vertical = 3.dp))
+            // RainViewer asks for this credit with a link back to its site.
+            Text(
+                "Weather radar: $RADAR_CREDIT · rainviewer.com ↗ · free for personal and educational use",
+                color = SheetGold,
+                fontSize = 12.sp,
+                lineHeight = 17.sp,
+                modifier = Modifier
+                    .clickable { runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(RADAR_SITE))) } }
+                    .padding(vertical = 3.dp),
+            )
             Spacer(Modifier.height(6.dp))
             Text("About and feed URL", color = SheetGold, fontSize = 13.sp, fontWeight = FontWeight.Bold, modifier = Modifier.clickable { open = false; onAbout() }.padding(vertical = 6.dp))
         }
@@ -465,12 +763,12 @@ fun Credits(style: MapStyle, feed: String?, feedLicences: String, onAbout: () ->
                 .padding(start = 12.dp, top = if (satellite) 6.dp else 0.dp, bottom = if (satellite) 6.dp else 0.dp),
         ) {
             Text(
-                style.credit.substringBefore(" · ") + (feed?.let { " · $it" } ?: ""),
+                style.credit.substringBefore(" · ") + (feed?.let { " · $it" } ?: "") + (if (radar) " · $RADAR_CREDIT" else ""),
                 color = Color(0xC7E8EEF6),
                 fontSize = if (style == MapStyle.SATELLITE) 10.sp else 11.sp,
                 lineHeight = 13.sp,
                 // EOX requires its full attribution to be visible whenever the imagery is shown.
-                maxLines = if (style == MapStyle.SATELLITE) 3 else 1,
+                maxLines = if (style == MapStyle.SATELLITE) 3 else if (radar) 2 else 1,
                 modifier = Modifier.weight(1f),
             )
             Text(
