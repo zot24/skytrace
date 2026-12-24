@@ -48,6 +48,7 @@ internal val SheetMuted = Color(0xFF93A1B3)
 internal val SheetGold = Color(0xFFE6B15A)
 internal val SheetPanel = Color(0xEB080B10)
 internal val SheetLine = Color(0x1FFFFFFF)
+internal val SheetAlert = Color(0xFFFF6B5E)
 
 /** A bottom card that closes on a downward swipe. Back is handled by the screen. */
 @Composable
@@ -110,6 +111,7 @@ fun FlightSheet(vm: SkyViewModel, detail: PlaneDetail, favourite: Boolean) {
         onExpand = { vm.detailExpanded = true }.takeUnless { expanded },
     ) {
         SheetTitle(detail.title, favourite, { vm.toggleAircraft(detail.hex) }, { vm.hideDetail() })
+        detail.emergency?.let { EmergencyBanner(it) }
         flightSubtitle(detail.title, detail.type, detail.reg)?.let { line ->
             Text(line, color = SheetPaper, fontSize = 13.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
         }
@@ -126,6 +128,8 @@ fun FlightSheet(vm: SkyViewModel, detail: PlaneDetail, favourite: Boolean) {
             SheetFact("Type", detail.type)
             SheetFact("Registration", detail.reg)
             SheetFact("Heading", detail.heading)
+            detail.vertical?.let { SheetFact("Vertical rate", it) }
+            detail.squawk?.let { SheetFact("Squawk", it, if (detail.emergency != null) SheetAlert else SheetPaper) }
             vm.route?.let { route ->
                 if (route.label.count { it == '→' } > 1) SheetFact("Stops", route.label)
                 route.note?.let { Text(it, color = SheetMuted, fontSize = 11.sp) }
@@ -146,6 +150,23 @@ fun FlightSheet(vm: SkyViewModel, detail: PlaneDetail, favourite: Boolean) {
                 .padding(horizontal = 16.dp, vertical = 8.dp),
         )
     }
+}
+
+/** Squawk 7500, 7600 or 7700, or an emergency the aircraft declared. Shown whether or not the sheet is expanded. */
+@Composable
+private fun EmergencyBanner(text: String) {
+    Text(
+        text,
+        color = SheetInk,
+        fontSize = 13.sp,
+        fontWeight = FontWeight.Bold,
+        modifier = Modifier
+            .padding(top = 6.dp)
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(8.dp))
+            .background(SheetAlert)
+            .padding(horizontal = 10.dp, vertical = 6.dp),
+    )
 }
 
 /** What is left of the flight sheet once it is put away: tap to bring it back, × to let the aircraft go. */

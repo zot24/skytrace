@@ -64,6 +64,13 @@ data class PlaneDetail(
     val heading: String,
     val seen: String,
     val resting: Boolean = false,
+    /** "↑ 1,800 ft/min", "Level"; null when the feed row has no vertical rate. */
+    val vertical: String? = null,
+    val squawk: String? = null,
+    /** Set for squawk 7500, 7600 or 7700, or a declared emergency. */
+    val emergency: String? = null,
+    val lat: Double = 0.0,
+    val lon: Double = 0.0,
 )
 
 data class FramePicture(
@@ -944,6 +951,11 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
                 fleet.freshness(plane.hex, System.currentTimeMillis())?.let { seenLabel(it) }.orEmpty()
             },
             resting = plane.resting,
+            vertical = if (plane.resting || isOnGround(plane.altFt, plane.gsKt)) null else verticalRateLabel(plane.vertRateFpm),
+            squawk = squawkLabel(plane.squawk),
+            emergency = emergencyBanner(plane.squawk, plane.emergency),
+            lat = plane.lat,
+            lon = plane.lon,
         )
     }
 
