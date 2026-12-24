@@ -79,6 +79,7 @@ fun SkyScreen(vm: SkyViewModel = viewModel()) {
     var about by remember { mutableStateOf(false) }
     var filterOpen by remember { mutableStateOf(false) }
     var layersOpen by remember { mutableStateOf(false) }
+    var emergenciesOpen by remember { mutableStateOf(false) }
     var fpsLine by remember { mutableStateOf<String?>(null) }
     val hits = if (query.isBlank()) emptyList() else searchAirports(vm.airports, query)
     val showFavs = focused && query.isBlank()
@@ -121,9 +122,11 @@ fun SkyScreen(vm: SkyViewModel = viewModel()) {
     val radarOn by vm.radarOn.collectAsState()
     val showOverlay = BuildConfig.DEBUG && SyntheticTraffic.overlay
     val listOpen = resultsOpen || (focused && query.isBlank())
-    BackHandler(enabled = about || layersOpen || filterOpen || searchOpen || vm.detail != null || vm.picker.isNotEmpty() || vm.airportSheet != null || vm.replay != null) {
+    val emergencyList = emergenciesOpen && vm.emergencies.isNotEmpty()
+    BackHandler(enabled = about || emergencyList || layersOpen || filterOpen || searchOpen || vm.detail != null || vm.picker.isNotEmpty() || vm.airportSheet != null || vm.replay != null) {
         when {
             about -> about = false
+            emergencyList -> emergenciesOpen = false
             layersOpen -> layersOpen = false
             filterOpen -> filterOpen = false
             listOpen -> clearQuery()
@@ -188,7 +191,21 @@ fun SkyScreen(vm: SkyViewModel = viewModel()) {
                 Spacer(Modifier.width(8.dp))
                 LayersButton(layersOpen) {
                     layersOpen = !layersOpen
-                    if (layersOpen) hideResults()
+                    if (layersOpen) {
+                        hideResults()
+                        emergenciesOpen = false
+                    }
+                }
+                // Shown only while a Skytrace backend lists at least one aircraft declaring an emergency.
+                if (vm.emergencies.isNotEmpty()) {
+                    Spacer(Modifier.width(8.dp))
+                    EmergencyPill(vm.emergencies.size, emergenciesOpen) {
+                        emergenciesOpen = !emergenciesOpen
+                        if (emergenciesOpen) {
+                            hideResults()
+                            layersOpen = false
+                        }
+                    }
                 }
                 vm.styleLoading?.let { loading ->
                     Text(
@@ -206,6 +223,12 @@ fun SkyScreen(vm: SkyViewModel = viewModel()) {
                         LayerChoice("Weather radar", "Rain and snow from RainViewer, updated every 10 minutes", radarOn, vm::setRadar),
                     ),
                 )
+            }
+            if (emergencyList) {
+                EmergencyPanel(vm.emergencies) { picked ->
+                    emergenciesOpen = false
+                    vm.openEmergency(picked.row)
+                }
             }
             Spacer(Modifier.height(8.dp))
             Row(

@@ -44,6 +44,8 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -656,6 +658,61 @@ fun LayersPanel(choices: List<LayerChoice>) {
                 Text(if (choice.on) "✓" else "", color = SheetGold, fontSize = 16.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(start = 8.dp))
             }
         }
+    }
+}
+
+/** A small mark beside the layers button while any aircraft declares an emergency. It opens the list. */
+@Composable
+fun EmergencyPill(count: Int, open: Boolean, onClick: () -> Unit) {
+    Text(
+        "⚠ $count",
+        color = if (open) SheetInk else SheetAlert,
+        fontSize = 12.sp,
+        fontWeight = FontWeight.Bold,
+        modifier = Modifier
+            .clip(RoundedCornerShape(999.dp))
+            .background(if (open) SheetAlert else SheetPanel)
+            .border(1.dp, SheetAlert, RoundedCornerShape(999.dp))
+            .clickable(onClick = onClick)
+            .semantics { contentDescription = if (count == 1) "1 aircraft declaring an emergency" else "$count aircraft declaring an emergency" }
+            .padding(horizontal = 10.dp, vertical = 6.dp),
+    )
+}
+
+/** The aircraft declaring an emergency. A tap goes to one, wherever it is. */
+@Composable
+fun EmergencyPanel(rows: List<EmergencyRow>, onPick: (EmergencyRow) -> Unit) {
+    Column(
+        Modifier
+            .padding(top = 6.dp)
+            .fillMaxWidth()
+            .heightIn(max = 280.dp)
+            .clip(RoundedCornerShape(14.dp))
+            .background(Color(0xF0080B10))
+            .border(1.dp, SheetLine, RoundedCornerShape(14.dp))
+            .verticalScroll(rememberScrollState()),
+    ) {
+        Text(
+            "Declaring an emergency now, by transponder code or status",
+            color = SheetMuted,
+            fontSize = 12.sp,
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+        )
+        for (row in rows) {
+            Column(Modifier.fillMaxWidth().clickable { onPick(row) }.padding(horizontal = 12.dp, vertical = 8.dp)) {
+                Row {
+                    Text(row.title, color = SheetPaper, fontSize = 14.sp, fontWeight = FontWeight.Bold)
+                    Text("  ${row.what}", color = SheetAlert, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+                Text(row.line, color = SheetMuted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+        }
+        Text(
+            "Codes are shown as received. A code set by mistake or in a ground test is listed too.",
+            color = SheetMuted,
+            fontSize = 10.sp,
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+        )
     }
 }
 

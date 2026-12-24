@@ -165,6 +165,8 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
      * the sheet then shows the traffic it infers from the live positions near the field.
      */
     var board by mutableStateOf<AirportBoard?>(null)
+    /** Aircraft declaring an emergency anywhere the backend hears. Empty on a server without the route, so nothing is shown. */
+    var emergencies by mutableStateOf<List<EmergencyRow>>(emptyList())
     /** Said in the airport sheet when a board row's aircraft could not be found. */
     var boardNote by mutableStateOf<String?>(null)
     val mapStyle = MutableStateFlow(MapStyle.DARK)
@@ -729,6 +731,13 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
             }
         }
         launch {
+            // Asked again from scratch when the feed URL changes: the new server may or may not have the route.
+            snapshotFlow { baseUrl }.collectLatest {
+                emergencies = emptyList()
+                pollWhileStarted(lifecycle) { fetchEmergencies() }
+            }
+        }
+        launch {
             snapshotFlow { airportSheet?.icao }.collectLatest { icao ->
                 board = null
                 boardNote = null
@@ -864,6 +873,27 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
             refreshTrackLine(now)
         }
         return if (legs == null) Long.MAX_VALUE else FLIGHTS_POLL_MS
+    }
+
+    /**
+     * Which aircraft declare an emergency, asked every minute while the app is open. A 4xx or a body that is not
+     * the reply means this backend has no such route, so it stops and the indicator never shows. A network or
+     * server error keeps the last list one more minute.
+     */
+    private suspend fun fetchEmergencies(): Long {
+        if (!onSkytrace()) return Long.MAX_VALUE
+        val (code, body) = getText(emergenciesUrl(baseUrl)) ?: return EMERGENCY_POLL_MS
+        if (code >= 500) return EMERGENCY_POLL_MS
+        val rows = if (code in 200..299) parseEmergencies(body) else null
+        emergencies = rows?.let(::emergencyRows).orEmpty()
+        return if (rows == null) Long.MAX_VALUE else EMERGENCY_POLL_MS
+    }
+
+    /** Puts an aircraft from the emergencies list on the map, selects it and moves there. */
+    fun openEmergency(row: PlaneRow) {
+        airportSheet = null
+        picker = emptyList()
+        openRow(row)
     }
 
     /**
