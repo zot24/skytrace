@@ -1,0 +1,27 @@
+{
+  "android": [
+    "/v2/point/51.470/-0.450/6",
+    "/v2/hex/4ca6fb,40649f",
+    "/v2/reg/G-EUYK",
+    "/v2/callsign/RYR922",
+    "/v1/search?q=fr+922&limit=8",
+    "/v1/aircraft/4ca6fb/history?from=1799921340000",
+    "/v1/aircraft/4ca6fb/flights?limit=6",
+    "/v1/flights/4ca6fb-1800000000000",
+    "/v1/airports/LEBL/board?limit=20",
+    "/v1/emergencies",
+    "/v1/stats"
+  ],
+  "web": [
+    "/v2/point/51.47/-0.45/10",
+    "/v1/aircraft?bbox=-12.3,35.1,30.5,60.2",
+    "/v1/aircraft",
+    "/v2/hex/4ca6fb",
+    "/v2/callsign/4CA6FB",
+    "/v2/reg/4CA6FB",
+    "/v2/callsign/GEUYK",
+    "/v2/reg/G-EUYK",
+    "/v1/search?q=FR922&limit=8",
+    "/v1/aircraft/4ca6fb/history"
+  ]
+}

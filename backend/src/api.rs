@@ -1578,7 +1578,7 @@ mod tests {
             .collect()
     }
 
-    fn london() -> (Tracker, i64) {
+    pub(super) fn london() -> (Tracker, i64) {
         let body =
             std::fs::read_to_string(format!("{}/tests/fixtures/lon-adsbfi.json", env!("CARGO_MANIFEST_DIR"))).unwrap();
         // The fixture's own `now`, so `seen_pos` comes back as adsb.fi gave it.
@@ -1779,9 +1779,9 @@ mod tests {
         assert_eq!(emergencies(&t, later + LIVE_MAX_AGE_MS + 1_000)["count"], 0);
     }
 
-    const MIN: i64 = 60_000;
+    pub(super) const MIN: i64 = 60_000;
 
-    fn open_stay(icao: u32, lat: f64, lon: f64, ground: bool, since_ms: i64, last_seen_ms: i64) -> StayRow {
+    pub(super) fn open_stay(icao: u32, lat: f64, lon: f64, ground: bool, since_ms: i64, last_seen_ms: i64) -> StayRow {
         StayRow {
             icao: i64::from(icao),
             started_ms: since_ms,
@@ -2223,7 +2223,7 @@ mod tests {
     use crate::tracker::Write;
 
     /// Heathrow to Barcelona, landed at `down`, then a minute of taxiing.
-    fn flown() -> (Sim, i64) {
+    pub(super) fn flown() -> (Sim, i64) {
         let mut sim = Sim::new();
         sim.taxi(HEATHROW, T0);
         sim.fly(HEATHROW, BARCELONA, T0, TRIP_MIN, 1..TRIP_MIN);
@@ -2233,7 +2233,7 @@ mod tests {
         (sim, down)
     }
 
-    fn stored_segments(sim: &Sim) -> Vec<SegmentRow> {
+    pub(super) fn stored_segments(sim: &Sim) -> Vec<SegmentRow> {
         let segment = |w: &Write| match w {
             Write::UpsertSegment { started_ms, ended_ms, points_json, .. } => {
                 Some(SegmentRow { started_ms: *started_ms, ended_ms: *ended_ms, points: points_json.clone() })
@@ -2576,5 +2576,140 @@ mod tests {
         let s = stats(&sim.t, now + 33 * MIN);
         assert_eq!(s["busiest_airports"][0]["movements"], 2);
         assert_eq!((s["busiest_airports"].as_array().unwrap().len(), &s["flights"]["airborne"]), (1, &json!(1)));
+    }
+}
+
+/// Writes one real reply of every route the Android and web apps call to
+/// `contract/fixtures/`, where the apps' own tests parse them. A reply that changes fails
+/// here until the files are written again, and then the apps' tests read the new shape:
+/// `SKYTRACE_WRITE_FIXTURES=1 cargo test contract`.
+#[cfg(test)]
+mod contract {
+    use super::tests::{MIN, flown, london, open_stay, stored_segments};
+    use super::*;
+    use crate::feeds::{PollOutcome, parse_adsbfi};
+    use crate::flight::tests::{BARCELONA, ICAO, T0, fix};
+    use serde_json::json;
+
+    fn fixture(name: &str, body: &Value) {
+        let path = format!("{}/../contract/fixtures/{name}.json", env!("CARGO_MANIFEST_DIR"));
+        if std::env::var_os("SKYTRACE_WRITE_FIXTURES").is_some() {
+            std::fs::write(&path, serde_json::to_string_pretty(body).unwrap() + "\n").unwrap();
+            return;
+        }
+        let on_disk = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
+        let stored: Value = serde_json::from_str(&on_disk).unwrap();
+        // Compared as text too, so a key that moves or a number that changes its form shows.
+        assert!(
+            stored == *body && on_disk.trim_end() == serde_json::to_string_pretty(body).unwrap(),
+            "{name}.json is not what the backend answers now: run SKYTRACE_WRITE_FIXTURES=1 cargo test contract, \
+             then the Android and web tests"
+        );
+    }
+
+    #[test]
+    fn replies_the_apps_parse_are_the_stored_fixtures() {
+        // Live traffic around Heathrow, with three aircraft declaring an emergency.
+        let (mut t, now) = london();
+        fixture("v2_point", &v2_point(&t, 51.47, -0.4543, 10.0, false, now));
+        fixture("v2_hex", &v2_hex(&t, &[Icao(0x4ca6fb)], now));
+        let later = now + 5_000;
+        let declared = json!({ "now": later, "ac": [
+            { "hex": "4ca001", "flight": "EIN1AB", "r": "EI-DVM", "t": "A320", "lat": 53.0, "lon": -6.0, "seen_pos": 1.0,
+              "alt_baro": 9000, "gs": 250.0, "track": 95.0, "squawk": "7700", "emergency": "none", "baro_rate": -2500 },
+            { "hex": "4ca002", "lat": 53.1, "lon": -6.0, "seen_pos": 1.0, "type": "mlat", "squawk": "7600" },
+            { "hex": "4ca003", "lat": 53.2, "lon": -6.0, "seen_pos": 1.0, "squawk": "1000", "emergency": "lifeguard" },
+        ]});
+        t.ingest(parse_adsbfi(&declared.to_string()).unwrap(), later);
+        t.settle(later);
+        fixture("v1_emergencies", &emergencies(&t, later));
+        fixture("v1_aircraft", &aircraft(&t, &parse_bbox(Some("-7,52,-5,54")).unwrap(), later));
+
+        // Four minutes of silence park those that stood still. One callsign is then heard
+        // again on another airframe, so a search lists a live aircraft and a parked one.
+        let (mut t, now) = london();
+        let later = now + 4 * MIN;
+        t.sweep(later);
+        fixture("v2_point_parked", &v2_point(&t, 51.47, -0.4543, 5.0, false, later));
+        let twin = json!({ "now": later, "ac": [
+            { "hex": "4ca000", "flight": "BAW5GU", "lat": 53.0, "lon": -6.0, "seen_pos": 0.0, "alt_baro": 30000,
+              "gs": 450.0, "track": 90.0 },
+        ]});
+        t.ingest(parse_adsbfi(&twin.to_string()).unwrap(), later);
+        t.settle(later);
+        fixture("v1_search", &search(&t, &Query::parse("baw5gu").unwrap(), 8, false, later));
+
+        // One flight, Heathrow to Barcelona, still taxiing in.
+        let (mut sim, down) = flown();
+        let now = down + 4 * MIN;
+        let lebl = airports::find("LEBL").unwrap();
+        let rows: Vec<FlightRow> = sim.flight_rows().cloned().collect();
+        let row = rows.last().unwrap().clone();
+        let segments = stored_segments(&sim);
+        fixture("v1_flights", &aircraft_flights(&sim.t, ICAO, vec![row.clone()], now));
+        fixture("v1_flight", &flight(&sim.t, ICAO, T0, Some(row), &segments, now).unwrap());
+        let before =
+            StayRow { ended_ms: Some(T0 - MIN), ..open_stay(ICAO.0, 51.4707, -0.4599, true, T0 - 300 * MIN, T0 - MIN) };
+        fixture("v1_history", &history(&sim.t, ICAO, T0 - 24 * 60 * MIN, now, &[before], &segments));
+        fixture("v1_board", &board(&sim.t, lebl, None, 20, now));
+        for (source, outcome) in [
+            (SourceId::AdsbFi, PollOutcome::Ok { fixes: 1 }),
+            (SourceId::AdsbLol, PollOutcome::Failed { error: "HTTP 429".into(), retry_after_ms: None }),
+        ] {
+            let call = sim.t.aim(source, now);
+            sim.t.note_poll(&call, now, &outcome);
+        }
+        fixture("v1_stats", &stats(&sim.t, now));
+        // Parked at the stand after 3 minutes of silence.
+        sim.feed(fix(now, BARCELONA, None, 0.0));
+        sim.silence(now, now + 5 * MIN);
+        fixture("v1_board_parked", &board(&sim.t, lebl, None, 20, now + 5 * MIN));
+    }
+
+    /// `path?key=value` as the Worker hands it to `route`, with `+` and `%XX` decoded.
+    fn split(url: &str) -> (&str, Vec<(String, String)>) {
+        let decode = |s: &str| {
+            let bytes = s.replace('+', " ").into_bytes();
+            let mut out = Vec::new();
+            let mut i = 0;
+            while i < bytes.len() {
+                let hex = bytes.get(i + 1..i + 3).and_then(|h| std::str::from_utf8(h).ok());
+                match (bytes[i], hex.and_then(|h| u8::from_str_radix(h, 16).ok())) {
+                    (b'%', Some(byte)) => {
+                        out.push(byte);
+                        i += 3;
+                    }
+                    (byte, _) => {
+                        out.push(byte);
+                        i += 1;
+                    }
+                }
+            }
+            String::from_utf8(out).unwrap()
+        };
+        let (path, query) = url.split_once('?').unwrap_or((url, ""));
+        let pairs = query.split('&').filter(|p| !p.is_empty()).map(|p| p.split_once('=').unwrap_or((p, "")));
+        (path, pairs.map(|(k, v)| (decode(k), decode(v))).collect())
+    }
+
+    #[test]
+    fn every_request_the_apps_make_routes() {
+        let listed = std::fs::read_to_string(format!("{}/../contract/urls.json", env!("CARGO_MANIFEST_DIR"))).unwrap();
+        let listed: Value = serde_json::from_str(&listed).unwrap();
+        let now = 1_800_007_740_000;
+        let mut seen = 0;
+        for app in ["android", "web"] {
+            for url in listed[app].as_array().unwrap() {
+                let (path, query) = split(url.as_str().unwrap());
+                let routed = route("GET", path, &query, now);
+                assert!(routed.is_ok(), "{app} asks for {url}: {routed:?}");
+                seen += 1;
+            }
+        }
+        assert_eq!(seen, 21);
+        // The decoded query is what the route holds.
+        let (path, query) = split("/v1/search?q=fr+922&limit=8");
+        let expected = Route::Search { query: Query::parse("fr 922").unwrap(), limit: 8, vehicles: false };
+        assert_eq!(route("GET", path, &query, now), Ok(expected));
     }
 }

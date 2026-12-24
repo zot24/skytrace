@@ -1,0 +1,57 @@
+{
+  "now_ms": 1795826716001,
+  "q": "BAW5GU",
+  "tried": [
+    "BAW5GU"
+  ],
+  "airlines": [
+    {
+      "icao": "BAW",
+      "iata": "BA",
+      "name": "British Airways",
+      "live": 1,
+      "alphanumeric": 1,
+      "example": "BAW5GU"
+    }
+  ],
+  "total": 2,
+  "results": [
+    {
+      "icao": "4ca000",
+      "callsign": "BAW5GU",
+      "reg": null,
+      "type": null,
+      "category": null,
+      "state": "live",
+      "lat": 53.0,
+      "lon": -6.0,
+      "alt_ft": 30000,
+      "ground": false,
+      "gs_kt": 450.0,
+      "track": 90.0,
+      "fix_ms": 1795826716001,
+      "age_s": 0.0,
+      "match": "exact",
+      "field": "callsign"
+    },
+    {
+      "icao": "40649f",
+      "callsign": "BAW5GU",
+      "reg": "G-EUYK",
+      "type": "A320",
+      "category": "A3",
+      "state": "parked",
+      "lat": 51.472914,
+      "lon": -0.480347,
+      "alt_ft": null,
+      "ground": true,
+      "gs_kt": null,
+      "track": null,
+      "fix_ms": 1795826475371,
+      "age_s": 240.6,
+      "parked_since_ms": 1795826475371,
+      "match": "exact",
+      "field": "callsign"
+    }
+  ]
+}

@@ -1,0 +1,91 @@
+{
+  "now_ms": 1800007740000,
+  "tracked": 1,
+  "live": 1,
+  "airborne": 0,
+  "on_ground": 1,
+  "parked": 0,
+  "flights": {
+    "today": 1,
+    "day_start_ms": 1799971200000,
+    "airborne": 0
+  },
+  "feeds": [
+    {
+      "src": "opensky",
+      "ok": false,
+      "last_ok_ms": null,
+      "failures": 0,
+      "last_error": null,
+      "last_error_ms": null,
+      "next_due_ms": 0,
+      "live": 0,
+      "hour": {
+        "hour_ms": 0,
+        "polls": 0,
+        "errors": 0,
+        "fixes": 0
+      }
+    },
+    {
+      "src": "adsb.fi",
+      "ok": true,
+      "last_ok_ms": 1800007740000,
+      "failures": 0,
+      "last_error": null,
+      "last_error_ms": null,
+      "next_due_ms": 0,
+      "live": 1,
+      "hour": {
+        "hour_ms": 1800007200000,
+        "polls": 1,
+        "errors": 0,
+        "fixes": 38
+      }
+    },
+    {
+      "src": "adsb.lol",
+      "ok": false,
+      "last_ok_ms": null,
+      "failures": 1,
+      "last_error": "HTTP 429",
+      "last_error_ms": 1800007740000,
+      "next_due_ms": 1800007800000,
+      "live": 0,
+      "hour": {
+        "hour_ms": 1800007200000,
+        "polls": 1,
+        "errors": 1,
+        "fixes": 0
+      }
+    },
+    {
+      "src": "flyitaly",
+      "ok": false,
+      "last_ok_ms": null,
+      "failures": 0,
+      "last_error": null,
+      "last_error_ms": null,
+      "next_due_ms": 0,
+      "live": 0,
+      "hour": {
+        "hour_ms": 0,
+        "polls": 0,
+        "errors": 0,
+        "fixes": 0
+      }
+    }
+  ],
+  "busiest_window_ms": 3600000,
+  "busiest_airports": [
+    {
+      "icao": "LEBL",
+      "iata": "BCN",
+      "lat": 41.2971,
+      "lon": 2.0785,
+      "departures": 0,
+      "arrivals": 1,
+      "movements": 1
+    }
+  ]
+}
