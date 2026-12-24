@@ -70,7 +70,7 @@ fun parseHistory(json: String): History? {
 }
 
 /** `[t_ms, lat, lon, alt_ft, gs_kt, track]` rows. */
-private fun parsePoints(rows: JSONArray): List<TimedPoint> {
+internal fun parsePoints(rows: JSONArray): List<TimedPoint> {
     val out = ArrayList<TimedPoint>(rows.length())
     for (i in 0 until rows.length()) {
         val row = rows.optJSONArray(i) ?: continue

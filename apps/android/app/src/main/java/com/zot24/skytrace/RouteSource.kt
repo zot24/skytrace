@@ -16,6 +16,7 @@ import kotlin.math.sqrt
 /** Where a route came from, with the licence line the sheet shows under it. */
 enum class RouteCredit(val line: String) {
     VRS("Route: VRS standing data (CC0)"),
+    OBSERVED("Route: take-off and landing observed by the Skytrace backend"),
 }
 
 data class RouteResult(val airports: List<String>, val credit: RouteCredit)
@@ -33,6 +34,12 @@ data class FlightRoute(
     val eta: String?,
     val credit: RouteCredit,
     val note: String?,
+    /** Whether the route is the schedule's or what was observed, in words for the sheet. Null when there is nothing to say. */
+    val basis: String? = null,
+    /** True when the ends are the airports the flight was seen to use, not the schedule's. An unknown end is then null. */
+    val observed: Boolean = false,
+    /** ICAO codes of the airports to join on the map. */
+    val stops: List<String> = emptyList(),
 )
 
 /**
@@ -190,6 +197,64 @@ fun describeRoute(route: RouteResult, airports: Map<String, Airport>, plane: Vis
     return FlightRoute(label, from, to, "$pct% · ${left.toInt()} nm to go", pct, eta, route.credit, null)
 }
 
+/**
+ * The route the sheet shows, from the schedule and from what a Skytrace backend observed of this flight.
+ *
+ * The schedule ([scheduled], VRS standing data) says where a callsign usually flies. [leg] says where this flight
+ * really took off and, once it is down, landed. When the two agree, or nothing was observed, the schedule is shown,
+ * with its progress and arrival estimate. When they disagree, or there is no schedule, the observed airports are
+ * shown and an end nobody observed stays unknown. [FlightRoute.basis] says which it is.
+ *
+ * A leg flown under another callsign is the aircraft's previous flight, not the one the schedule names, so it is
+ * left out.
+ */
+fun flightRoute(
+    scheduled: RouteResult?,
+    leg: FlightLeg?,
+    airports: Map<String, Airport>,
+    plane: VisiblePlane,
+    onGround: Boolean,
+    now: Long,
+): FlightRoute? {
+    val same = leg != null && (leg.callsign.isBlank() || plane.callsign.isBlank() || leg.callsign.equals(plane.callsign.trim(), ignoreCase = true))
+    val from = leg?.origin?.takeIf { same }
+    val to = leg?.destination?.takeIf { same }
+    val stops = scheduled?.airports.orEmpty()
+    if (from == null && to == null) {
+        if (scheduled == null) return null
+        return describeRoute(scheduled, airports, plane, onGround, now).copy(basis = "Scheduled route".takeIf { stops.size >= 2 }, stops = stops)
+    }
+    val fits = stops.size >= 2 && (from == null || from.icao == stops.first()) && (to == null || to.icao == stops.last())
+    if (scheduled != null && fits) {
+        val seen = when {
+            from != null && to != null -> "departure and arrival observed"
+            from != null -> "departure observed"
+            else -> "arrival observed"
+        }
+        return describeRoute(scheduled, airports, plane, onGround, now).copy(basis = "Scheduled route · $seen", stops = stops)
+    }
+    val what = when {
+        from != null && to != null -> "Observed route"
+        from != null -> "Observed departure"
+        else -> "Observed arrival"
+    }
+    val schedule = if (stops.size >= 2) " · scheduled ${stops.joinToString(" → ") { code -> airports[code]?.iata?.ifBlank { null } ?: code }}" else ""
+    fun end(airport: LegAirport) = airports[airport.icao]?.let(::routeEnd) ?: RouteEnd(airport.code, "")
+    return FlightRoute(
+        label = "${from?.code ?: "?"} → ${to?.code ?: "?"}",
+        from = from?.let(::end),
+        to = to?.let(::end),
+        progress = null,
+        progressPct = null,
+        eta = null,
+        credit = RouteCredit.OBSERVED,
+        note = "The destination is known once the flight has landed.".takeIf { to == null && leg?.status == LegStatus.AIRBORNE },
+        basis = what + schedule,
+        observed = true,
+        stops = listOfNotNull(from?.icao, to?.icao),
+    )
+}
+
 private fun routeEnd(airport: Airport) = RouteEnd(airport.iata.ifBlank { airport.icao }, airport.city.ifBlank { airport.name })
 
 /**
@@ -211,7 +276,7 @@ fun routeLine(stops: List<Pair<Double, Double>>): List<List<Pair<Double, Double>
     return splitDateLine(points)
 }
 
-private fun geodesic(lat1: Double, lon1: Double, lat2: Double, lon2: Double, fraction: Double): Pair<Double, Double> {
+internal fun geodesic(lat1: Double, lon1: Double, lat2: Double, lon2: Double, fraction: Double): Pair<Double, Double> {
     val p1 = Math.toRadians(lat1)
     val l1 = Math.toRadians(lon1)
     val p2 = Math.toRadians(lat2)
