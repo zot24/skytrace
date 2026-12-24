@@ -1,5 +1,5 @@
 export const POINT_EVERY_MS = 5_000;
-export const WIDE_EVERY_MS = 15_000;
+export const WIDE_EVERY_MS = 30_000;
 const FAIL_BASE_MS = 3_000;
 const FAIL_CAP_MS = 60_000;
 
