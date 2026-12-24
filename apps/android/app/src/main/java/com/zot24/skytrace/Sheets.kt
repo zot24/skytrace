@@ -125,6 +125,10 @@ fun FlightSheet(vm: SkyViewModel, detail: PlaneDetail, favourite: Boolean) {
         }
         if (expanded) {
             Spacer(Modifier.height(8.dp))
+            vm.profile?.let { profile ->
+                ProfileChart(profile)
+                Spacer(Modifier.height(8.dp))
+            }
             SheetFact("Type", detail.type)
             SheetFact("Registration", detail.reg)
             SheetFact("Heading", detail.heading)

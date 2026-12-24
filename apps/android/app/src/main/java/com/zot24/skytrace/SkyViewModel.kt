@@ -111,6 +111,8 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
     private var flightTrack: FlightTrack? = null
     /** "Took off 14:02 · flying 2 h 14 min" and the like, under the route card. Null without a track. */
     var trackLine by mutableStateOf<String?>(null)
+    /** The open flight's altitude and speed over time. Null without a track, so the chart is left out. */
+    var profile by mutableStateOf<FlightProfile?>(null)
     private var airportGrid = AirportGrid(emptyList())
     private val airportsByIcao by lazy { airports.associateBy { it.icao } }
     var baseUrl by mutableStateOf(DEFAULT_BASE)
@@ -548,6 +550,7 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
             snapshotFlow { selected }.collectLatest { hex ->
                 flightTrack = null
                 trackLine = null
+                profile = null
                 if (hex != null) pollWhileStarted(lifecycle) { fetchHistory(hex) }
             }
         }
@@ -639,6 +642,7 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
         val track = history?.let { withContext(Dispatchers.Default) { flightTrack(hex, it) } }
         if (selected == hex) {
             flightTrack = track
+            profile = track?.profile
             refreshTrackLine(System.currentTimeMillis())
         }
         return if (history == null) Long.MAX_VALUE else HISTORY_POLL_MS
