@@ -524,6 +524,51 @@ fun StyleSwitch(vm: SkyViewModel, current: MapStyle) {
     }
 }
 
+/** Opens the list of what is drawn over the map besides the base style. */
+@Composable
+fun LayersButton(open: Boolean, onClick: () -> Unit) {
+    Text(
+        if (open) "Layers ▴" else "Layers ▾",
+        color = SheetPaper,
+        fontSize = 12.sp,
+        fontWeight = FontWeight.Bold,
+        modifier = Modifier
+            .clip(RoundedCornerShape(999.dp))
+            .background(SheetPanel)
+            .border(1.dp, if (open) SheetGold else SheetLine, RoundedCornerShape(999.dp))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 10.dp, vertical = 6.dp),
+    )
+}
+
+/** One switch in the layers list. */
+class LayerChoice(val label: String, val detail: String, val on: Boolean, val onToggle: (Boolean) -> Unit)
+
+@Composable
+fun LayersPanel(choices: List<LayerChoice>) {
+    Column(
+        Modifier
+            .padding(top = 6.dp)
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .background(Color(0xF0080B10))
+            .border(1.dp, SheetLine, RoundedCornerShape(14.dp)),
+    ) {
+        for (choice in choices) {
+            Row(
+                Modifier.fillMaxWidth().clickable { choice.onToggle(!choice.on) }.padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text(choice.label, color = if (choice.on) SheetGold else SheetPaper, fontSize = 14.sp, fontWeight = FontWeight.Bold)
+                    Text(choice.detail, color = SheetMuted, fontSize = 12.sp)
+                }
+                Text(if (choice.on) "✓" else "", color = SheetGold, fontSize = 16.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(start = 8.dp))
+            }
+        }
+    }
+}
+
 /** One short credit line. The (i) opens every credit. */
 @Composable
 fun Credits(style: MapStyle, feed: String?, feedLicences: String, onAbout: () -> Unit) {

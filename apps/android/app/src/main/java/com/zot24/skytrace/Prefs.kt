@@ -1,6 +1,7 @@
 package com.zot24.skytrace
 
 import android.content.Context
+import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
@@ -14,6 +15,8 @@ internal val keyAircraft = stringSetPreferencesKey("fav_aircraft")
 internal val keyAirports = stringSetPreferencesKey("fav_airports")
 internal val keyStyle = stringPreferencesKey("map_style")
 internal val keyChips = stringSetPreferencesKey("type_chips")
+internal val keyLabels = booleanPreferencesKey("callsign_labels")
+internal val keyRadar = booleanPreferencesKey("weather_radar")
 internal val keyWidgetSnapshot = stringPreferencesKey("widget_snapshot")
 internal val keyWidgetUpdated = longPreferencesKey("widget_updated")
 internal val keyDebugSynthetic = intPreferencesKey("debug_synthetic")

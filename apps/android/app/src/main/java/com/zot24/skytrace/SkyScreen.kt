@@ -78,6 +78,7 @@ fun SkyScreen(vm: SkyViewModel = viewModel()) {
     var resultsOpen by remember { mutableStateOf(false) }
     var about by remember { mutableStateOf(false) }
     var filterOpen by remember { mutableStateOf(false) }
+    var layersOpen by remember { mutableStateOf(false) }
     var fpsLine by remember { mutableStateOf<String?>(null) }
     val hits = if (query.isBlank()) emptyList() else searchAirports(vm.airports, query)
     val showFavs = focused && query.isBlank()
@@ -116,11 +117,13 @@ fun SkyScreen(vm: SkyViewModel = viewModel()) {
     }
     val chips by vm.typeChips.collectAsState()
     val mapStyle by vm.mapStyle.collectAsState()
+    val labelsOn by vm.labelsOn.collectAsState()
     val showOverlay = BuildConfig.DEBUG && SyntheticTraffic.overlay
     val listOpen = resultsOpen || (focused && query.isBlank())
-    BackHandler(enabled = about || filterOpen || searchOpen || vm.detail != null || vm.picker.isNotEmpty() || vm.airportSheet != null) {
+    BackHandler(enabled = about || layersOpen || filterOpen || searchOpen || vm.detail != null || vm.picker.isNotEmpty() || vm.airportSheet != null) {
         when {
             about -> about = false
+            layersOpen -> layersOpen = false
             filterOpen -> filterOpen = false
             listOpen -> clearQuery()
             vm.picker.isNotEmpty() -> vm.closePicker()
@@ -180,6 +183,11 @@ fun SkyScreen(vm: SkyViewModel = viewModel()) {
             Spacer(Modifier.height(8.dp))
             Row(verticalAlignment = Alignment.CenterVertically) {
                 StyleSwitch(vm, mapStyle)
+                Spacer(Modifier.width(8.dp))
+                LayersButton(layersOpen) {
+                    layersOpen = !layersOpen
+                    if (layersOpen) hideResults()
+                }
                 vm.styleLoading?.let { loading ->
                     Text(
                         "Loading ${loading.label.lowercase()}…",
@@ -188,6 +196,13 @@ fun SkyScreen(vm: SkyViewModel = viewModel()) {
                         modifier = Modifier.padding(start = 10.dp).clip(Pill).background(Panel).padding(horizontal = 10.dp, vertical = 5.dp),
                     )
                 }
+            }
+            if (layersOpen) {
+                LayersPanel(
+                    listOf(
+                        LayerChoice("Callsign labels", "Under aircraft in the air, once zoomed in", labelsOn, vm::setLabels),
+                    ),
+                )
             }
             Spacer(Modifier.height(8.dp))
             Row(

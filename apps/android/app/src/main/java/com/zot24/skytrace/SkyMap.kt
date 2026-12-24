@@ -221,6 +221,7 @@ fun SkyMap(
                 val trailJson = StringBuilder(4 * 1024)
                 val routeJson = StringBuilder(4 * 1024)
                 val gapJson = StringBuilder(1024)
+                val labelMetrics = LabelMetrics.forDensity(mapView.resources.displayMetrics.density)
                 holder.onStyleReady = {
                     if (holder.loadedStyle == MapStyle.SATELLITE) SatellitePrefetch.maybePrefetch(mapView.context, map)
                     if (holder.callback == null) {
@@ -271,7 +272,7 @@ fun SkyMap(
                             pins.addAll(favourites)
                             pins.addAll(held)
                             // Chip and type-search changes have to rebuild the source even when nothing has moved.
-                            val signature = trailSignature(picture.trails) * 31 +
+                            val baseSignature = trailSignature(picture.trails) * 31 +
                                 routeSignature(picture.route) +
                                 routeSignature(picture.gaps) * 17 +
                                 picture.trackStamp +
@@ -279,6 +280,13 @@ fun SkyMap(
                                 vm.typeChips.value.hashCode() +
                                 (vm.typeFocusLabel?.hashCode() ?: 0)
                             projectPlanes(map, picture.planes, holder)
+                            val labels = if (zoom >= LABEL_ZOOM && vm.labelsOn.value) {
+                                placeLabels(labelSpots(picture.planes, holder.sx, holder.sy, selected, pins), labelMetrics)
+                            } else {
+                                emptySet()
+                            }
+                            // A label that comes or goes redraws the source even when no aircraft moved a pixel.
+                            val signature = baseSignature * 31 + labels.hashCode()
                             if (holder.drawn.unchanged(picture.planes, holder.sx, holder.sy, selected, signature)) {
                                 val maintained = SystemClock.elapsedRealtime()
                                 if (maintained - holder.lastMaintainMs >= 1_000L) {
@@ -294,7 +302,7 @@ fun SkyMap(
                             try {
                                 geoExecutor.execute {
                                     val built = try {
-                                        appendPlaneJson(planeJson, picture.planes, selected, held, favourites)
+                                        appendPlaneJson(planeJson, picture.planes, selected, held, favourites, labels)
                                         val planeBody = planeJson.toString()
                                         appendTrailJson(trailJson, picture.trails)
                                         appendRouteJson(routeJson, picture.route)
@@ -757,6 +765,21 @@ private fun install(style: Style, airports: List<Airport>, context: Context): Pl
         PropertyFactory.textOptional(true),
     )
     groundLabels.minZoom = GROUND_ZOOM.toFloat()
+    // Airborne callsigns. [placeLabels] picks which, so the selected aircraft and favourites win a crowded spot and no
+    // label lands on another aircraft; the map's own collision check stays on behind it.
+    val airLabels = SymbolLayer("air-labels", "planes").withFilter(Expression.eq(Expression.get("lbl"), true)).withProperties(
+        PropertyFactory.textField(Expression.get("cs")),
+        PropertyFactory.textFont(arrayOf("Noto Sans Regular")),
+        PropertyFactory.textSize(10f),
+        PropertyFactory.textColor("#E8ECF2"),
+        PropertyFactory.textHaloColor("rgba(4,6,10,0.9)"),
+        PropertyFactory.textHaloWidth(1.4f),
+        PropertyFactory.textAnchor(Property.TEXT_ANCHOR_TOP),
+        PropertyFactory.textOffset(arrayOf(0f, 1.2f)),
+        PropertyFactory.textAllowOverlap(false),
+        PropertyFactory.textOptional(true),
+    )
+    airLabels.minZoom = LABEL_ZOOM.toFloat()
     // The phone's position under the aircraft: a blue dot in a white ring, in a halo as wide as the fix is uncertain.
     style.addLayer(
         CircleLayer(ME_HALO_ID, "me").withProperties(
@@ -778,6 +801,7 @@ private fun install(style: Style, airports: List<Airport>, context: Context): Pl
     )
     style.addLayer(planes)
     style.addLayer(groundLabels)
+    style.addLayer(airLabels)
     return PlaneSymbols(planes)
 }
 

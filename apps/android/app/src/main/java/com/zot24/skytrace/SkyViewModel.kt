@@ -139,6 +139,8 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
     var metar by mutableStateOf<String?>(null)
     val mapStyle = MutableStateFlow(MapStyle.DARK)
     val typeChips = MutableStateFlow<Set<TypeChip>>(emptySet())
+    /** Callsigns under airborne aircraft from [LABEL_ZOOM] in. On until turned off in the layers control. */
+    val labelsOn = MutableStateFlow(true)
     private var pendingLink: AppLink? = null
     /** The aircraft a link named that has been asked for by address, so it is asked once. */
     private var linkAsked: String? = null
@@ -184,6 +186,7 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
             applyPrefs(prefs[keyUrl], prefs[keyAircraft], prefs[keyAirports])
             mapStyle.value = prefs[keyStyle]?.let { name -> MapStyle.entries.firstOrNull { it.name == name } } ?: MapStyle.DARK
             setChips(prefs[keyChips].orEmpty().mapNotNull { name -> TypeChip.entries.firstOrNull { it.name == name } }.toSet(), save = false)
+            labelsOn.value = prefs[keyLabels] ?: true
             if (BuildConfig.DEBUG) {
                 getApplication<Application>().skyStore.edit { it[keyDebugSynthetic] = SyntheticTraffic.planes }
             }
@@ -328,6 +331,11 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
     fun setStyle(style: MapStyle) {
         mapStyle.value = style
         viewModelScope.launch { getApplication<Application>().skyStore.edit { it[keyStyle] = style.name } }
+    }
+
+    fun setLabels(on: Boolean) {
+        labelsOn.value = on
+        viewModelScope.launch { getApplication<Application>().skyStore.edit { it[keyLabels] = on } }
     }
 
     fun toggleChip(chip: TypeChip) {

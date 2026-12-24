@@ -169,7 +169,15 @@ fun trailSignature(trails: List<List<TrailPoint>>): Int {
     return signature
 }
 
-fun appendPlaneJson(out: StringBuilder, planes: List<VisiblePlane>, selected: String?, held: Set<String>, favourites: Set<String>) {
+/** [labels] are the airborne aircraft whose callsign the map draws; see [placeLabels]. */
+fun appendPlaneJson(
+    out: StringBuilder,
+    planes: List<VisiblePlane>,
+    selected: String?,
+    held: Set<String>,
+    favourites: Set<String>,
+    labels: Set<String> = emptySet(),
+) {
     out.setLength(0)
     out.append("{\"type\":\"FeatureCollection\",\"features\":[")
     for (i in planes.indices) {
@@ -196,6 +204,8 @@ fun appendPlaneJson(out: StringBuilder, planes: List<VisiblePlane>, selected: St
         out.append(plane.hex in favourites)
         out.append(",\"gnd\":")
         out.append(isParked(plane.altFt, plane.gsKt))
+        out.append(",\"lbl\":")
+        out.append(plane.hex in labels)
         out.append(",\"cs\":\"")
         appendJsonString(out, plane.callsign.ifBlank { plane.reg })
         out.append('"')
