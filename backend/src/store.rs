@@ -446,6 +446,37 @@ mod tests {
         assert_eq!(db.execute(PURGE_FLIGHTS, [5_001]).unwrap(), 5);
     }
 
+    /// Prints what a stored leg takes, table and callsign index together.
+    #[test]
+    #[ignore = "measurement: cargo test flight_storage -- --ignored --nocapture"]
+    fn flight_storage() {
+        use crate::tracker::Write;
+        let db = testing::open();
+        let pages = |db: &Connection| db.query_row("PRAGMA page_count", [], |r| r.get::<_, i64>(0)).unwrap();
+        let page: i64 = db.query_row("PRAGMA page_size", [], |r| r.get(0)).unwrap();
+        let empty = pages(&db);
+        let legs = 100_000;
+        db.execute_batch("BEGIN").unwrap();
+        for i in 0..legs {
+            // 20,000 aircraft with 5 legs each, written at take-off and again at landing.
+            let (icao, started) = (0x400000 + (i * 7919) % 20_000, 1_800_000_000_000 + i * 86_400);
+            let opened = leg(icao, started, Some(&format!("RYR{}", i % 9_000)), 0, started + 20_000);
+            let closed = crate::flight::FlightRow {
+                status: 1,
+                landed_ms: Some(started + 7_000_000),
+                dest: Some("LEBL".into()),
+                last_ms: started + 7_000_000,
+                ..opened.clone()
+            };
+            for row in [opened, closed] {
+                testing::apply(&db, &[Write::UpsertFlight { row: Box::new(row), renamed: false }]);
+            }
+        }
+        db.execute_batch("COMMIT; VACUUM").unwrap();
+        let bytes = (pages(&db) - empty) * page;
+        println!("{legs} legs: {bytes} bytes, {} a leg", bytes / legs);
+    }
+
     #[test]
     fn the_purge_deletes_only_stays_that_ended_over_30_days_ago() {
         let db = Connection::open_in_memory().unwrap();
