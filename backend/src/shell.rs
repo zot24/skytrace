@@ -247,12 +247,45 @@ impl DurableObject for Hub {
             Route::Search { query, limit, vehicles } => {
                 respond(200, &api::search(&self.tracker.borrow(), &query, limit, vehicles, now))
             }
+            Route::AircraftFlights { icao, limit } => {
+                let rows = self.flights(store::FLIGHTS_OF_AIRCRAFT, vec![key(icao), (limit as i64).into()])?;
+                respond(200, &api::aircraft_flights(&self.tracker.borrow(), icao, rows, now))
+            }
+            Route::Flight { icao, started_ms } => {
+                let row = self.flights(store::FLIGHT_BY_KEY, vec![key(icao), started_ms.into()])?.pop();
+                let segments: Vec<api::SegmentRow> = match &row {
+                    Some(row) => {
+                        let (from_ms, to_ms) = api::flight_track_window(row, now);
+                        let sql = self.state.storage().sql();
+                        sql.exec(store::SEGMENTS_BETWEEN, vec![key(icao), to_ms.into(), from_ms.into()])?.to_array()?
+                    }
+                    None => Vec::new(),
+                };
+                match api::flight(&self.tracker.borrow(), icao, started_ms, row, &segments, now) {
+                    Some(body) => respond(200, &body),
+                    None => respond(404, &json!({ "error": format!("no flight {icao}-{started_ms}") })),
+                }
+            }
+            Route::Board { airport, kind, limit } => {
+                respond(200, &api::board(&self.tracker.borrow(), airport, kind, limit, now))
+            }
+            Route::CallsignFlights { callsigns, limit } => {
+                let mut binds: Vec<SqlStorageValue> = callsigns.iter().map(|c| c.as_str().into()).collect();
+                binds.push((limit as i64).into());
+                let rows = self.flights(&store::flights_of_callsigns(callsigns.len()), binds)?;
+                respond(200, &api::callsign_flights(&self.tracker.borrow(), &callsigns, rows, now))
+            }
+            Route::Stats => respond(200, &api::stats(&self.tracker.borrow(), now)),
         }
     }
 }
 
 impl Hub {
     fn stays(&self, query: &str, bindings: Vec<SqlStorageValue>) -> Result<Vec<StayRow>> {
+        self.state.storage().sql().exec(query, bindings)?.to_array()
+    }
+
+    fn flights(&self, query: &str, bindings: Vec<SqlStorageValue>) -> Result<Vec<FlightRow>> {
         self.state.storage().sql().exec(query, bindings)?.to_array()
     }
 

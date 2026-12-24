@@ -39,7 +39,7 @@ pub const GROUND_MAX_KT: f32 = 200.0;
 const OPEN_MIN_KT: f32 = 30.0;
 /// An airport is where a fix on the ground was when its reference point is this near. The
 /// far runway ends of the largest airports lie 6 km from it.
-const GROUND_AIRPORT_KM: f64 = 7.0;
+pub const GROUND_AIRPORT_KM: f64 = 7.0;
 /// When the take-off or landing was not heard, the first or last fix in the air names the
 /// airport if it is this near and at or below `LOW_FT`, and the aircraft was not descending
 /// (for an origin) or climbing (for a destination) faster than `LEVEL_FPM`.
@@ -545,22 +545,22 @@ impl Flights {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::model::{FixKind, SourceId, Telemetry};
     use crate::store::{self, testing};
     use crate::tracker::{StayRow, Tracker};
 
-    const T0: i64 = 1_800_000_000_000;
-    const MIN: i64 = 60_000;
-    const ICAO: Icao = Icao(0x4ca6fb);
-    const HEATHROW: (f64, f64) = (51.4707, -0.4599);
-    const BARCELONA: (f64, f64) = (41.2971, 2.0785);
+    pub(crate) const T0: i64 = 1_800_000_000_000;
+    pub(crate) const MIN: i64 = 60_000;
+    pub(crate) const ICAO: Icao = Icao(0x4ca6fb);
+    pub(crate) const HEATHROW: (f64, f64) = (51.4707, -0.4599);
+    pub(crate) const BARCELONA: (f64, f64) = (41.2971, 2.0785);
     /// 2 h 5 min from Heathrow to Barcelona, as flown.
-    const TRIP_MIN: i64 = 125;
+    pub(crate) const TRIP_MIN: i64 = 125;
 
     /// A fix in the air at `alt_ft`, or on the ground when it is `None`.
-    fn fix(at_ms: i64, at: (f64, f64), alt_ft: Option<i32>, gs_kt: f32) -> Fix {
+    pub(crate) fn fix(at_ms: i64, at: (f64, f64), alt_ft: Option<i32>, gs_kt: f32) -> Fix {
         Fix {
             source: SourceId::AdsbFi,
             icao: ICAO,
@@ -585,17 +585,17 @@ mod tests {
     type Seen = (i64, i64, Option<i64>, Option<i64>, Option<String>, Option<String>);
 
     /// A tracker fed one fix at a time, with a sweep after each, and every write it asked for.
-    struct Sim {
-        t: Tracker,
-        writes: Vec<Write>,
+    pub(crate) struct Sim {
+        pub(crate) t: Tracker,
+        pub(crate) writes: Vec<Write>,
     }
 
     impl Sim {
-        fn new() -> Sim {
+        pub(crate) fn new() -> Sim {
             Sim { t: Tracker::new(), writes: Vec::new() }
         }
 
-        fn feed(&mut self, f: Fix) {
+        pub(crate) fn feed(&mut self, f: Fix) {
             let now = f.at_ms + 1_000;
             self.t.ingest(vec![f], now);
             self.writes.extend(self.t.settle(now));
@@ -603,7 +603,7 @@ mod tests {
         }
 
         /// A sweep a minute with no fix, as the ticks of a silence.
-        fn silence(&mut self, from_ms: i64, to_ms: i64) {
+        pub(crate) fn silence(&mut self, from_ms: i64, to_ms: i64) {
             let mut now = from_ms;
             while now <= to_ms {
                 self.writes.extend(self.t.sweep(now));
@@ -629,19 +629,19 @@ mod tests {
                 .collect()
         }
 
-        fn flight_rows(&self) -> impl Iterator<Item = &FlightRow> {
+        pub(crate) fn flight_rows(&self) -> impl Iterator<Item = &FlightRow> {
             self.writes.iter().filter_map(|w| match w {
                 Write::UpsertFlight { row, .. } => Some(&**row),
                 _ => None,
             })
         }
 
-        fn latest(&self) -> &Flight {
+        pub(crate) fn latest(&self) -> &Flight {
             self.t.flights.latest(ICAO).expect("a leg")
         }
 
         /// Taxis for a minute at `place`, one fix every 10 s, ending at `until_ms`.
-        fn taxi(&mut self, place: (f64, f64), until_ms: i64) {
+        pub(crate) fn taxi(&mut self, place: (f64, f64), until_ms: i64) {
             for i in (0..=6).rev() {
                 self.feed(fix(until_ms - i * 10_000, (place.0 + i as f64 * 0.0005, place.1), None, 15.0));
             }
@@ -649,7 +649,14 @@ mod tests {
 
         /// Flies minutes `part` of a straight trip of `minutes` that left `from` at `start_ms`,
         /// one fix every 10 s: up at 2,000 ft a minute to 36,000 ft, and down again the same way.
-        fn fly(&mut self, from: (f64, f64), to: (f64, f64), start_ms: i64, minutes: i64, part: std::ops::Range<i64>) {
+        pub(crate) fn fly(
+            &mut self,
+            from: (f64, f64),
+            to: (f64, f64),
+            start_ms: i64,
+            minutes: i64,
+            part: std::ops::Range<i64>,
+        ) {
             let gs = (distance_m(from.0, from.1, to.0, to.1) / 1_852.0 / (minutes as f64 / 60.0)) as f32;
             for step in part.start * 6..part.end * 6 {
                 let k = step as f64 / (minutes * 6) as f64;
