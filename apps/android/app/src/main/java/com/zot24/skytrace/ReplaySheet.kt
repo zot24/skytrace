@@ -17,6 +17,7 @@ import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -53,10 +54,10 @@ fun ReplaySheet(vm: SkyViewModel, replay: Replay) {
             vm.replayAdvance(ms)
         }
     }
-    val summary = legSummary(leg, System.currentTimeMillis())
+    val summary = remember(leg.id) { legSummary(leg, System.currentTimeMillis()) }
     val frame = vm.replayFrame()
     val readout = frame?.let { playbackReadout(it) }
-    val clock = SimpleDateFormat("HH:mm", Locale.US)
+    val clock = remember { SimpleDateFormat("HH:mm", Locale.US) }
     SwipeSheet("replay-${leg.id}", onDismiss = { vm.closeReplay() }) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text(

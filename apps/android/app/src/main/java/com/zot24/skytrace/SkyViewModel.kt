@@ -649,9 +649,8 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
             live + VisiblePlane(GHOST_HEX, "", "", "", ghost.altFt, ghost.gsKt, ghost.headingDeg, ghost.lat, ghost.lon, 0.85f, past.silhouette)
         }
         val track = flightTrack?.takeIf { it.hex == hex }
-        val trails = if (past != null) {
-            past.runs
-        } else if (hex == null) {
+        // The live trail keeps being recorded under a replay, so it has no hole when the replay closes.
+        val own = if (hex == null) {
             emptyList()
         } else {
             val plane = fleet.one(hex, now)
@@ -659,8 +658,9 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
                 fleet.noteTrail(hex, plane.lon, plane.lat, plane.altFt, now)
                 lastTrail = now
             }
-            fleet.trailSegments(hex, now, track)
+            if (past != null) emptyList() else fleet.trailSegments(hex, now, track)
         }
+        val trails = past?.runs ?: own
         return FramePicture(
             planes,
             trails,
