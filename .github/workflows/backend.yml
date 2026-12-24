@@ -1,0 +1,64 @@
+name: Backend
+
+on:
+  pull_request:
+    paths:
+      - "backend/**"
+      - "contract/**"
+      - ".github/workflows/backend.yml"
+  push:
+    branches: [main]
+    paths:
+      - "backend/**"
+      - "contract/**"
+      - ".github/workflows/backend.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: backend-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust with the wasm target
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt,clippy --target wasm32-unknown-unknown
+          rustup default stable
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ~/.cargo/bin/worker-build
+            backend/target
+          key: backend-${{ runner.os }}-${{ hashFiles('backend/Cargo.lock') }}
+
+      - name: Test
+        run: cargo test
+
+      - name: Format
+        run: cargo fmt --check
+
+      - name: Lint for the host
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Lint for the Worker
+        run: cargo clippy --target wasm32-unknown-unknown -- -D warnings
+
+      # The build a deployment runs, from wrangler.toml. Nothing is deployed.
+      - name: Build the Worker
+        run: |
+          command -v worker-build >/dev/null || cargo install worker-build --version 0.9.0 --locked
+          worker-build --release
+          ls -l build/index_bg.wasm
