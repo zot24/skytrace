@@ -355,6 +355,8 @@ try {
   await phone.waitForFunction(() => [...document.querySelectorAll('#hits [role="option"]')].some((li) => li.textContent.includes('IBE04FR') && li.textContent.includes('parked')), null, { timeout: 10_000 });
   await phone.click('#hits [role="option"]');
   await phone.waitForFunction(() => (document.querySelector('#p-facts')?.textContent || '').includes('Parked since'), null, { timeout: 10_000 });
+  // The sheet rises 6px over 0.18 s when it opens: measure it once it has settled.
+  await phone.evaluate(() => Promise.all(document.querySelector('#panel').getAnimations().map((a) => a.finished)));
   const sheet = await phone.evaluate(() => {
     const r = document.querySelector('#panel').getBoundingClientRect();
     const foot = document.querySelector('#credits').getBoundingClientRect();
