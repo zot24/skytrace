@@ -160,6 +160,13 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
     var picker by mutableStateOf<List<PickerRow>>(emptyList())
     var airportSheet by mutableStateOf<Airport?>(null)
     var metar by mutableStateOf<String?>(null)
+    /**
+     * The open airport's board from a Skytrace backend. Null on a server without one, and before the first reply:
+     * the sheet then shows the traffic it infers from the live positions near the field.
+     */
+    var board by mutableStateOf<AirportBoard?>(null)
+    /** Said in the airport sheet when a board row's aircraft could not be found. */
+    var boardNote by mutableStateOf<String?>(null)
     val mapStyle = MutableStateFlow(MapStyle.DARK)
     val typeChips = MutableStateFlow<Set<TypeChip>>(emptySet())
     /** Callsigns under airborne aircraft from [LABEL_ZOOM] in. On until turned off in the layers control. */
@@ -722,6 +729,13 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
             }
         }
         launch {
+            snapshotFlow { airportSheet?.icao }.collectLatest { icao ->
+                board = null
+                boardNote = null
+                if (icao != null) pollWhileStarted(lifecycle) { fetchBoard(icao) }
+            }
+        }
+        launch {
             pollWhileStarted(lifecycle) {
                 delay(5_000L)
                 WidgetSync.refresh(getApplication(), fleet.snapshotFor(fleet.snapshot().keys, System.currentTimeMillis()))
@@ -850,6 +864,45 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
             refreshTrackLine(now)
         }
         return if (legs == null) Long.MAX_VALUE else FLIGHTS_POLL_MS
+    }
+
+    /**
+     * The open airport's board, asked again every minute. A 4xx or a body that is not a board means this backend
+     * has none, or does not know the airport, so it stops and the sheet keeps its own inferred lists.
+     */
+    private suspend fun fetchBoard(icao: String): Long {
+        if (!onSkytrace()) return Long.MAX_VALUE
+        val url = boardUrl(baseUrl, icao) ?: return Long.MAX_VALUE
+        val (code, body) = getText(url) ?: return BOARD_POLL_MS
+        if (code >= 500) return BOARD_POLL_MS
+        val parsed = if (code in 200..299) withContext(Dispatchers.Default) { parseBoard(body, icao) } else null
+        if (airportSheet?.icao == icao) board = parsed
+        return if (parsed == null) Long.MAX_VALUE else BOARD_POLL_MS
+    }
+
+    /**
+     * Opens an aircraft a board row names. One that left hours ago is nowhere near the map's view, so it is asked
+     * for by address, as a shared link is.
+     */
+    fun openBoardRow(hex: String) {
+        boardNote = null
+        val plane = fleet.one(hex, System.currentTimeMillis())
+        if (plane != null) {
+            airportSheet = null
+            focusAircraft(hex, if (isOnGround(plane.altFt, plane.gsKt)) 11.0 else 7.0)
+            return
+        }
+        val from = airportSheet?.icao
+        viewModelScope.launch {
+            val row = fetchFeed(hexesUrl(baseUrl, listOf(hex)))?.second?.rows?.firstOrNull { it.hex == hex }
+            if (airportSheet?.icao != from) return@launch
+            if (row == null) {
+                boardNote = "That aircraft is not being heard right now."
+                return@launch
+            }
+            airportSheet = null
+            openRow(row)
+        }
     }
 
     /**

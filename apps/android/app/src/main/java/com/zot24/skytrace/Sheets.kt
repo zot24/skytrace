@@ -403,6 +403,8 @@ fun AirportSheet(vm: SkyViewModel, airport: Airport, favourite: Boolean) {
         }
     }
     val traffic = remember(airport.icao, tick) { vm.airportTraffic(airport, System.currentTimeMillis()) }
+    // The backend's board when it has one for this airport, or else what the live positions near the field suggest.
+    val board = vm.board?.takeIf { it.icao == airport.icao }
     SwipeSheet(airport.icao, onDismiss = { vm.closeAirport() }) {
         SheetTitle(
             listOf(airport.iata, airport.icao).filter { it.isNotBlank() }.joinToString(" · "),
@@ -420,7 +422,11 @@ fun AirportSheet(vm: SkyViewModel, airport: Airport, favourite: Boolean) {
         Spacer(Modifier.height(6.dp))
         WeatherBlock(vm.metar)
         Spacer(Modifier.height(8.dp))
-        val tabs = listOf("Departures ${traffic.departures.size}", "Arrivals ${traffic.arrivals.size}", "Ground ${traffic.ground.size}")
+        val tabs = if (board != null) {
+            listOf("Departures ${board.departureCount}", "Arrivals ${board.arrivalCount}", "Ground ${board.groundCount}")
+        } else {
+            listOf("Departures ${traffic.departures.size}", "Arrivals ${traffic.arrivals.size}", "Ground ${traffic.ground.size}")
+        }
         Row(Modifier.horizontalScroll(rememberScrollState())) {
             tabs.forEachIndexed { index, label ->
                 Text(
@@ -437,12 +443,16 @@ fun AirportSheet(vm: SkyViewModel, airport: Airport, favourite: Boolean) {
                 )
             }
         }
+        Spacer(Modifier.height(4.dp))
+        if (board != null) {
+            BoardList(vm, board, tab)
+            return@SwipeSheet
+        }
         val rows = when (tab) {
             0 -> traffic.departures
             1 -> traffic.arrivals
             else -> traffic.ground
         }
-        Spacer(Modifier.height(4.dp))
         if (rows.isEmpty()) Text("Nothing right now", color = SheetMuted, fontSize = 13.sp, modifier = Modifier.padding(vertical = 6.dp))
         for (row in rows.take(5)) {
             Row(Modifier.fillMaxWidth().clickable { vm.pick(row.hex) }.padding(vertical = 5.dp)) {
@@ -454,6 +464,50 @@ fun AirportSheet(vm: SkyViewModel, airport: Airport, favourite: Boolean) {
         }
         Text("Inferred from live positions near the field. No schedule data.", color = SheetMuted, fontSize = 10.sp)
     }
+}
+
+/** How many rows of a board fit in the sheet without scrolling it off the map. */
+private const val BOARD_SHOWN = 6
+
+/** One list of the backend's board: observed flights with their times, or the aircraft on the ground now. */
+@Composable
+private fun ColumnScope.BoardList(vm: SkyViewModel, board: AirportBoard, tab: Int) {
+    val now = System.currentTimeMillis()
+    val rows = when (tab) {
+        0 -> board.departures.map { departureRow(it) }
+        1 -> board.arrivals.map { arrivalRow(it) }
+        else -> board.ground.map { groundRow(it, now) }
+    }
+    val total = when (tab) {
+        0 -> board.departureCount
+        1 -> board.arrivalCount
+        else -> board.groundCount
+    }
+    val hours = board.windowMs / 3_600_000L
+    if (rows.isEmpty()) {
+        Text(if (tab == 2) "Nothing heard on the ground" else "None observed in the last $hours h", color = SheetMuted, fontSize = 13.sp, modifier = Modifier.padding(vertical = 6.dp))
+    }
+    Column(Modifier.heightIn(max = (LocalConfiguration.current.screenHeightDp * 0.3f).dp).verticalScroll(rememberScrollState())) {
+        for (row in rows) {
+            Row(Modifier.fillMaxWidth().clickable { vm.openBoardRow(row.hex) }.padding(vertical = 5.dp)) {
+                Text(row.title, color = SheetGold, fontSize = 13.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.width(84.dp))
+                Text(row.type, color = SheetPaper, fontSize = 13.sp, maxLines = 1, modifier = Modifier.width(48.dp))
+                Text(row.line, color = SheetMuted, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                Text(row.time, color = SheetPaper, fontSize = 13.sp, maxLines = 1)
+            }
+        }
+    }
+    vm.boardNote?.let { Text(it, color = SheetAlert, fontSize = 11.sp) }
+    val more = if (total > rows.size) "Showing ${rows.size} of $total. " else ""
+    Text(
+        more + if (tab == 2) {
+            "Aircraft heard on the ground here. No schedule data."
+        } else {
+            "Take-offs and landings observed in the last $hours h. No schedule data: a flight on its way here is not listed."
+        },
+        color = SheetMuted,
+        fontSize = 10.sp,
+    )
 }
 
 /** One control for aircraft kinds. The list can grow without becoming a horizontal scroll. */
