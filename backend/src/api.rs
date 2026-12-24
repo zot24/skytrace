@@ -1189,12 +1189,22 @@ fn on_the_ground_at(airport: AirportId, lat: f64, lon: f64) -> bool {
         && airports::nearest(lat, lon, GROUND_AIRPORT_KM).is_some_and(|(id, _)| id == airport)
 }
 
-/// Where an aircraft is on the ground now: parked, or else heard there in the last 180 s.
-/// With when it got there, for the order of the list. Vehicles and transmitters are left out.
-fn on_the_ground(c: &Craft, now_ms: i64) -> Option<(f64, f64, i64, Value)> {
+/// When an aircraft got to where it is on the ground at `airport`: parked, or else heard
+/// there in the last 180 s. Vehicles and transmitters are left out. This runs for every
+/// aircraft held, so it builds nothing.
+fn on_the_ground_since(c: &Craft, airport: AirportId, now_ms: i64) -> Option<i64> {
     if c.class() != Class::Aircraft {
         return None;
     }
+    let (lat, lon, since_ms) = match parked_stand(c, now_ms) {
+        Some(stand) => (stand.anchor.0, stand.anchor.1, stand.since_ms),
+        None => c.served().filter(|f| f.ground && is_live(c, now_ms)).map(|f| (f.lat, f.lon, f.at_ms))?,
+    };
+    on_the_ground_at(airport, lat, lon).then_some(since_ms)
+}
+
+/// The board's row of an aircraft that `on_the_ground_since` found.
+fn ground_row(c: &Craft, now_ms: i64) -> Option<Value> {
     let names = |state: &str| {
         let mut row = Map::new();
         row.insert("icao".into(), json!(c.icao));
@@ -1211,7 +1221,7 @@ fn on_the_ground(c: &Craft, now_ms: i64) -> Option<(f64, f64, i64, Value)> {
         row.insert("lon".into(), json!(stand.anchor.1));
         row.insert("since_ms".into(), json!(stand.since_ms));
         row.insert("last_seen_ms".into(), json!(stand.last_seen_ms));
-        return Some((stand.anchor.0, stand.anchor.1, stand.since_ms, Value::Object(row)));
+        return Some(Value::Object(row));
     }
     let f = c.served().filter(|f| f.ground && is_live(c, now_ms))?;
     let mut row = names("active");
@@ -1219,7 +1229,7 @@ fn on_the_ground(c: &Craft, now_ms: i64) -> Option<(f64, f64, i64, Value)> {
     row.insert("lon".into(), json!(f.lon));
     row.insert("last_seen_ms".into(), json!(f.at_ms));
     row.insert("gs_kt".into(), json!(f.gs_kt.map(round1)));
-    Some((f.lat, f.lon, f.at_ms, Value::Object(row)))
+    Some(Value::Object(row))
 }
 
 /// `/v1/airports/{code}/board`: the legs that landed at an airport and those that left it,
@@ -1234,22 +1244,22 @@ pub fn board(t: &Tracker, airport: AirportId, kind: Option<BoardKind>, limit: us
     arrivals.sort_unstable_by_key(|f| (std::cmp::Reverse(arrived_ms(f)), f.icao));
     let mut departures: Vec<&Flight> = t.flights.all().filter(|f| f.origin == Some(airport)).collect();
     departures.sort_unstable_by_key(|f| (std::cmp::Reverse(left_ms(f)), f.icao));
-    let mut ground: Vec<(i64, Icao, Value)> = t
-        .crafts()
-        .filter_map(|c| {
-            let (lat, lon, since_ms, mut row) = on_the_ground(c, now_ms)?;
-            if !on_the_ground_at(airport, lat, lon) {
-                return None;
-            }
+    let mut ground: Vec<(i64, &Craft)> =
+        t.crafts().filter_map(|c| Some((on_the_ground_since(c, airport, now_ms)?, c))).collect();
+    ground.sort_unstable_by_key(|(since_ms, c)| (std::cmp::Reverse(*since_ms), c.icao));
+    // Only the rows listed are built: the rest are counted.
+    let ground_rows = |limit: usize| -> Vec<Value> {
+        let rows = ground.iter().take(limit).filter_map(|(_, c)| {
+            let mut row = ground_row(c, now_ms)?;
             // The leg that brought it here, when that is its latest.
             let brought = t.flights.latest(c.icao).filter(|f| f.dest == Some(airport) && f.status == Status::Landed);
             if let Some(f) = brought {
                 row["flight"] = flight_json(f);
             }
-            Some((since_ms, c.icao, row))
-        })
-        .collect();
-    ground.sort_unstable_by_key(|(since_ms, icao, _)| (std::cmp::Reverse(*since_ms), *icao));
+            Some(row)
+        });
+        rows.collect()
+    };
     let mut body = Map::new();
     body.insert("now_ms".into(), json!(now_ms));
     body.insert("airport".into(), airport_json(airport));
@@ -1261,7 +1271,7 @@ pub fn board(t: &Tracker, airport: AirportId, kind: Option<BoardKind>, limit: us
         let list = match k {
             BoardKind::Arrivals => listed(std::mem::take(&mut arrivals)),
             BoardKind::Departures => listed(std::mem::take(&mut departures)),
-            BoardKind::Ground => json!(ground.iter().take(limit).map(|g| &g.2).collect::<Vec<_>>()),
+            BoardKind::Ground => json!(ground_rows(limit)),
         };
         body.insert(k.name().into(), list);
     }
@@ -2199,6 +2209,13 @@ mod tests {
             let total = search(&t, &query, 10, false, t0)["total"].clone();
             println!("search {q:>7} over 23,000 aircraft, {total} matches: {:?} per call", started.elapsed() / n);
         }
+        // A board looks at every aircraft on the ground, and builds rows only for its own.
+        let heathrow = airports::find("EGLL").unwrap();
+        let started = std::time::Instant::now();
+        for _ in 0..20 {
+            std::hint::black_box(board(&t, heathrow, Some(BoardKind::Arrivals), 50, t0));
+        }
+        println!("board with 10,000 parked aircraft elsewhere: {:?} per call", started.elapsed() / 20);
     }
 
     #[test]
