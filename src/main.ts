@@ -31,7 +31,7 @@ declare global {
 type Open = { kind: 'aircraft'; hex: string } | { kind: 'airport'; airport: Airport } | { kind: 'list' } | null;
 
 const started = performance.now();
-const api = apiBase(location.search, import.meta.env.VITE_SKYTRACE_API as string | undefined);
+const api = apiBase(location.search, import.meta.env.VITE_SKYTRACE_API as string | undefined, import.meta.env.DEV);
 const params = new URLSearchParams(location.search);
 const syntheticCount = Math.max(0, Math.min(50_000, Math.floor(Number(params.get('synthetic')) || 0)));
 const reduced = matchMedia('(prefers-reduced-motion: reduce)');

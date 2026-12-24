@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { apiBase, cleanBase, DEFAULT_API } from '../src/config.ts';
+import { apiBase, cleanBase, DEFAULT_API, isLocal } from '../src/config.ts';
 import { angleBetween, bearing, deadReckon, distanceNm, queryPath, viewQuery } from '../src/geo.ts';
 import { categoryKind, groupOf, kindFor } from '../src/kinds.ts';
 import { altitudeRgb, bandOf } from '../src/altitude.ts';
@@ -15,6 +15,19 @@ test('api base: query beats build value beats default', () => {
   assert.equal(apiBase('?api=http://127.0.0.1:8789/', 'https://b.example'), 'http://127.0.0.1:8789');
   assert.equal(apiBase('?api=javascript:alert(1)', 'https://b.example'), 'https://b.example');
   assert.equal(apiBase('?api=nonsense', ''), DEFAULT_API);
+});
+
+test('api base: a link cannot name a backend on another machine', () => {
+  // The app sends the backend where the map is, so only a local one is taken from a link.
+  for (const far of ['https://evil.example', 'http://192.168.1.10:8789', 'https://localhost.evil.example', 'https://test', 'http://127.0.0.1.evil.example']) {
+    assert.equal(apiBase(`?api=${encodeURIComponent(far)}`, 'https://b.example'), 'https://b.example', far);
+    assert.equal(isLocal(far), false, far);
+  }
+  for (const near of ['http://localhost:8789', 'http://127.0.0.1:8789', 'http://[::1]:8789', 'http://backend.test', 'http://api.localhost:3000']) {
+    assert.equal(apiBase(`?api=${encodeURIComponent(near)}`, 'https://b.example'), near, near);
+  }
+  // `npm run dev` takes any.
+  assert.equal(apiBase('?api=https://staging.example', undefined, true), 'https://staging.example');
 });
 
 test('api base drops credentials, query and fragment', () => {
