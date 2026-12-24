@@ -25,6 +25,8 @@
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
+                <!-- So a shared flight link tapped in a browser or a chat opens here. A link only selects an aircraft or an airport. -->
+                <category android:name="android.intent.category.BROWSABLE" />
                 <data android:scheme="skytrace" />
             </intent-filter>
         </activity>

@@ -159,18 +159,39 @@ fun FlightSheet(vm: SkyViewModel, detail: PlaneDetail, favourite: Boolean) {
             }
         }
         Spacer(Modifier.height(10.dp))
-        Text(
-            if (following) "Following · tap to stop" else "Follow",
-            color = if (following) SheetInk else SheetGold,
-            fontWeight = FontWeight.Bold,
-            fontSize = 14.sp,
-            modifier = Modifier
-                .clip(RoundedCornerShape(999.dp))
-                .background(if (following) SheetGold else Color.Transparent)
-                .border(1.dp, SheetGold, RoundedCornerShape(999.dp))
-                .clickable { vm.toggleFollow() }
-                .padding(horizontal = 16.dp, vertical = 8.dp),
-        )
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                if (following) "Following · tap to stop" else "Follow",
+                color = if (following) SheetInk else SheetGold,
+                fontWeight = FontWeight.Bold,
+                fontSize = 14.sp,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(if (following) SheetGold else Color.Transparent)
+                    .border(1.dp, SheetGold, RoundedCornerShape(999.dp))
+                    .clickable { vm.toggleFollow() }
+                    .padding(horizontal = 16.dp, vertical = 8.dp),
+            )
+            Spacer(Modifier.width(8.dp))
+            val context = LocalContext.current
+            Text(
+                "Share",
+                color = SheetPaper,
+                fontWeight = FontWeight.Bold,
+                fontSize = 14.sp,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(999.dp))
+                    .border(1.dp, SheetLine, RoundedCornerShape(999.dp))
+                    .clickable {
+                        val send = Intent(Intent.ACTION_SEND)
+                            .setType("text/plain")
+                            .putExtra(Intent.EXTRA_SUBJECT, detail.title)
+                            .putExtra(Intent.EXTRA_TEXT, shareText(detail, vm.route?.label))
+                        runCatching { context.startActivity(Intent.createChooser(send, "Share ${detail.title}")) }
+                    }
+                    .padding(horizontal = 16.dp, vertical = 8.dp),
+            )
+        }
     }
 }
 

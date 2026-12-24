@@ -139,7 +139,9 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
     var metar by mutableStateOf<String?>(null)
     val mapStyle = MutableStateFlow(MapStyle.DARK)
     val typeChips = MutableStateFlow<Set<TypeChip>>(emptySet())
-    private var pendingLink: String? = null
+    private var pendingLink: AppLink? = null
+    /** The aircraft a link named that has been asked for by address, so it is asked once. */
+    private var linkAsked: String? = null
     private val metarCache = HashMap<String, Pair<Long, String>>()
     var airports by mutableStateOf<List<Airport>>(emptyList())
     val favouriteAircraft = MutableStateFlow<Set<String>>(emptySet())
@@ -253,8 +255,9 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
      * Puts a search result on the map, selects it and moves there, wherever it is. A parked one rests at its stand. A
      * quiet one, too old for the map to draw as flying, rests at its last fix until the selection moves on.
      */
-    fun openResult(result: SearchResult) {
-        val row = result.row
+    fun openResult(result: SearchResult) = openRow(result.row)
+
+    private fun openRow(row: PlaneRow) {
         val now = System.currentTimeMillis()
         val drawable = row.parkedSinceMs > 0L || now - row.fixAtMs < DROP_MS
         val held = fleet.fixAt(row.hex)
@@ -366,32 +369,44 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
         planeSymbols?.setPlaneFilter(expression)
     }
 
-    /** skytrace://airport/ICAO or skytrace://aircraft/hex, from the widget. */
+    /** skytrace://airport/ICAO or skytrace://aircraft/hex, from the widget or a shared flight. */
     fun openLink(uri: String?) {
-        if (uri.isNullOrBlank()) return
-        pendingLink = uri
+        pendingLink = parseAppLink(uri) ?: return
+        linkAsked = null
         applyPendingLink()
     }
 
+    /**
+     * Opens the waiting link once what it names is known. A shared aircraft is usually somewhere the map is not
+     * showing, so it is asked for by address once; until that answers, or if it fails, the link waits for the
+     * aircraft to turn up in the area feed, as a widget link always has.
+     */
     private fun applyPendingLink() {
-        val uri = pendingLink ?: return
-        val parts = uri.removePrefix("skytrace://").split('/')
-        if (parts.size != 2) {
-            pendingLink = null
-            return
-        }
-        when (parts[0]) {
-            "airport" -> {
-                val airport = airports.firstOrNull { it.icao == parts[1] } ?: return
+        when (val link = pendingLink ?: return) {
+            is AppLink.AirportLink -> {
+                val airport = airports.firstOrNull { it.icao == link.icao } ?: return
                 pendingLink = null
                 focusAirport(airport)
             }
-            "aircraft" -> {
-                if (fleet.one(parts[1], System.currentTimeMillis()) == null) return
-                pendingLink = null
-                focusAircraft(parts[1])
+            is AppLink.AircraftLink -> {
+                if (fleet.one(link.hex, System.currentTimeMillis()) != null) {
+                    pendingLink = null
+                    focusAircraft(link.hex)
+                    return
+                }
+                if (linkAsked == link.hex) return
+                linkAsked = link.hex
+                viewModelScope.launch {
+                    prefsLoaded.await()
+                    // On a cold start the reply can beat the map, and a camera move nobody collects is lost.
+                    camera.subscriptionCount.first { it > 0 }
+                    val row = fetchFeed(hexesUrl(baseUrl, listOf(link.hex)))?.second?.rows?.firstOrNull { it.hex == link.hex }
+                    if (row != null && pendingLink == link) {
+                        pendingLink = null
+                        openRow(row)
+                    }
+                }
             }
-            else -> pendingLink = null
         }
     }
 
