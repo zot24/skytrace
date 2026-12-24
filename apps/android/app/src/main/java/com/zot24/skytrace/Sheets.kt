@@ -1,7 +1,10 @@
 package com.zot24.skytrace
 
+import android.content.Intent
+import android.net.Uri
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.animateContentSize
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -13,6 +16,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.foundation.layout.height
@@ -28,12 +32,17 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -124,20 +133,29 @@ fun FlightSheet(vm: SkyViewModel, detail: PlaneDetail, favourite: Boolean) {
             Text(detail.seen, color = SheetMuted, fontSize = 12.sp, modifier = Modifier.padding(top = 6.dp))
         }
         if (expanded) {
+            // Looked up only now, so a tap on an aircraft that is never expanded asks the photo API nothing.
+            LaunchedEffect(detail.hex) { vm.loadPhoto(detail.hex) }
             Spacer(Modifier.height(8.dp))
-            vm.profile?.let { profile ->
-                ProfileChart(profile)
-                Spacer(Modifier.height(8.dp))
-            }
-            SheetFact("Type", detail.type)
-            SheetFact("Registration", detail.reg)
-            SheetFact("Heading", detail.heading)
-            detail.vertical?.let { SheetFact("Vertical rate", it) }
-            detail.squawk?.let { SheetFact("Squawk", it, if (detail.emergency != null) SheetAlert else SheetPaper) }
-            vm.route?.let { route ->
-                if (route.label.count { it == '→' } > 1) SheetFact("Stops", route.label)
-                route.note?.let { Text(it, color = SheetMuted, fontSize = 11.sp) }
-                Text(route.credit.line, color = SheetMuted, fontSize = 10.sp, modifier = Modifier.padding(top = 2.dp))
+            // The photo, chart and facts can be taller than the screen has room for, so they scroll under the header.
+            Column(Modifier.heightIn(max = (LocalConfiguration.current.screenHeightDp * 0.42f).dp).verticalScroll(rememberScrollState())) {
+                vm.photo?.takeIf { vm.photoHex == detail.hex }?.let { photo ->
+                    PhotoBlock(vm, photo)
+                    Spacer(Modifier.height(8.dp))
+                }
+                vm.profile?.let { profile ->
+                    ProfileChart(profile)
+                    Spacer(Modifier.height(8.dp))
+                }
+                SheetFact("Type", detail.type)
+                SheetFact("Registration", detail.reg)
+                SheetFact("Heading", detail.heading)
+                detail.vertical?.let { SheetFact("Vertical rate", it) }
+                detail.squawk?.let { SheetFact("Squawk", it, if (detail.emergency != null) SheetAlert else SheetPaper) }
+                vm.route?.let { route ->
+                    if (route.label.count { it == '→' } > 1) SheetFact("Stops", route.label)
+                    route.note?.let { Text(it, color = SheetMuted, fontSize = 11.sp) }
+                    Text(route.credit.line, color = SheetMuted, fontSize = 10.sp, modifier = Modifier.padding(top = 2.dp))
+                }
             }
         }
         Spacer(Modifier.height(10.dp))
@@ -154,6 +172,36 @@ fun FlightSheet(vm: SkyViewModel, detail: PlaneDetail, favourite: Boolean) {
                 .padding(horizontal = 16.dp, vertical = 8.dp),
         )
     }
+}
+
+/**
+ * The aircraft's photo from Planespotters.net, shown the way its Photo API terms ask: the photographer is credited in
+ * text right under it, and a tap on the photo opens its page there, at the link the API gave. The bitmap lives in this
+ * composable only, so it is dropped as soon as the photo is off screen, and fetched again the next time.
+ */
+@Composable
+private fun PhotoBlock(vm: SkyViewModel, photo: AircraftPhoto) {
+    val context = LocalContext.current
+    val image by produceState<ImageBitmap?>(null, photo.imageUrl) { value = vm.photoImage(photo) }
+    val shown = image ?: return
+    val open = { runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(photo.link))) }; Unit }
+    Image(
+        shown,
+        contentDescription = "Photo of this aircraft by ${photo.photographer}. Opens it on Planespotters.net.",
+        contentScale = ContentScale.FillWidth,
+        modifier = Modifier
+            .fillMaxWidth()
+            .aspectRatio(photo.width.toFloat() / photo.height.toFloat())
+            .clip(RoundedCornerShape(10.dp))
+            .clickable(onClick = open),
+    )
+    Text(
+        "${photo.credit} · tap the photo to open it",
+        color = SheetMuted,
+        fontSize = 11.sp,
+        maxLines = 2,
+        modifier = Modifier.clickable(onClick = open).padding(top = 3.dp),
+    )
 }
 
 /** Squawk 7500, 7600 or 7700, or an emergency the aircraft declared. Shown whether or not the sheet is expanded. */
@@ -471,6 +519,7 @@ fun Credits(style: MapStyle, feed: String?, feedLicences: String, onAbout: () ->
                 "Airline codes for flight numbers: VRS standing data (CC0)",
                 "Airports: OurAirports (public domain)",
                 "METAR: NOAA Aviation Weather Center (public domain)",
+                "Aircraft photos: Planespotters.net photo API. Each photo is © its photographer, named under it; tap a photo to open it there",
                 "Aircraft icons based on Pinhead by Quincy Morgan (CC0 1.0)",
             )
             for (line in lines) Text(line, color = SheetPaper, fontSize = 12.sp, lineHeight = 17.sp, modifier = Modifier.padding(vertical = 3.dp))

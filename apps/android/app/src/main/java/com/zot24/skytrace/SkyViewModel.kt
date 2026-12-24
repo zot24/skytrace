@@ -8,6 +8,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.core.stringSetPreferencesKey
@@ -46,6 +47,9 @@ const val DEFAULT_BASE = "https://skytrace.skylog.lat"
 const val USER_AGENT = "skytrace-android (github.com/zot24/skytrace)"
 
 private const val COUNT_TAG = "skytrace-count"
+
+/** A thumbnail is tens of kilobytes; anything far larger is not one. */
+private const val MAX_PHOTO_BYTES = 2 * 1024 * 1024
 
 data class ViewBox(val south: Double, val north: Double, val west: Double, val east: Double)
 
@@ -167,6 +171,10 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
     private var lastSavedCamera: String? = null
     private var cameraWritable = false
     private val http = OkHttpClient.Builder().callTimeout(20, TimeUnit.SECONDS).build()
+    /** The open aircraft's photo and whose it is. Asked for only once the sheet is expanded. See [AircraftPhoto] for the terms. */
+    var photo by mutableStateOf<AircraftPhoto?>(null)
+    var photoHex by mutableStateOf<String?>(null)
+    private val photoCache = PhotoCache()
 
     init {
         viewModelScope.launch {
@@ -384,6 +392,53 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
                 focusAircraft(parts[1])
             }
             else -> pendingLink = null
+        }
+    }
+
+    /** Looks up [hex]'s photo once per selection. The reply stays in memory for a day; nothing is written to storage. */
+    fun loadPhoto(hex: String) {
+        if (photoHex == hex) return
+        photoHex = hex
+        photo = null
+        val url = photoUrl(hex, fleet.one(hex, System.currentTimeMillis())?.reg.orEmpty()) ?: return
+        val cached = photoCache.get(url, System.currentTimeMillis())
+        if (cached != null) {
+            photo = (cached as? PhotoReply.Found)?.photo
+            return
+        }
+        viewModelScope.launch {
+            val reply = withContext(Dispatchers.IO) {
+                try {
+                    val request = Request.Builder().url(url).header("Accept", "application/json").header("User-Agent", PHOTO_USER_AGENT).build()
+                    http.newCall(request).execute().use { response ->
+                        if (response.isSuccessful) parsePhoto(response.body?.string().orEmpty()) else PhotoReply.Failed
+                    }
+                } catch (_: Exception) {
+                    PhotoReply.Failed
+                }
+            }
+            photoCache.put(url, reply, System.currentTimeMillis())
+            if (photoHex != hex) return@launch
+            photo = (reply as? PhotoReply.Found)?.photo
+            // A failed lookup is asked again the next time the sheet is expanded.
+            if (reply == PhotoReply.Failed) photoHex = null
+        }
+    }
+
+    /**
+     * The image itself, fetched by this phone straight from the URL the API returned. It goes from the network
+     * into a bitmap in memory: this client has no cache, and the caller drops the bitmap when the photo leaves the screen.
+     */
+    suspend fun photoImage(photo: AircraftPhoto): androidx.compose.ui.graphics.ImageBitmap? = withContext(Dispatchers.IO) {
+        try {
+            val request = Request.Builder().url(photo.imageUrl).header("User-Agent", PHOTO_USER_AGENT).build()
+            http.newCall(request).execute().use { response ->
+                val bytes = if (response.isSuccessful) response.body?.bytes() else null
+                if (bytes == null || bytes.size > MAX_PHOTO_BYTES) return@use null
+                android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
+            }
+        } catch (_: Exception) {
+            null
         }
     }
 
