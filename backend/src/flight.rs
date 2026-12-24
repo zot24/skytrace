@@ -55,6 +55,9 @@ const NEAR_GROUND_KM: f64 = 50.0;
 /// Closed legs stay in memory this long, for the airport boards and so that a leg lost
 /// over an ocean is taken up again when the aircraft is heard on the other side.
 pub const RECENT_MS: i64 = 12 * HOUR_MS;
+/// A leg writes a change of callsign at most this often after its first. Two feeds that
+/// name one aircraft differently would otherwise rename it at every poll.
+pub const RENAME_EVERY_MS: i64 = 10 * 60_000;
 /// Distance is summed in steps of at least this, so position noise does not add up.
 const STEP_M: f64 = 500.0;
 /// A step faster than this, about Mach 3, is a bad position and adds no distance.
@@ -177,6 +180,8 @@ pub struct Flight {
     resumable: bool,
     /// The callsign changed since the row was written.
     renamed: bool,
+    /// When a change of callsign was last written.
+    renamed_ms: Option<i64>,
     /// Put back after a restart and not heard since. Its last fix is the one of its row,
     /// from when the leg was last written, which is usually the take-off.
     unheard: bool,
@@ -245,6 +250,7 @@ impl Flight {
             heard_ms: now_ms.max(r.last_ms),
             resumable: status == Status::Lost,
             renamed: false,
+            renamed_ms: None,
             unheard: true,
         })
     }
@@ -291,6 +297,7 @@ impl Flight {
             heard_ms: at_ms,
             resumable: false,
             renamed: false,
+            renamed_ms: None,
             unheard: false,
         };
         flight.advance(fix);
@@ -325,28 +332,46 @@ impl Flight {
         (self.heard_ms, self.unheard) = (fix.at_ms, false);
     }
 
-    /// Takes the aircraft's names. Returns true when the callsign changed.
-    fn name(&mut self, who: &Who) -> bool {
+    /// Takes the aircraft's names.
+    fn name(&mut self, who: &Who) {
         if self.reg.is_none() {
             self.reg = who.reg.map(str::to_string);
         }
         if self.type_code.is_none() {
             self.type_code = who.type_code.map(str::to_string);
         }
-        if who.callsign.is_none() || who.callsign == self.callsign.as_deref() {
-            return false;
+        if who.callsign.is_some() && who.callsign != self.callsign.as_deref() {
+            self.callsign = who.callsign.map(str::to_string);
+            self.renamed = true;
         }
-        self.callsign = who.callsign.map(str::to_string);
-        self.renamed = true;
-        true
+    }
+
+    /// True when a change of callsign waits to be written and the last one was written
+    /// `RENAME_EVERY_MS` ago or more. The first is due at once.
+    fn rename_due(&mut self, now_ms: i64) -> bool {
+        let due = self.renamed && self.renamed_ms.is_none_or(|at| now_ms - at >= RENAME_EVERY_MS);
+        if due {
+            self.renamed_ms = Some(now_ms);
+        }
+        due
+    }
+
+    /// When the leg was last known to be flying. For a leg put back after a restart and not
+    /// heard since, that is when the instance before was last running, `down_from_ms`: it
+    /// held the leg in the air until then, though the row is older.
+    fn known_ms(&self, down_from_ms: i64) -> i64 {
+        if self.unheard { self.last_ms.max(down_from_ms) } else { self.last_ms }
     }
 
     /// True when the silence before `fix` was too slow to have been spent flying.
-    fn stopped_before(&self, fix: &Fix) -> bool {
-        let gap_ms = fix.at_ms - self.last_ms;
-        if gap_ms <= GAP_MS {
+    fn stopped_before(&self, fix: &Fix, down_from_ms: i64) -> bool {
+        // Only the time nothing was running counts as silence for a leg put back after a
+        // restart. Its row may say it was by its take-off half an hour ago, and a hold or a
+        // circuit is still there.
+        if fix.at_ms - self.known_ms(down_from_ms) <= GAP_MS {
             return false;
         }
+        let gap_ms = fix.at_ms - self.last_ms;
         let speeds: Vec<f64> = [self.last_gs_kt, fix.gs_kt].into_iter().flatten().map(f64::from).collect();
         if speeds.is_empty() {
             return false;
@@ -379,6 +404,9 @@ pub struct Flights {
     /// The UTC day `opened` counts.
     day: i64,
     opened: u32,
+    /// When the instance before a restart was last known to run: the newest fix of the rows
+    /// put back. Legs open and close every few seconds, so it is close to when it stopped.
+    down_from_ms: i64,
 }
 
 impl Flights {
@@ -419,6 +447,7 @@ impl Flights {
         if fix.gs_kt.is_some_and(|gs| gs > GROUND_MAX_KT) {
             return;
         }
+        let down_from_ms = self.down_from_ms;
         let Some(f) = self.current.get_mut(&fix.icao) else { return };
         if fix.at_ms <= f.last_ms {
             return;
@@ -428,7 +457,7 @@ impl Flights {
             Status::Landed => f.resumable = false,
             Status::Airborne if f.takeoff_ms.is_some_and(|off| fix.at_ms - off < MIN_AIR_MS) => {}
             Status::Airborne | Status::Lost => {
-                let seen = f.status == Status::Airborne && fix.at_ms - f.last_ms <= GAP_MS;
+                let seen = f.status == Status::Airborne && fix.at_ms - f.known_ms(down_from_ms) <= GAP_MS;
                 f.add_distance(fix.lat, fix.lon, fix.at_ms, true);
                 if seen {
                     f.landed_ms = Some(fix.at_ms);
@@ -455,12 +484,12 @@ impl Flights {
             None => Act::New,
             Some(f) if fix.at_ms <= f.last_ms => return,
             Some(f) => match f.status {
-                Status::Airborne if !f.stopped_before(fix) => Act::Update,
+                Status::Airborne if !f.stopped_before(fix, self.down_from_ms) => Act::Update,
                 Status::Airborne => Act::New,
                 Status::Landed if f.landed_ms.is_some_and(|l| fix.at_ms - l <= TOUCH_AND_GO_MS) => {
                     Act::GoOn { touch_and_go: true }
                 }
-                _ if f.resumable && !f.stopped_before(fix) => Act::GoOn { touch_and_go: false },
+                _ if f.resumable && !f.stopped_before(fix, self.down_from_ms) => Act::GoOn { touch_and_go: false },
                 _ => Act::New,
             },
         };
@@ -469,7 +498,8 @@ impl Flights {
             Act::Update => {
                 let f = self.current.get_mut(&fix.icao).expect("matched");
                 f.advance(fix);
-                if f.name(who) {
+                f.name(who);
+                if f.rename_due(fix.at_ms) {
                     out.push(f.write());
                 }
             }
@@ -521,6 +551,7 @@ impl Flights {
     /// A leg put back airborne is given `LOST_MS` from now to be heard again.
     pub fn restore(&mut self, rows: Vec<FlightRow>, opened_today: u32, now_ms: i64) {
         (self.day, self.opened) = (now_ms.div_euclid(DAY_MS), opened_today);
+        self.down_from_ms = rows.iter().map(|r| r.last_ms).filter(|at| *at <= now_ms).max().unwrap_or(0);
         let mut flights: Vec<Flight> = rows.into_iter().filter_map(|r| Flight::from_row(r, now_ms)).collect();
         flights.sort_unstable_by_key(|f| (f.icao, f.started_ms));
         for f in flights {
@@ -867,6 +898,100 @@ pub(crate) mod tests {
         let mut next_day = Sim::new();
         restore(&mut next_day, down + DAY_MS);
         assert_eq!(next_day.t.flights.all().count(), 0);
+    }
+
+    /// Stores `before`'s legs, and one of another aircraft that opened at `alive_ms`: the
+    /// instance before the restart was still running then. Then restarts at `now`.
+    fn restarted(before: &Sim, alive_ms: i64, now: i64) -> Sim {
+        let db = testing::open();
+        testing::apply(&db, &before.writes);
+        let mut other = before.flight_rows().next().unwrap().clone();
+        (other.icao, other.started_ms, other.last_ms) = (0x400001, alive_ms, alive_ms);
+        testing::apply(&db, &[Write::UpsertFlight { row: Box::new(other), renamed: false }]);
+        let rows = testing::flights(&db, store::RESTORE_FLIGHTS, &[&(now - RECENT_MS)]);
+        let mut after = Sim::new();
+        after.t.flights.restore(rows, 0, now);
+        after
+    }
+
+    /// A fix of a hold 35 km north of Heathrow, flown at 250 kt round a circle 5 km across.
+    fn holding(at_ms: i64) -> Fix {
+        let turn = (at_ms - T0) as f64 / 120_000.0 * std::f64::consts::TAU;
+        let at = (HEATHROW.0 + 0.315 + 0.0225 * turn.sin(), HEATHROW.1 + 0.036 * turn.cos());
+        fix(at_ms, at, Some(7_000), 250.0)
+    }
+
+    #[test]
+    fn a_leg_holding_at_a_restart_goes_on_though_it_is_still_near_its_take_off() {
+        let mut before = Sim::new();
+        before.taxi(HEATHROW, T0);
+        before.fly(HEATHROW, (HEATHROW.0 + 0.315, HEATHROW.1 + 0.036), T0, 5, 1..5);
+        for s in (300..1_900).step_by(10) {
+            before.feed(holding(T0 + s * 1000));
+        }
+        assert_eq!(before.rows().len(), 1);
+        // Down for a minute, 32 minutes after the take-off its row was written at.
+        let mut after = restarted(&before, T0 + 31 * MIN + 30_000, T0 + 32 * MIN);
+        for s in (1_980..2_400).step_by(10) {
+            after.feed(holding(T0 + s * 1000));
+        }
+        assert_eq!(after.rows(), []);
+        let f = after.latest();
+        assert_eq!((f.started_ms, f.takeoff_ms, f.status), (T0, Some(T0 + MIN), Status::Airborne));
+        assert_eq!(f.origin.map(|a| a.get().ident), Some("EGLL"));
+
+        // Down for 20 minutes instead, the hold cannot be told from a stop: as any silence.
+        let mut after = restarted(&before, T0 + 31 * MIN + 30_000, T0 + 52 * MIN);
+        after.feed(holding(T0 + 52 * MIN));
+        assert_eq!(after.rows().len(), 2);
+    }
+
+    #[test]
+    fn a_leg_that_touches_down_during_a_restart_ends_at_its_first_fix_on_the_ground() {
+        let mut before = Sim::new();
+        before.taxi(HEATHROW, T0);
+        before.fly(HEATHROW, BARCELONA, T0, TRIP_MIN, 1..TRIP_MIN - 1);
+        let down = T0 + TRIP_MIN * MIN;
+        let mut after = restarted(&before, down - 90_000, down - MIN);
+        after.feed(fix(down, BARCELONA, None, 120.0));
+        let row = after.flight_rows().last().unwrap();
+        assert_eq!((row.status, row.dest.as_deref(), row.landed_ms), (1, Some("LEBL"), Some(down)));
+        assert_eq!((row.last_ms, row.last_lat, row.last_alt_ft), (down, BARCELONA.0, Some(0)));
+
+        // Not running for the two hours before, nobody heard the landing: the leg keeps
+        // the last fix it was heard at.
+        let mut after = restarted(&before, T0 + 2 * MIN, down - MIN);
+        after.feed(fix(down, BARCELONA, None, 0.0));
+        let row = after.flight_rows().last().unwrap();
+        assert_eq!((row.status, row.dest.as_deref(), row.landed_ms), (1, Some("LEBL"), None));
+        assert_eq!(row.last_ms, T0 + MIN);
+    }
+
+    #[test]
+    fn feeds_that_disagree_about_a_callsign_rename_the_leg_at_most_every_10_minutes() {
+        let mut sim = Sim::new();
+        for step in 0..120 {
+            let callsign = name(if step % 2 == 0 { "RYR922" } else { "RYR92X" });
+            let at = (50.0 - step as f64 * 0.01, 0.0);
+            sim.feed(Fix { callsign, ..fix(T0 + step * 10_000, at, Some(30_000), 430.0) });
+        }
+        let renames = sim.writes.iter().filter(|w| matches!(w, Write::UpsertFlight { renamed: true, .. })).count();
+        // 20 minutes: the first change at once, and one each 10 minutes after.
+        assert_eq!((sim.flight_rows().count(), renames), (3, 2));
+
+        // A correction soon after a first rename is still written, when its turn comes.
+        let mut sim = Sim::new();
+        let named = |s: i64, callsign: &str| Fix {
+            callsign: name(callsign),
+            ..fix(T0 + s * 1000, (50.0 - s as f64 * 0.001, 0.0), Some(30_000), 430.0)
+        };
+        sim.feed(named(0, "RYR922"));
+        sim.feed(named(10, "RYR92X"));
+        for s in (20..=620).step_by(10) {
+            sim.feed(named(s, "RYR92Y"));
+        }
+        let written: Vec<_> = sim.flight_rows().map(|r| (r.callsign.clone().unwrap(), r.last_ms - T0)).collect();
+        assert_eq!(written, [("RYR922".into(), 0), ("RYR92X".into(), 10_000), ("RYR92Y".into(), 610_000)]);
     }
 
     #[test]
