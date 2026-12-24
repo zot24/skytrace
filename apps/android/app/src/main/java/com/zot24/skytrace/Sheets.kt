@@ -146,6 +146,7 @@ fun FlightSheet(vm: SkyViewModel, detail: PlaneDetail, favourite: Boolean) {
                     ProfileChart(profile)
                     Spacer(Modifier.height(8.dp))
                 }
+                vm.flights?.takeIf { vm.flightsHex == detail.hex && it.isNotEmpty() }?.let { RecentFlights(vm, it) }
                 SheetFact("Type", detail.type)
                 SheetFact("Registration", detail.reg)
                 SheetFact("Heading", detail.heading)
@@ -267,8 +268,10 @@ fun SelectedPill(title: String, onOpen: () -> Unit, onClose: () -> Unit) {
 
 @Composable
 private fun RouteCard(route: FlightRoute?, lookedUp: Boolean, callsign: String) {
-    val from = route?.from
-    val to = route?.to
+    // An observed route can have one end nobody saw. It is drawn as unknown, not left to the schedule.
+    val unknown = RouteEnd("?", "not observed").takeIf { route?.observed == true }
+    val from = route?.from ?: unknown
+    val to = route?.to ?: unknown
     if (route == null || from == null || to == null) {
         if (route != null && route.label.isNotBlank()) {
             Text(route.label, color = SheetPaper, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -312,6 +315,39 @@ private fun RouteCard(route: FlightRoute?, lookedUp: Boolean, callsign: String) 
     }
     route.progress?.let { Text(it, color = SheetMuted, fontSize = 12.sp, modifier = Modifier.padding(top = 4.dp)) }
     route.eta?.let { Text(it, color = SheetGold, fontSize = 12.sp, modifier = Modifier.padding(top = 2.dp)) }
+    // Says whether the airports above are the schedule's or the ones the flight was seen to use.
+    route.basis?.let {
+        Text(it, color = if (route.observed) SheetGold else SheetMuted, fontSize = 11.sp, maxLines = 2, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 4.dp))
+    }
+}
+
+/**
+ * The aircraft's last flights as the backend observed them. A tap draws that flight's track and opens its replay.
+ * Left out on a server that has no such list.
+ */
+@Composable
+private fun RecentFlights(vm: SkyViewModel, legs: List<FlightLeg>) {
+    val now = System.currentTimeMillis()
+    Text("Recent flights", color = SheetMuted, fontSize = 12.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(top = 6.dp))
+    vm.replayNote?.let { Text(it, color = SheetAlert, fontSize = 11.sp) }
+    for (leg in legs.take(FLIGHT_ROWS)) {
+        val summary = legSummary(leg, now)
+        Row(
+            Modifier.fillMaxWidth().clickable { vm.openReplay(leg) }.padding(vertical = 5.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(Modifier.weight(1f)) {
+                Row {
+                    Text(summary.route, color = SheetGold, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                    Text("  ${summary.date}", color = SheetPaper, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+                Text("${summary.duration} · ${summary.status}", color = SheetMuted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+            Text(if (vm.replayLoading == leg.id) "…" else "▶", color = SheetGold, fontSize = 14.sp, modifier = Modifier.padding(start = 8.dp))
+        }
+    }
+    Text("Observed take-offs and landings. Tap one to replay its track.", color = SheetMuted, fontSize = 10.sp)
+    Spacer(Modifier.height(8.dp))
 }
 
 @Composable

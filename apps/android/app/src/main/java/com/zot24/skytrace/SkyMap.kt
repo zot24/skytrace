@@ -150,7 +150,8 @@ fun SkyMap(
     LaunchedEffect(mapView) {
         snapshotFlow { vm.selected to vm.detailExpanded }.collect { (hex, _) ->
             val map = holder.map
-            if (hex != null && map != null && vm.followHex == null) fitPlaneAndTrail(map, vm, hex, 48 * context.resources.displayMetrics.density)
+            // A replay has moved the camera to its own track, which the live aircraft may be far from.
+            if (hex != null && map != null && vm.followHex == null && vm.replay == null) fitPlaneAndTrail(map, vm, hex, 48 * context.resources.displayMetrics.density)
         }
     }
 
@@ -275,6 +276,8 @@ fun SkyMap(
                             val held = HashSet<String>(2)
                             selected?.let { held += it }
                             vm.followHex?.let { held += it }
+                            // The replayed aircraft is pinned like the open one, so no type filter hides it.
+                            if (vm.replay != null) held += GHOST_HEX
                             val pins = HashSet<String>(favourites.size + held.size)
                             pins.addAll(favourites)
                             pins.addAll(held)

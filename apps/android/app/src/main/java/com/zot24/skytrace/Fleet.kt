@@ -374,7 +374,7 @@ private fun same(a: TrailPoint, b: TrailPoint): Boolean {
     return abs(a.lon - b.lon) < 1e-6 && abs(a.lat - b.lat) < 1e-6
 }
 
-private fun splitAntimeridian(points: List<TrailPoint>): List<List<TrailPoint>> {
+internal fun splitAntimeridian(points: List<TrailPoint>): List<List<TrailPoint>> {
     val lines = ArrayList<List<TrailPoint>>()
     var current = ArrayList<TrailPoint>()
     for (point in points) {
