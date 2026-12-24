@@ -35,8 +35,11 @@ import org.maplibre.android.style.layers.CircleLayer
 import org.maplibre.android.style.layers.LineLayer
 import org.maplibre.android.style.layers.Property
 import org.maplibre.android.style.layers.PropertyFactory
+import org.maplibre.android.style.layers.RasterLayer
 import org.maplibre.android.style.layers.SymbolLayer
 import org.maplibre.android.style.sources.GeoJsonSource
+import org.maplibre.android.style.sources.RasterSource
+import org.maplibre.android.style.sources.TileSet
 import java.util.Locale
 import kotlin.math.pow
 
@@ -138,6 +141,10 @@ fun SkyMap(
 
     LaunchedEffect(mapView) {
         snapshotFlow { vm.myFix }.collect { fix -> holder.style?.let { showMe(it, fix) } }
+    }
+
+    LaunchedEffect(mapView) {
+        snapshotFlow { vm.radarFrame }.collect { frame -> holder.style?.let { showRadar(it, holder, frame) } }
     }
 
     LaunchedEffect(mapView) {
@@ -440,6 +447,8 @@ private class MapHolder {
     var trailSource: GeoJsonSource? = null
     var routeSource: GeoJsonSource? = null
     var gapSource: GeoJsonSource? = null
+    /** The radar source and layer on the loaded style, named after their frame. Null when none is drawn. */
+    var radarId: String? = null
     var loadedStyle: MapStyle? = null
     var wantedStyle: MapStyle = MapStyle.DARK
     var onStyleReady: (() -> Unit)? = null
@@ -519,6 +528,8 @@ private fun applyStyle(map: MapLibreMap, holder: MapHolder, vm: SkyViewModel, ma
         if (holder.loadedStyle != wanted || !holder.alive) return@setStyle
         if (wanted == MapStyle.TERRAIN) addTerrain(style)
         vm.planeSymbols = install(style, vm.airports, mapView.context)
+        holder.radarId = null
+        showRadar(style, holder, vm.radarFrame)
         showMe(style, vm.myFix)
         holder.airportsSent = vm.airports.isNotEmpty()
         holder.planesSource = style.getSourceAs("planes")
@@ -803,6 +814,28 @@ private fun install(style: Style, airports: List<Airport>, context: Context): Pl
     style.addLayer(groundLabels)
     style.addLayer(airLabels)
     return PlaneSymbols(planes)
+}
+
+/**
+ * Draws [frame] as a raster layer over the base map and under the airports, trails and aircraft, or clears it.
+ * Each frame gets its own source, since a source's tiles cannot be changed in place.
+ */
+private fun showRadar(style: Style, holder: MapHolder, frame: RadarFrame?) {
+    val wanted = frame?.let { "radar-${it.timeS}" }
+    if (wanted == holder.radarId) return
+    holder.radarId?.let { old ->
+        style.removeLayer(old)
+        style.removeSource(old)
+    }
+    holder.radarId = null
+    if (frame == null || wanted == null) return
+    val tiles = TileSet("2.2.0", frame.tiles)
+    tiles.minZoom = 0f
+    tiles.maxZoom = RADAR_MAX_ZOOM.toFloat()
+    style.addSource(RasterSource(wanted, tiles, 256))
+    val layer = RasterLayer(wanted, wanted).withProperties(PropertyFactory.rasterOpacity(0.7f))
+    if (style.getLayer("airports-large") != null) style.addLayerBelow(layer, "airports-large") else style.addLayer(layer)
+    holder.radarId = wanted
 }
 
 private const val ME_HALO_ID = "me-halo"

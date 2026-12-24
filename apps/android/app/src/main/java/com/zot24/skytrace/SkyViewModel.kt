@@ -141,6 +141,11 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
     val typeChips = MutableStateFlow<Set<TypeChip>>(emptySet())
     /** Callsigns under airborne aircraft from [LABEL_ZOOM] in. On until turned off in the layers control. */
     val labelsOn = MutableStateFlow(true)
+    /** The weather radar overlay, off until turned on in the layers control. See [RADAR_INDEX_URL] for its terms. */
+    val radarOn = MutableStateFlow(false)
+    /** The newest radar picture while the overlay is on. Null when it is off, or before the first reply. */
+    var radarFrame by mutableStateOf<RadarFrame?>(null)
+    private var radarAskedAt = 0L
     private var pendingLink: AppLink? = null
     /** The aircraft a link named that has been asked for by address, so it is asked once. */
     private var linkAsked: String? = null
@@ -187,6 +192,7 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
             mapStyle.value = prefs[keyStyle]?.let { name -> MapStyle.entries.firstOrNull { it.name == name } } ?: MapStyle.DARK
             setChips(prefs[keyChips].orEmpty().mapNotNull { name -> TypeChip.entries.firstOrNull { it.name == name } }.toSet(), save = false)
             labelsOn.value = prefs[keyLabels] ?: true
+            radarOn.value = prefs[keyRadar] ?: false
             if (BuildConfig.DEBUG) {
                 getApplication<Application>().skyStore.edit { it[keyDebugSynthetic] = SyntheticTraffic.planes }
             }
@@ -336,6 +342,33 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
     fun setLabels(on: Boolean) {
         labelsOn.value = on
         viewModelScope.launch { getApplication<Application>().skyStore.edit { it[keyLabels] = on } }
+    }
+
+    fun setRadar(on: Boolean) {
+        radarOn.value = on
+        viewModelScope.launch { getApplication<Application>().skyStore.edit { it[keyRadar] = on } }
+    }
+
+    /**
+     * The radar index, asked for only while the overlay is on and the app is open, and at most every [RADAR_POLL_MS]:
+     * coming back to the app inside that time keeps the frame it has. A failure keeps it too and tries again in a minute.
+     */
+    private suspend fun fetchRadar(): Long {
+        val since = SystemClock.elapsedRealtime() - radarAskedAt
+        if (radarFrame != null && radarAskedAt != 0L && since < RADAR_POLL_MS) return RADAR_POLL_MS - since
+        val frame = withContext(Dispatchers.IO) {
+            try {
+                val request = Request.Builder().url(RADAR_INDEX_URL).header("Accept", "application/json").header("User-Agent", USER_AGENT).build()
+                http.newCall(request).execute().use { response ->
+                    if (response.isSuccessful) parseRadar(response.body?.string().orEmpty()) else null
+                }
+            } catch (_: Exception) {
+                null
+            }
+        } ?: return 60_000L
+        radarAskedAt = SystemClock.elapsedRealtime()
+        if (radarOn.value && frame != radarFrame) radarFrame = frame
+        return RADAR_POLL_MS
     }
 
     fun toggleChip(chip: TypeChip) {
@@ -624,6 +657,11 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
             }
         }
         launch { pollWhileStarted(lifecycle) { fetchFavourites() } }
+        launch {
+            radarOn.collectLatest { on ->
+                if (on) pollWhileStarted(lifecycle) { fetchRadar() } else radarFrame = null
+            }
+        }
         launch {
             snapshotFlow { selected }.collectLatest { hex ->
                 flightTrack = null

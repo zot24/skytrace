@@ -118,6 +118,7 @@ fun SkyScreen(vm: SkyViewModel = viewModel()) {
     val chips by vm.typeChips.collectAsState()
     val mapStyle by vm.mapStyle.collectAsState()
     val labelsOn by vm.labelsOn.collectAsState()
+    val radarOn by vm.radarOn.collectAsState()
     val showOverlay = BuildConfig.DEBUG && SyntheticTraffic.overlay
     val listOpen = resultsOpen || (focused && query.isBlank())
     BackHandler(enabled = about || layersOpen || filterOpen || searchOpen || vm.detail != null || vm.picker.isNotEmpty() || vm.airportSheet != null) {
@@ -201,6 +202,7 @@ fun SkyScreen(vm: SkyViewModel = viewModel()) {
                 LayersPanel(
                     listOf(
                         LayerChoice("Callsign labels", "Under aircraft in the air, once zoomed in", labelsOn, vm::setLabels),
+                        LayerChoice("Weather radar", "Rain and snow from RainViewer, updated every 10 minutes", radarOn, vm::setRadar),
                     ),
                 )
             }
@@ -326,7 +328,7 @@ fun SkyScreen(vm: SkyViewModel = viewModel()) {
                 detail != null -> FlightSheet(vm, detail, favAircraft.contains(detail.hex))
             }
             Spacer(Modifier.height(8.dp))
-            Credits(mapStyle, feedCredit(vm.source), feedLicences(vm.source)) { about = true }
+            Credits(mapStyle, feedCredit(vm.source), feedLicences(vm.source), radarOn) { about = true }
         }
 
         // Bottom right, where a thumb reaches, just above whatever the bottom column shows. They stay out of

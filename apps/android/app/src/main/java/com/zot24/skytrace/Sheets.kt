@@ -571,8 +571,9 @@ fun LayersPanel(choices: List<LayerChoice>) {
 
 /** One short credit line. The (i) opens every credit. */
 @Composable
-fun Credits(style: MapStyle, feed: String?, feedLicences: String, onAbout: () -> Unit) {
+fun Credits(style: MapStyle, feed: String?, feedLicences: String, radar: Boolean, onAbout: () -> Unit) {
     var open by remember { mutableStateOf(false) }
+    val context = LocalContext.current
     BackHandler(enabled = open) { open = false }
     if (open) {
         SwipeSheet("credits", onDismiss = { open = false }) {
@@ -589,6 +590,16 @@ fun Credits(style: MapStyle, feed: String?, feedLicences: String, onAbout: () ->
                 "Aircraft icons based on Pinhead by Quincy Morgan (CC0 1.0)",
             )
             for (line in lines) Text(line, color = SheetPaper, fontSize = 12.sp, lineHeight = 17.sp, modifier = Modifier.padding(vertical = 3.dp))
+            // RainViewer asks for this credit with a link back to its site.
+            Text(
+                "Weather radar: $RADAR_CREDIT · rainviewer.com ↗ · free for personal and educational use",
+                color = SheetGold,
+                fontSize = 12.sp,
+                lineHeight = 17.sp,
+                modifier = Modifier
+                    .clickable { runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(RADAR_SITE))) } }
+                    .padding(vertical = 3.dp),
+            )
             Spacer(Modifier.height(6.dp))
             Text("About and feed URL", color = SheetGold, fontSize = 13.sp, fontWeight = FontWeight.Bold, modifier = Modifier.clickable { open = false; onAbout() }.padding(vertical = 6.dp))
         }
@@ -605,12 +616,12 @@ fun Credits(style: MapStyle, feed: String?, feedLicences: String, onAbout: () ->
                 .padding(start = 12.dp, top = if (satellite) 6.dp else 0.dp, bottom = if (satellite) 6.dp else 0.dp),
         ) {
             Text(
-                style.credit.substringBefore(" · ") + (feed?.let { " · $it" } ?: ""),
+                style.credit.substringBefore(" · ") + (feed?.let { " · $it" } ?: "") + (if (radar) " · $RADAR_CREDIT" else ""),
                 color = Color(0xC7E8EEF6),
                 fontSize = if (style == MapStyle.SATELLITE) 10.sp else 11.sp,
                 lineHeight = 13.sp,
                 // EOX requires its full attribution to be visible whenever the imagery is shown.
-                maxLines = if (style == MapStyle.SATELLITE) 3 else 1,
+                maxLines = if (style == MapStyle.SATELLITE) 3 else if (radar) 2 else 1,
                 modifier = Modifier.weight(1f),
             )
             Text(
