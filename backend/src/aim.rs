@@ -493,6 +493,7 @@ mod tests {
                 reg: None,
                 type_code: None,
                 category: None,
+                tele: crate::model::Telemetry::default(),
             }
         }
     }

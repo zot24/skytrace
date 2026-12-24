@@ -1,8 +1,8 @@
 # skytrace backend
 
-This Worker polls OpenSky, adsb.fi, adsb.lol, and, when its key is set, FlyItalyADSB for live aircraft positions around the world. For each aircraft it picks one fix, the most accurate one the feeds agree on, and serves it. It aims each regional call where it cuts the served error most. It also records where each aircraft stood still and for how long, and keeps the flown track between stops.
+This Worker polls OpenSky, adsb.fi, adsb.lol, and, when its key is set, FlyItalyADSB for live aircraft positions around the world. For each aircraft it picks one fix, the most accurate one the feeds agree on, and serves it. It aims each regional call where it cuts the served error most. It also records where each aircraft stood still and for how long, keeps the flown track between stops, and cuts what it flew into flights, each with its take-off, its landing and its airports.
 
-It is a Rust crate built with [workers-rs](https://github.com/cloudflare/workers-rs). One Durable Object, `Hub`, holds every aircraft in memory and writes stays, track segments, and per-feed statistics to its SQLite storage. A cron trigger runs one tick a minute.
+It is a Rust crate built with [workers-rs](https://github.com/cloudflare/workers-rs). One Durable Object, `Hub`, holds every aircraft in memory and writes stays, track segments, flights, and per-feed statistics to its SQLite storage. A cron trigger runs one tick a minute.
 
 ## Run it
 
@@ -19,6 +19,7 @@ Run the tests and lints from `backend/`:
 
 ```bash
 cargo test
+cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo clippy --target wasm32-unknown-unknown -- -D warnings
 ```
@@ -30,6 +31,8 @@ npx wrangler@4.169.0 dev --test-scheduled --var OPENSKY_EVERY_S:120
 curl 'http://127.0.0.1:8789/__scheduled?cron=*+*+*+*+*'
 curl 'http://127.0.0.1:8789/v1/aircraft?bbox=-1,51,1,52'
 ```
+
+`scripts/update-airports.sh` rebuilds `data/airports.tsv` from the web app's `public/airports.json`, and needs Node.
 
 `scripts/live-check.sh [ticks]` does the same for a few ticks. For each tick it prints the calls per feed and how many distinct centres adsb.fi used. At the end it prints the per-feed counters, the live aircraft by feed with each feed's share, the p50 and p90 of fix age and `err_m`, and how many open stays lie within 3 km of an airport. Set `WRANGLER` to use a local Wrangler. Set `VIEW_BBOX=minLon,minLat,maxLon,maxLat` to request `/v1/aircraft` for that box every 10 s during the ticks. The script then says for each tick whether an adsb.fi centre lay within 463 km of the box's centre.
 
@@ -53,16 +56,90 @@ Every response is JSON with `access-control-allow-origin: *`. Bad input gets a `
 
 | Route | Returns |
 |---|---|
-| `GET /v1/aircraft?bbox=` | Aircraft whose served fix is at most 180 s old. Each row has `icao`, `callsign`, `reg`, `type`, `lat`, `lon`, `alt_ft`, `ground`, `gs_kt`, `track`, `fix_ms`, `src`, `kind`, `err_m`, `sources`, `agree`, `conflict`, `state`, and `since_ms` when the state is not `moving`. |
-| `GET /v1/stationary?bbox=` | Open stays, including aircraft that went silent while parked: `icao`, `callsign`, `lat`, `lon`, `ground`, `since_ms`, `last_seen_ms`. |
-| `GET /v1/aircraft/{icao}` | `live` (the row above, or `null` when the fix is older than 180 s), `last` (the last served row at any age), `motion`, each feed's latest fix with its `deviation_m` from the served fix and whether it was an `outlier`, and the last 10 `stays`. `404` when the aircraft is unknown. |
+| `GET /v1/aircraft?bbox=` | Aircraft whose served fix is at most 180 s old. Each row has `icao`, `callsign`, `reg`, `type`, `lat`, `lon`, `alt_ft`, `ground`, `gs_kt`, `track`, `fix_ms`, `src`, `kind`, `err_m`, `sources`, `agree`, `conflict`, `state`, and `since_ms` when the state is not `moving`. Then, each only when it applies, `class` and the [reported fields](#reported-fields-emergencies-and-class). |
+| `GET /v1/emergencies` | The aircraft of `/v1/aircraft`, anywhere in the world, that declare an emergency now. See [Reported fields, emergencies and class](#reported-fields-emergencies-and-class). |
+| `GET /v1/stationary?bbox=&vehicles=` | Open stays, including aircraft that went silent while parked, until they have been silent for 7 days: `icao`, `callsign`, `reg`, `type`, `category`, `lat`, `lon`, `ground`, `since_ms`, `last_seen_ms`, and `class` for a vehicle or obstacle, which is listed only with `vehicles=1`. See [Parked aircraft](#parked-aircraft). |
+| `GET /v1/aircraft/{icao}` | `live` (the row above, or `null` when the fix is older than 180 s), `last` (the last served row at any age), `motion`, each feed's latest fix with its `deviation_m` from the served fix and whether it was an `outlier`, and the last 10 `stays`, each as in [Parked aircraft](#parked-aircraft). `404` when the aircraft is unknown. |
 | `GET /v1/aircraft/{icao}/history?from=&to=` | `stays` and `segments` that overlap the window, the open in-memory segment included. `from` and `to` are Unix milliseconds. The default window is the last 24 hours, and the longest is 7 days. |
 | `GET /v1/sources` | For each feed: `next_due_ms`, `failures`, `last_error`, `used_month` and `quota_month` when the feed reports them, and this hour's counters. Then `hours`, the stored `source_hours` rows of the last 24 hours. |
-| `GET /v1/search?q=&limit=` | Aircraft whose callsign, registration or ICAO address matches `q`, live, parked or quiet, with what a result row and a map need. A flight number such as `FR1234` also finds `RYR1234`. See [Search](#search). |
+| `GET /v1/search?q=&limit=&vehicles=` | Aircraft whose callsign, registration or ICAO address matches `q`, live, parked or quiet, with what a result row and a map need. A flight number such as `FR1234` also finds `RYR1234`. See [Search](#search). |
+| `GET /v1/aircraft/{icao}/flights?limit=` | The aircraft's flight legs, newest first. See [Flights](#flights) for this and the next four. |
+| `GET /v1/flights/{id}` | One leg with its whole track. |
+| `GET /v1/callsign/{callsign}/flights?limit=` | The legs flown under a callsign or flight number, across days. |
+| `GET /v1/airports/{code}/board?kind=&limit=` | The legs that landed at and left an airport in the last 12 hours, and the aircraft on the ground there. |
+| `GET /v1/stats` | Counts of aircraft and of today's legs, each feed's health, and the busiest airports of the last hour. |
 | `GET /v1/views` | `active_views`, how many places were requested in the last 30 s, and `cells`, the 100 most viewed 2° cells with their centre `lat` and `lon`, their view `weight`, and whether they are `active`, viewed in the last 30 s. It lists cells only, never the points requested, since a point can be where someone stands. |
 | `GET /health` | Aircraft counts and the last tick's log line. |
 
 `/v1/aircraft`, `/v1/stationary`, and `/v2/point` record their `bbox`, so later calls favour the places people watch, and the place they show stays watched for 30 s. See [Where each call is aimed](#where-each-call-is-aimed).
+
+### Reported fields, emergencies and class
+
+Besides its position an aircraft reports a squawk, rates, headings, speeds and more. The backend keeps what each feed gave and merges it per aircraft: for each field, the newest fix that has it wins, so a feed that lacks a field does not erase another feed's value. A feed's squawk and emergency status count while its fix is at most 180 s older than the newest fix held for the aircraft. Its other fields count for 30 s, because a vertical rate or a heading from an older moment would be wrong now. The readsb feeds, adsb.fi, adsb.lol and FlyItalyADSB, send every field below when the aircraft sends it. OpenSky sends a squawk, a vertical rate and a geometric altitude. It does not say whether its vertical rate is barometric or geometric, and the backend keeps it as barometric.
+
+A `/v1` row, in `/v1/aircraft`, `/v1/emergencies`, `/v1/aircraft/{icao}` and, for a live aircraft, `/v1/search`, carries each of these only when a feed gave it. A missing key means unknown, never zero.
+
+| Key | Type | Meaning |
+|---|---|---|
+| `squawk` | string of 4 digits, such as `"7700"` or `"0237"` | transponder code |
+| `emergency` | string | present only when the aircraft declares an emergency, below |
+| `vert_rate_fpm` | integer | vertical rate in feet per minute, negative in descent: the barometric one, or else the geometric one |
+| `alt_geom_ft` | integer | geometric (GNSS) altitude in feet. `alt_ft` is barometric when the feed has it. |
+| `mag_heading`, `true_heading` | number, one decimal | where the nose points, in degrees. `track` is where the aircraft moves. |
+| `ias_kt`, `tas_kt` | integer | indicated and true airspeed in knots |
+| `mach` | number, three decimals | Mach number |
+| `nav_alt_ft` | integer | the altitude selected on the autopilot panel, or the flight management system's when the feed gave only that |
+| `nav_heading` | number, one decimal | selected heading in degrees |
+| `wind_dir`, `wind_kt` | integer | the wind the aircraft computes: where it comes from in degrees, and its speed |
+| `oat_c`, `tat_c` | integer | outside and total air temperature in °C |
+
+A row of a flight in cruise, from one adsb.fi fix:
+
+```json
+{"icao":"4ca6fb","callsign":"RYR922","reg":"EI-DYX","type":"B738","lat":51.559071,"lon":-3.055878,"alt_ft":32650,"ground":false,"gs_kt":484.5,"track":102.5,"fix_ms":1795826475885,"src":"adsb.fi","kind":"adsb","err_m":106.4,"sources":1,"agree":1,"conflict":false,"state":"moving","squawk":"7661","vert_rate_fpm":-1024,"alt_geom_ft":32925,"mag_heading":108.6,"true_heading":108.9,"ias_kt":268,"tas_kt":434,"mach":0.752,"nav_alt_ft":20992,"nav_heading":109.7,"wind_dir":240,"wind_kt":71,"oat_c":-54,"tat_c":-29}
+```
+
+An aircraft declares an emergency when its squawk is 7500, 7600 or 7700, or when its ADS-B emergency status is anything other than `none`. `emergency` says which, in readsb's words. The squawk decides first:
+
+| `emergency` | From |
+|---|---|
+| `unlawful` | squawk 7500, unlawful interference, or that status |
+| `nordo` | squawk 7600, radio failure, or that status |
+| `general` | squawk 7700, or that status |
+| `lifeguard`, `minfuel`, `downed`, `reserved` | the status alone: a medical flight, minimum fuel, a downed aircraft, a reserved value |
+
+`lifeguard` and `minfuel` ask for priority and are not distress, so a client may want to show them differently from the first three.
+
+`GET /v1/emergencies` takes no parameters and answers `{"now_ms": 1795826481001, "count": 1, "aircraft": [row, ...]}`. Each row is a `/v1/aircraft` row, always with `emergency`, sorted by `icao`. `count` is 0 and `aircraft` is `[]` when there is none. An aircraft is listed while its served fix is at most 180 s old and a feed heard the squawk or status within 180 s of its newest fix. A squawk is taken as the feed gives it: a code garbled in reception, or 7700 set during a transponder test on the ground, is listed too.
+
+`class` tells the airport vehicles and fixed transmitters that the feeds list apart from aircraft. It is `"vehicle"` for a surface vehicle: type code `GND`, or ADS-B category `C1`, an emergency vehicle, or `C2`, a service vehicle. It is `"obstacle"` for a fixed transmitter: type code `TWR`, or category `C3`, `C4` or `C5`. The key is missing for an aircraft, which is everything else. Either the type or the category decides, so an aircraft whose transponder is set to a `C` category reads as a vehicle. A live vehicle is listed like an aircraft, with its `class`. A parked one is left out of every parked listing unless the request has `vehicles=1`. `vehicles` must be `0` or `1`, and anything else gets a `400`.
+
+```json
+{"icao":"425957","callsign":"SQUID32","reg":"GND","type":"GND","lat":51.477482,"lon":-0.48917,"alt_ft":null,"ground":true,"gs_kt":0.8,"track":95.6,"fix_ms":1795826465338,"src":"adsb.fi","kind":"adsb","err_m":20.8,"sources":1,"agree":1,"conflict":false,"state":"settling","since_ms":1795826465338,"class":"vehicle"}
+```
+
+### Parked aircraft
+
+An aircraft is parked while it has an open stay on the ground. Three routes list parked aircraft: `/v2/point`, `/v1/search` with `state` `parked`, and `/v1/stationary`, which also lists stays in the air, such as a hovering helicopter's. The same two rules hold in all three:
+
+- An aircraft not heard for 7 days is no longer listed, and its stay is closed as expired. See [When an aircraft is stationary](#when-an-aircraft-is-stationary).
+- A vehicle or obstacle is listed only with `vehicles=1`, and then carries `class`.
+
+A `/v1/stationary` row. `reg`, `type` and `category` are null when no feed gave them:
+
+```json
+{"icao":"40649f","callsign":"BAW5GU","reg":"G-EUYK","type":"A320","category":"A3","lat":51.472914,"lon":-0.480347,"ground":true,"since_ms":1795826475371,"last_seen_ms":1795826475371}
+```
+
+The body is `{"now_ms", "count", "stays": [row, ...]}`.
+
+A stored stay, in the `stays` of `/v1/aircraft/{icao}` and `/v1/aircraft/{icao}/history`:
+
+```json
+{"started_ms":1800000000000,"ended_ms":1800000540000,"last_seen_ms":1800000060000,"lat":41.290283,"lon":2.070358,"ground":true,"callsign":"IBE04BH","reg":"EC-MXV","type":"A359","category":"A5","expired":false}
+```
+
+`ended_ms` is null while the stay is open. `last_seen_ms` is when the aircraft was last heard at the stand. When `expired` is false, `ended_ms` is the time of the first fix that showed the aircraft leaving. When `expired` is true, nobody saw it leave: the backend gave up after 7 days of silence, `ended_ms` is when it gave up, and the aircraft left at some unknown time after `last_seen_ms`. So an expired stay's `ended_ms` is not a departure time. `reg`, `type` and `category` are null in a stay that a backend older than these columns stored, unless the aircraft was heard at the stand since. Closed stays are kept for 30 days after `ended_ms`.
 
 `fix_ms` is when the position was measured, not when it was fetched. `err_m` is the estimated error of the served fix at the time of the request, so it grows while the fix ages. `sources` counts the feeds that had a fix younger than 60 s, `agree` counts those that agree with the chosen one, and `conflict` is true when any feed disagreed.
 
@@ -72,25 +149,53 @@ The app calls adsb.lol. These routes answer the same URLs in adsb.lol's shape, s
 
 | Route | Returns |
 |---|---|
-| `GET /v2/point/{lat}/{lon}/{radius}` | Aircraft within `radius` nautical miles of the point, sorted by `hex`, and up to 200 aircraft parked there. The radius must be above 0 and at most 250, as on adsb.lol. |
+| `GET /v2/point/{lat}/{lon}/{radius}?vehicles=` | Aircraft within `radius` nautical miles of the point, sorted by `hex`, and up to 200 aircraft parked there. The radius must be above 0 and at most 250, as on adsb.lol. `vehicles=1` adds parked vehicles and obstacles. |
 | `GET /v2/hex/{hex,hex,...}` | The aircraft asked for, in the order asked. An address that is not 6 hex digits is skipped. |
 | `GET /v2/callsign/{callsign}` | Aircraft with that callsign, ignoring case. |
 | `GET /v2/reg/{reg}` | Aircraft with that registration, ignoring case. |
 
-The body is `{"ac": [...], "msg": "No error", "now", "total", "ctime"}`, with `now` and `ctime` in Unix milliseconds. Each row comes from the aircraft's served fix: `hex`, `flight`, `r`, `t`, `category`, `alt_baro` in feet or `"ground"`, `gs` in knots, `track` in degrees, `lat`, `lon`, and `seen_pos`, the fix's age in seconds. `category` is the ADS-B emitter category, such as `A3` or `A7` for a rotorcraft. It is the first one any readsb feed gave for the aircraft, and a later fix without one does not clear it. The app draws an aircraft by its category when its type code is missing or unknown. OpenSky sends a category only with `extended=1`, and over Frankfurt on 6 December 2026 it was 0 or 1, no information, for all 30 aircraft, so the backend does not ask for it. A point query adds `dst` in nautical miles and `dir` in degrees from the point. A field the backend does not hold is left out, never guessed: `alt_geom`, `seen`, `type`, `nac_p`, and the rest of readsb's fields. `alt_baro` falls back to the geometric altitude when a feed gave no barometric one. adsb.lol's `ptime` is left out too.
+The body is `{"ac": [...], "msg": "No error", "now", "total", "ctime"}`, with `now` and `ctime` in Unix milliseconds. Each row comes from the aircraft's served fix: `hex`, `flight`, `r`, `t`, `category`, `alt_baro` in feet or `"ground"`, `gs` in knots, `track` in degrees, `lat`, `lon`, and `seen_pos`, the fix's age in seconds. `category` is the ADS-B emitter category, such as `A3` or `A7` for a rotorcraft. It is the first one any readsb feed gave for the aircraft, and a later fix without one does not clear it. The app draws an aircraft by its category when its type code is missing or unknown. OpenSky sends a category only with `extended=1`, and over Frankfurt on 6 December 2026 it was 0 or 1, no information, for all 30 aircraft, so the backend does not ask for it. A point query adds `dst` in nautical miles and `dir` in degrees from the point. A field the backend does not hold is left out, never guessed: `seen`, `type`, `nac_p`, and the rest of readsb's fields. `alt_baro` falls back to the geometric altitude when a feed gave no barometric one. adsb.lol's `ptime` is left out too.
+
+A row also carries what the aircraft reports besides its position, under readsb's names and in its units, each only when a feed gave it, merged as in [Reported fields, emergencies and class](#reported-fields-emergencies-and-class). They come after `track` and before `lat`:
+
+| Key | Type | The `/v1` key it matches |
+|---|---|---|
+| `squawk` | string of 4 digits | `squawk` |
+| `emergency` | string | readsb's status, `none` included. Squawk 7500, 7600 or 7700 with no status, or with `none`, reads `unlawful`, `nordo` or `general`. So the aircraft declares an emergency when the key is present and not `"none"`. |
+| `baro_rate`, `geom_rate` | integer, feet per minute | `vert_rate_fpm` is `baro_rate`, or else `geom_rate` |
+| `alt_geom` | integer, feet | `alt_geom_ft` |
+| `mag_heading`, `true_heading`, `nav_heading` | number, one decimal | the same names |
+| `ias`, `tas` | integer, knots | `ias_kt`, `tas_kt` |
+| `mach` | number, three decimals | `mach` |
+| `nav_altitude_mcp` | integer, feet | `nav_alt_ft`. It holds readsb's `nav_altitude_fms` when the feed gave only that. |
+| `wd`, `ws` | integer, degrees and knots | `wind_dir`, `wind_kt` |
+| `oat`, `tat` | integer, °C | `oat_c`, `tat_c` |
+
+After `category`, a vehicle's or obstacle's row has `class`, which is not a readsb field: `"vehicle"` or `"obstacle"`. An aircraft's row has no `class`.
+
+```json
+{"hex":"4ca6fb","flight":"RYR922","r":"EI-DYX","t":"B738","category":"A3","alt_baro":32650,"gs":484.5,"track":102.5,"squawk":"7661","emergency":"none","baro_rate":-1024,"geom_rate":-1024,"alt_geom":32925,"mag_heading":108.6,"true_heading":108.9,"ias":268,"tas":434,"mach":0.752,"nav_altitude_mcp":20992,"nav_heading":109.7,"wd":240,"ws":71,"oat":-54,"tat":-29,"lat":51.559071,"lon":-3.055878,"seen_pos":0.116,"dst":97.348,"dir":274.2}
+```
+
+The app's `parseFeed` reads `alt_geom` when a row has no `alt_baro`, and `true_heading` when it has no `track`. A row has `alt_baro` whenever the backend holds any altitude, and `track` already falls back to the true heading, so neither changes what an older release of the app shows.
 
 readsb, which serves adsb.lol, drops a position after 60 s. So a point query lists only served fixes up to 60 s old, and then parked aircraft, below. A lookup lists fixes up to 180 s old, like `/v1/aircraft`, and puts a position older than 60 s under `lastPosition`, as readsb does. An aircraft that is not live gets `200` with an empty `ac` and `total` 0, which is what adsb.lol answers for an aircraft it does not hear. The app then parks a favourite at its last fix. Bad point parameters get a `400` with `{"error": ...}`; adsb.lol answers a radius above 250 with a `403` in plain text.
 
 ### Parked aircraft in a point query
 
-A point query also lists the aircraft the backend holds as parked on the ground, as in `/v1/stationary` with `ground` true, whose last fix is older than 60 s. Transponders usually go off at the gate, so without them a parked aircraft would drop off the map a minute after it went quiet. Only `/v2/point` lists them, the 200 nearest to the point, so the airport in view is listed whole. On 6 December 2026 the backend held 7,919 parked aircraft. The most within 5 nm of one place, the app's smallest radius, were 143 around Tokyo Haneda, and the most within 250 nm were 835 around Los Angeles. A parked row has about 230 bytes of JSON, so 200 add about 45 KB to a reply.
+A point query also lists the aircraft the backend holds as parked on the ground, as in `/v1/stationary` with `ground` true, whose last fix is older than 60 s and younger than 7 days. A parked vehicle or obstacle is listed only with `?vehicles=1`. Around Heathrow in the test fixture, 2 of the 5 parked rows within 5 nm were aircraft, 2 were tower transmitters and 1 a vehicle. Transponders usually go off at the gate, so without them a parked aircraft would drop off the map a minute after it went quiet. Only `/v2/point` lists them, the 200 nearest to the point, so the airport in view is listed whole. On 6 December 2026 the backend held 7,919 parked aircraft. The most within 5 nm of one place, the app's smallest radius, were 143 around Tokyo Haneda, and the most within 250 nm were 835 around Los Angeles. A parked row has about 230 bytes of JSON, so 200 add about 45 KB to a reply.
 
 A parked row keeps adsb.lol's shape and adds one field:
 
 - `alt_baro` is `"ground"`.
 - Its position, where it stopped, is under `lastPosition` with `seen_pos`, the seconds since the aircraft was last heard, as readsb gives an old position. A client that reads only `lat` and `lon` skips the row.
 - `parked_since` is when the stay began, in Unix milliseconds like `now`.
-- `hex`, `flight`, `r`, `t`, `category`, and `track` from its last fix, when the backend holds them, and `dst` and `dir`. A stay put back after a restart has only its callsign until the aircraft is heard again.
+- `hex`, `flight`, `r`, `t`, `category`, `class` for a vehicle or obstacle, and `dst` and `dir`. `flight`, `r`, `t` and `category` are stored with the stay, so they are there after a restart too. `track` is from its last fix, and is missing after a restart until the aircraft is heard again.
+- It has none of the reported fields: no `squawk`, no `emergency`.
+
+```json
+{"hex":"40649f","flight":"BAW5GU","r":"G-EUYK","t":"A320","category":"A3","alt_baro":"ground","lastPosition":{"lat":51.472914,"lon":-0.480347,"seen_pos":240.63},"parked_since":1795826475371,"dst":0.99,"dir":280.2}
+```
 
 An aircraft is listed once. A fix younger than 60 s makes it a live row again, without `parked_since`, and the stay goes on until a fix leaves the stand. The app reads `parked_since`, draws the aircraft as resting, and says how long it has stood there. A release of the app that does not read it takes the row as an old position on the ground: it draws the aircraft resting at its last fix with the time since its last signal, until that is 18 hours old.
 
@@ -98,19 +203,19 @@ A served fix is only as new as the backend's last poll of that place, while adsb
 
 ## Search
 
-`/v1/search` looks through every aircraft the backend holds: live ones, parked ones, and quiet ones that no feed has heard for over 180 s. It matches `q` against the callsign, the registration and the ICAO address. Case and everything other than letters and digits are ignored, so `ec mxv` finds `EC-MXV`. Zeros at the start of a callsign's number count as nothing, as VRS standing data normalises callsigns, so `IBE317` finds `IBE0317` and the reverse. `q` must have 2 to 16 letters and digits. `limit` is 10 by default and at most 25.
+`/v1/search` looks through every aircraft the backend holds: live ones, parked ones, and quiet ones that no feed has heard for over 180 s. It matches `q` against the callsign, the registration and the ICAO address. Case and everything other than letters and digits are ignored, so `ec mxv` finds `EC-MXV`. Zeros at the start of a callsign's number count as nothing, as VRS standing data normalises callsigns, so `IBE317` finds `IBE0317` and the reverse. `q` must have 2 to 16 letters and digits. `limit` is 10 by default and at most 25. A parked vehicle or obstacle is found only with `vehicles=1`.
 
 Exact matches come first, then values that start with `q`, then, when `q` has 3 or more letters and digits, values that contain it. Within each, a match on `q` as typed comes before one on a flight number, a callsign before a registration before an address, live before parked before quiet, and shorter values first.
 
 A flight number with the airline's IATA code, such as `FR1234`, `FR 1234` or `ba 117`, is also read as the callsign the airline's ICAO code gives: `RYR1234`, `BAW117`. An IATA code can belong to more than one airline, and each is tried: `BA117` tries `BAW117` and `SHT117`, British Airways Shuttle. A flight number is a 2-character code, then 1 to 4 digits after any leading zeros, then at most 2 letters. The codes are the 1,375 airlines with both codes in the airlines table of [VRS standing data](https://github.com/vradarserver/standing-data) (CC0), kept in `data/airlines.tsv`. `scripts/update-airlines.sh` rebuilds that file. The mapping lives here rather than in the app, so it changes without an app release and serves every client, and the same pass over the aircraft counts each airline's callsigns, below.
 
-The body is `{"now_ms", "q", "tried", "airlines", "total", "results"}`. `q` is the query as matched, `tried` is `q` and the callsigns its flight number stands for, `total` counts every match, and `results` holds the first `limit`. Each row has `icao`, `callsign`, `reg`, `type`, `category`, `state`, `lat`, `lon`, `alt_ft`, `ground`, `gs_kt`, `track`, `fix_ms`, `age_s`, `match` (`exact`, `prefix` or `contains`), `field` (`callsign`, `reg` or `icao`), and `via`, the IATA code, when the match was on a flight number. `state` is one of:
+The body is `{"now_ms", "q", "tried", "airlines", "total", "results"}`. `q` is the query as matched, `tried` is `q` and the callsigns its flight number stands for, `total` counts every match, and `results` holds the first `limit`. Each row has `icao`, `callsign`, `reg`, `type`, `category`, `state`, `lat`, `lon`, `alt_ft`, `ground`, `gs_kt`, `track`, `fix_ms`, `age_s`, `match` (`exact`, `prefix` or `contains`), `field` (`callsign`, `reg` or `icao`), and `via`, the IATA code, when the match was on a flight number. Then `class` for a vehicle or obstacle, and, for a `live` row only, the [reported fields](#reported-fields-emergencies-and-class) a feed gave, `squawk` and `emergency` among them. `state` is one of:
 
 - `live`: the served fix is at most 180 s old, as in `/v1/aircraft`.
-- `parked`: on the ground in an open stay and not live, as a point query lists it. The position is where it stopped, `fix_ms` is when it was last heard, and `parked_since_ms` is when the stay began. `alt_ft` and `gs_kt` are null.
+- `parked`: on the ground in an open stay, not live, and heard in the last 7 days, as a point query lists it. The position is where it stopped, `fix_ms` is when it was last heard, and `parked_since_ms` is when the stay began. `alt_ft` and `gs_kt` are null.
 - `quiet`: neither, such as a flight beyond every feed's reach. The position is its served fix, `age_s` old. The tracker drops an aircraft that is not parked after 30 minutes of silence.
 
-Parked aircraft are listed because people look for a flight that has landed, and for an airframe by its registration. `/v2/callsign` answers as adsb.lol does, live aircraft only, so a parked aircraft with its transponder off is not found there: on 6 December 2026, `/v2/callsign/IBE04BH` was empty while IBE04BH stood parked at Barcelona. A parked aircraft keeps the callsign of the flight that brought it, which can be days old, so its row says `parked` and since when, and it comes after a live aircraft with the same match. That evening 7,453 of the 7,656 parked aircraft that were not live had a callsign. A stay put back after a restart has only its callsign, so its registration finds it only once a feed hears it again.
+Parked aircraft are listed because people look for a flight that has landed, and for an airframe by its registration. `/v2/callsign` answers as adsb.lol does, live aircraft only, so a parked aircraft with its transponder off is not found there: on 6 December 2026, `/v2/callsign/IBE04BH` was empty while IBE04BH stood parked at Barcelona. A parked aircraft keeps the callsign of the flight that brought it, which can be days old, so its row says `parked` and since when, and it comes after a live aircraft with the same match. That evening 7,453 of the 7,656 parked aircraft that were not live had a callsign. A stay is stored with its callsign, registration, type and category, so a search finds a parked aircraft by its registration after a restart too. A stay that a backend older than these columns stored has only its callsign until a feed hears the aircraft again.
 
 `airlines` lists each airline that `q` names, by an IATA code or by an ICAO code followed by a digit, with `icao`, and `iata` and `name` when VRS lists them. `live` counts its live aircraft whose callsign is the code and digits, perhaps with letters after them. `alphanumeric` counts those with letters after the digits, and `example` is the first in alphabetical order. Such a callsign, like easyJet's `EZY12KP`, does not carry the flight number on the ticket, so no flight number finds it. On 6 December 2026 at 21:00 UTC, 1,559 of the 7,246 live airline callsigns with an IATA code were alphanumeric: 295 of Ryanair's 320, 103 of easyJet's 105, 48 of Vueling's 56 and 27 of Iberia's 41, while Delta, American, United and Southwest had none. VRS standing data keys its routes by callsign, and its flight number column is the callsign's own digits, so it does not say which flight number an alphanumeric callsign carries. Matching routes instead would be a guess: of all 1,600 live alphanumeric callsigns, 579 had no VRS route, and 737 shared their route with two or more numeric callsigns of the same airline.
 
@@ -126,6 +231,106 @@ On a copy of the backend's aircraft from 6 December 2026, 11,204 live and 7,656 
 | A parked aircraft's callsign | 7,345 | 7,307 | |
 
 Each aircraft keeps its callsign and registration in the form a search compares, built again only when a feed changes them. A search reads every aircraft once, as a point query does. On that copy, in a native release build, a search took about 1.7 ms and `/v2/point` around London at 250 nm 7.9 ms. `cargo test --release search_cost -- --ignored --nocapture` times one over 23,000 made-up aircraft.
+
+## Flights
+
+A flight here is one leg: from leaving the ground, or from the first fix in the air, to being on the ground again or lost. The backend has no schedule or route data. Everything in a leg comes from the fixes: its times, its airports, its highest altitude and its distance. So a destination is known once a leg has ended, never before.
+
+`src/flight.rs` steps the legs with every served fix. The rules are those the Android app used on the phone in `FlightTrace.kt`, plus the airports:
+
+| Event | What happens |
+|---|---|
+| A fix in the air at 30 kt or more, or with no speed, and no open leg | A leg opens. A slower fix opens none: some aircraft report themselves airborne while they taxi. |
+| The aircraft was heard on the ground at most 10 minutes before, within 50 km | The take-off is observed. The leg starts on that ground fix, and `takeoff_ms` is the first fix in the air. |
+| It was last known on the ground within 50 km, longer ago, such as parked with its transponder off | The take-off is not observed, and the origin is still the airport it stood at. |
+| A fix on the ground, at most 200 kt | The leg ends as `landed`. The landing is observed when the last fix in the air was at most 10 minutes before, and `landed_ms` is that ground fix. A ground fix under 60 s after an observed take-off is ignored, and so is one faster than 200 kt: both are bad air/ground bits. |
+| A fix in the air at most 2 minutes after a landing | A touch-and-go: the same leg goes on, and `touch_and_goes` counts it. Later than that, a new leg opens. |
+| A silence over 10 minutes during which the aircraft covered less than half its speed | It stopped somewhere unheard. The leg ends as `landed` with the landing not observed, and a new leg opens. A longer silence at its usual speed changes nothing. |
+| No fix for 30 minutes | The leg closes: as `landed`, landing not observed, when its last fix was at or below 5,000 ft, descending at 300 ft a minute or more, within 15 km of an airport. Otherwise as `lost`. |
+| A leg closed for silence is heard flying again within 12 hours, and could have flown the silence | The same leg goes on, `airborne` again: one leg across an ocean, not two. |
+| A `lost` leg's aircraft is heard on the ground within 12 hours | The leg becomes `landed` there, landing not observed. |
+
+Surface vehicles and tower transmitters, by `class`, fly no legs.
+
+An airport is the nearest one in the table within 7 km of a fix on the ground. When the take-off was not heard, the origin is the nearest airport within 15 km of the first fix, but only at or below 5,000 ft and climbing at 300 ft a minute or more, by the rate the aircraft reports. A first fix that is level, or has no rate, names no origin. The table is `data/airports.tsv`: the 5,280 large and medium airports of [OurAirports](https://ourairports.com/data/) (public domain) that the web app lists in `public/airports.json`, cut down to ident, IATA code and position. The apps hold the names. `scripts/update-airports.sh` rebuilds it.
+
+### A leg
+
+Every flight route lists legs in this shape:
+
+```json
+{"id":"4ca6fb-1800000000000","icao":"4ca6fb","callsign":"RYR922","reg":"EI-DYX","type":"B738","status":"landed","first_seen_ms":1800000000000,"takeoff_ms":1800000060000,"takeoff_observed":true,"landed_ms":1800007500000,"landing_observed":true,"last_seen_ms":1800007500000,"origin":{"icao":"EGLL","iata":"LHR","lat":51.4707,"lon":-0.4599},"destination":{"icao":"LEBL","iata":"BCN","lat":41.2971,"lon":2.0785},"max_alt_ft":36000,"distance_km":1147.9,"touch_and_goes":0,"last":{"lat":41.2971,"lon":2.0785,"alt_ft":0}}
+```
+
+| Key | Type | Meaning |
+|---|---|---|
+| `id` | string | `{icao}-{first_seen_ms}`. It never changes, and `/v1/flights/{id}` takes it. |
+| `icao` | string | the aircraft's 24-bit address, 6 hex digits |
+| `callsign`, `reg`, `type` | string or null | as the feeds gave them during the leg. The callsign is the last one heard in the air. |
+| `status` | `"airborne"`, `"landed"` or `"lost"` | `lost`: not heard for 30 minutes and not seen to land |
+| `first_seen_ms` | integer | the first fix of the leg: the last one on the ground when the take-off was observed, or else the first one in the air |
+| `takeoff_ms` | integer or null | the first fix in the air, only when the take-off was observed |
+| `takeoff_observed` | boolean | `takeoff_ms` is not null |
+| `landed_ms` | integer or null | the first fix on the ground, only when the landing was observed |
+| `landing_observed` | boolean | `landed_ms` is not null. A leg can be `landed` with this false: it is on the ground, and nobody heard when it got there. |
+| `last_seen_ms` | integer | the last fix of the leg: the landing when it was observed, or else the last fix in the air |
+| `origin`, `destination` | object or null | `{"icao", "iata", "lat", "lon"}`. `icao` is the ICAO code, or OurAirports' ident where the airport has none, and is the key of the apps' own airport table. `iata` is null when the airport has none. Null when no airport of the table was near, or the end was not heard low enough. |
+| `max_alt_ft` | integer or null | the highest altitude heard in the air, barometric when the feed has it |
+| `distance_km` | number, one decimal | the distance along the fixes, in steps of 500 m or more. A silence counts as the straight line across it. |
+| `touch_and_goes` | integer | landings that were followed by a take-off within 2 minutes |
+| `last` | object | `{"lat", "lon", "alt_ft"}` at `last_seen_ms`. `alt_ft` is 0 on the ground and null when the feed gave none. |
+
+All times are Unix milliseconds. A leg in the air is read from memory, so it is current to the last fix.
+
+### The routes
+
+`GET /v1/aircraft/{icao}/flights?limit=` lists an aircraft's legs, newest first. `limit` is 20 by default and at most 100. An aircraft with no leg gets `count` 0, not a `404`.
+
+```json
+{"icao":"4ca6fb","now_ms":1800007740000,"count":1,"flights":[leg, ...]}
+```
+
+`GET /v1/flights/{id}` gives one leg with its track, for a replay and an altitude and speed profile. `points` are `[t_ms, lat, lon, alt_ft, gs_kt, track]`, as in `/v1/aircraft/{icao}/history`, with 0 ft on the ground. They are joined from the stored segments and the open one, each point once, oldest first, from `first_seen_ms` to `last_seen_ms`, or to now while the leg is in the air. So the taxiing before and after is left out. A client draws a gap of over 10 minutes between two points as a silence. A malformed id gets a `400`, and an unknown one a `404`.
+
+```json
+{"now_ms":1800007740000,"flight":leg,"points":[[1800000000000,51.4707,-0.4599,0,15.0,160.0],[1800000060000,51.38931,-0.43959,2000,297.5,160.0],[1800001080000,50.0057,-0.09437,36000,297.5,160.0]]}
+```
+
+`GET /v1/callsign/{callsign}/flights?limit=` lists the legs flown under a callsign, newest first, over the 30 days kept: the history of a flight number across days. Case and everything but letters and digits are ignored. A flight number with an IATA code is also read as the callsign of each airline with that code, as in [Search](#search), and `tried` lists what was looked up. The match is on the whole callsign, zeros included, so `IBE317` does not find `IBE0317`. An alphanumeric callsign such as `EZY12KP` is found only as itself. `limit` is as above.
+
+```json
+{"callsign":"BA117","tried":["BA117","BAW117","SHT117"],"now_ms":1800007740000,"count":2,"flights":[leg, ...]}
+```
+
+`GET /v1/airports/{code}/board?kind=&limit=` is an airport's board. `code` is an ICAO or IATA code, in either case, and an airport that is not in the table gets a `404`. `kind` is `arrivals`, `departures` or `ground`, and picks one list. Without it the reply has all three. `limit` cuts each list: 50 by default, at most 200. `counts` says how long each list is before the cut, whatever `kind` is.
+
+- `arrivals`: the legs that landed here in the last 12 hours, newest landing first. A leg on its way here is not listed, because nothing says where it is going.
+- `departures`: the legs that left here, newest first, whose aircraft is still in the air or whose leg ended in the last 12 hours. Their `status` says which.
+- `ground`: the aircraft on the ground here now, the latest to arrive first. Here means within 7 km, with this airport the nearest. Vehicles and transmitters are left out.
+
+```json
+{"now_ms":1800007740000,"airport":{"icao":"LEBL","iata":"BCN","lat":41.2971,"lon":2.0785},"window_ms":43200000,"counts":{"arrivals":1,"departures":0,"ground":2},"arrivals":[leg, ...],"departures":[],"ground":[
+  {"icao":"4ca6fb","callsign":"RYR922","reg":"EI-DYX","type":"B738","category":"A3","state":"active","lat":41.2971,"lon":2.0785,"last_seen_ms":1800007680000,"gs_kt":15.0,"flight":leg},
+  {"icao":"40649f","callsign":"BAW5GU","reg":"G-EUYK","type":"A320","category":"A3","state":"parked","lat":41.2903,"lon":2.0704,"since_ms":1800000540000,"last_seen_ms":1800000600000}]}
+```
+
+A `ground` row's `state` is `parked`, in an open stay as in [Parked aircraft](#parked-aircraft), with `since_ms` and no `gs_kt`. Or it is `active`: heard on the ground in the last 180 s and not parked, so taxiing, or stopped for under 5 minutes, with `gs_kt` and no `since_ms`. `flight` is the leg that brought the aircraft here, and is there only while that is its latest leg and it ended in the last 12 hours.
+
+`GET /v1/stats` takes no parameters:
+
+```json
+{"now_ms":1800007740000,"tracked":30781,"live":7314,"airborne":6064,"on_ground":1250,"parked":17530,"flights":{"today":41250,"day_start_ms":1799971200000,"airborne":6040},"feeds":[{"src":"adsb.fi","ok":true,"last_ok_ms":1800007731000,"failures":0,"last_error":null,"last_error_ms":null,"next_due_ms":1800007740000,"live":6419,"hour":{"hour_ms":1800007200000,"polls":88,"errors":0,"fixes":13120}}],"busiest_window_ms":3600000,"busiest_airports":[{"icao":"EGLL","iata":"LHR","lat":51.4707,"lon":-0.4599,"departures":38,"arrivals":41,"movements":79}]}
+```
+
+The numbers in this example are made up. `tracked` counts every aircraft held, `live` those whose served fix is at most 180 s old, `airborne` and `on_ground` split the live ones, and `parked` counts aircraft in an open ground stay heard in the last 7 days. `flights.today` counts the legs that started since `day_start_ms`, 00:00 UTC, and `flights.airborne` the legs in the air. `feeds` has one entry per feed, in the order `opensky`, `adsb.fi`, `adsb.lol`, `flyitaly`: `ok` is true when its last poll succeeded, `live` counts the live aircraft whose served fix is its own, and `hour` holds this hour's counters. A feed that was never polled, such as FlyItalyADSB without a key, has `ok` false and a null `last_ok_ms`. `busiest_airports` are the 10 airports with the most take-offs and landings in the last hour, by the legs' origins and destinations.
+
+### What the legs cost and where they are kept
+
+A leg is written when it opens and when it closes, and again only when it goes on after a silence or a touch-and-go, or changes its callsign in the air. Nothing is written while it flies. So the row of a leg in the air is as old as its take-off, and memory holds the rest: every aircraft's latest leg, and the earlier ones of the last 12 hours that have an airport. The boards and `/v1/stats` are answered from memory alone, and the other routes read the rows and take a leg in the air from memory.
+
+A start reads the `flights` table once to put the legs in the air and those of the last 12 hours back, and once more to count today's. A leg put back in the air gets 30 minutes from the start to be heard again. Its distance then counts the part flown before the start as the straight line from where its row left it, and its highest altitude only what is heard after the start, unless the row had it.
+
+On 24 December 2026, under `wrangler dev` 4.177.0 with no cron and no tick, a database seeded with four legs and one segment started with `restored_flights` 2, and all five routes answered from it as documented here. No tick ran there, so the leg writes ran only on the tests' SQLite, not in workerd.
 
 ## How one fix is chosen
 
@@ -201,9 +406,14 @@ A fix is still when its ground speed is 3 kt or less, or when it has no speed an
 | Settling | leaving fix | Moving, or Settling again at the new place if the fix is still |
 | Stationary | any fix that does not leave | the same stay, with a new `last_seen_ms` |
 | Stationary | leaving fix | Moving. The stay closes at that fix's time. |
-| Stationary | silence | the same stay, open for as long as it takes |
+| Stationary | silence for less than 7 days | the same stay |
+| Stationary | 7 days of silence | The stay closes as expired, and the aircraft is dropped from memory. |
 
 A fix that is not newer than the last one is ignored.
+
+A stay otherwise ends only when a feed sees the aircraft leave. One that left where no feed heard it, or was scrapped or re-registered under another address, would stay parked for good. On 24 December 2026 the backend held 21,597 open ground stays in a database 19.8 days old, and the count grew by about 800 a day. 7,355 were last heard under a day before, 9,889 from 1 to 7 days before, and 4,353 over 7 days before. The number last heard on each day back fell from 2,832 on the first day to 936 on the seventh. That snapshot cannot say how many of the silent ones were still there. Seven days keeps an airliner over a weekend or a short maintenance visit, and drops the fifth of the list least likely to still be there. `PARKED_EXPIRE_MS` in `src/tracker.rs` sets it.
+
+From the moment a stay is 7 days silent, no route lists the aircraft as parked. The tick's sweep then closes the stay with `expired` set and `ended_ms` the time of the sweep, at most 500 stays a sweep, so the first ticks after a restart that brought back thousands of old stays do not write them all at once. An aircraft that was there all along and is heard again parks again within 5 minutes, as a new stay that starts at that fix.
 
 Movement between stops is kept as segments of `[t_ms, lat, lon, alt_ft, gs_kt, track]` points, with 0 ft for a fix on the ground. A point is kept when a minute has passed, the track turned 5°, the altitude changed 300 ft, the speed changed 15 kt, or the aircraft left or reached the ground. The first four rules are those of `collector/`. A segment starts on the first fix that is not still. It closes after 30 minutes, when a stay opens, or when the aircraft is lost. Lost means no fix for 30 minutes while not stationary. On close, Douglas-Peucker simplification drops the points that lie within 0.002°, about 200 m, of the line between the points it keeps, and within 300 ft of a steady climb or descent between them. It always keeps the endpoints, the last point on the ground and the first in the air at each take-off, and the last in the air and the first on the ground at each landing. So a closed segment dates a take-off or landing to the fix that showed it, and keeps the climb and descent within 300 ft.
 
@@ -213,11 +423,16 @@ All state lives in memory in `Hub`. SQLite keeps only what must outlive the proc
 
 | Table | Key | Columns | Written |
 |---|---|---|---|
-| `stays` | `icao, started_ms` | `lat`, `lon`, `ground`, `last_seen_ms`, `ended_ms` (null while open), `callsign` | when a stay opens, at most every 30 minutes while it is seen, and when it closes |
+| `stays` | `icao, started_ms` | `lat`, `lon`, `ground`, `last_seen_ms`, `ended_ms` (null while open), `callsign`, `reg`, `type_code`, `category`, `expired` (1 when closed for silence) | when a stay opens, at most every 30 minutes while it is seen, and when it closes or expires. Closed stays that ended over 30 days ago are deleted once per UTC day. Open stays are never deleted. |
 | `segments` | `icao, started_ms` | `ended_ms`, `points` (JSON) | when a segment closes. Segments that ended over 30 days ago are deleted once per UTC day. |
+| `flights` | `icao, started_ms` | `callsign`, `reg`, `type_code`, `takeoff_ms`, `landed_ms`, `status` (0 airborne, 1 landed, 2 lost), `origin`, `dest` (airport idents), `max_alt_ft`, `dist_km`, `last_ms`, `last_lat`, `last_lon`, `last_alt_ft`, `touch_and_goes` | when a leg opens and when it closes, and when it goes on after a silence or a touch-and-go or changes its callsign. Legs whose last fix is over 30 days old are deleted once per UTC day. |
 | `source_hours` | `hour_ms, source` | `polls`, `errors`, `fixes`, `compared`, `outliers`, `dev_p50_m`, `dev_p90_m`, `age_p50_s` | each tick in which the feed's counters changed |
 
-`icao` is the 24-bit address as an integer. On start, `Hub` creates the tables, puts every open stay back in memory, and reloads the current hour's counters.
+`icao` is the 24-bit address as an integer. On start, `Hub` creates the tables, adds the columns an older `stays` table lacks, puts every open stay back in memory, puts back the flight legs in the air and those of the last 12 hours, and reloads the current hour's counters.
+
+`flights` has the one index of the database, `flights_callsign` on `(callsign, started_ms)` where the callsign is not null, because a flight number's history is asked by callsign and a scan would read every leg of 30 days. A leg's key is the aircraft and its first fix, so an aircraft's legs need no index. A write that does not rename a leg leaves `callsign` out of its `SET` list, because SQLite rewrites an index entry whenever its column is set, changed or not. The boards would need two more indexes, on origin and on destination, so they are answered from memory instead.
+
+`reg`, `type_code`, `category` and `expired` were added after the first schema. `Hub` reads the table's columns with `PRAGMA table_info(stays)` and runs `ALTER TABLE stays ADD COLUMN` for each one missing. Adding a column keeps every row: the three names read null and `expired` reads 0. A write that has no callsign, registration, type or category keeps the stored one. The SQL is in `src/store.rs`, and its tests run it on a real SQLite, the migration on a table made by the first schema with rows in it. The start logs `stay_columns_added`, 4 on the first start with this code and 0 after. On 24 December 2026, under `wrangler dev` 4.177.0 with no cron and no tick, a database that the code before this change had made, holding two open and two closed stays, started with `stay_columns_added` 4. `/v1/aircraft/{icao}` then listed its stays with their callsigns and null `reg`, `type` and `category`, and the next start logged 0. No tick ran there, so the writes with the new columns ran only on the tests' SQLite, not in workerd.
 
 In `source_hours`, `fixes` counts fixes newer than the one already held. `compared` counts decisions where the feed had a fix and another feed's fix was served. `dev_p50_m` and `dev_p90_m` are the distances from the served fix in those decisions, from a fixed-bucket histogram. `age_p50_s` is the fix age when it arrived.
 
@@ -248,22 +463,39 @@ These are estimates. They assume the Workers Paid plan, where Durable Object SQL
 | Open stays refreshed while seen | 2,000 transmitting parked aircraft ÷ 30 = 67 a minute | 2.9 million |
 | `source_hours` | 4 a minute, with FlyItalyADSB | 0.17 million |
 | Daily deletes of 30-day-old segments, if deletes count as writes | 340 a minute | 14.6 million |
-| Total | | about 38 million |
+| Daily deletes of stays closed 30 days ago, if deletes count as writes | 70 a minute | 3 million |
+| Stays that expire | about 800 a day | 0.02 million |
+| Flight legs opened and closed | 70 a minute × 2 | 6 million |
+| The callsign index entry of each leg | 70 a minute | 3 million |
+| Daily deletes of 30-day-old legs and their index entries | 140 a minute | 6 million |
+| Total | | about 56 million |
 
-The rates are guesses for a busy hour, not measurements. A 10-minute local run against the real feeds wrote 867 rows, most of them the 566 stays that opened as the tracker first saw parked aircraft. That run was too short for any segment to reach 30 minutes. At about 38 million rows a month the writes stay inside the included 50 million.
+The rates are guesses for a busy hour, not measurements. A 10-minute local run against the real feeds wrote 867 rows, most of them the 566 stays that opened as the tracker first saw parked aircraft. That run was too short for any segment to reach 30 minutes.
+
+What was measured, on 24 December 2026:
+
+- One tick of the deployed backend, which has no flights yet, at 23:03 UTC wrote 150 rows, by its own `rows_written`, with 7,314 aircraft live and 6,064 of them in the air. At that rate a month is 6.5 million rows, a sixth of the table's 41 million without flights. It is one tick on a quiet evening, so it bounds nothing.
+- Of those 6,064 aircraft in the air, 6,047 had a callsign, so nearly every leg writes its index entry when it opens, and 24 flew under 30 kt.
+- In the tests a leg writes its row twice: at take-off and at landing. A leg lost over an ocean and taken up again writes 4 times, and each touch-and-go adds 2.
+- A stored leg takes 125 bytes of SQLite with its index entry: 100,000 legs written twice, after `VACUUM`. `cargo test --release flight_storage -- --ignored --nocapture` repeats it. 3 million legs are 0.4 GB.
+
+Not measured: how many legs a day there are, and how Cloudflare counts the index. The 70 legs a minute is the table's guess for arrivals. Cloudflare's pricing page says deletes count as rows written and does not mention indexes. D1's rule, one more row written for each index a write touches, is assumed here. By these guesses flights add 15 million rows a month, which takes the total past the included 50 million by 6 million, about $6 a month. The tick's log line now has `flight_writes`, the legs written in the tick, next to `rows_written`, so a day of the deployed backend will say what the real rates are. The first ticks after the first start with this code open a leg for every aircraft in the air at once, about 6,000 to 8,000 rows and as many index entries.
 
 The other meters are small at this size:
 
 - Cron and Durable Object requests: 43,200 a month each, plus API calls.
 - Duration: the object stays in memory all month. At 128 MB that is about 332,000 GB-s.
-- Storage: about 16 million segment rows and 13 GB for the 30 days kept. On 1,581 adsb.lol traces of 2026-11-27, fed one fix a minute, an airborne hour took 2.87 rows, 29 points, 1,475 bytes of JSON, and 2.3 KB of SQLite after `VACUUM`. SQLite takes more than the JSON because the 6% of rows over about 1 KB spill into overflow pages. 8,000 aircraft in the air for 30 days are 5.8 million airborne hours. 13 GB is more than the 10 GB that one Durable Object may store. `stays` is never pruned and grows by about 3 million small rows a month.
-- Rows read: the daily purge scans `segments` once, and each start scans `stays` for open rows. A year of stays is about 36 million rows, so a start reads about $0.04 worth. An index on open stays would save that read but add two written rows to every stay, about 6 million a month, which costs more.
+- Storage: about 16 million segment rows and 13 GB for the 30 days kept. On 1,581 adsb.lol traces of 2026-11-27, fed one fix a minute, an airborne hour took 2.87 rows, 29 points, 1,475 bytes of JSON, and 2.3 KB of SQLite after `VACUUM`. SQLite takes more than the JSON because the 6% of rows over about 1 KB spill into overflow pages. 8,000 aircraft in the air for 30 days are 5.8 million airborne hours. 13 GB is more than the 10 GB that one Durable Object may store. `stays` keeps closed stays for 30 days, so at about 3 million stays a month it levels off near 3 million small rows.
+- Rows read: each start also scans `flights` twice, about 3 million rows each time. 25 billion rows read a month are included.
+- Memory for the legs: every aircraft's latest and about 12 hours of earlier ones, perhaps 60,000 at about 250 bytes, so about 15 MB. That is an estimate from the field sizes and has not been measured in the Worker.
+- The Worker's size: the release `.wasm` grew from 1,952,328 to 2,261,129 bytes, and from 521,397 to 630,278 gzipped, before `wasm-opt`. The airports table is 134,256 bytes of that, 69,869 gzipped. With names and cities it would have been 182,000 bytes more.
+- Rows read: the daily purge scans `segments` and `stays` once each, and each start scans `stays` for open rows. 30 days of stays are about 3 million rows, so a start reads well under a cent's worth. An index on open stays would save that read but add two written rows to every stay, about 6 million a month, which costs more.
 
 Check Cloudflare's current Durable Objects pricing before you rely on these numbers.
 
 ## Known limits
 
-- All state lives in memory. A restart, a deploy, or an eviction keeps only the open stays and the current hour's counters. Open segments and the motion of aircraft that are not stationary start again. `stays` keeps the callsign but not the registration, type, or category, so a parked aircraft put back after a restart is listed without them until it is heard again. On 6 December 2026, 47 of 60 parked aircraft sampled had none.
+- All state lives in memory. A restart, a deploy, or an eviction keeps only the open stays and the current hour's counters. Open segments and the motion of aircraft that are not stationary start again. A stay that a backend older than this stored has its callsign but no registration, type or category, so such a parked aircraft is listed without them, and a vehicle among them is taken for an aircraft, until it is heard again or expires after 7 days of silence. On 6 December 2026, 47 of 60 parked aircraft sampled had none.
 - Cloudflare hibernates an idle Durable Object after about 10 s, and hibernation discards memory. Each tick leaves about 10 s idle, so `Hub` keeps a 75 s timer pending. A pending timer makes it non-hibernateable, and those are evicted after 70 to 140 s of inactivity, which spans the gap between ticks. Cloudflare documents both figures as current behaviour, not as guarantees.
 - `/v1/aircraft` keeps a served fix for 180 s, which bridges OpenSky's 2-minute cycle with an account. Without an account OpenSky polls every 15 minutes, so an aircraft that only OpenSky sees appears for 3 minutes after each poll and is then missing until the next one.
 - adsb.fi aims only at aircraft that some feed already reported, at seeds, and at viewed cells. It does not find traffic elsewhere that OpenSky misses. Where adsb.fi hears nothing, only OpenSky reports, 2 to 15 minutes apart.
@@ -271,6 +503,13 @@ Check Cloudflare's current Durable Objects pricing before you rely on these numb
 - adsb.fi's 22 calls a tick for watched places keep about 4 separate places within 10 s, since each is due about 5 times a tick. People who watch the same area share calls. With more separate places, each is served in turn, so each waits longer. A client that requests many places can take all 22 calls, but never more, so demand keeps the other half. With 2 places watched, the rest of the world's median fix age rose about 4 s. With 5 or more, demand gets half of adsb.fi's calls. `view_every` in `src/feeds.rs` sets the share.
 - A watched place gets its calls even when demand already keeps it fresh, as it did New York. Skipping a place while its served fixes are young would leave more calls to demand.
 - A tick takes about 50 s, mostly adsb.fi's 44 calls. If a round runs past a minute, the next cron tick gets a `409` and is skipped.
-- A parked aircraft that leaves where no feed sees it keeps an open stay, and `/v2/point` lists it as parked there. The stay closes at the first fix that arrives afterwards, which can be days later and far away.
+- A parked aircraft that leaves where no feed sees it keeps an open stay, and `/v2/point` lists it as parked there, for up to 7 days. The stay closes at the first fix that arrives afterwards, which can be days later and far away, or expires. An aircraft that really stands silent for over 7 days drops off the parked list until it is heard again.
+- No schedule or route data is behind the flights. A leg has a destination only once it has ended, so a board lists the arrivals that landed and never those on their way, and nothing is ever "delayed" or "scheduled".
+- Only large and medium airports are in the table, so a leg from or to a small airfield has no origin or destination, or, within 7 km of a listed airport, gets that one. The table has no elevations, so an end that was not heard on the ground is matched only below 5,000 ft barometric, which leaves out airports above about 4,000 ft.
+- The air/ground bit decides everything. An aircraft that never reports itself on the ground lands only by silence, and one that reports itself on the ground in flight under 200 kt ends its leg there.
+- A leg in the air at a restart keeps its take-off and origin. Its track has a hole, because the open segment is lost, its distance bridges the hole with a straight line, and its highest altitude may be too low. `flights.today` counts from the first start with this code.
+- Legs closed for silence are taken up again only within 12 hours and only while the backend keeps running or restarts with the row marked `lost`. A leg closed as landed by an airport that then flies on after a restart becomes two legs.
+- The reported fields of each fix are held in memory, about 84 bytes a fix and up to five fixes an aircraft. That is an estimate from the field sizes, about 8 MB for 23,000 aircraft, and it has not been measured in the Worker.
+- `/v1/emergencies` trusts the squawk and status the feeds relay. It does not filter test codes on the ground or a code received garbled.
 - The error model's age terms are guesses. Two old fixes that dead-reckon the same old track can agree with each other and outvote a fresh one. Polling the followers' circles right after adsb.fi's avoids the case where it was common.
 - `segments.points` is a few hundred bytes of JSON. SQLite suggests rowid tables for rows that large, but a `WITHOUT ROWID` table writes one row per upsert instead of two.

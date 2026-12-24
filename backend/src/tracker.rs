@@ -7,19 +7,43 @@ use serde::{Deserialize, Serialize};
 
 use crate::aim::{ActiveView, Aim, Circle, ServedFix, ViewedCell};
 use crate::feeds::{self, Call, Config, PollOutcome, Scheduler, SourceSchedule};
+use crate::flight::{self, FlightRow, Flights, GroundRef, Who};
 use crate::fuse::{self, Decision, fuse};
-use crate::model::{Bbox, Fix, Icao, SourceId};
+use crate::model::{Bbox, Class, Fix, Icao, SourceId, Telemetry};
 use crate::motion::{self, Motion, StayEvent};
 use crate::search::Names;
 use crate::track::{Point, Segment};
 
 /// No fix for this long, while not stationary, means the aircraft is gone.
-pub const LOST_MS: i64 = 30 * 60_000;
+pub const LOST_MS: i64 = flight::LOST_MS;
 /// An open stay is written again at most this often to refresh `last_seen_ms`.
 pub const STAY_REFRESH_MS: i64 = 30 * 60_000;
+/// An open stay is closed as expired once the aircraft has not been heard for this long,
+/// and from then on nothing lists it as parked. A stay otherwise ends only when a feed
+/// sees the aircraft leave, so one that left unheard, or was scrapped, sold or re-registered
+/// under another address, stayed parked for good. On 24 December 2026 the backend held
+/// 21,597 open ground stays in a database 19.8 days old, growing by about 800 a day:
+/// 7,355 last heard under a day ago, 9,889 from 1 to 7 days ago, and 4,353 over 7 days ago.
+/// The count last heard on each day back fell from 2,832 on the first to 936 on the
+/// seventh. Seven days keeps an airliner over a weekend or a short maintenance visit and
+/// drops the fifth of the list that is least likely to still be there. An aircraft that
+/// was there all along parks again within 5 minutes of its next fix, as a new stay.
+pub const PARKED_EXPIRE_MS: i64 = 7 * 24 * HOUR_MS;
+/// At most this many stays expire in one sweep, so the first sweep after a restart that
+/// brought back thousands of old stays does not write them all in one tick. Until a stay's
+/// turn comes, `api` already leaves it out by its age.
+const MAX_EXPIRED_PER_SWEEP: usize = 500;
 /// Fixes this far ahead of our clock are dropped: one would block every real fix after it.
 const MAX_FUTURE_MS: i64 = 10_000;
 const HOUR_MS: i64 = 3_600_000;
+/// A feed's vertical rate, headings, speeds, selected altitude, wind and temperature count
+/// only while its fix is at most this much older than the newest fix held. They change
+/// within seconds, so an older feed's values would describe another moment of the flight.
+pub const FLIGHT_LAG_MS: i64 = 30_000;
+/// A feed's squawk and emergency status count while its fix is at most this much older than
+/// the newest fix held: one OpenSky cycle, as `api::LIVE_MAX_AGE_MS`. A crew sets a squawk
+/// for minutes, so the code of a feed that polls less often still holds.
+pub const CODES_LAG_MS: i64 = 180_000;
 
 #[derive(Clone, PartialEq, Debug)]
 pub enum Write {
@@ -32,12 +56,24 @@ pub enum Write {
         last_seen_ms: i64,
         ended_ms: Option<i64>,
         callsign: Option<String>,
+        reg: Option<String>,
+        type_code: Option<String>,
+        category: Option<String>,
+        /// The stay was closed because the aircraft was not heard for too long, not because
+        /// it was seen to leave. `ended_ms` is then when the tracker gave up.
+        expired: bool,
     },
     UpsertSegment {
         icao: Icao,
         started_ms: i64,
         ended_ms: i64,
         points_json: String,
+    },
+    /// `renamed` is true when the row exists and its callsign changed, so the write must
+    /// set the callsign too. Any other write leaves it, and with it the callsign index, alone.
+    UpsertFlight {
+        row: Box<FlightRow>,
+        renamed: bool,
     },
     UpsertSourceHour {
         hour_ms: i64,
@@ -64,6 +100,16 @@ pub struct StayRow {
     pub last_seen_ms: i64,
     pub ended_ms: Option<i64>,
     pub callsign: Option<String>,
+    /// Null in a row written before these were stored, until the aircraft is heard again.
+    #[serde(default)]
+    pub reg: Option<String>,
+    #[serde(default)]
+    pub type_code: Option<String>,
+    #[serde(default)]
+    pub category: Option<String>,
+    /// 1 when the stay was closed for silence. See `Write::UpsertStay::expired`.
+    #[serde(default)]
+    pub expired: i64,
 }
 
 /// A `source_hours` row as read back from storage.
@@ -269,6 +315,49 @@ impl Craft {
         self.decision.as_ref().map(|d| &d.fix)
     }
 
+    /// What the aircraft reports besides its position, merged over the feeds: for each
+    /// field the newest fix that has it wins, so a feed that lacks a field does not erase
+    /// another's. A fix older than the newest by more than `CODES_LAG_MS` gives nothing,
+    /// and one older by more than `FLIGHT_LAG_MS` gives only its squawk and emergency.
+    pub fn telemetry(&self) -> Telemetry {
+        let mut fixes: Vec<&Fix> = self.latest.iter().flatten().collect();
+        fixes.sort_unstable_by_key(|f| std::cmp::Reverse(f.at_ms));
+        let mut merged = Telemetry::default();
+        let Some(newest) = fixes.first().map(|f| f.at_ms) else { return merged };
+        for f in fixes {
+            let lag = newest - f.at_ms;
+            if lag <= CODES_LAG_MS {
+                merged.fill_codes(&f.tele);
+            }
+            if lag <= FLIGHT_LAG_MS {
+                merged.fill_flight(&f.tele);
+            }
+        }
+        merged
+    }
+
+    /// An aircraft, a surface vehicle or a fixed transmitter.
+    pub fn class(&self) -> Class {
+        Class::of(self.type_code.as_deref(), self.category.as_deref())
+    }
+
+    fn who(&self) -> Who<'_> {
+        Who { callsign: self.callsign.as_deref(), reg: self.reg.as_deref(), type_code: self.type_code.as_deref() }
+    }
+
+    /// Where the aircraft is known to be on the ground: at its served fix, or parked.
+    pub fn ground_ref(&self) -> Option<GroundRef> {
+        match (self.served(), self.motion) {
+            (Some(f), _) if f.ground && f.gs_kt.is_none_or(|gs| gs <= flight::GROUND_MAX_KT) => {
+                Some(GroundRef { at_ms: f.at_ms, lat: f.lat, lon: f.lon })
+            }
+            (None, Motion::Stationary { anchor, last_seen_ms, ground: true, .. }) => {
+                Some(GroundRef { at_ms: last_seen_ms, lat: anchor.0, lon: anchor.1 })
+            }
+            _ => None,
+        }
+    }
+
     fn last_heard_ms(&self) -> i64 {
         let newest = self.latest.iter().flatten().map(|f| f.at_ms).max();
         newest.unwrap_or(i64::MIN).max(self.motion.last_ms())
@@ -286,6 +375,7 @@ impl Craft {
         ground: bool,
         last_seen_ms: i64,
         ended_ms: Option<i64>,
+        expired: bool,
     ) -> Write {
         Write::UpsertStay {
             icao: self.icao,
@@ -296,6 +386,10 @@ impl Craft {
             last_seen_ms,
             ended_ms,
             callsign: self.callsign.clone(),
+            reg: self.reg.clone(),
+            type_code: self.type_code.clone(),
+            category: self.category.clone(),
+            expired,
         }
     }
 
@@ -342,19 +436,19 @@ impl Craft {
             Some(StayEvent::Opened { since_ms, anchor, ground }) => {
                 self.track(fix, out);
                 self.close_segment(out);
-                out.push(self.stay_write(since_ms, anchor, ground, fix.at_ms, None));
+                out.push(self.stay_write(since_ms, anchor, ground, fix.at_ms, None, false));
                 self.stay_written_ms = fix.at_ms;
             }
             Some(StayEvent::Closed { since_ms, ended_ms, last_seen_ms }) => {
                 if let Motion::Stationary { anchor, ground, .. } = before {
-                    out.push(self.stay_write(since_ms, anchor, ground, last_seen_ms, Some(ended_ms)));
+                    out.push(self.stay_write(since_ms, anchor, ground, last_seen_ms, Some(ended_ms), false));
                 }
                 self.track(fix, out);
             }
             None => match after {
                 Motion::Stationary { anchor, since_ms, last_seen_ms, ground } => {
                     if last_seen_ms - self.stay_written_ms >= STAY_REFRESH_MS {
-                        out.push(self.stay_write(since_ms, anchor, ground, last_seen_ms, None));
+                        out.push(self.stay_write(since_ms, anchor, ground, last_seen_ms, None, false));
                         self.stay_written_ms = last_seen_ms;
                     }
                 }
@@ -371,6 +465,7 @@ pub struct Tracker {
     stats: Stats,
     pub sched: Scheduler,
     aim: Aim,
+    pub flights: Flights,
 }
 
 impl Default for Tracker {
@@ -387,6 +482,7 @@ impl Tracker {
             stats: Stats { hours: std::array::from_fn(|_| HourStats::new(0)), pending: Vec::new() },
             sched: Scheduler::default(),
             aim: Aim::default(),
+            flights: Flights::default(),
         }
     }
 
@@ -501,8 +597,8 @@ impl Tracker {
         accepted
     }
 
-    /// Decides the served fix of every aircraft that got a new fix, and steps its motion
-    /// and track.
+    /// Decides the served fix of every aircraft that got a new fix, and steps its motion,
+    /// its track and its flight legs. Surface vehicles and fixed transmitters fly no legs.
     pub fn settle(&mut self, now_ms: i64) -> Vec<Write> {
         let mut out = Vec::new();
         for icao in std::mem::take(&mut self.dirty) {
@@ -512,18 +608,24 @@ impl Tracker {
             let Some(d) = fuse(&cands, craft.served(), now_ms) else { continue };
             self.stats.record(&d, now_ms);
             let fix = d.fix.clone();
+            let ground = craft.ground_ref();
             craft.decision = Some(d);
             craft.advance(&fix, &mut out);
+            if craft.class() == Class::Aircraft {
+                self.flights.on_fix(&craft.who(), ground, &fix, &mut out);
+            }
         }
         out
     }
 
-    /// Applies silence to every aircraft, drops lost ones, and flushes source counters.
+    /// Applies silence to every aircraft, expires stays not heard for `PARKED_EXPIRE_MS`,
+    /// drops lost aircraft, closes the flight legs gone silent, and flushes source counters.
     /// Call once per tick.
     pub fn sweep(&mut self, now_ms: i64) -> Vec<Write> {
         let mut out = std::mem::take(&mut self.stats.pending);
         let mut icaos: Vec<Icao> = self.crafts.keys().copied().collect();
         icaos.sort_unstable();
+        let mut expired = 0;
         for icao in icaos {
             let craft = self.crafts.get_mut(&icao).expect("listed");
             let (after, event) = motion::silence(craft.motion, now_ms);
@@ -531,14 +633,23 @@ impl Tracker {
             if let Some(StayEvent::Opened { since_ms, anchor, ground }) = event {
                 craft.close_segment(&mut out);
                 let last = after.last_ms();
-                out.push(craft.stay_write(since_ms, anchor, ground, last, None));
+                out.push(craft.stay_write(since_ms, anchor, ground, last, None, false));
                 craft.stay_written_ms = last;
+            }
+            if let Motion::Stationary { anchor, since_ms, last_seen_ms, ground } = craft.motion
+                && now_ms - last_seen_ms >= PARKED_EXPIRE_MS
+                && expired < MAX_EXPIRED_PER_SWEEP
+            {
+                out.push(craft.stay_write(since_ms, anchor, ground, last_seen_ms, Some(now_ms), true));
+                craft.motion = Motion::Moving { last_ms: last_seen_ms };
+                expired += 1;
             }
             if craft.is_lost(now_ms) {
                 craft.close_segment(&mut out);
                 self.crafts.remove(&icao);
             }
         }
+        self.flights.sweep(now_ms, &mut out);
         for source in SourceId::ALL {
             let h = &mut self.stats.hours[source.index()];
             if h.dirty {
@@ -567,7 +678,7 @@ impl Tracker {
                 ground: r.ground != 0,
             };
             craft.stay_written_ms = r.last_seen_ms;
-            craft.callsign = r.callsign;
+            (craft.callsign, craft.reg, craft.type_code, craft.category) = (r.callsign, r.reg, r.type_code, r.category);
             craft.names = Names::new(craft.callsign.as_deref(), craft.reg.as_deref(), craft.icao);
         }
     }
@@ -756,6 +867,7 @@ mod tests {
             reg: None,
             type_code: None,
             category: None,
+            tele: crate::model::Telemetry::default(),
         }
     }
 
@@ -817,6 +929,7 @@ mod tests {
         let heli = |at_ms: i64, source: SourceId, category: Option<&str>| Fix {
             source,
             category: category.map(str::to_string),
+            tele: crate::model::Telemetry::default(),
             ..ground_fix(at_ms, 0.0, 51.47)
         };
         t.ingest(vec![heli(t0, SourceId::OpenSky, None)], t0);
@@ -825,6 +938,40 @@ mod tests {
         t.ingest(vec![heli(t0 + 2_000, SourceId::OpenSky, None)], t0 + 2_000);
         t.ingest(vec![heli(t0 + 3_000, SourceId::AdsbLol, Some("A1"))], t0 + 3_000);
         assert_eq!(t.craft(Icao(0x40649f)).unwrap().category.as_deref(), Some("A7"));
+    }
+
+    #[test]
+    fn telemetry_takes_each_field_from_the_newest_feed_that_has_it() {
+        let t0 = 1_800_000_000_000;
+        let mut t = Tracker::new();
+        let flying = |at_ms: i64, source: SourceId, tele: Telemetry| Fix {
+            source,
+            ground: false,
+            gs_kt: Some(400.0),
+            tele,
+            ..ground_fix(at_ms, 0.0, 51.47)
+        };
+        let squawk = |code: u16| Some(crate::model::Squawk(code));
+        let full =
+            Telemetry { squawk: squawk(7700), baro_rate_fpm: Some(-1500), mach: Some(0.78), ..Telemetry::default() };
+        t.ingest(vec![flying(t0, SourceId::AdsbFi, full)], t0);
+        let craft = |t: &Tracker| t.craft(Icao(0x40649f)).unwrap().telemetry();
+        assert_eq!(craft(&t), full);
+        // A newer feed without a squawk or Mach number does not erase them, and its own
+        // vertical rate wins.
+        let partial = Telemetry { baro_rate_fpm: Some(-900), ..Telemetry::default() };
+        t.ingest(vec![flying(t0 + 20_000, SourceId::OpenSky, partial)], t0 + 20_000);
+        assert_eq!(craft(&t), Telemetry { baro_rate_fpm: Some(-900), ..full });
+        // 100 s on, the older feed's Mach number is stale, and its squawk still holds.
+        t.ingest(vec![flying(t0 + 100_000, SourceId::OpenSky, partial)], t0 + 100_000);
+        assert_eq!(craft(&t), Telemetry { squawk: squawk(7700), ..partial });
+        // Past 180 s it gives nothing, and a newer squawk replaces an older one at once.
+        t.ingest(vec![flying(t0 + 181_000, SourceId::OpenSky, partial)], t0 + 181_000);
+        assert_eq!(craft(&t), partial);
+        let normal = Telemetry { squawk: squawk(2000), ..Telemetry::default() };
+        t.ingest(vec![flying(t0 + 190_000, SourceId::AdsbFi, normal)], t0 + 190_000);
+        assert_eq!(craft(&t), Telemetry { squawk: squawk(2000), ..partial });
+        assert_eq!(Craft::new(Icao(1)).telemetry(), Telemetry::default());
     }
 
     #[test]
@@ -850,10 +997,11 @@ mod tests {
         for i in 0..5 {
             let f = Fix { gs_kt: Some(200.0), ground: false, ..ground_fix(t0 + i * MIN, 0.0, 51.4 + i as f64 * 0.05) };
             t.ingest(vec![f], t0 + i * MIN);
-            assert_eq!(t.settle(t0 + i * MIN), []);
+            assert!(t.settle(t0 + i * MIN).iter().all(|w| matches!(w, Write::UpsertFlight { .. })));
         }
         assert!(t.sweep(t0 + 4 * MIN + LOST_MS - 1).iter().all(|w| !matches!(w, Write::UpsertSegment { .. })));
-        let w = t.sweep(t0 + 4 * MIN + LOST_MS);
+        let mut w = t.sweep(t0 + 4 * MIN + LOST_MS);
+        w.retain(|w| !matches!(w, Write::UpsertFlight { .. }));
         assert!(
             matches!(w.as_slice(), [Write::UpsertSegment { started_ms, ended_ms, .. }] if *started_ms == t0 && *ended_ms == t0 + 4 * MIN)
         );
@@ -873,16 +1021,92 @@ mod tests {
             last_seen_ms: t0 + MIN,
             ended_ms: None,
             callsign: Some("BAW5GU".into()),
+            reg: Some("G-EUYK".into()),
+            type_code: Some("A320".into()),
+            category: Some("A3".into()),
+            expired: 0,
         }]);
         assert_eq!(t.sweep(t0 + 48 * 60 * MIN), []);
         let c = t.craft(Icao(0x40649f)).unwrap();
         assert!(c.motion.is_stationary());
+        // What names the aircraft comes back with the stay, and a search finds it by them.
+        assert_eq!(
+            (c.callsign.as_deref(), c.reg.as_deref(), c.type_code.as_deref(), c.category.as_deref()),
+            (Some("BAW5GU"), Some("G-EUYK"), Some("A320"), Some("A3"))
+        );
+        assert!(crate::search::Query::parse("geuyk").unwrap().find(&c.names).is_some());
         let now = t0 + 49 * 60 * MIN;
         t.ingest(vec![ground_fix(now, 12.0, 51.4745)], now);
         let w = t.settle(now);
         assert!(
-            matches!(w.as_slice(), [Write::UpsertStay { ended_ms: Some(e), last_seen_ms, .. }] if *e == now && *last_seen_ms == t0 + MIN)
+            matches!(w.as_slice(), [Write::UpsertStay { ended_ms: Some(e), last_seen_ms, expired: false, .. }] if *e == now && *last_seen_ms == t0 + MIN)
         );
+        // The fix that closed it had no registration or type: the write carries those held.
+        let [Write::UpsertStay { reg, type_code, category, .. }] = w.as_slice() else { panic!("{w:?}") };
+        assert_eq!(
+            (reg.as_deref(), type_code.as_deref(), category.as_deref()),
+            (Some("G-EUYK"), Some("A320"), Some("A3"))
+        );
+    }
+
+    fn silent_stay(icao: u32, since_ms: i64, last_seen_ms: i64) -> StayRow {
+        StayRow {
+            icao: i64::from(icao),
+            started_ms: since_ms,
+            lat: 51.4745,
+            lon: -0.4803,
+            ground: 1,
+            last_seen_ms,
+            ended_ms: None,
+            callsign: Some("BAW5GU".into()),
+            reg: None,
+            type_code: Some("A320".into()),
+            category: None,
+            expired: 0,
+        }
+    }
+
+    #[test]
+    fn a_stay_not_heard_for_7_days_expires_and_the_aircraft_is_dropped() {
+        let t0 = 1_800_000_000_000;
+        let mut t = Tracker::new();
+        // Two aircraft parked at t0. One is heard at its stand on day 3.
+        t.restore_open_stays(vec![silent_stay(0x40649f, t0, t0 + MIN), silent_stay(0x4ca6fb, t0, t0 + MIN)]);
+        let day3 = t0 + 3 * 24 * 60 * MIN;
+        t.ingest(vec![Fix { icao: Icao(0x4ca6fb), ..ground_fix(day3, 0.0, 51.4745) }], day3);
+        t.settle(day3);
+        let silent_for_7_days = t0 + MIN + PARKED_EXPIRE_MS;
+        let stays = |w: Vec<Write>| w.into_iter().filter(|w| matches!(w, Write::UpsertStay { .. })).collect::<Vec<_>>();
+        assert_eq!(stays(t.sweep(silent_for_7_days - 1)), []);
+        let w = stays(t.sweep(silent_for_7_days));
+        // It closes at the sweep that gave up, marked expired, with when it was last heard.
+        let [Write::UpsertStay { icao, started_ms, last_seen_ms, ended_ms, expired, type_code, .. }] = w.as_slice()
+        else {
+            panic!("{w:?}")
+        };
+        assert_eq!((*icao, *started_ms, *last_seen_ms), (Icao(0x40649f), t0, t0 + MIN));
+        assert_eq!((*ended_ms, *expired, type_code.as_deref()), (Some(silent_for_7_days), true, Some("A320")));
+        assert!(t.craft(Icao(0x40649f)).is_none());
+        assert!(t.craft(Icao(0x4ca6fb)).unwrap().motion.is_stationary());
+        assert_eq!(stays(t.sweep(silent_for_7_days + MIN)), []);
+        // The other expires 7 days after it was last heard.
+        assert_eq!(stays(t.sweep(day3 + PARKED_EXPIRE_MS)).len(), 1);
+        assert_eq!(t.crafts().count(), 0);
+    }
+
+    #[test]
+    fn a_restart_with_many_old_stays_expires_500_a_sweep() {
+        let t0 = 1_800_000_000_000;
+        let mut t = Tracker::new();
+        t.restore_open_stays((0..1_200).map(|i| silent_stay(0x400000 + i, t0, t0)).collect());
+        let now = t0 + 2 * PARKED_EXPIRE_MS;
+        let mut sizes = Vec::new();
+        for tick in 0..4 {
+            let w = t.sweep(now + tick * MIN);
+            assert!(w.iter().all(|w| matches!(w, Write::UpsertStay { expired: true, ended_ms: Some(_), .. })));
+            sizes.push((w.len(), t.crafts().count()));
+        }
+        assert_eq!(sizes, [(500, 700), (500, 200), (200, 0), (0, 0)]);
     }
 
     #[test]

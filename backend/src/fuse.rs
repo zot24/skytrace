@@ -237,6 +237,7 @@ mod tests {
             reg: None,
             type_code: None,
             category: None,
+            tele: crate::model::Telemetry::default(),
         };
         // Put the fix where the aircraft is at `at_ms`.
         let (lat, lon) = project(&base, at_ms);
