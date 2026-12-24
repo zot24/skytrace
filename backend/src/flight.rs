@@ -29,8 +29,8 @@ pub const LOST_MS: i64 = 30 * 60_000;
 /// Back in the air this soon after touching down is a touch-and-go, and the leg goes on.
 /// The quickest airline turnaround takes ten times as long.
 pub const TOUCH_AND_GO_MS: i64 = 2 * 60_000;
-/// A fix on the ground sooner than this after lift-off is ignored. Feeds disagree about
-/// the air/ground bit for some seconds around a take-off.
+/// A fix on the ground sooner than this after an observed take-off is ignored. Feeds
+/// disagree about the air/ground bit for some seconds around a take-off.
 const MIN_AIR_MS: i64 = 60_000;
 /// A fix marked on the ground but faster than any landing roll is a bad air/ground bit.
 pub const GROUND_MAX_KT: f32 = 200.0;
@@ -41,8 +41,9 @@ const OPEN_MIN_KT: f32 = 30.0;
 /// far runway ends of the largest airports lie 6 km from it.
 pub const GROUND_AIRPORT_KM: f64 = 7.0;
 /// When the take-off or landing was not heard, the first or last fix in the air names the
-/// airport if it is this near and at or below `LOW_FT`, and the aircraft was not descending
-/// (for an origin) or climbing (for a destination) faster than `LEVEL_FPM`.
+/// airport if it is this near and at or below `LOW_FT`, and the aircraft was climbing (for
+/// an origin) or descending (for a destination) by at least `LEVEL_FPM`. An aircraft that
+/// passes an airport low and level is going somewhere else.
 const LOW_AIRPORT_KM: f64 = 15.0;
 /// Barometric feet. The table has no airport elevations, so an airport above about
 /// 4,000 ft is not matched this way.
@@ -192,11 +193,6 @@ impl Flight {
         ((self.dist_m + tail) / 100.0).round() / 10.0
     }
 
-    /// The first fix in the air.
-    fn first_air_ms(&self) -> i64 {
-        self.takeoff_ms.unwrap_or(self.started_ms)
-    }
-
     pub fn row(&self) -> FlightRow {
         let ident = |a: Option<AirportId>| a.map(|a| a.get().ident.to_string());
         FlightRow {
@@ -267,7 +263,7 @@ impl Flight {
         let rate = fix.tele.vert_rate_fpm().map(i32::from);
         let origin = match near {
             Some(g) => airports::nearest(g.lat, g.lon, GROUND_AIRPORT_KM),
-            None if rate.is_none_or(|v| v >= -LEVEL_FPM) => low_airport(fix.lat, fix.lon, fix.alt_ft),
+            None if rate.is_some_and(|v| v >= LEVEL_FPM) => low_airport(fix.lat, fix.lon, fix.alt_ft),
             None => None,
         };
         let (at_ms, lat, lon) = seen.map_or((fix.at_ms, fix.lat, fix.lon), |g| (g.at_ms, g.lat, g.lon));
@@ -360,10 +356,10 @@ impl Flight {
         nm / (gap_ms as f64 / HOUR_MS as f64) < STOP_SPEED_SHARE * usual_kt
     }
 
-    /// The airport the leg's last fix in the air was low by, unless it was climbing, or the
+    /// The airport the leg's last fix in the air was low by while descending. Not when that
     /// fix is only the one a restart put back.
     fn low_destination(&self) -> Option<AirportId> {
-        if self.unheard || self.vert_fpm.is_some_and(|v| v > LEVEL_FPM) {
+        if self.unheard || self.vert_fpm.is_none_or(|v| v > -LEVEL_FPM) {
             return None;
         }
         low_airport(self.last_lat, self.last_lon, self.last_alt_ft).map(|(id, _)| id)
@@ -430,7 +426,7 @@ impl Flights {
         match f.status {
             // Heard on the ground after all: it is not flying on.
             Status::Landed => f.resumable = false,
-            Status::Airborne if fix.at_ms - f.first_air_ms() < MIN_AIR_MS => {}
+            Status::Airborne if f.takeoff_ms.is_some_and(|off| fix.at_ms - off < MIN_AIR_MS) => {}
             Status::Airborne | Status::Lost => {
                 let seen = f.status == Status::Airborne && fix.at_ms - f.last_ms <= GAP_MS;
                 f.add_distance(fix.lat, fix.lon, fix.at_ms, true);
@@ -764,6 +760,12 @@ pub(crate) mod tests {
         sim.feed(fix(T0 + 30 * MIN - 5_000, (46.0, 0.9), None, 440.0));
         sim.fly(HEATHROW, BARCELONA, T0, TRIP_MIN, 30..32);
         assert_eq!(sim.rows(), [(0, 0, Some(60), None, name("EGLL"), None)]);
+
+        // First heard on short final and down 20 seconds later: that landing counts.
+        let mut sim = Sim::new();
+        sim.feed(fix(T0, (BARCELONA.0 + 0.01, BARCELONA.1), Some(300), 130.0));
+        sim.feed(fix(T0 + 20_000, BARCELONA, None, 120.0));
+        assert_eq!(sim.rows()[1..], [(0, 1, None, Some(20), None, name("LEBL"))]);
     }
 
     #[test]
@@ -777,10 +779,11 @@ pub(crate) mod tests {
         // Climbing through 2,500 ft, 4 km from Heathrow: first seen there, take-off not observed.
         let by_heathrow = (HEATHROW.0 - 0.03, HEATHROW.1 + 0.02);
         assert_eq!(first(by_heathrow, 2_500, Some(1_800)), [(0, 0, None, None, name("EGLL"), None)]);
-        assert_eq!(first(by_heathrow, 2_500, None), [(0, 0, None, None, name("EGLL"), None)]);
-        // Descending there, it is arriving. In cruise over it, or low far from any airport,
-        // nothing says where it came from.
+        // Descending there, it is arriving, and level or with no rate it may be passing. In
+        // cruise over it, or low far from any airport, nothing says where it came from.
         assert_eq!(first(by_heathrow, 2_500, Some(-800)), [(0, 0, None, None, None, None)]);
+        assert_eq!(first(by_heathrow, 2_500, Some(0)), [(0, 0, None, None, None, None)]);
+        assert_eq!(first(by_heathrow, 2_500, None), [(0, 0, None, None, None, None)]);
         assert_eq!(first(by_heathrow, 36_000, None), [(0, 0, None, None, None, None)]);
         assert_eq!(first((45.0, -30.0), 2_500, Some(1_800)), [(0, 0, None, None, None, None)]);
     }
