@@ -4,7 +4,7 @@ use std::fmt;
 
 use serde_json::Value;
 
-use crate::model::{Fix, FixKind, Icao, MPS_PER_KT, SourceId, epu_m};
+use crate::model::{Emergency, Fix, FixKind, Icao, MPS_PER_KT, SourceId, Squawk, Telemetry, epu_m};
 
 /// Sent with every request. FlyItalyADSB's Cloudflare blocks requests without a user agent.
 pub const USER_AGENT: &str = "skytrace-backend (github.com/zot24/skytrace)";
@@ -245,6 +245,7 @@ fn readsb_fix(source: SourceId, now_ms: f64, row: &Value) -> Option<Fix> {
         reg: text(&row["r"]),
         type_code: text(&row["t"]),
         category: text(&row["category"]),
+        tele: readsb_telemetry(row),
     })
 }
 
@@ -287,7 +288,48 @@ fn opensky_fix(state: &Value) -> Option<Fix> {
         // OpenSky sends a category only with `extended=1`. Over Frankfurt on 6 December 2026 it
         // was 0 or 1, no information, for all 30 aircraft, so the backend does not ask for it.
         category: None,
+        tele: Telemetry {
+            squawk: at(14).as_str().and_then(Squawk::parse),
+            // OpenSky does not say which vertical rate this is. It is kept as barometric.
+            baro_rate_fpm: whole(num(at(11)).map(|mps| mps * FT_PER_M * 60.0)),
+            alt_geom_ft: whole(num(at(13)).map(|m| m * FT_PER_M)),
+            ..Telemetry::default()
+        },
     })
+}
+
+/// The fields of a readsb row that are not part of its position. readsb leaves a field out
+/// when the aircraft did not send it.
+fn readsb_telemetry(row: &Value) -> Telemetry {
+    let heading = |key: &str| num(&row[key]).map(|v| v as f32);
+    Telemetry {
+        squawk: row["squawk"].as_str().and_then(Squawk::parse),
+        emergency: row["emergency"].as_str().and_then(Emergency::from_readsb),
+        baro_rate_fpm: whole(num(&row["baro_rate"])),
+        geom_rate_fpm: whole(num(&row["geom_rate"])),
+        alt_geom_ft: whole(num(&row["alt_geom"])),
+        mag_heading: heading("mag_heading"),
+        true_heading: heading("true_heading"),
+        ias_kt: whole(num(&row["ias"])),
+        tas_kt: whole(num(&row["tas"])),
+        mach: num(&row["mach"]).map(|v| v as f32),
+        nav_alt_ft: whole(num(&row["nav_altitude_mcp"]).or_else(|| num(&row["nav_altitude_fms"]))),
+        nav_heading: heading("nav_heading"),
+        wind_dir: whole(num(&row["wd"])),
+        wind_kt: whole(num(&row["ws"])),
+        oat_c: whole(num(&row["oat"])),
+        tat_c: whole(num(&row["tat"])),
+    }
+}
+
+/// Rounds to a whole number of the field's type. `None` when it does not fit, so a
+/// nonsense value is dropped and not clamped into a plausible one.
+fn whole<T: TryFrom<i64>>(v: Option<f64>) -> Option<T> {
+    let v = v?.round();
+    if v.abs() > 1e15 {
+        return None;
+    }
+    T::try_from(v as i64).ok()
 }
 
 fn num(v: &Value) -> Option<f64> {
@@ -587,6 +629,56 @@ mod tests {
         assert_eq!(f.category.as_deref(), Some("A5"));
         let lol = find(&parse_adsblol(&fixture("fra-adsblol.json")).unwrap(), "45cf24");
         assert_eq!(lol.category.as_deref(), Some("A5"));
+        assert_eq!(
+            f.tele,
+            Telemetry {
+                squawk: Some(Squawk(7517)),
+                emergency: Some(Emergency::None),
+                baro_rate_fpm: Some(-2048),
+                alt_geom_ft: Some(14_175),
+                nav_alt_ft: Some(11_008),
+                nav_heading: Some(340.31),
+                ..Telemetry::default()
+            }
+        );
+        assert_eq!(f.tele.declared(), None);
+    }
+
+    #[test]
+    fn telemetry_is_none_where_a_feed_sends_none() {
+        // An MLAT row carries what Mode S gave: no emergency status and no headings.
+        let lon = parse_adsbfi(&fixture("lon-adsbfi.json")).unwrap();
+        assert_eq!(
+            find(&lon, "400f2a").tele,
+            Telemetry {
+                squawk: Some(Squawk(43)),
+                baro_rate_fpm: Some(-40),
+                tas_kt: Some(106),
+                oat_c: Some(49),
+                ..Telemetry::default()
+            }
+        );
+        // OpenSky: squawk, vertical rate in m/s and geometric altitude in metres.
+        let os = find(&parse_opensky(&fixture("fra-opensky.json")).unwrap(), "a48850");
+        assert_eq!(
+            os.tele,
+            Telemetry {
+                squawk: Some(Squawk(237)),
+                baro_rate_fpm: Some(0),
+                alt_geom_ft: Some(34_175),
+                ..Telemetry::default()
+            }
+        );
+        assert_eq!(os.tele.squawk.unwrap().to_string(), "0237");
+        let body = r#"{"now": 1000000, "ac": [{"hex": "abcdef", "lat": 1, "lon": 1, "seen_pos": 1,
+            "squawk": "7700", "emergency": "general", "baro_rate": -1984, "geom_rate": 99999, "oat": -56.4,
+            "nav_altitude_fms": 36000, "ias": -3, "wd": 271.6, "ws": 48}]}"#;
+        let t = parse_adsblol(body).unwrap()[0].tele;
+        assert_eq!((t.squawk, t.emergency), (Some(Squawk(7700)), Some(Emergency::General)));
+        assert_eq!(t.declared(), Some(Emergency::General));
+        // A rate that does not fit and a negative speed are dropped.
+        assert_eq!((t.baro_rate_fpm, t.geom_rate_fpm, t.ias_kt), (Some(-1984), None, None));
+        assert_eq!((t.oat_c, t.nav_alt_ft, t.wind_dir, t.wind_kt), (Some(-56), Some(36_000), Some(272), Some(48)));
     }
 
     #[test]

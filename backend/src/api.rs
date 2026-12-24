@@ -7,7 +7,7 @@ use serde_json::{Map, Value, json};
 use crate::aim::{ACTIVE_MS, Circle, ViewedCell};
 use crate::feeds;
 use crate::fuse;
-use crate::model::{Bbox, EARTH_RADIUS_M, Fix, Icao, SourceId};
+use crate::model::{Bbox, EARTH_RADIUS_M, Fix, Icao, SourceId, Squawk, Telemetry};
 use crate::motion::Motion;
 use crate::search::{self, Found, Key, Query};
 use crate::tracker::{Craft, SourceHourRow, StayRow, Tracker};
@@ -56,6 +56,7 @@ pub enum Route {
     V2Callsign { callsign: String },
     V2Reg { reg: String },
     Search { query: Query, limit: usize },
+    Emergencies,
 }
 
 impl Route {
@@ -105,6 +106,7 @@ pub fn route(method: &str, path: &str, query: &[(String, String)], now_ms: i64) 
         }
         ["v1", "sources"] => Route::Sources,
         ["v1", "views"] => Route::Views,
+        ["v1", "emergencies"] => Route::Emergencies,
         ["v1", "search"] => {
             let query = Query::parse(param("q").ok_or_else(|| bad("q is required"))?).map_err(bad)?;
             let limit = match param("limit") {
@@ -212,6 +214,70 @@ fn round1(v: f32) -> f64 {
     (f64::from(v) * 10.0).round() / 10.0
 }
 
+/// What an aircraft reports besides its position, for a `/v1` row. A field no feed gave
+/// is left out, so most rows carry a few of these and a row from OpenSky alone three.
+#[derive(Serialize, Default)]
+struct Reported {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    squawk: Option<Squawk>,
+    /// Why the aircraft counts as in an emergency. Left out when it does not.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    emergency: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    vert_rate_fpm: Option<i16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    alt_geom_ft: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mag_heading: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    true_heading: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ias_kt: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tas_kt: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mach: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    nav_alt_ft: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    nav_heading: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    wind_dir: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    wind_kt: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    oat_c: Option<i8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tat_c: Option<i8>,
+}
+
+/// Three decimals, for a Mach number.
+fn round3(v: f32) -> f64 {
+    (f64::from(v) * 1000.0).round() / 1000.0
+}
+
+impl Reported {
+    fn of(t: &Telemetry) -> Reported {
+        Reported {
+            squawk: t.squawk,
+            emergency: t.declared().map(|e| e.name()),
+            vert_rate_fpm: t.vert_rate_fpm(),
+            alt_geom_ft: t.alt_geom_ft,
+            mag_heading: t.mag_heading.map(round1),
+            true_heading: t.true_heading.map(round1),
+            ias_kt: t.ias_kt,
+            tas_kt: t.tas_kt,
+            mach: t.mach.map(round3),
+            nav_alt_ft: t.nav_alt_ft,
+            nav_heading: t.nav_heading.map(round1),
+            wind_dir: t.wind_dir,
+            wind_kt: t.wind_kt,
+            oat_c: t.oat_c,
+            tat_c: t.tat_c,
+        }
+    }
+}
+
 #[derive(Serialize)]
 pub struct LiveRow<'a> {
     icao: Icao,
@@ -235,6 +301,8 @@ pub struct LiveRow<'a> {
     state: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     since_ms: Option<i64>,
+    #[serde(flatten)]
+    reported: Reported,
 }
 
 fn live_row(c: &Craft, now_ms: i64) -> Option<LiveRow<'_>> {
@@ -260,6 +328,7 @@ fn live_row(c: &Craft, now_ms: i64) -> Option<LiveRow<'_>> {
         conflict: !d.outliers.is_empty(),
         state: c.motion.name(),
         since_ms: c.motion.since_ms(),
+        reported: Reported::of(&c.telemetry()),
     })
 }
 
@@ -273,6 +342,19 @@ pub fn aircraft(t: &Tracker, boxes: &[Bbox], now_ms: i64) -> Value {
         .filter(|c| is_live(c, now_ms))
         .filter_map(|c| live_row(c, now_ms))
         .filter(|r| inside(boxes, r.lat, r.lon))
+        .collect();
+    rows.sort_unstable_by_key(|r| r.icao);
+    json!({ "now_ms": now_ms, "count": rows.len(), "aircraft": rows })
+}
+
+/// Every live aircraft, anywhere, that declares an emergency: squawk 7500, 7600 or 7700,
+/// or an ADS-B emergency status other than `none`. The rows are those of `aircraft`, and
+/// each has `emergency`.
+pub fn emergencies(t: &Tracker, now_ms: i64) -> Value {
+    let mut rows: Vec<LiveRow> = t
+        .crafts()
+        .filter(|c| is_live(c, now_ms) && c.telemetry().declared().is_some())
+        .filter_map(|c| live_row(c, now_ms))
         .collect();
     rows.sort_unstable_by_key(|r| r.icao);
     json!({ "now_ms": now_ms, "count": rows.len(), "aircraft": rows })
@@ -497,6 +579,7 @@ fn v2_row(c: &Craft, now_ms: i64) -> Option<Map<String, Value>> {
     put(&mut row, "alt_baro", if f.ground { json!("ground") } else { json!(f.alt_ft) });
     put(&mut row, "gs", json!(f.gs_kt.map(round1)));
     put(&mut row, "track", json!(f.track_deg.map(round1)));
+    v2_reported(&mut row, &c.telemetry());
     let age_ms = (now_ms - f.at_ms).max(0);
     let position = json!({ "lat": f.lat, "lon": f.lon, "seen_pos": age_ms as f64 / 1000.0 });
     if age_ms <= V2_POSITION_MAX_AGE_MS {
@@ -507,6 +590,29 @@ fn v2_row(c: &Craft, now_ms: i64) -> Option<Map<String, Value>> {
         row.insert("lastPosition".into(), position);
     }
     Some(row)
+}
+
+/// What the aircraft reports besides its position, under readsb's names. `emergency` is
+/// the feed's status, except that squawk 7500, 7600 or 7700 with no status, or with
+/// `none`, reads `unlawful`, `nordo` or `general`. `nav_altitude_mcp` is the flight
+/// management system's altitude when the feed gave only that.
+fn v2_reported(row: &mut Map<String, Value>, t: &Telemetry) {
+    put(row, "squawk", json!(t.squawk));
+    put(row, "emergency", json!(t.declared().or(t.emergency).map(|e| e.name())));
+    put(row, "baro_rate", json!(t.baro_rate_fpm));
+    put(row, "geom_rate", json!(t.geom_rate_fpm));
+    put(row, "alt_geom", json!(t.alt_geom_ft));
+    put(row, "mag_heading", json!(t.mag_heading.map(round1)));
+    put(row, "true_heading", json!(t.true_heading.map(round1)));
+    put(row, "ias", json!(t.ias_kt));
+    put(row, "tas", json!(t.tas_kt));
+    put(row, "mach", json!(t.mach.map(round3)));
+    put(row, "nav_altitude_mcp", json!(t.nav_alt_ft));
+    put(row, "nav_heading", json!(t.nav_heading.map(round1)));
+    put(row, "wd", json!(t.wind_dir));
+    put(row, "ws", json!(t.wind_kt));
+    put(row, "oat", json!(t.oat_c));
+    put(row, "tat", json!(t.tat_c));
 }
 
 fn v2_body(rows: Vec<Map<String, Value>>, now_ms: i64) -> Value {
@@ -661,6 +767,9 @@ struct SearchRow<'a> {
     field: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     via: Option<&'static str>,
+    /// Only for a live aircraft.
+    #[serde(flatten)]
+    reported: Reported,
 }
 
 /// A parked aircraft is where it stopped, as of when it was last heard. Any other is at its
@@ -685,6 +794,7 @@ fn search_row<'a>(c: &'a Craft, state: SearchState, found: Found, query: &Query,
         tier: found.tier.name(),
         field: found.field.name(),
         via: found.via.map(|i| query.flights[i].airline.iata),
+        reported: if state == SearchState::Live { Reported::of(&c.telemetry()) } else { Reported::default() },
     };
     match (state, parked_stand(c), c.served(), c.motion) {
         (SearchState::Parked, Some(stand), _, _) => {
@@ -856,9 +966,10 @@ mod tests {
             keys,
             [
                 "icao", "callsign", "reg", "type", "lat", "lon", "alt_ft", "ground", "gs_kt", "track", "fix_ms", "src",
-                "kind", "err_m", "sources", "agree", "conflict", "state", "since_ms",
+                "kind", "err_m", "sources", "agree", "conflict", "state", "since_ms", "squawk",
             ]
         );
+        assert_eq!(row["squawk"], "2000");
         assert_eq!(row["callsign"], "BAW5GU");
         assert_eq!(row["src"], "adsb.fi");
         assert_eq!(row["state"], "settling");
@@ -951,8 +1062,13 @@ mod tests {
                 for (k, v) in row {
                     let ok = match k.as_str() {
                         "hex" | "flight" | "r" | "t" | "category" => v.as_str().is_some_and(|s| !s.is_empty()),
+                        "squawk" => v.as_str().is_some_and(|s| s.len() == 4),
+                        "emergency" => v.as_str().is_some_and(|s| crate::model::Emergency::from_readsb(s).is_some()),
                         "alt_baro" => v == "ground" || v.is_i64(),
                         "gs" | "track" | "lat" | "lon" | "seen_pos" | "dst" | "dir" => v.is_f64() || v.is_i64(),
+                        "mag_heading" | "true_heading" | "nav_heading" | "mach" => v.is_f64() || v.is_i64(),
+                        "baro_rate" | "geom_rate" | "alt_geom" | "ias" | "tas" | "nav_altitude_mcp" | "wd" | "ws"
+                        | "oat" | "tat" => v.is_i64(),
                         "lastPosition" => v.is_object(),
                         "parked_since" => v.is_i64(),
                         _ => false,
@@ -1019,8 +1135,24 @@ mod tests {
         let keys: Vec<&str> = baw.as_object().unwrap().keys().map(String::as_str).collect();
         assert_eq!(
             keys,
-            ["hex", "flight", "r", "t", "category", "alt_baro", "gs", "lat", "lon", "seen_pos", "dst", "dir"]
+            [
+                "hex",
+                "flight",
+                "r",
+                "t",
+                "category",
+                "alt_baro",
+                "gs",
+                "squawk",
+                "emergency",
+                "lat",
+                "lon",
+                "seen_pos",
+                "dst",
+                "dir"
+            ]
         );
+        assert_eq!((&baw["squawk"], &baw["emergency"]), (&json!("2000"), &json!("none")));
         assert_eq!(baw["alt_baro"], "ground");
         assert_eq!(
             rows[0],
@@ -1055,6 +1187,19 @@ mod tests {
             (flying.alt_ft, flying.gs_kt, flying.track, flying.callsign.as_str()),
             (250.0, 116.0, 89.0, "NPT3E")
         );
+        // What it reports besides, under readsb's names and in its units.
+        let npt = wide["ac"].as_array().unwrap().iter().find(|r| r["hex"] == "407477").unwrap();
+        let fields = ["squawk", "emergency", "baro_rate", "geom_rate", "alt_geom", "mag_heading", "true_heading"];
+        assert_eq!(
+            fields.map(|k| npt[k].clone()),
+            [json!("7643"), json!("none"), json!(-832), json!(-768), json!(625), json!(94.4), json!(95.1)]
+        );
+        let fields = ["ias", "mach", "nav_altitude_mcp", "nav_heading"];
+        assert_eq!(fields.map(|k| npt[k].clone()), [json!(129), json!(0.196), json!(3008), json!(94.2)]);
+        // The feed gave no true airspeed, wind or temperature, so there is none.
+        for k in ["tas", "wd", "ws", "oat", "tat"] {
+            assert!(!npt.as_object().unwrap().contains_key(k), "{k}");
+        }
     }
 
     #[test]
@@ -1111,6 +1256,54 @@ mod tests {
         assert_eq!(app_rows(&by_reg).iter().map(|r| r.hex.as_str()).collect::<Vec<_>>(), ["40649f"]);
         assert_eq!(v2_reg(&t, "G-EUYK", now + LIVE_MAX_AGE_MS + 1_000)["total"], 0);
         assert_eq!(v2_callsign(&t, "NOPE1", now)["ac"], json!([]));
+    }
+
+    #[test]
+    fn emergencies_list_live_aircraft_with_an_emergency_squawk_or_status() {
+        let (mut t, now) = london();
+        assert_eq!(route("GET", "/v1/emergencies", &[], now), Ok(Route::Emergencies));
+        assert_eq!(emergencies(&t, now), json!({ "now_ms": now, "count": 0, "aircraft": [] }));
+        let fixes = parse_adsbfi(
+            &json!({ "now": now + 5_000, "ac": [
+                // Squawking 7700 while the status still reads none, 7600 over MLAT with no
+                // status, a medical flight by its status alone, and a normal flight.
+                { "hex": "4ca001", "flight": "EIN1AB", "lat": 53.0, "lon": -6.0, "seen_pos": 1.0, "alt_baro": 9000,
+                  "squawk": "7700", "emergency": "none", "baro_rate": -2500 },
+                { "hex": "4ca002", "lat": 53.1, "lon": -6.0, "seen_pos": 1.0, "type": "mlat", "squawk": "7600" },
+                { "hex": "4ca003", "lat": 53.2, "lon": -6.0, "seen_pos": 1.0, "squawk": "1000", "emergency": "lifeguard" },
+                { "hex": "4ca004", "lat": 53.3, "lon": -6.0, "seen_pos": 1.0, "squawk": "7000", "emergency": "none" },
+            ]})
+            .to_string(),
+        )
+        .unwrap();
+        let later = now + 5_000;
+        t.ingest(fixes, later);
+        t.settle(later);
+        let body = emergencies(&t, later);
+        let keys: Vec<&str> = body.as_object().unwrap().keys().map(String::as_str).collect();
+        assert_eq!(keys, ["now_ms", "count", "aircraft"]);
+        assert_eq!(body["count"], 3);
+        let rows = body["aircraft"].as_array().unwrap();
+        let found: Vec<[&Value; 3]> = rows.iter().map(|r| [&r["icao"], &r["squawk"], &r["emergency"]]).collect();
+        assert_eq!(
+            json!(found),
+            json!([["4ca001", "7700", "general"], ["4ca002", "7600", "nordo"], ["4ca003", "1000", "lifeguard"]])
+        );
+        // The rows are those of `/v1/aircraft`, where a normal flight has no `emergency`.
+        assert_eq!(
+            (&rows[0]["callsign"], &rows[0]["alt_ft"], &rows[0]["vert_rate_fpm"]),
+            (&json!("EIN1AB"), &json!(9000), &json!(-2500))
+        );
+        let all = aircraft(&t, &[WORLD], later);
+        let normal = all["aircraft"].as_array().unwrap().iter().find(|r| r["icao"] == "4ca004").unwrap();
+        assert!(normal["squawk"] == "7000" && !normal.as_object().unwrap().contains_key("emergency"));
+        // A `/v2` row says the same in readsb's `emergency`.
+        let v2 = v2_hex(&t, &[Icao(0x4ca001), Icao(0x4ca002), Icao(0x4ca004)], later);
+        let said: Vec<&Value> = v2["ac"].as_array().unwrap().iter().map(|r| &r["emergency"]).collect();
+        assert_eq!(json!(said), json!(["general", "nordo", "none"]));
+        app_rows(&v2);
+        // Listed only while live.
+        assert_eq!(emergencies(&t, later + LIVE_MAX_AGE_MS + 1_000)["count"], 0);
     }
 
     const MIN: i64 = 60_000;
@@ -1201,6 +1394,7 @@ mod tests {
             reg: Some("G-EUYK".into()),
             type_code: Some("A320".into()),
             category: Some("A3".into()),
+            tele: crate::model::Telemetry::default(),
         };
         // The transponder comes on at the stand: one live row, without `parked_since`.
         t.ingest(vec![fix(now, 0.0)], now);
@@ -1270,10 +1464,48 @@ mod tests {
         assert_eq!(
             keys,
             [
-                "icao", "callsign", "reg", "type", "category", "state", "lat", "lon", "alt_ft", "ground", "gs_kt",
-                "track", "fix_ms", "age_s", "match", "field", "via"
+                "icao",
+                "callsign",
+                "reg",
+                "type",
+                "category",
+                "state",
+                "lat",
+                "lon",
+                "alt_ft",
+                "ground",
+                "gs_kt",
+                "track",
+                "fix_ms",
+                "age_s",
+                "match",
+                "field",
+                "via",
+                "squawk",
+                "vert_rate_fpm",
+                "alt_geom_ft",
+                "mag_heading",
+                "true_heading",
+                "ias_kt",
+                "tas_kt",
+                "mach",
+                "nav_alt_ft",
+                "nav_heading",
+                "wind_dir",
+                "wind_kt",
+                "oat_c",
+                "tat_c"
             ]
         );
+        assert_eq!(
+            json!([row["squawk"], row["vert_rate_fpm"], row["alt_geom_ft"], row["mag_heading"], row["true_heading"]]),
+            json!(["7661", -1024, 32925, 108.6, 108.9])
+        );
+        assert_eq!(
+            json!([row["ias_kt"], row["tas_kt"], row["mach"], row["nav_alt_ft"], row["nav_heading"]]),
+            json!([268, 434, 0.752, 20992, 109.7])
+        );
+        assert_eq!(json!([row["wind_dir"], row["wind_kt"], row["oat_c"], row["tat_c"]]), json!([240, 71, -54, -29]));
         assert_eq!(
             (&row["icao"], &row["callsign"], &row["reg"], &row["type"], &row["state"], &row["alt_ft"], &row["ground"]),
             (
@@ -1344,6 +1576,7 @@ mod tests {
             reg: None,
             type_code: None,
             category: None,
+            tele: crate::model::Telemetry::default(),
         };
         t.ingest(vec![fix], later);
         t.settle(later);
@@ -1395,6 +1628,7 @@ mod tests {
                 reg: Some(format!("N{}AB", i)),
                 type_code: Some("B738".into()),
                 category: Some("A3".into()),
+                tele: crate::model::Telemetry::default(),
             })
             .collect();
         t.ingest(fixes, t0);

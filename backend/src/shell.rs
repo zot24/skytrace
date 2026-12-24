@@ -208,6 +208,7 @@ impl DurableObject for Hub {
                 respond(200, &api::sources(&self.tracker.borrow(), &rows, now))
             }
             Route::Views => respond(200, &api::views(&self.tracker.borrow(), now)),
+            Route::Emergencies => respond(200, &api::emergencies(&self.tracker.borrow(), now)),
             Route::V2Point { lat, lon, radius_nm, .. } => {
                 respond(200, &api::v2_point(&self.tracker.borrow(), lat, lon, radius_nm, now))
             }

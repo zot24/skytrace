@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::aim::{ActiveView, Aim, Circle, ServedFix, ViewedCell};
 use crate::feeds::{self, Call, Config, PollOutcome, Scheduler, SourceSchedule};
 use crate::fuse::{self, Decision, fuse};
-use crate::model::{Bbox, Fix, Icao, SourceId};
+use crate::model::{Bbox, Class, Fix, Icao, SourceId, Telemetry};
 use crate::motion::{self, Motion, StayEvent};
 use crate::search::Names;
 use crate::track::{Point, Segment};
@@ -20,6 +20,14 @@ pub const STAY_REFRESH_MS: i64 = 30 * 60_000;
 /// Fixes this far ahead of our clock are dropped: one would block every real fix after it.
 const MAX_FUTURE_MS: i64 = 10_000;
 const HOUR_MS: i64 = 3_600_000;
+/// A feed's vertical rate, headings, speeds, selected altitude, wind and temperature count
+/// only while its fix is at most this much older than the newest fix held. They change
+/// within seconds, so an older feed's values would describe another moment of the flight.
+pub const FLIGHT_LAG_MS: i64 = 30_000;
+/// A feed's squawk and emergency status count while its fix is at most this much older than
+/// the newest fix held: one OpenSky cycle, as `api::LIVE_MAX_AGE_MS`. A crew sets a squawk
+/// for minutes, so the code of a feed that polls less often still holds.
+pub const CODES_LAG_MS: i64 = 180_000;
 
 #[derive(Clone, PartialEq, Debug)]
 pub enum Write {
@@ -267,6 +275,32 @@ impl Craft {
 
     pub fn served(&self) -> Option<&Fix> {
         self.decision.as_ref().map(|d| &d.fix)
+    }
+
+    /// What the aircraft reports besides its position, merged over the feeds: for each
+    /// field the newest fix that has it wins, so a feed that lacks a field does not erase
+    /// another's. A fix older than the newest by more than `CODES_LAG_MS` gives nothing,
+    /// and one older by more than `FLIGHT_LAG_MS` gives only its squawk and emergency.
+    pub fn telemetry(&self) -> Telemetry {
+        let mut fixes: Vec<&Fix> = self.latest.iter().flatten().collect();
+        fixes.sort_unstable_by_key(|f| std::cmp::Reverse(f.at_ms));
+        let mut merged = Telemetry::default();
+        let Some(newest) = fixes.first().map(|f| f.at_ms) else { return merged };
+        for f in fixes {
+            let lag = newest - f.at_ms;
+            if lag <= CODES_LAG_MS {
+                merged.fill_codes(&f.tele);
+            }
+            if lag <= FLIGHT_LAG_MS {
+                merged.fill_flight(&f.tele);
+            }
+        }
+        merged
+    }
+
+    /// An aircraft, a surface vehicle or a fixed transmitter.
+    pub fn class(&self) -> Class {
+        Class::of(self.type_code.as_deref(), self.category.as_deref())
     }
 
     fn last_heard_ms(&self) -> i64 {
@@ -756,6 +790,7 @@ mod tests {
             reg: None,
             type_code: None,
             category: None,
+            tele: crate::model::Telemetry::default(),
         }
     }
 
@@ -817,6 +852,7 @@ mod tests {
         let heli = |at_ms: i64, source: SourceId, category: Option<&str>| Fix {
             source,
             category: category.map(str::to_string),
+            tele: crate::model::Telemetry::default(),
             ..ground_fix(at_ms, 0.0, 51.47)
         };
         t.ingest(vec![heli(t0, SourceId::OpenSky, None)], t0);
@@ -825,6 +861,40 @@ mod tests {
         t.ingest(vec![heli(t0 + 2_000, SourceId::OpenSky, None)], t0 + 2_000);
         t.ingest(vec![heli(t0 + 3_000, SourceId::AdsbLol, Some("A1"))], t0 + 3_000);
         assert_eq!(t.craft(Icao(0x40649f)).unwrap().category.as_deref(), Some("A7"));
+    }
+
+    #[test]
+    fn telemetry_takes_each_field_from_the_newest_feed_that_has_it() {
+        let t0 = 1_800_000_000_000;
+        let mut t = Tracker::new();
+        let flying = |at_ms: i64, source: SourceId, tele: Telemetry| Fix {
+            source,
+            ground: false,
+            gs_kt: Some(400.0),
+            tele,
+            ..ground_fix(at_ms, 0.0, 51.47)
+        };
+        let squawk = |code: u16| Some(crate::model::Squawk(code));
+        let full =
+            Telemetry { squawk: squawk(7700), baro_rate_fpm: Some(-1500), mach: Some(0.78), ..Telemetry::default() };
+        t.ingest(vec![flying(t0, SourceId::AdsbFi, full)], t0);
+        let craft = |t: &Tracker| t.craft(Icao(0x40649f)).unwrap().telemetry();
+        assert_eq!(craft(&t), full);
+        // A newer feed without a squawk or Mach number does not erase them, and its own
+        // vertical rate wins.
+        let partial = Telemetry { baro_rate_fpm: Some(-900), ..Telemetry::default() };
+        t.ingest(vec![flying(t0 + 20_000, SourceId::OpenSky, partial)], t0 + 20_000);
+        assert_eq!(craft(&t), Telemetry { baro_rate_fpm: Some(-900), ..full });
+        // 100 s on, the older feed's Mach number is stale, and its squawk still holds.
+        t.ingest(vec![flying(t0 + 100_000, SourceId::OpenSky, partial)], t0 + 100_000);
+        assert_eq!(craft(&t), Telemetry { squawk: squawk(7700), ..partial });
+        // Past 180 s it gives nothing, and a newer squawk replaces an older one at once.
+        t.ingest(vec![flying(t0 + 181_000, SourceId::OpenSky, partial)], t0 + 181_000);
+        assert_eq!(craft(&t), partial);
+        let normal = Telemetry { squawk: squawk(2000), ..Telemetry::default() };
+        t.ingest(vec![flying(t0 + 190_000, SourceId::AdsbFi, normal)], t0 + 190_000);
+        assert_eq!(craft(&t), Telemetry { squawk: squawk(2000), ..partial });
+        assert_eq!(Craft::new(Icao(1)).telemetry(), Telemetry::default());
     }
 
     #[test]
