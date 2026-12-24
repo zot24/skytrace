@@ -167,6 +167,8 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
     var board by mutableStateOf<AirportBoard?>(null)
     /** Aircraft declaring an emergency anywhere the backend hears. Empty on a server without the route, so nothing is shown. */
     var emergencies by mutableStateOf<List<EmergencyRow>>(emptyList())
+    /** A Skytrace backend's numbers for the card in About. Null on a server without the route, so the card is left out. */
+    var stats by mutableStateOf<BackendStats?>(null)
     /** Said in the airport sheet when a board row's aircraft could not be found. */
     var boardNote by mutableStateOf<String?>(null)
     val mapStyle = MutableStateFlow(MapStyle.DARK)
@@ -911,6 +913,21 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
         val rows = if (code in 200..299) parseEmergencies(body) else null
         emergencies = rows?.let(::emergencyRows).orEmpty()
         return if (rows == null) Long.MAX_VALUE else EMERGENCY_POLL_MS
+    }
+
+    /** Asked once each time About is opened. Anything but a stats reply, such as a 404, leaves the card out. */
+    fun loadStats() {
+        if (!onSkytrace()) {
+            stats = null
+            return
+        }
+        val base = baseUrl
+        viewModelScope.launch {
+            val reply = getText(statsUrl(base))
+            if (base != baseUrl) return@launch
+            // A request that failed keeps the numbers already shown. An answer that is not stats removes them.
+            if (reply != null) stats = if (reply.first in 200..299) parseStats(reply.second) else null
+        }
     }
 
     /** Puts an aircraft from the emergencies list on the map, selects it and moves there. */

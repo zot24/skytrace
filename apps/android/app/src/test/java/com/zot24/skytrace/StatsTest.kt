@@ -1,0 +1,85 @@
+package com.zot24.skytrace
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.Test
+
+class StatsTest {
+    /** The reply of the backend's README, with a failing feed and an unused one added. */
+    private val body = """
+        {"now_ms":1800007740000,"tracked":30781,"live":7314,"airborne":6064,"on_ground":1250,"parked":17530,
+         "flights":{"today":41250,"day_start_ms":1799971200000,"airborne":6040},
+         "feeds":[
+          {"src":"opensky","ok":false,"last_ok_ms":1800007440000,"failures":3,"last_error":"429","last_error_ms":1800007700000,
+           "next_due_ms":1800007800000,"live":0,"hour":{"hour_ms":1800007200000,"polls":4,"errors":3,"fixes":900}},
+          {"src":"adsb.fi","ok":true,"last_ok_ms":1800007731000,"failures":0,"last_error":null,"last_error_ms":null,
+           "next_due_ms":1800007740000,"live":6419,"hour":{"hour_ms":1800007200000,"polls":88,"errors":0,"fixes":13120}},
+          {"src":"adsb.lol","ok":true,"last_ok_ms":1800007700000,"failures":0,"last_error":null,"last_error_ms":null,
+           "next_due_ms":1800007900000,"live":895,"hour":{"hour_ms":1800007200000,"polls":1,"errors":0,"fixes":2100}},
+          {"src":"flyitaly","ok":false,"last_ok_ms":null,"failures":0,"last_error":null,"last_error_ms":null,
+           "next_due_ms":0,"live":0,"hour":{"hour_ms":1800007200000,"polls":0,"errors":0,"fixes":0}}],
+         "busiest_window_ms":3600000,
+         "busiest_airports":[{"icao":"EGLL","iata":"LHR","lat":51.4707,"lon":-0.4599,"departures":38,"arrivals":41,"movements":79}]}
+    """.trimIndent()
+
+    @Test
+    fun aStatsReplyIsRead() {
+        val stats = parseStats(body)!!
+        assertEquals(1_800_007_740_000L, stats.nowMs)
+        assertEquals(30_781, stats.tracked)
+        assertEquals(7_314, stats.live)
+        assertEquals(6_064, stats.airborne)
+        assertEquals(1_250, stats.onGround)
+        assertEquals(17_530, stats.parked)
+        assertEquals(41_250, stats.flightsToday)
+        assertEquals(6_040, stats.flightsAirborne)
+        assertEquals(
+            listOf(
+                FeedHealth("opensky", false, 1_800_007_440_000L, 0),
+                FeedHealth("adsb.fi", true, 1_800_007_731_000L, 6_419),
+                FeedHealth("adsb.lol", true, 1_800_007_700_000L, 895),
+                FeedHealth("flyitaly", false, null, 0),
+            ),
+            stats.feeds,
+        )
+    }
+
+    @Test
+    fun aBodyThatIsNotAStatsReplyIsNull() {
+        assertNull(parseStats("Not Found"))
+        assertNull(parseStats("""{"error":"not found"}"""))
+        // The backend's /health also has feeds, but it is not this reply.
+        assertNull(parseStats("""{"ok":true,"feeds":[]}"""))
+    }
+
+    @Test
+    fun theCardShowsCountsThenEachFeedsHealth() {
+        val lines = statsLines(parseStats(body)!!)
+        assertEquals(
+            listOf(
+                StatLine("Aircraft heard now", "7,314"),
+                StatLine("In the air · on the ground", "6,064 · 1,250"),
+                StatLine("Parked and remembered", "17,530"),
+                StatLine("Flights today, since 00:00 UTC", "41,250"),
+                StatLine("Flights in the air", "6,040"),
+                StatLine("OpenSky", "failing · last worked 5m ago", false),
+                StatLine("adsb.fi", "working · 6,419 aircraft", true),
+                StatLine("adsb.lol", "working · 895 aircraft", true),
+                StatLine("FlyItalyADSB", "not in use", null),
+            ),
+            lines,
+        )
+    }
+
+    @Test
+    fun aReplyWithoutFlightsOrFeedsStillShowsItsCounts() {
+        val lines = statsLines(parseStats("""{"now_ms":5,"tracked":10,"live":4,"airborne":3,"on_ground":1,"parked":2}""")!!)
+        assertEquals(5, lines.size)
+        assertEquals(StatLine("Flights today, since 00:00 UTC", "0"), lines[3])
+    }
+
+    @Test
+    fun theUrlIsTheBackendsRoute() {
+        assertEquals("https://x.test/v1/stats", statsUrl("https://x.test/"))
+    }
+}

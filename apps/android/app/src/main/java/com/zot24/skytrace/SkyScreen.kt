@@ -517,6 +517,32 @@ private fun Fact(label: String, value: String) {
     }
 }
 
+/** What the backend tracks right now, flights today, and whether each of its feeds is working. */
+@Composable
+private fun StatsCard(stats: BackendStats) {
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .background(Color(0xFF07090C))
+            .border(1.dp, Line, RoundedCornerShape(12.dp))
+            .padding(12.dp),
+    ) {
+        Text("This backend, right now", color = Gold, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+        Spacer(Modifier.height(4.dp))
+        for (line in statsLines(stats)) {
+            Row(Modifier.fillMaxWidth().padding(vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
+                if (line.ok != null) {
+                    // Colour is doubled by the words "working" and "failing" beside it.
+                    Text("●", color = if (line.ok) Color(0xFF7CF29A) else SheetAlert, fontSize = 9.sp, modifier = Modifier.padding(end = 6.dp))
+                }
+                Text(line.label, color = Muted, fontSize = 13.sp, modifier = Modifier.weight(1f))
+                Text(line.value, color = if (line.ok == false) SheetAlert else Paper, fontSize = 13.sp)
+            }
+        }
+    }
+}
+
 /**
  * The switch for favourite alerts. The notification permission of Android 13 and later is asked for here, when
  * the switch is turned on, and nowhere else. The text says how late an alert can be and what it costs.
@@ -583,6 +609,7 @@ private fun AlertSetting(vm: SkyViewModel, hasFavourites: Boolean) {
 private fun AboutSheet(vm: SkyViewModel, hasFavourites: Boolean, onSave: (String) -> Unit, onClose: () -> Unit) {
     val baseUrl = vm.baseUrl
     var draft by remember(baseUrl) { mutableStateOf(baseUrl) }
+    LaunchedEffect(baseUrl) { vm.loadStats() }
     Box(Modifier.fillMaxSize().background(Color(0xCC000000)).clickable { onClose() }) {
         Column(
             Modifier
@@ -597,6 +624,10 @@ private fun AboutSheet(vm: SkyViewModel, hasFavourites: Boolean, onSave: (String
         ) {
             Text("About", color = Paper, fontSize = 18.sp, fontWeight = FontWeight.Bold)
             Spacer(Modifier.height(8.dp))
+            vm.stats?.let { stats ->
+                StatsCard(stats)
+                Spacer(Modifier.height(12.dp))
+            }
             AlertSetting(vm, hasFavourites)
             Spacer(Modifier.height(12.dp))
             Text(
