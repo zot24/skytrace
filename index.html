@@ -2,39 +2,194 @@
 <html lang="en">
   <head>
     <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>skytrace</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <title>Skytrace: live aircraft map</title>
+    <meta name="description" content="Live aircraft on a map: where each one is, how high and fast it flies, the track it flew since take-off, and what is parked at the airport." />
+    <meta name="theme-color" content="#07090c" />
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <link rel="icon" href="/icon.svg" type="image/svg+xml" />
+    <link rel="apple-touch-icon" href="/icon-192.png" />
+    <link rel="preconnect" href="https://tiles.openfreemap.org" crossorigin />
   </head>
   <body>
-    <div id="map"></div>
-    <header>
-      <div class="brand">
-        <strong>skytrace</strong>
-        <span id="stat">loading map</span>
-      </div>
-      <form id="search" role="search">
-        <label class="sr" for="q">Search airports by name, IATA, or ICAO</label>
-        <input id="q" name="q" placeholder="Search airport — name, IATA, ICAO" autocomplete="off" spellcheck="false" />
-        <ul id="hits" hidden></ul>
+    <a class="skip" href="#q">Skip to search</a>
+    <div id="map" role="application" aria-label="Map of live aircraft. To pick an aircraft without a pointer, use the search box or the list of aircraft in view."></div>
+
+    <header class="mast">
+      <a class="brand" href="./" aria-label="Skytrace, back to the start view">
+        <svg viewBox="0 0 32 32" width="26" height="26" aria-hidden="true">
+          <path d="M5 25.5C9.5 15 16.5 11 23.5 9.6" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-dasharray="0.1 4.6" />
+          <path d="M28 5.5 19.6 8.8l3.7 1.9 1 4z" fill="var(--paper)" />
+        </svg>
+        <span>skytrace</span>
+      </a>
+      <form id="search" role="search" autocomplete="off">
+        <label class="sr" for="q">Search flights, registrations, hex codes and airports</label>
+        <input id="q" name="q" type="search" placeholder="Flight, registration, hex or airport" spellcheck="false" autocapitalize="characters" enterkeyhint="search"
+          role="combobox" aria-expanded="false" aria-controls="hits" aria-autocomplete="list" aria-haspopup="listbox" />
+        <kbd aria-hidden="true">/</kbd>
+        <ul id="hits" role="listbox" aria-label="Search results" hidden></ul>
+        <p id="search-status" class="sr" role="status"></p>
       </form>
     </header>
-    <aside id="panel" hidden>
-      <button id="close" type="button" aria-label="Close">×</button>
-      <p id="p-cs"></p>
-      <dl>
-        <div><dt>Type</dt><dd id="p-type"></dd></div>
-        <div><dt>Registration</dt><dd id="p-reg"></dd></div>
-        <div><dt>Altitude</dt><dd id="p-alt"></dd></div>
-        <div><dt>Ground speed</dt><dd id="p-gs"></dd></div>
-        <div><dt>Heading</dt><dd id="p-hdg"></dd></div>
-      </dl>
+
+    <nav class="rail" aria-label="Map controls">
+      <button id="b-map" type="button" aria-expanded="false" aria-controls="pop-map" title="Map style and legend">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m12 4 8 4.2-8 4.2-8-4.2z" /><path d="m4 12.4 8 4.2 8-4.2M4 16.4l8 4.2 8-4.2" /></svg>
+        <span class="sr">Map style and legend</span>
+      </button>
+      <button id="b-filter" type="button" aria-expanded="false" aria-controls="pop-filter" title="Filters">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M7 12h10M10 18h4" /></svg>
+        <span class="sr">Filters</span><i id="filter-dot" hidden></i>
+      </button>
+      <button id="b-list" type="button" title="Aircraft in view">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 6h11M9 12h11M9 18h11" /><path d="M4.5 6h.01M4.5 12h.01M4.5 18h.01" stroke-width="2.6" /></svg>
+        <span class="sr">Aircraft in view</span>
+      </button>
+      <button id="b-locate" type="button" title="Go to my location">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="5.5" /><path d="M12 2.5v4M12 17.5v4M2.5 12h4M17.5 12h4" /></svg>
+        <span class="sr">Go to my location</span>
+      </button>
+      <span class="gap" aria-hidden="true"></span>
+      <button id="b-in" type="button" title="Zoom in">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14" /></svg><span class="sr">Zoom in</span>
+      </button>
+      <button id="b-out" type="button" title="Zoom out">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14" /></svg><span class="sr">Zoom out</span>
+      </button>
+    </nav>
+
+    <section id="pop-map" class="pop" aria-labelledby="pop-map-h" hidden>
+      <h2 id="pop-map-h">Map</h2>
+      <fieldset class="seg">
+        <legend class="sr">Map style</legend>
+        <label><input type="radio" name="style" value="dark" checked /><span>Dark</span></label>
+        <label><input type="radio" name="style" value="light" /><span>Light</span></label>
+        <label><input type="radio" name="style" value="satellite" /><span>Satellite</span></label>
+      </fieldset>
+      <h3>Legend</h3>
+      <div class="ramp" aria-hidden="true"></div>
+      <div class="ramp-ticks" aria-hidden="true"><span>Ground</span><span>10,000</span><span>25,000</span><span>40,000 ft</span></div>
+      <p class="sr">Aircraft and tracks are coloured by altitude: green near the ground, cyan at 10,000 feet, blue at 25,000 feet and violet at 40,000 feet.</p>
+      <ul id="legend" class="legend"></ul>
+    </section>
+
+    <section id="pop-filter" class="pop" aria-labelledby="pop-filter-h" hidden>
+      <h2 id="pop-filter-h">Filters</h2>
+      <fieldset>
+        <legend>Kind of aircraft</legend>
+        <div id="f-groups" class="chips"></div>
+      </fieldset>
+      <fieldset>
+        <legend>Altitude</legend>
+        <div id="f-bands" class="chips"></div>
+      </fieldset>
+      <label class="switch"><input id="f-parked" type="checkbox" checked /><span>Show parked aircraft</span></label>
+      <p class="note">Nothing ticked in a group shows everything in it.</p>
+      <button id="f-reset" type="button" class="plain">Clear filters</button>
+    </section>
+
+    <aside id="panel" aria-labelledby="p-title" hidden>
+      <div class="panel-top">
+        <button id="grip" type="button" aria-expanded="false" aria-controls="panel-body"><span class="sr">Show more or less of this panel</span></button>
+        <button id="close" type="button" aria-label="Close panel">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18" /></svg>
+        </button>
+      </div>
+      <div id="panel-body">
+        <section id="v-aircraft" hidden>
+          <div class="strip" id="p-strip">
+            <p class="eyebrow"><span id="p-badge" class="badge"></span><span id="p-seen"></span></p>
+            <h2 id="p-title" tabindex="-1"></h2>
+            <p id="p-sub" class="sub"></p>
+          </div>
+          <dl class="cells">
+            <div><dt>Altitude</dt><dd id="p-alt"></dd></div>
+            <div><dt>Ground speed</dt><dd id="p-gs"></dd></div>
+            <div><dt>Heading</dt><dd id="p-hdg"></dd></div>
+            <div id="p-rate-cell"><dt id="p-rate-l">Vertical rate</dt><dd id="p-rate"></dd></div>
+            <div><dt>Registration</dt><dd id="p-reg"></dd></div>
+            <div><dt>Type</dt><dd id="p-type"></dd></div>
+            <div><dt>ICAO address</dt><dd id="p-hex"></dd></div>
+            <div><dt>Position</dt><dd id="p-pos"></dd></div>
+          </dl>
+          <dl class="facts" id="p-facts"></dl>
+          <div class="actions">
+            <button id="a-follow" type="button" aria-pressed="false">Follow</button>
+            <button id="a-centre" type="button">Centre</button>
+            <button id="a-share" type="button">Copy link</button>
+          </div>
+          <h3 id="p-profile-h">Flight profile</h3>
+          <div id="p-profile" class="profile"></div>
+        </section>
+
+        <section id="v-airport" hidden>
+          <div class="strip airport">
+            <p class="eyebrow"><span class="badge">Airport</span><span id="ap-codes"></span></p>
+            <h2 id="ap-title" tabindex="-1"></h2>
+            <p id="ap-sub" class="sub"></p>
+          </div>
+          <div class="actions">
+            <button id="ap-centre" type="button">Centre</button>
+            <button id="ap-share" type="button">Copy link</button>
+            <a id="ap-metar" target="_blank" rel="noopener noreferrer">Weather report (METAR)</a>
+          </div>
+          <p id="ap-note" class="note"></p>
+          <div id="ap-board"></div>
+        </section>
+
+        <section id="v-list" hidden>
+          <div class="strip plain-strip">
+            <p class="eyebrow"><span class="badge">In view</span><span id="l-count"></span></p>
+            <h2 id="l-title" tabindex="-1">Aircraft in view</h2>
+          </div>
+          <div id="l-rows"></div>
+        </section>
+      </div>
     </aside>
+
+    <div id="tip" hidden aria-hidden="true"></div>
+    <p id="status" aria-live="off"><i id="pulse"></i><span id="stat">Loading map</span></p>
+    <p id="announce" class="sr" role="status"></p>
+    <div id="toast" role="status" hidden></div>
+
     <footer id="credits">
-      ADS-B data © adsb.lol contributors (ODbL)
-      · Airports © OurAirports (public domain)
-      · Map © OpenFreeMap
-      · © OpenStreetMap contributors
+      <span>Flight data: <a href="https://adsb.fi" target="_blank" rel="noopener noreferrer">adsb.fi</a>,
+        <a href="https://adsb.lol" target="_blank" rel="noopener noreferrer">adsb.lol</a> (ODbL),
+        <a href="https://opensky-network.org" target="_blank" rel="noopener noreferrer">OpenSky Network</a>,
+        <a href="https://flyitalyadsb.com" target="_blank" rel="noopener noreferrer">FlyItalyADSB (flyitalyadsb.com)</a>, CC BY-SA 4.0.</span>
+      <span id="map-credit"></span>
+      <button id="b-credits" type="button" class="plain">All credits</button>
     </footer>
+
+    <dialog id="credits-dialog" aria-labelledby="cr-h">
+      <h2 id="cr-h">Credits and licences</h2>
+      <dl>
+        <dt>Flight positions</dt>
+        <dd>Served by the Skytrace backend, which fuses four community feeds:
+          <a href="https://adsb.fi" target="_blank" rel="noopener noreferrer">adsb.fi</a> open data (personal, non-commercial use);
+          <a href="https://adsb.lol" target="_blank" rel="noopener noreferrer">adsb.lol</a>, © adsb.lol contributors, Open Database License (ODbL) 1.0;
+          <a href="https://opensky-network.org" target="_blank" rel="noopener noreferrer">The OpenSky Network</a>, under its terms of use;
+          and Flight data: <a href="https://flyitalyadsb.com" target="_blank" rel="noopener noreferrer">FlyItalyADSB (flyitalyadsb.com)</a>, CC BY-SA 4.0.</dd>
+        <dt>Airports</dt>
+        <dd><a href="https://ourairports.com/data/" target="_blank" rel="noopener noreferrer">OurAirports</a>, public domain.</dd>
+        <dt>Airline codes for flight numbers</dt>
+        <dd><a href="https://github.com/vradarserver/standing-data" target="_blank" rel="noopener noreferrer">VRS standing data</a>, CC0, used by the backend's search.</dd>
+        <dt>Dark and light maps</dt>
+        <dd><a href="https://openfreemap.org" target="_blank" rel="noopener noreferrer">OpenFreeMap</a> © <a href="https://www.openmaptiles.org" target="_blank" rel="noopener noreferrer">OpenMapTiles</a>. Data from <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener noreferrer">OpenStreetMap</a>, ODbL.</dd>
+        <dt>Satellite map</dt>
+        <dd><a href="https://s2maps.eu" target="_blank" rel="noopener noreferrer">EOxCloudless</a> https://cloudless.eox.at by EOX IT Services GmbH (Contains modified Copernicus Sentinel data 2025), CC BY-NC-SA 4.0, non-commercial use only.</dd>
+        <dt>Map renderer</dt>
+        <dd><a href="https://maplibre.org" target="_blank" rel="noopener noreferrer">MapLibre GL JS</a>, BSD 3-Clause.</dd>
+        <dt>Aircraft symbols and design</dt>
+        <dd>Drawn for Skytrace. The code is MIT licensed.</dd>
+      </dl>
+      <p class="note">Arrivals and departures on an airport's panel are read from each aircraft's position, height and heading. Skytrace has no schedule data.</p>
+      <p class="note" id="cr-api"></p>
+      <form method="dialog"><button type="submit">Close</button></form>
+    </dialog>
+
+    <noscript><p class="noscript">Skytrace needs JavaScript to draw the map.</p></noscript>
     <script type="module" src="/src/main.ts"></script>
   </body>
 </html>

@@ -1,151 +1,284 @@
-export type FeedRow = [
-  hex: string,
-  callsign: string,
-  lat: number,
-  lon: number,
-  altFt: number,
-  gsKt: number,
-  trackDeg: number,
-  type: string,
-  reg: string,
-];
+import { deadReckon, type LatLon } from './geo.ts';
+import { kindFor, groupOf, type Group, type Kind } from './kinds.ts';
+import { bandOf, type Band } from './altitude.ts';
 
 export type Craft = {
   hex: string;
   callsign: string;
-  type: string;
   reg: string;
-  alt: number;
-  gs: number;
-  track: number;
+  type: string;
+  category: string;
+  kind: Kind;
   lat: number;
   lon: number;
-  t: number;
+  /** Feet. 0 on the ground. */
+  alt: number;
+  ground: boolean;
+  gs: number;
+  track: number;
+  /** Feet per minute, when a feed row carries it. */
+  vrate: number | null;
+  /** When the position was measured, on this device's clock. */
+  fixAt: number;
+  /** The backend holds the aircraft as parked, with its transponder quiet. */
+  parked: boolean;
+  /** When the stay began, on this device's clock. */
+  parkedSince: number | null;
+  /** When a reply last listed it, on this device's clock. Set by the store. */
+  heardAt?: number;
+  /** Kept through replies that leave it out: the selected aircraft, or one opened from search or a link. */
+  pinned?: boolean;
+  slipLat?: number;
+  slipLon?: number;
+  slipAt?: number;
 };
 
-const DEG = Math.PI / 180;
-const NM_PER_DEG = 60;
+type Json = Record<string, unknown>;
 
-const byHex = new Map<string, Craft>();
-const tracks = new Map<string, [number, number, number][]>();
-let list: Craft[] = [];
+const num = (v: unknown): number | null => (typeof v === 'number' && Number.isFinite(v) ? v : null);
+const str = (v: unknown): string => (typeof v === 'string' ? v.trim() : '');
+/** Feeds send `@@@@@@@@` for a callsign the transponder has not set. */
+const callsign = (v: unknown): string => str(v).replace(/^[@?_.\s]+$/, '');
 
-const TRACK_CAP = 180;
-const TRACK_MIN_DEG = 0.0015;
-
-export function craftList(): Craft[] {
-  return list;
+/** One row of `/v2/point`, `/v2/hex`, `/v2/callsign` or `/v2/reg`. Null when it has no usable position. */
+export function craftFromV2(row: Json, clientNow: number, serverNow: number): Craft | null {
+  const hex = str(row.hex).toLowerCase();
+  if (!hex) return null;
+  const last = (row.lastPosition && typeof row.lastPosition === 'object' ? row.lastPosition : null) as Json | null;
+  const lat = num(row.lat) ?? num(last?.lat);
+  const lon = num(row.lon) ?? num(last?.lon);
+  if (lat === null || lon === null) return null;
+  const seen = num(row.seen_pos) ?? num(last?.seen_pos) ?? 0;
+  const parkedSince = num(row.parked_since);
+  const ground = row.alt_baro === 'ground';
+  const type = str(row.t);
+  const category = str(row.category);
+  return {
+    hex,
+    callsign: callsign(row.flight),
+    reg: str(row.r),
+    type,
+    category,
+    kind: kindFor(type, category),
+    lat,
+    lon,
+    alt: ground ? 0 : (num(row.alt_baro) ?? num(row.alt_geom) ?? 0),
+    ground,
+    gs: num(row.gs) ?? 0,
+    track: num(row.track) ?? num(row.true_heading) ?? 0,
+    vrate: num(row.baro_rate) ?? num(row.geom_rate),
+    fixAt: clientNow - seen * 1000,
+    parked: parkedSince !== null,
+    parkedSince: parkedSince === null ? null : clientNow - (serverNow - parkedSince),
+  };
 }
 
-export function craftByHex(hex: string): Craft | undefined {
-  return byHex.get(hex);
+/** One row of `/v1/aircraft`. It has no emitter category and never a quiet parked aircraft. */
+export function craftFromV1(row: Json, clientNow: number, serverNow: number): Craft | null {
+  const hex = str(row.icao).toLowerCase();
+  const lat = num(row.lat);
+  const lon = num(row.lon);
+  if (!hex || lat === null || lon === null) return null;
+  const ground = row.ground === true;
+  const type = str(row.type);
+  const category = str(row.category);
+  const fix = num(row.fix_ms) ?? serverNow;
+  return {
+    hex,
+    callsign: callsign(row.callsign),
+    reg: str(row.reg),
+    type,
+    category,
+    kind: kindFor(type, category),
+    lat,
+    lon,
+    alt: ground ? 0 : (num(row.alt_ft) ?? 0),
+    ground,
+    gs: num(row.gs_kt) ?? 0,
+    track: num(row.track) ?? 0,
+    vrate: null,
+    fixAt: clientNow - Math.max(0, serverNow - fix),
+    parked: false,
+    parkedSince: null,
+  };
 }
 
-export function notePosition(hex: string, lon: number, lat: number, t: number) {
-  let path = tracks.get(hex);
-  if (!path) {
-    path = [];
-    tracks.set(hex, path);
-  }
-  const prev = path[path.length - 1];
-  if (prev) {
-    let dLon = Math.abs(prev[0] - lon);
-    if (dLon > 180) dLon = 360 - dLon;
-    if (dLon + Math.abs(prev[1] - lat) < TRACK_MIN_DEG) return;
-  }
-  path.push([lon, lat, t]);
-  if (path.length > TRACK_CAP) path.shift();
-}
-
-export function trackOf(hex: string): readonly [number, number, number][] {
-  return tracks.get(hex) ?? [];
-}
-
-export function positionAt(craft: Craft, now: number): { lat: number; lon: number } {
-  const dt = (now - craft.t) / 1000;
-  if (dt === 0 || craft.gs <= 0) return { lat: craft.lat, lon: craft.lon };
-  const distNm = craft.gs * (dt / 3600);
-  const rad = craft.track * DEG;
-  const dLat = (distNm * Math.cos(rad)) / NM_PER_DEG;
-  const cosLat = Math.cos(craft.lat * DEG);
-  const dLon = (distNm * Math.sin(rad)) / (NM_PER_DEG * Math.max(0.15, Math.abs(cosLat)));
-  let lat = craft.lat + dLat;
-  let lon = craft.lon + dLon;
-  if (lat > 85) lat = 85;
-  if (lat < -85) lat = -85;
-  if (lon > 180) lon -= 360;
-  else if (lon < -180) lon += 360;
-  return { lat, lon };
-}
-
-export function replaceAll(rows: FeedRow[], now: number) {
-  const seen = new Set<string>();
-  for (const row of rows) {
-    const hex = row[0];
-    if (!hex) continue;
-    seen.add(hex);
-    const existing = byHex.get(hex);
-    if (existing) {
-      existing.callsign = row[1] || existing.callsign;
-      existing.lat = row[2];
-      existing.lon = row[3];
-      existing.alt = row[4];
-      existing.gs = row[5];
-      existing.track = row[6];
-      existing.type = row[7] || existing.type;
-      existing.reg = row[8] || existing.reg;
-      existing.t = now;
-      notePosition(hex, row[3], row[2], now);
-    } else {
-      byHex.set(hex, {
-        hex,
-        callsign: row[1],
-        lat: row[2],
-        lon: row[3],
-        alt: row[4],
-        gs: row[5],
-        track: row[6],
-        type: row[7],
-        reg: row[8],
-        t: now,
-      });
-      notePosition(hex, row[3], row[2], now);
+/** Rows of either reply shape. `now` and `now_ms` are the backend's clock. */
+export function parseTraffic(body: unknown, clientNow: number): Craft[] {
+  if (!body || typeof body !== 'object') return [];
+  const b = body as Json;
+  const out: Craft[] = [];
+  if (Array.isArray(b.ac)) {
+    const serverNow = num(b.now) ?? clientNow;
+    for (const row of b.ac) {
+      const craft = row && typeof row === 'object' ? craftFromV2(row as Json, clientNow, serverNow) : null;
+      if (craft) out.push(craft);
+    }
+  } else if (Array.isArray(b.aircraft)) {
+    const serverNow = num(b.now_ms) ?? clientNow;
+    for (const row of b.aircraft) {
+      const craft = row && typeof row === 'object' ? craftFromV1(row as Json, clientNow, serverNow) : null;
+      if (craft) out.push(craft);
     }
   }
-  for (const hex of byHex.keys()) {
-    if (!seen.has(hex)) {
-      byHex.delete(hex);
-      tracks.delete(hex);
+  return out;
+}
+
+export const SLIP_MS = 1200;
+/** Dead reckoning stops here: past it the aircraft may have turned anywhere. */
+export const RECKON_CAP_MS = 90_000;
+
+/** Where to draw the aircraft now: its fix moved along its track, eased from where it was drawn before the last reply. */
+export function positionAt(craft: Craft, now: number, reckon = true): LatLon {
+  let p: LatLon = { lat: craft.lat, lon: craft.lon };
+  if (reckon && !craft.parked && craft.gs > 1) {
+    const dt = Math.max(0, Math.min(RECKON_CAP_MS, now - craft.fixAt)) / 1000;
+    p = deadReckon(craft.lat, craft.lon, craft.gs, craft.track, dt);
+  }
+  if (craft.slipAt !== undefined) {
+    const left = 1 - (now - craft.slipAt) / SLIP_MS;
+    if (left > 0) {
+      const ease = left * left;
+      p = { lat: p.lat + (craft.slipLat ?? 0) * ease, lon: p.lon + (craft.slipLon ?? 0) * ease };
     }
   }
-  list = Array.from(byHex.values());
+  return p;
 }
 
-export function synthetic(count: number, now: number): void {
-  const rnd = mulberry32(0x51c7ace);
-  const types = ['A320', 'B738', 'B77W', 'A359', 'E190', 'B739', 'A21N', 'B763', 'C172', 'B744'];
-  const airlines = ['UAL', 'DAL', 'AAL', 'SWA', 'BAW', 'AFR', 'DLH', 'KLM', 'UAE', 'QFA', 'SIA', 'JBU', 'ACA', 'ANZ', 'THY'];
-  const rows: FeedRow[] = [];
-  for (let i = 0; i < count; i++) {
-    const lat = -55 + ((rnd() + rnd()) / 2) * 120;
-    const lon = -180 + rnd() * 360;
-    const gs = Math.round(90 + rnd() * 470);
-    const track = Math.round(rnd() * 360);
-    const alt = Math.round((1 + rnd() * 42) * 1000);
-    const callsign = airlines[i % airlines.length] + String(100 + Math.floor(rnd() * 8900));
-    const type = types[i % types.length];
-    const reg = 'N' + (10000 + i).toString(36).toUpperCase();
-    rows.push([(i + 1).toString(16).padStart(6, '0'), callsign, lat, lon, alt, gs, track, type, reg]);
+/** Opacity for a fix of this age, or null when it is too old to draw. A wide view holds fixes longer. */
+export function fade(ageMs: number, wide: boolean): number | null {
+  const fresh = wide ? 75_000 : 30_000;
+  const drop = wide ? 180_000 : 60_000;
+  const age = Math.max(0, ageMs);
+  if (age >= drop) return null;
+  if (age <= fresh) return 1;
+  return 0.5 - (0.3 * (age - fresh)) / (drop - fresh);
+}
+
+export class Traffic {
+  private byHex = new Map<string, Craft>();
+  list: Craft[] = [];
+  /** A wide view is fed by `/v1/aircraft`, whose fixes are up to 180 s old. */
+  wide = false;
+
+  get(hex: string): Craft | undefined {
+    return this.byHex.get(hex);
   }
-  replaceAll(rows, now);
+
+  /** Keeps `hex` in the list whatever the area replies say. One aircraft at a time. */
+  pin(hex: string | null) {
+    for (const craft of this.list) craft.pinned = craft.hex === hex;
+  }
+
+  /** Adds or refreshes one aircraft without touching the rest, such as a search hit. */
+  upsert(next: Craft, now: number, reckon = true): Craft {
+    const prev = this.byHex.get(next.hex);
+    const merged = merge(prev, next, now, reckon);
+    merged.heardAt = now;
+    this.byHex.set(next.hex, merged);
+    if (!prev) this.list = [...this.list, merged];
+    return merged;
+  }
+
+  /** Takes an area reply as the whole truth for the view, except a pinned aircraft it leaves out. */
+  replace(rows: Craft[], now: number, wide: boolean, reckon = true) {
+    this.wide = wide;
+    const next = new Map<string, Craft>();
+    for (const row of rows) {
+      const merged = merge(this.byHex.get(row.hex), row, now, reckon);
+      merged.heardAt = now;
+      next.set(row.hex, merged);
+    }
+    for (const old of this.byHex.values()) if (old.pinned && !next.has(old.hex)) next.set(old.hex, old);
+    this.byHex = next;
+    this.list = Array.from(next.values());
+  }
 }
 
-function mulberry32(seed: number) {
-  let a = seed >>> 0;
-  return () => {
+function merge(prev: Craft | undefined, next: Craft, now: number, reckon: boolean): Craft {
+  if (!prev) return next;
+  // A reply can repeat an older fix than the one held, when a lookup and an area reply cross.
+  if (next.fixAt + 500 < prev.fixAt && !next.parked) {
+    prev.callsign = next.callsign || prev.callsign;
+    return prev;
+  }
+  next.pinned = prev.pinned;
+  next.callsign ||= prev.callsign;
+  next.reg ||= prev.reg;
+  if (!next.type && prev.type) {
+    next.type = prev.type;
+    next.kind = prev.kind;
+  }
+  if (!next.category && prev.category) {
+    next.category = prev.category;
+    if (next.kind === 'unknown') next.kind = prev.kind;
+  }
+  const was = positionAt(prev, now, reckon);
+  const is = positionAt({ ...next, slipAt: undefined }, now, reckon);
+  const dLat = was.lat - is.lat;
+  let dLon = was.lon - is.lon;
+  if (dLon > 180) dLon -= 360;
+  else if (dLon < -180) dLon += 360;
+  // A jump of over 0.2 degrees is a correction, not movement: show it at once.
+  if (Math.abs(dLat) + Math.abs(dLon) < 0.2) {
+    next.slipLat = dLat;
+    next.slipLon = dLon;
+    next.slipAt = now;
+  }
+  return next;
+}
+
+export type Filters = { groups: Set<Group>; bands: Set<Band>; parked: boolean };
+
+export function noFilters(): Filters {
+  return { groups: new Set(), bands: new Set(), parked: true };
+}
+
+export function filtersActive(f: Filters): boolean {
+  return f.groups.size > 0 || f.bands.size > 0 || !f.parked;
+}
+
+/** An empty set means every group or band. Parked aircraft have their own switch. */
+export function keeps(craft: Craft, f: Filters): boolean {
+  if (craft.pinned) return true;
+  if (craft.parked && !f.parked) return false;
+  if (f.groups.size && !f.groups.has(groupOf(craft.kind))) return false;
+  if (f.bands.size && !f.bands.has(bandOf(craft.ground || craft.parked, craft.alt))) return false;
+  return true;
+}
+
+/** Simulated traffic for performance checks. No feed is called. */
+export function synthetic(count: number, now: number): Craft[] {
+  let a = 0x51c7ace;
+  const rnd = () => {
     a = (a + 0x6d2b79f5) | 0;
     let t = Math.imul(a ^ (a >>> 15), 1 | a);
     t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
     return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
   };
+  const types = ['A320', 'B738', 'B77W', 'A359', 'E190', 'AT76', 'C172', 'GLF6', 'EC35', 'B744'];
+  const airlines = ['SKY', 'TRC', 'ABC', 'XYZ', 'QQA', 'ZZT'];
+  const out: Craft[] = [];
+  for (let i = 0; i < count; i++) {
+    const type = types[i % types.length]!;
+    out.push({
+      hex: (i + 1).toString(16).padStart(6, '0'),
+      callsign: airlines[i % airlines.length]! + String(100 + Math.floor(rnd() * 8900)),
+      reg: 'SIM' + i.toString(36).toUpperCase(),
+      type,
+      category: '',
+      kind: kindFor(type, ''),
+      lat: -55 + ((rnd() + rnd()) / 2) * 120,
+      lon: -180 + rnd() * 360,
+      alt: Math.round((1 + rnd() * 42) * 1000),
+      ground: false,
+      gs: Math.round(90 + rnd() * 470),
+      track: Math.round(rnd() * 360),
+      vrate: null,
+      fixAt: now,
+      parked: false,
+      parkedSince: null,
+    });
+  }
+  return out;
 }
