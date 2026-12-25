@@ -76,6 +76,9 @@ impl Circle {
     }
 }
 
+/// A follower whose lead is switched off explores on every this many of its calls.
+const ALONE_EXPLORE_EVERY: usize = 5;
+
 /// A place someone is watching now: the circle of a map request that arrived in the last
 /// `ACTIVE_MS`. `Aim` owns the active views. A request for the same place refreshes its
 /// view, and a view nobody requested for `ACTIVE_MS` is ignored and later dropped.
@@ -141,6 +144,10 @@ pub struct Aim {
     views: VecDeque<(i64, Bbox)>,
     /// The places watched now, in the order first requested. At most `MAX_ACTIVE`.
     active: Vec<ActiveView>,
+    /// Per source, whether it is a follower whose lead is switched off.
+    alone: [bool; SourceId::COUNT],
+    /// Per source, the calls aimed by demand since it last explored.
+    since_explore: [usize; SourceId::COUNT],
 }
 
 impl Default for Aim {
@@ -151,6 +158,8 @@ impl Default for Aim {
             followed: [0; SourceId::COUNT],
             views: VecDeque::new(),
             active: Vec::new(),
+            alone: [false; SourceId::COUNT],
+            since_explore: [0; SourceId::COUNT],
         }
     }
 }
@@ -167,6 +176,13 @@ impl Aim {
     pub fn start_tick(&mut self) {
         self.tick.iter_mut().for_each(Vec::clear);
         self.followed = [0; SourceId::COUNT];
+    }
+
+    /// Says which followers have their lead switched off. Nothing explores for them then, so
+    /// every `ALONE_EXPLORE_EVERY`th of their calls does: demand only goes back to aircraft
+    /// some feed already reported.
+    pub fn set_alone(&mut self, alone: [bool; SourceId::COUNT]) {
+        self.alone = alone;
     }
 
     /// The centres aimed at so far in this tick.
@@ -244,9 +260,13 @@ impl Aim {
             centre
         } else {
             let views = self.view_factors(now_ms);
-            if spec.follows.is_none() && self.tick[source.index()].is_empty() {
+            let i = source.index();
+            let alone_due = self.alone[i] && self.since_explore[i] + 1 >= ALONE_EXPLORE_EVERY;
+            if (spec.follows.is_none() && self.tick[i].is_empty()) || alone_due {
+                self.since_explore[i] = 0;
                 self.explore(source, &views)
             } else {
+                self.since_explore[i] += 1;
                 let demand = self.demand(source, served, &views, now_ms);
                 best(&demand, radius_km).unwrap_or_else(|| self.explore(source, &views))
             }
@@ -472,8 +492,13 @@ mod tests {
     const OPENSKY_ONLY: &[SourceId] = &[SourceId::OpenSky];
     const ADSB_FI_AND_LOL: &[SourceId] = &[SourceId::AdsbFi, SourceId::AdsbLol];
     /// OpenSky is due at the first tick and never again.
-    const OPENSKY_ONCE: Config =
-        Config { opensky_auth: false, opensky_every_s: Some(1_000_000_000), flyitaly_key: false };
+    const OPENSKY_ONCE: Config = Config {
+        opensky_auth: false,
+        opensky_every_s: Some(1_000_000_000),
+        flyitaly_key: false,
+        disabled: [false; SourceId::COUNT],
+        adsblol_daily: None,
+    };
 
     /// An aircraft that holds its position in the air at 450 kt, heard by `heard_by`.
     struct Plane {
@@ -1021,6 +1046,43 @@ mod tests {
             let firsts = sim.calls.iter().filter(|(t, c)| c.source == SourceId::AdsbFi && (t - T0) % MIN == 0);
             assert!(firsts.clone().count() >= 39 && firsts.clone().all(|(_, c)| TILES.contains(&c.centre.unwrap())));
         }
+    }
+
+    #[test]
+    fn with_adsb_fi_and_opensky_switched_off_the_other_feeds_still_find_every_seed() {
+        // Traffic at every seed and nothing known at the start: no world call tells where it is.
+        let mut planes = Vec::new();
+        for at in TILES {
+            cluster(&mut planes, 3, at, EVERY_FEED);
+        }
+        let (off, unknown) = feeds::disabled_feeds("adsb.fi, OpenSky");
+        assert!(unknown.is_empty());
+        // adsb.lol with a feeder's 7,200 requests a day, and no FlyItalyADSB key.
+        let cfg = Config { disabled: off, adsblol_daily: Some(7_200), ..OPENSKY_ONCE };
+        let mut sim = Sim::new(planes, cfg);
+        for _ in 0..60 {
+            sim.tick();
+        }
+        let count = |source| sim.calls.iter().filter(|(_, c)| c.source == source).count();
+        assert_eq!((count(SourceId::OpenSky), count(SourceId::AdsbFi), count(SourceId::FlyItaly)), (0, 0, 0));
+        assert_eq!(count(SourceId::AdsbLol), 240, "4 calls a tick");
+        for seed in TILES {
+            assert!(!sim.visits(SourceId::AdsbLol, seed, T0).is_empty(), "{seed:?} not visited");
+        }
+        // Most calls still go where demand is: one in five explores.
+        let explored = sim.calls.windows(2).filter(|w| w[0].1.centre != w[1].1.centre).count();
+        assert!(explored > 100, "{explored}");
+        let starts: Vec<i64> = sim.calls.iter().map(|(t, _)| *t).collect();
+        assert!(starts.windows(2).all(|w| w[1] - w[0] >= 1_000), "adsb.lol's calls are 1 s apart");
+
+        // The same traffic with the switch unset: adsb.fi leads as before and nothing explores
+        // for adsb.lol.
+        let mut planes = Vec::new();
+        cluster(&mut planes, 3, TILES[0], EVERY_FEED);
+        let mut sim = Sim::new(planes, OPENSKY_ONCE);
+        sim.tick();
+        let count = |source| sim.calls.iter().filter(|(_, c)| c.source == source).count();
+        assert_eq!((count(SourceId::OpenSky), count(SourceId::AdsbFi), count(SourceId::AdsbLol)), (1, 44, 1));
     }
 
     #[test]

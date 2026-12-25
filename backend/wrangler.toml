@@ -19,3 +19,8 @@ new_sqlite_classes = ["Hub"]
 [dev]
 ip = "127.0.0.1"
 port = 8789
+
+# Feeds can be switched off without a code change, and adsb.lol's quota raised with a key.
+# See "Switching a feed off" and "adsb.lol with a key" in README.md.
+# [vars]
+# DISABLED_FEEDS = "adsb.fi"

@@ -46,7 +46,7 @@ curl 'http://127.0.0.1:8789/v1/aircraft?bbox=-1,51,1,52'
 
 `scripts/live-check.sh [ticks]` does the same for a few ticks. For each tick it prints the calls per feed and how many distinct centres adsb.fi used. At the end it prints the per-feed counters, the live aircraft by feed with each feed's share, the p50 and p90 of fix age and `err_m`, and how many open stays lie within 3 km of an airport. Set `WRANGLER` to use a local Wrangler. Set `VIEW_BBOX=minLon,minLat,maxLon,maxLat` to request `/v1/aircraft` for that box every 10 s during the ticks. The script then says for each tick whether an adsb.fi centre lay within 463 km of the box's centre.
 
-Each tick calls the real feeds, so mind the budgets in [Feeds and their terms](#feeds-and-their-terms). Each tick makes 44 adsb.fi calls at least 1.1 s apart, so it takes about 50 s. With 40 calls it took 43 to 47 s. Wrangler keeps the SQLite state in `.wrangler/state`, so stays survive a restart.
+Each tick calls the real feeds, so mind the budgets in [Feeds and terms](#feeds-and-terms). Each tick makes 44 adsb.fi calls at least 1.1 s apart, so it takes about 50 s. With 40 calls it took 43 to 47 s. Wrangler keeps the SQLite state in `.wrangler/state`, so stays survive a restart.
 
 To poll OpenSky with an account, or to add FlyItalyADSB, put the secrets in `backend/.dev.vars` for local runs. `.dev.vars` is gitignored. For a deployed Worker, set them with `wrangler secret put`.
 
@@ -54,9 +54,10 @@ To poll OpenSky with an account, or to add FlyItalyADSB, put the secrets in `bac
 OPENSKY_CLIENT_ID=...
 OPENSKY_CLIENT_SECRET=...
 FLYITALY_API_KEY=...
+ADSBLOL_API_KEY=...
 ```
 
-Without `FLYITALY_API_KEY`, FlyItalyADSB gets no calls.
+Without `FLYITALY_API_KEY`, FlyItalyADSB gets no calls. adsb.lol answers without a key, and `ADSBLOL_API_KEY` raises its quota: see [adsb.lol with a key](#adsblol-with-a-key). `DISABLED_FEEDS=adsb.fi` takes a feed out of the backend without a code change: see [Switching a feed off](#switching-a-feed-off).
 
 This repository does not deploy the backend.
 
@@ -71,7 +72,7 @@ Every response of the API is JSON with `access-control-allow-origin: *` and `cac
 | `GET /v1/stationary?bbox=&vehicles=` | Open stays, including aircraft that went silent while parked, until they have been silent for 7 days: `icao`, `callsign`, `reg`, `type`, `category`, `lat`, `lon`, `ground`, `since_ms`, `last_seen_ms`, and `class` for a vehicle or obstacle, which is listed only with `vehicles=1`. See [Parked aircraft](#parked-aircraft). |
 | `GET /v1/aircraft/{icao}` | `live` (the row above, or `null` when the fix is older than 180 s), `last` (the last served row at any age), `motion`, each feed's latest fix with its `deviation_m` from the served fix and whether it was an `outlier`, and the last 10 `stays`, each as in [Parked aircraft](#parked-aircraft). `404` when the aircraft is unknown. |
 | `GET /v1/aircraft/{icao}/history?from=&to=` | `stays` and `segments` that overlap the window, the open in-memory segment included. `from` and `to` are Unix milliseconds. The default window is the last 24 hours, and the longest is 7 days. A segment is `{"started_ms", "ended_ms", "open", "points", "bridged"}`. See [Simplified or silent](#simplified-or-silent) for `bridged`. |
-| `GET /v1/sources` | For each feed: `next_due_ms`, `failures`, `last_error`, `used_month` and `quota_month` when the feed reports them, and this hour's counters. Then `hours`, the stored `source_hours` rows of the last 24 hours. |
+| `GET /v1/sources` | For each feed: `next_due_ms`, `failures`, `last_error`, `used_month` and `quota_month`, or `quota_day` and `quota_left`, when the feed reports them, `off` when `DISABLED_FEEDS` names it or its key is missing, and this hour's counters. Then `hours`, the stored `source_hours` rows of the last 24 hours. |
 | `GET /v1/search?q=&limit=&vehicles=` | Aircraft whose callsign, registration or ICAO address matches `q`, live, parked or quiet, with what a result row and a map need. A flight number such as `FR1234` also finds `RYR1234`. See [Search](#search). |
 | `GET /v1/aircraft/{icao}/flights?limit=` | The aircraft's flight legs, newest first. See [Flights](#flights) for this and the next four. |
 | `GET /v1/flights/{id}` | One leg with its whole track. |
@@ -623,22 +624,106 @@ All state lives in memory in `Hub`. SQLite keeps only what must outlive the proc
 
 In `source_hours`, `fixes` counts fixes newer than the one already held. `compared` counts decisions where the feed had a fix and another feed's fix was served. `dev_p50_m` and `dev_p90_m` are the distances from the served fix in those decisions, from a fixed-bucket histogram. `age_p50_s` is the fix age when it arrived.
 
-## Feeds and their terms
+## Feeds and terms
 
-| Feed | Call | Cadence | Limits and terms |
+### What the backend polls
+
+| Feed | Call | Cadence | Limits |
 |---|---|---|---|
-| OpenSky Network | `/api/states/all`, the whole world in one 1 MB call | every 120 s with `OPENSKY_CLIENT_ID` and `OPENSKY_CLIENT_SECRET`, every 900 s without. `OPENSKY_EVERY_S` overrides both. | A world call costs 4 credits. Anonymous use gets 400 credits a day per IP, a free account 4,000. Timestamps are whole seconds. Read OpenSky's terms of use before any commercial use. |
-| adsb.fi | `opendata.adsb.fi/api/v3/lat/{lat}/lon/{lon}/dist/250`, in nautical miles, so 463 km | 44 calls every tick, at least 1.1 s apart. Every second call after the first may serve a watched place. | 1 request per second, and 4xx responses count. Personal, non-commercial use only. |
-| adsb.lol | `api.adsb.lol/v2/point/{lat}/{lon}/250`, in nautical miles | one call every 180 s, after adsb.fi's 22nd call | 500 requests a day per IP. The data is ODbL. |
-| FlyItalyADSB | `api.flyitalyadsb.com/v2/lat/{lat}/lon/{lon}/dist/500`, in km, with the key in `X-Api-Key` | 6 calls every tick, after adsb.fi's calls 4, 11, 18, 26, 33, and 40, and at least 2 s apart. Each goes to a watched place that is due, or follows adsb.fi. Only when `FLYITALY_API_KEY` is set. No calls for the rest of the month once the month's use reaches 95% of the quota. | The Free plan allows 30 requests a minute, 300,000 a month, 100 a minute per IP, and a radius of 500 km. 6 calls a minute are 267,840 in a 31-day month. Commercial use is allowed on every plan. The data is CC BY-SA 4.0. |
+| OpenSky Network | `/api/states/all`, the whole world in one 1 MB call | every 120 s with `OPENSKY_CLIENT_ID` and `OPENSKY_CLIENT_SECRET`, every 900 s without. `OPENSKY_EVERY_S` overrides both. | A world call costs 4 credits. Anonymous use gets 400 credits a day per IP, a free account 4,000, an active feeder 8,000. Timestamps are whole seconds. |
+| adsb.fi | `opendata.adsb.fi/api/v3/lat/{lat}/lon/{lon}/dist/250`, in nautical miles, so 463 km | 44 calls every tick, at least 1.1 s apart. Every second call after the first may serve a watched place. | 1 request per second, and 4xx responses count. |
+| adsb.lol | `api.adsb.lol/v2/point/{lat}/{lon}/250`, in nautical miles, with `ADSBLOL_API_KEY` in `x-api-key` when it is set | Without a key, one call every 180 s, after adsb.fi's 22nd call. With a larger daily quota, more: see [adsb.lol with a key](#adsblol-with-a-key). | 500 requests a day per IP without a key. No calls for the rest of a rate window once 2% of it is left. |
+| FlyItalyADSB | `api.flyitalyadsb.com/v2/lat/{lat}/lon/{lon}/dist/500`, in km, with the key in `X-Api-Key` | 6 calls every tick, after adsb.fi's calls 4, 11, 18, 26, 33, and 40, and at least 2 s apart. Each goes to a watched place that is due, or follows adsb.fi. Only when `FLYITALY_API_KEY` is set. No calls for the rest of the month once the month's use reaches 95% of the quota. | The Free plan allows 30 requests a minute, 300,000 a month, 100 a minute per IP, and a radius of 500 km. 6 calls a minute are 267,840 in a 31-day month. |
 
-**Open question before the apps are published.** adsb.fi's terms, read on 24 December 2026 at github.com/adsbfi/opendata, say "adsb.fi open data is for personal, non-commercial use only. You may not license, sell, rent, or lease any part of the data or the service", and ask to be contacted for commercial or higher-rate use. This backend sends its replies to any origin and serves adsb.fi positions to whoever asks, and the web app and the Android app read it by default. One person running it for themselves is personal use. A published app with many users may not be, and adsb.fi can block the backend's address, which would remove 44 of its about 51 calls a tick. Before publishing either app, ask adsb.fi, or leave adsb.fi out of what the public routes serve. OpenSky's terms raise the same question and were not readable from here (the request timed out).
+`DISABLED_FEEDS` takes any of them out. See [Switching a feed off](#switching-a-feed-off).
+
+### What each provider allows
+
+Read on 25 December 2026, each from the provider's own page unless the row says otherwise. "Probe" is what single requests from this backend's address returned that day between 04:44 and 04:47 UTC, on Christmas morning, so the counts are low. This is a reading of published terms, not legal advice.
+
+| Provider | API | Limits | Terms, quoted | Credit asked | May this public backend pass it on? | Here |
+|---|---|---|---|---|---|---|
+| [adsb.lol](https://www.adsb.lol/docs/open-data/api/) | readsb JSON, `/v2/point/{lat}/{lon}/{nm}` up to 250 nm, and lookups by hex, callsign, registration, type, squawk. Newer: `/v2/closest`, `/1/trace/full/{hex}` and `/1/trace/recent/{hex}`, and `/1/aircraft-data-links`, a WebSocket of ACARS, VDL2 and HFDL messages that needs a key. | "no key: 500 requests/day per IP", "adhoc (free, request form): 1,000/day", "feeder (free, by feeding the network): 7,200/day, 2 GB/day", "over quota returns 429 with Retry-After". Replies carry `x-ratelimit-limit: 500, 500;w=86400`, `x-ratelimit-remaining` and `x-ratelimit-reset`. | "the API is available to everyone. license: ODbL 1.0" | ODbL 1.0 asks for a notice that the data comes from the database and is under that licence. | Yes. ODbL allows passing the data on with that notice and under the same licence. | Polled. The only feed here that a public backend may clearly re-serve without a key. |
+| [FlyItalyADSB](https://flyitalyadsb.com/terms/) | readsb-like JSON, `/v2/lat/{lat}/lon/{lon}/dist/{km}`, free key by email | Free plan: 30 a minute, 300,000 a month, 500 km | "The data is published under the Creative Commons Attribution-ShareAlike 4.0 licence (CC BY-SA 4.0)." "Commercial use is allowed on every plan, Free included, within that plan's limits." Not allowed: "resell or redistribute the data in real time as an API or feed for other people's products." | "anyone reusing it must credit "FlyItalyADSB" with a link to flyitalyadsb.com." | Yes for this project's own apps and site, whose users a server may serve. Not as a feed for other people's products: do not offer `/v1` or `/v2` to third parties as an API while the key is set. | Polled when `FLYITALY_API_KEY` is set. Their terms page refused a plain request from here, so these quotes were read through a fetch tool that summarises pages. |
+| [adsb.fi](https://github.com/adsbfi/opendata) | readsb JSON, `/api/v3/lat/{lat}/lon/{lon}/dist/{nm}` up to 250 nm, and lookups. `/v2/snapshot`, the whole world, for feeders only, once every 30 s. | "The public endpoints are rate limited to 1 request per second". "Requests returning a 400, 401, 403, 404, or 429 status code count toward the limit." | "adsb.fi open data is for personal, non-commercial use only. You may not license, sell, rent, or lease any part of the data or the service." "Please contact us if you have commercial or higher request rate requirements." | "You must cite adsb.fi and include a link to our home page." | Not clearly. The owner running it for themselves is personal use. Serving its positions to anyone who asks, in published apps, is more than one person's use, even with no money involved. Ask adsb.fi, or switch it off. | Polled by default. `DISABLED_FEEDS=adsb.fi` removes it. |
+| [OpenSky Network](https://openskynetwork.github.io/opensky-api/) | `/api/states/all`, the world or a box, as arrays | 400 credits a day anonymous, 4,000 with a free account, 8,000 for an active feeder. A world call costs 4. | API documentation: "If you want to retrieve live flight information for commercial purposes, please contact us". General Terms of Use, section 1: a licence "solely for the purpose of non-profit research, non-profit education, commercial internal testing and evaluation of the data, or for government purposes. No license is granted for any other purpose". Section 3 (iii): "You will not distribute, disclose, transfer or otherwise make available the data set(s) to any person other than those employed by your institute". | "you should cite the original OpenSky paper" on web pages too: Schäfer, Strohmeier, Lenders, Martinovic and Wilhelm, "Bringing Up OpenSky: A Large-scale ADS-B Sensor Network for Research", IPSN 2014. | No, not without written permission. A public tracker is none of the four purposes, and section 3 (iii) forbids making the data available to others. | Polled by default. `DISABLED_FEEDS=opensky` removes it. opensky-network.org timed out from here on 24 and 25 December, so the General Terms were read from the copy OpenSky published with a dataset at zenodo.org/records/6325961. Read the current page before relying on this. |
+| [airplanes.live](https://airplanes.live/api-guide/) | readsb JSON, `api.airplanes.live/v2/point/{lat}/{lon}/{nm}` | Needs a key now. Its plans page lists paid plans only, by FlyItalyADSB's comparison of 13 December 2026: from $25 a month. | The API's own reply: "Missing or invalid API key. To get an API key, contact us at contact@airplanes.live or visit https://airplanes.live/api-plans/". The guide and plans pages answered 403 to a plain request, so their terms were not read. | not read | Not without a paid plan. | Not polled. Probe: HTTP 403, twice. |
+| [ADSB One](https://github.com/ADSB-One/api) | `api.adsb.one/v2/point/...`, 1 request a second | none stated | No terms. "This repository was archived by the owner on Apr 29, 2026." | none stated | Unknown: no terms to rely on. | Not polled. Probe: HTTP 403 from Cloudflare, twice. |
+| [ADSBHub](https://www.adsbhub.org/howtogetdata.php) | Not HTTP: one TCP stream of every aircraft in SBS format from `data.adsbhub.org:5002`, open only to the addresses in the user's profile | "Every ADSBHub user has to share data feed at least one ADS-B station." | "There are no restrictions on how the users will use the data. Everybody is allowed to publish the data for free or to use it for commercial purposes." | none | Yes. | Not polled. It needs an account and a receiver that feeds ADSBHub, and a stream reader that this tick-driven Worker does not have. The owner gets access by registering at adsbhub.org, feeding one station, and listing the backend's address in the profile. The terms are the clearest of all, so it is the best next source if the owner runs a receiver. Not probed. |
+| [TheAirTraffic](https://theairtraffic.com/terms) | "An API for approved users". "Use our API with a key (contact us to get one)" | not published | "You may use the Service for personal, non-commercial purposes." Of the files behind its map: "They are not a public API." | "Flight data: TheAirTraffic" with a link to theairtraffic.com | Not without their approval. | Not polled. `api.theairtraffic.com` does not resolve. |
+| [HP Radar](https://hpradar.com/api) | `api.hpradar.com/adsb/aircraft`, all aircraft heard by 8 stations in Hai Phong, Vietnam | "Free tier 100 requests/hour" | "API access is currently available upon request." No licence or terms on the page. | none stated | Unknown: no terms. | Not polled. One city's coverage. |
+| [plane.watch](https://www.plane.watch/about/) | none published | | No API or data terms on its site. | | No. | Not polled. Australian community tracker. |
+| ADS-B Exchange | on RapidAPI, with a key | By FlyItalyADSB's comparison: 10,000 requests a month for $10 | not read | | Paid, so out of scope. | Not polled. |
+| Satellite and oceanic | Space-based ADS-B (Aireon, Spire) is sold, with no free tier found. The free route found is adsb.lol's `/1/aircraft-data-links`: HFDL and satellite ACARS carry position reports from mid-ocean. | adsb.lol's key and quota | ODbL 1.0, as adsb.lol | as adsb.lol | Yes. | Not built: it needs a key, a WebSocket held open, and a decoder for position reports inside ACARS text. |
+
+So no new keyless feed can be added: every other aggregator with an API now wants a key, an approval or a receiver. The coverage that can be added within the terms is more of adsb.lol, below, and ADSBHub once the owner feeds it.
+
+### What the probes returned
+
+Aircraft with a position at most 60 s old within 250 nm, the same place asked of adsb.fi and adsb.lol within a second. OpenSky timed out, as it has from this address before.
+
+| Place | adsb.fi | adsb.lol | In both | Only adsb.fi | Only adsb.lol |
+|---|---|---|---|---|---|
+| London | 84 | 86 | 80 | 4 | 6 |
+| New York | 189 | 204 | 186 | 3 | 18 |
+| Tokyo | 187 | 189 | 187 | 0 | 2 |
+| Delhi | 90 | 3 | 3 | 87 | 0 |
+| São Paulo | 6 | 6 | 6 | 0 | 0 |
+| Sydney | 40 | 38 | 38 | 2 | 0 |
+| Ocean west of Ireland, 51° N 18° W | 7 | 10 | 7 | 0 | 3 |
+| Mid-Atlantic, 52° N 30° W | 0 | 0 | 0 | 0 | 0 |
+| All eight | 603 | 536 | 507 | 96 | 29 |
+
+Neither hears the open ocean: both stop about 250 nm off Ireland. Outside Delhi adsb.lol heard 533 of the 542 aircraft either feed heard, and of the 9 it missed one was in the air. Over Delhi it heard 3 of 90. These are eight places at one quiet hour, not a survey: where adsb.lol has few feeders, as in India that morning, adsb.fi is the only one of the two that sees anything. `tests/fixtures/ocean-adsblol.json` is the ocean reply.
+
+### Switching a feed off
+
+`DISABLED_FEEDS` names the feeds to leave out, separated by commas: `opensky`, `adsb.fi`, `adsb.lol`, `flyitaly`. Case and punctuation are ignored. It is a variable or a secret like the keys: `--var DISABLED_FEEDS:adsb.fi` for `wrangler dev`, a line in `.dev.vars`, or the deployment's environment. No code changes. Unset, every feed runs as before.
+
+```
+DISABLED_FEEDS=adsb.fi            # what adsb.fi's terms ask of a public backend
+DISABLED_FEEDS=adsb.fi,opensky    # only ODbL and CC BY-SA data is fetched, fused or served
+```
+
+A feed that is off gets no calls at all, so nothing of it is fetched, fused or served on any route. It takes effect at the next tick. The tick's log line lists the feeds that are off under `feeds_off`, and any name in the variable that is no feed's under `feeds_unknown`, so a misspelt name does not pass for a feed switched off. `/v1/sources` shows `off: true` for it, and `/v1/stats` shows it with `ok` false, like a feed without its key. Fixes it gave before stop being served within 180 s. Stays and legs already stored keep the positions and times it contributed.
+
+With adsb.fi off, adsb.lol and FlyItalyADSB have no lead to follow. They take turns within the tick, each call aimed by its own demand or at a watched place nothing covered for 10 s. Every fifth call of each explores a seed or a viewed cell, because demand alone only returns to aircraft some feed already reported, and with OpenSky off too nothing else would find traffic elsewhere.
+
+What is lost with adsb.fi off is mostly the number of calls, not the aircraft a call returns:
+
+| Setup | Circle calls a minute | Circles |
+|---|---|---|
+| Default, with a FlyItalyADSB key | 44 adsb.fi + 6 FlyItalyADSB + 0.33 adsb.lol | 50.3 |
+| `DISABLED_FEEDS=adsb.fi`, no keys | 0.33 adsb.lol | 0.33 |
+| the same with a FlyItalyADSB key | 6 + 0.33 | 6.3 |
+| the same with an adsb.lol feeder key too | 6 + 4 | 10 |
+
+So with no keys the map outside OpenSky's 15-minute world calls would be almost empty, and a watched place would get a fresh circle every 3 minutes. With both free keys one watched place still gets a FlyItalyADSB call about every 10 s, and the whole world shares 10 calls a minute where it now has 50, so positions away from watched places are several times older. In the probes above adsb.lol returned 507 of the 603 aircraft adsb.fi did, 84%, and 98% outside Delhi. What FlyItalyADSB hears was not probed, since no key is on this machine. No tick was run with the switch on against the real feeds: the schedule and the aiming are tested in `src/feeds.rs` and `src/aim.rs`, the rest is arithmetic from the probes.
+
+### adsb.lol with a key
+
+adsb.lol gives two free keys that raise the daily quota: an ad hoc one, 1,000 a day, by the request form linked from [its API page](https://www.adsb.lol/docs/open-data/api/), and a feeder's, 7,200 a day, to whoever feeds a receiver to adsb.lol. Set the key as `ADSBLOL_API_KEY`, like the other secrets. The backend then sends it as `x-api-key`.
+
+The schedule follows the quota. It reads the 24-hour window from `x-ratelimit-limit` in each reply, and spends at most 96% of it:
+
+| Requests a day | Schedule | Calls a day |
+|---|---|---|
+| 500, without a key | 1 call every 180 s | 480 |
+| 1,000 | 1 call every 120 s | 720 |
+| 7,200 | 4 calls every tick, between adsb.fi's calls, 1 s apart | 5,760 |
+| 18,000 and more | 12 calls every tick at most | 17,280 |
+
+`ADSBLOL_DAILY` sets the quota by hand and wins over the header. The quota read from a reply lives in memory, so after a restart the first call runs on the 500 schedule and the next round on the real one. When a reply says 2% or less of its rate window is left, adsb.lol gets no call until `x-ratelimit-reset` seconds have passed, and a `429` waits out its `Retry-After`. `/v1/sources` shows `quota_day` and `quota_left`. From its second call in a tick, every second adsb.lol call may go to a watched place that no feed covered for 10 s.
+
+The header's shape without a key was recorded on 25 December 2026. With a key it was not seen, because no key was requested: if a keyed reply names its daily window differently, `quota_day` stays null in `/v1/sources` and `ADSBLOL_DAILY` is the way to set it.
+
+### Requests, failures and credits
 
 The 40 seeds for exploring are the grid in `worker/index.ts`. Every request sends `User-Agent: skytrace-backend (github.com/zot24/skytrace)` and gives up after 10 s. FlyItalyADSB's Cloudflare blocks requests without a user agent. A feed's calls start at least its gap apart, also across ticks. After any status other than 2xx, a timeout, or a body that does not parse, the rest of the feed's round is skipped, and the feed waits `min(60 s × 2^failures, 30 min)`, or longer if the server sends `Retry-After` in seconds. For FlyItalyADSB a 401 means a bad key, a 403 a radius above the plan, and a 429 the rate or the monthly quota.
 
 FlyItalyADSB's replies carry `x-fia-used-month` and `x-fia-quota-month`. The backend reads them from every reply, whatever its status, and `/v1/sources` shows the last values as `used_month` and `quota_month`. Once `used_month` reaches 95% of `quota_month`, the rest of the round is skipped and FlyItalyADSB is not called again until the next UTC month. In the first 3 days of a month the provider's month may not have turned yet, so a quota that still reads as spent then waits only until the next UTC day. The values live in memory, so after a restart the first FlyItalyADSB call reads them again.
 
-FlyItalyADSB's licence asks for the credit "Flight data: FlyItalyADSB (flyitalyadsb.com), CC BY-SA 4.0" wherever users see the data, with a link to flyitalyadsb.com. The app must show this credit whenever the backend runs with the key set.
+Both apps credit every feed the backend can poll, in the line under the map and in their credits: adsb.fi with its address, adsb.lol as "© adsb.lol contributors" under ODbL 1.0, "Flight data: FlyItalyADSB (flyitalyadsb.com), CC BY-SA 4.0" with a link, and The OpenSky Network with the paper it asks to be cited. The credits are fixed text, so they still name a feed that is switched off.
 
 ## Cost
 
@@ -691,6 +776,7 @@ Check Cloudflare's current Durable Objects pricing before you rely on these numb
 - All state lives in memory. A restart, a deploy, or an eviction keeps only the open stays and the current hour's counters. Open segments and the motion of aircraft that are not stationary start again. A stay that a backend older than this stored has its callsign but no registration, type or category, so such a parked aircraft is listed without them, and a vehicle among them is taken for an aircraft, until it is heard again or expires after 7 days of silence. On 6 December 2026, 47 of 60 parked aircraft sampled had none.
 - Cloudflare hibernates an idle Durable Object after about 10 s, and hibernation discards memory. Each tick leaves about 10 s idle, so `Hub` keeps a 75 s timer pending. A pending timer makes it non-hibernateable, and those are evicted after 70 to 140 s of inactivity, which spans the gap between ticks. Cloudflare documents both figures as current behaviour, not as guarantees.
 - `/v1/aircraft` keeps a served fix for 180 s, which bridges OpenSky's 2-minute cycle with an account. Without an account OpenSky polls every 15 minutes, so an aircraft that only OpenSky sees appears for 3 minutes after each poll and is then missing until the next one.
+- With adsb.fi switched off, a watched place is served only by FlyItalyADSB's calls and every second adsb.lol call, and only one call in five of each explores. Without a FlyItalyADSB key and an adsb.lol key that is one circle every 3 minutes for the whole world. See [Switching a feed off](#switching-a-feed-off).
 - adsb.fi aims only at aircraft that some feed already reported, at seeds, and at viewed cells. It does not find traffic elsewhere that OpenSky misses. Where adsb.fi hears nothing, only OpenSky reports, 2 to 15 minutes apart.
 - A view's weight does not depend on who sent it. A client that refreshes every 10 s would give its cells a view factor near 76, so the factor is capped at 8. A watched place then gets at most 3 times the polls, whether one person or a thousand watch it. Counting distinct viewers needs the per-install session that app-only access would add.
 - adsb.fi's 22 calls a tick for watched places keep about 4 separate places within 10 s, since each is due about 5 times a tick. People who watch the same area share calls. With more separate places, each is served in turn, so each waits longer. A client that requests many places can take all 22 calls, but never more, so demand keeps the other half. With 2 places watched, the rest of the world's median fix age rose about 4 s. With 5 or more, demand gets half of adsb.fi's calls. `view_every` in `src/feeds.rs` sets the share.

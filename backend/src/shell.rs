@@ -16,7 +16,7 @@ use worker::*;
 
 use crate::api::{self, Route};
 use crate::feeds::{
-    self, Call, Config, Coverage, FETCH_TIMEOUT_MS, OPENSKY_TOKEN_URL, PollOutcome, TOKEN_EARLY_MS, USER_AGENT,
+    self, Call, Config, Coverage, FETCH_TIMEOUT_MS, OPENSKY_TOKEN_URL, PollOutcome, TOKEN_EARLY_MS, USER_AGENT, Usage,
 };
 use crate::flight::{self, FlightRow};
 use crate::model::{Icao, Report, SourceId};
@@ -383,6 +383,8 @@ impl Hub {
             opensky_auth: self.text("OPENSKY_CLIENT_ID").is_some() && self.text("OPENSKY_CLIENT_SECRET").is_some(),
             opensky_every_s: self.text("OPENSKY_EVERY_S").and_then(|s| s.trim().parse().ok()).filter(|s| *s > 0),
             flyitaly_key: self.text("FLYITALY_API_KEY").is_some(),
+            disabled: self.text("DISABLED_FEEDS").map_or_else(Default::default, |v| feeds::disabled_feeds(&v).0),
+            adsblol_daily: self.text("ADSBLOL_DAILY").and_then(|s| s.trim().parse().ok()).filter(|n| *n > 0),
         }
     }
 
@@ -436,13 +438,13 @@ impl Hub {
             }
             // Aimed just before the fetch, so the choice sees the fixes of the call before.
             let call = self.tracker.borrow_mut().aim(source, now_ms());
-            let (outcome, batch, quota) = self.poll(&call).await;
+            let (outcome, batch, usage) = self.poll(&call).await;
             counts[i].0 += 1;
             counts[i].1 += batch.len();
             let t = now_ms();
             let (writes, spent) = {
                 let mut tracker = self.tracker.borrow_mut();
-                let spent = quota.is_some_and(|(used, quota)| tracker.note_quota(source, t, used, quota));
+                let spent = tracker.note_usage(source, t, &usage);
                 tracker.note_poll(&call, t, &outcome);
                 tracker.ingest(batch, t);
                 (tracker.settle(t), spent)
@@ -451,7 +453,7 @@ impl Hub {
             flight_writes += flight_count(&writes);
             route_writes += route_count(&writes);
             // The rest of a failing source's round waits for its backoff, and the rest of a
-            // source's month waits once its quota is spent.
+            // source's month or rate window waits once its quota is spent.
             if let PollOutcome::Failed { error, .. } = outcome {
                 errors[i].push(error);
                 stopped[i] = true;
@@ -463,6 +465,8 @@ impl Hub {
                     "quota_spent": source.name(),
                     "used_month": st.used_month,
                     "quota_month": st.quota_month,
+                    "quota_day": st.quota_day,
+                    "quota_left": st.quota_left,
                     "next_due_ms": st.next_due_ms,
                 });
                 console_log!("{}", log);
@@ -484,6 +488,10 @@ impl Hub {
                 polls.insert(s.name().into(), entry);
             }
         }
+        // The feeds `DISABLED_FEEDS` switched off, and the names in it that are no feed's.
+        let feeds_off: Vec<&str> =
+            SourceId::ALL.into_iter().filter(|s| cfg.disabled[s.index()]).map(SourceId::name).collect();
+        let feeds_unknown = self.text("DISABLED_FEEDS").map_or_else(Vec::new, |v| feeds::disabled_feeds(&v).1);
         let t = now_ms();
         let writes = self.tracker.borrow_mut().sweep(t);
         let expired = writes.iter().filter(|w| matches!(w, Write::UpsertStay { expired: true, .. })).count();
@@ -497,6 +505,8 @@ impl Hub {
             "tick_ms": started,
             "took_ms": now_ms() - started,
             "cut_short": cut_short,
+            "feeds_off": feeds_off,
+            "feeds_unknown": feeds_unknown,
             "polls": polls,
             "tracked": tracker.crafts().count(),
             "live": api::live_count(&tracker, t),
@@ -542,8 +552,8 @@ impl Hub {
         Ok(Some((segments, stays, flights, learned)))
     }
 
-    /// Makes one call. Also returns the monthly use and quota when the reply reports them.
-    async fn poll(&self, call: &Call) -> (PollOutcome, Vec<Report>, Option<(u64, u64)>) {
+    /// Makes one call. Also returns what the reply said of the feed's quotas.
+    async fn poll(&self, call: &Call) -> (PollOutcome, Vec<Report>, Usage) {
         #[cfg(feature = "replay")]
         {
             let body = self.replay.borrow_mut()[call.source.index()].take();
@@ -556,10 +566,10 @@ impl Hub {
     }
 
     /// Fetches one call from its feed.
-    async fn poll_network(&self, call: &Call) -> (PollOutcome, Vec<Report>, Option<(u64, u64)>) {
+    async fn poll_network(&self, call: &Call) -> (PollOutcome, Vec<Report>, Usage) {
         let source = call.source;
         let failed = |error: String, retry_after_ms: Option<i64>| {
-            (PollOutcome::Failed { error, retry_after_ms }, Vec::new(), None)
+            (PollOutcome::Failed { error, retry_after_ms }, Vec::new(), Usage::default())
         };
         let headers = Headers::new();
         let _ = headers.set("user-agent", USER_AGENT);
@@ -574,6 +584,12 @@ impl Hub {
         }
         if source == SourceId::FlyItaly {
             let Some(key) = self.text("FLYITALY_API_KEY") else { return failed("no FLYITALY_API_KEY".into(), None) };
+            let _ = headers.set("x-api-key", key.trim());
+        }
+        // adsb.lol answers without a key. A key raises its daily quota.
+        if source == SourceId::AdsbLol
+            && let Some(key) = self.text("ADSBLOL_API_KEY")
+        {
             let _ = headers.set("x-api-key", key.trim());
         }
         let mut init = RequestInit::new();
@@ -597,7 +613,7 @@ impl Hub {
                 Err(e) => (PollOutcome::Failed { error: e.to_string(), retry_after_ms: None }, vec![]),
             }
         };
-        (outcome, fixes, reply.month_quota)
+        (outcome, fixes, reply.usage)
     }
 
     async fn opensky_token(&self) -> std::result::Result<String, String> {
@@ -764,8 +780,9 @@ struct Reply {
     status: u16,
     retry_after_ms: Option<i64>,
     /// This month's use and quota, from FlyItalyADSB's `x-fia-used-month` and
-    /// `x-fia-quota-month`, read whatever the status.
-    month_quota: Option<(u64, u64)>,
+    /// `x-fia-quota-month`, and the rate windows, from adsb.lol's `x-ratelimit-*`, read
+    /// whatever the status.
+    usage: Usage,
     body: String,
 }
 
@@ -781,10 +798,16 @@ async fn fetch_text(req: Request) -> std::result::Result<Reply, String> {
             header("x-rate-limit-retry-after-seconds").as_deref(),
             header("retry-after").as_deref(),
         );
-        let month_quota =
-            feeds::month_quota(header("x-fia-used-month").as_deref(), header("x-fia-quota-month").as_deref());
+        let usage = Usage {
+            month: feeds::month_quota(header("x-fia-used-month").as_deref(), header("x-fia-quota-month").as_deref()),
+            rate: feeds::rate_limit(
+                header("x-ratelimit-limit").as_deref(),
+                header("x-ratelimit-remaining").as_deref(),
+                header("x-ratelimit-reset").as_deref(),
+            ),
+        };
         let body = resp.text().await.map_err(|e| e.to_string())?;
-        Ok(Reply { status, retry_after_ms, month_quota, body })
+        Ok(Reply { status, retry_after_ms, usage, body })
     };
     let timer = Delay::from(Duration::from_millis(FETCH_TIMEOUT_MS as u64));
     match select(std::pin::pin!(work), std::pin::pin!(timer)).await {
@@ -807,7 +830,7 @@ mod replay {
     use worker::*;
 
     use super::{Hub, respond};
-    use crate::feeds::{self, PollOutcome};
+    use crate::feeds::{self, PollOutcome, Usage};
     use crate::model::{Report, SourceId};
 
     thread_local! {
@@ -858,13 +881,16 @@ mod replay {
     }
 
     /// What a call of `source` gets from the body replayed for it: the feed's own parser reads it.
-    pub fn poll(source: SourceId, body: Option<String>) -> (PollOutcome, Vec<Report>, Option<(u64, u64)>) {
+    pub fn poll(source: SourceId, body: Option<String>) -> (PollOutcome, Vec<Report>, Usage) {
         let Some(body) = body else {
-            return (PollOutcome::Failed { error: "no replayed body".into(), retry_after_ms: None }, Vec::new(), None);
+            let failed = PollOutcome::Failed { error: "no replayed body".into(), retry_after_ms: None };
+            return (failed, Vec::new(), Usage::default());
         };
         match (feeds::spec(source).parse)(&body) {
-            Ok(fixes) => (PollOutcome::Ok { fixes: fixes.len() }, fixes, None),
-            Err(e) => (PollOutcome::Failed { error: e.to_string(), retry_after_ms: None }, Vec::new(), None),
+            Ok(fixes) => (PollOutcome::Ok { fixes: fixes.len() }, fixes, Usage::default()),
+            Err(e) => {
+                (PollOutcome::Failed { error: e.to_string(), retry_after_ms: None }, Vec::new(), Usage::default())
+            }
         }
     }
 

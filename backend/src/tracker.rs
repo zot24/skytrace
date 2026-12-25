@@ -502,7 +502,10 @@ impl Tracker {
     /// Starts a tick. Returns the sources of its calls, in order.
     pub fn claim(&mut self, now_ms: i64, cfg: &Config) -> Vec<SourceId> {
         self.aim.start_tick();
-        self.sched.claim(now_ms, cfg)
+        let slots = self.sched.claim(now_ms, cfg);
+        let off = |lead: SourceId| self.sched.sources[lead.index()].off;
+        self.aim.set_alone(SourceId::ALL.map(|s| feeds::spec(s).follows.is_some_and(off)));
+        slots
     }
 
     /// How long the next call of `source` must wait so that it starts at least the source's
@@ -550,10 +553,10 @@ impl Tracker {
         self.aim.viewed_cells(now_ms, limit)
     }
 
-    /// Records the monthly use a reply of `source` reported. Returns true when the quota is
-    /// spent and the source must make no more calls until the next month.
-    pub fn note_quota(&mut self, source: SourceId, now_ms: i64, used: u64, quota: u64) -> bool {
-        self.sched.note_quota(source, now_ms, used, quota)
+    /// Records what a reply of `source` said of its quotas. Returns true when one is spent and
+    /// the source must make no more calls until it starts again.
+    pub fn note_usage(&mut self, source: SourceId, now_ms: i64, usage: &feeds::Usage) -> bool {
+        self.sched.note_usage(source, now_ms, usage)
     }
 
     pub fn note_poll(&mut self, call: &Call, now_ms: i64, outcome: &PollOutcome) {
