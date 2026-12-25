@@ -44,3 +44,21 @@ A cargo feature, not a runtime switch, so the deployed binary does not contain t
 - `test/downtime.test.mjs`: the Worker is down for 15 minutes while one aircraft flies on, one lands, one stays parked and one takes off.
 - `test/site.test.mjs`: `GET /` is the page `vite build` wrote, every file is served byte for byte with its cache header, the API answers JSON, and an unknown `/v1/x` is a JSON `404`.
 - `test/load.test.mjs`: 20,000 synthetic aircraft, then the latency of every route and the memory held. It prints its numbers.
+
+## The web app against the backend
+
+`node e2e/browser.mjs` is the one place where the web app and the backend meet with nothing pretended between them. It bundles the replay Worker with the site embedded (`.out/replay-web`), replays 71 minutes of six scripted aircraft that end at the present, and goes on with a tick every five seconds while headless Chromium uses the page that Worker serves: at 1440x900 and at 390x844, the map, the emergencies mark and list, an aircraft with its recent flights, a flown leg and its replay, a flight number, the statistics, two airport boards, and eight links opened cold. It checks that the page reads the origin that served it, that every API request was answered with a `200`, that nothing but map tiles was asked of another host, and that no track heard all along is drawn as a silence.
+
+```bash
+npm ci && (cd e2e && npm ci)
+npx playwright install chromium     # once
+node e2e/browser.mjs                # --no-build, --tiles, --serve: see the top of the file
+```
+
+The map is blank unless `--tiles` lets the basemap load. Screenshots go to `SKYTRACE_E2E_SHOTS`, or `skytrace-e2e-shots` in the system's temporary folder. `--serve` replays and then keeps serving, to look by hand. It is not part of `run.mjs` or of CI: it needs a browser, and takes about five minutes.
+
+What it found when the two first met, each fixed with a test:
+
+- The site called `https://skytrace.skylog.lat` whatever host served it. The backend's build now sets `VITE_SKYTRACE_API=self`.
+- A stored track kept only the points that stand out, so a stretch flown straight and level was two points up to 30 minutes apart, which both apps draw as a silence. A closed segment now keeps a point every five minutes.
+- The statistics called the backend's `on_ground` "Moving on the ground" and its `parked` "transponder quiet". Neither is what the backend counts.
