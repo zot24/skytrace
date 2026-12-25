@@ -27,6 +27,17 @@ const DAY_MS: i64 = 24 * 3_600_000;
 /// A feed that reports its monthly use stops for the rest of the month once the use
 /// reaches this share of its quota, in percent.
 const QUOTA_STOP_PERCENT: u64 = 95;
+/// A feed that reports what is left of its rate window stops for the rest of that window once
+/// this share of the window is left, in percent.
+const RATE_STOP_PERCENT: u64 = 2;
+/// adsb.lol's daily requests without a key, and the share of a day's quota the schedule
+/// spends, in percent: 480 of 500, one call every 180 s.
+pub const ADSBLOL_DAILY: u64 = 500;
+const DAILY_SPEND_PERCENT: u64 = 96;
+/// The most adsb.lol calls in one tick, whatever the quota, so a tick still ends in a minute.
+const ADSBLOL_MAX_CALLS: u64 = 12;
+const TICKS_PER_DAY: u64 = 1_440;
+const TICK_MS: i64 = 60_000;
 /// A provider's month may turn later than the UTC one. In the first days of a UTC month a
 /// feed whose quota still reads as spent tries again the next UTC day, not the next month.
 const QUOTA_RETRY_DAILY_DAYS: i64 = 3;
@@ -83,12 +94,13 @@ impl SourceSpec {
         (self.make_url)(centre.unwrap_or_default(), radius_km)
     }
 
-    /// A disabled source gets no calls.
+    /// A disabled source gets no calls: one named in `DISABLED_FEEDS`, or one without its key.
     pub fn enabled(&self, cfg: &Config) -> bool {
-        match self.id {
-            SourceId::FlyItaly => cfg.flyitaly_key,
-            _ => true,
-        }
+        !cfg.disabled[self.id.index()]
+            && match self.id {
+                SourceId::FlyItaly => cfg.flyitaly_key,
+                _ => true,
+            }
     }
 }
 
@@ -126,6 +138,9 @@ pub static SOURCES: [SourceSpec; SourceId::COUNT] = [
         follows: None,
         view_every: 2,
     },
+    // One call every 180 s is 480 of the 500 a day without a key. `round` raises the calls with
+    // the quota a key gives. From its second call on, every second one may go to a watched place
+    // that no feed covered lately, which matters when adsb.fi is off.
     SourceSpec {
         id: SourceId::AdsbLol,
         make_url: |(lat, lon), km| format!("https://api.adsb.lol/v2/point/{lat}/{lon}/{}", nautical_miles(km)),
@@ -133,10 +148,10 @@ pub static SOURCES: [SourceSpec; SourceId::COUNT] = [
         time_resolution_ms: 100,
         coverage: Coverage::Circles { radius_km: 463.0 },
         every_ms: 180_000,
-        gap_ms: 0,
+        gap_ms: 1_000,
         calls: 1,
         follows: Some(SourceId::AdsbFi),
-        view_every: 0,
+        view_every: 2,
     },
     // The Free plan allows 30 calls a minute, 300,000 a month, and 500 km. 6 calls a tick are
     // 267,840 in a 31-day month. Only enabled when FLYITALY_API_KEY is set. Each call goes to
@@ -353,6 +368,50 @@ pub struct Config {
     pub opensky_every_s: Option<i64>,
     /// `FLYITALY_API_KEY` is set. FlyItalyADSB gets no calls without it.
     pub flyitaly_key: bool,
+    /// The feeds `DISABLED_FEEDS` names, by `SourceId::index()`. They get no calls, so nothing
+    /// of theirs is fused or served.
+    pub disabled: [bool; SourceId::COUNT],
+    /// `ADSBLOL_DAILY`, when set: adsb.lol's requests a day. It wins over what the replies report.
+    pub adsblol_daily: Option<u64>,
+}
+
+/// Reads `DISABLED_FEEDS`: feed names separated by commas or spaces, such as `adsb.fi,opensky`.
+/// Case and punctuation are ignored, so `ADSBFI` names adsb.fi. Returns the flags by
+/// `SourceId::index()` and the names that are no feed's, for the log: a misspelt name must not
+/// pass for a feed switched off.
+pub fn disabled_feeds(value: &str) -> ([bool; SourceId::COUNT], Vec<String>) {
+    let plain = |s: &str| s.chars().filter(char::is_ascii_alphanumeric).collect::<String>().to_ascii_lowercase();
+    let mut off = [false; SourceId::COUNT];
+    let mut unknown = Vec::new();
+    for name in value.split([',', ' ', ';', '\n', '\t']).filter(|n| !n.trim().is_empty()) {
+        match SourceId::ALL.into_iter().find(|id| plain(id.name()) == plain(name)) {
+            Some(id) => off[id.index()] = true,
+            None => unknown.push(name.trim().to_string()),
+        }
+    }
+    (off, unknown)
+}
+
+/// A round of adsb.lol for a quota of `daily` requests a day, as `(every_ms, calls)`. It spends
+/// at most 96% of the quota: one call every few ticks below 1,500 a day, and from there on
+/// several calls every tick, 12 at most.
+pub fn adsblol_round(daily: u64) -> (i64, usize) {
+    let budget = (daily.saturating_mul(DAILY_SPEND_PERCENT) / 100).max(1);
+    if budget >= TICKS_PER_DAY {
+        (TICK_MS, (budget / TICKS_PER_DAY).min(ADSBLOL_MAX_CALLS) as usize)
+    } else {
+        (TICKS_PER_DAY.div_ceil(budget) as i64 * TICK_MS, 1)
+    }
+}
+
+/// How often `spec`'s round runs and how many calls it makes, as `(every_ms, calls)`. Only
+/// adsb.lol's changes with what is known of its quota: `ADSBLOL_DAILY`, or else the daily
+/// limit its last reply reported, or else the 500 a day it gives without a key.
+pub fn round(spec: &SourceSpec, cfg: &Config, st: &SourceSchedule) -> (i64, usize) {
+    match spec.id {
+        SourceId::AdsbLol => adsblol_round(cfg.adsblol_daily.or(st.quota_day).unwrap_or(ADSBLOL_DAILY)),
+        _ => (every_ms(spec, cfg), spec.calls),
+    }
 }
 
 pub fn every_ms(spec: &SourceSpec, cfg: &Config) -> i64 {
@@ -407,6 +466,49 @@ pub struct SourceSchedule {
     /// This month's calls and quota, as the feed's last reply reported them.
     pub used_month: Option<u64>,
     pub quota_month: Option<u64>,
+    /// The requests a day the feed allows, and what is left of its tightest rate window, as
+    /// the feed's last reply reported them.
+    pub quota_day: Option<u64>,
+    pub quota_left: Option<u64>,
+    /// The feed is switched off, or lacks its key, as of the last tick.
+    pub off: bool,
+}
+
+/// What a reply said of the feed's quotas.
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
+pub struct Usage {
+    /// This month's use and quota, as FlyItalyADSB reports them.
+    pub month: Option<(u64, u64)>,
+    /// The rate windows, as adsb.lol reports them.
+    pub rate: Option<RateLimit>,
+}
+
+/// What a reply's `x-ratelimit-*` headers say, as adsb.lol sends them.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct RateLimit {
+    /// The limit of the window that `remaining` counts down.
+    pub window: u64,
+    pub remaining: u64,
+    /// How long until that window starts again.
+    pub reset_ms: i64,
+    /// The limit of the 24-hour window, when the reply names one.
+    pub day: Option<u64>,
+}
+
+/// Reads `x-ratelimit-limit`, `x-ratelimit-remaining` and `x-ratelimit-reset`. adsb.lol sent
+/// `500, 500;w=86400`, `499` and `69352` on 25 December 2026: the limit of the window nearest
+/// its end, then every window as `limit;w=seconds`, the requests left in that nearest window,
+/// and the seconds until it starts again. `None` unless all three are there and read as that.
+pub fn rate_limit(limit: Option<&str>, remaining: Option<&str>, reset: Option<&str>) -> Option<RateLimit> {
+    let mut items = limit?.split(',').map(str::trim);
+    let window = items.next()?.split(';').next()?.trim().parse::<u64>().ok().filter(|&n| n > 0)?;
+    let day = items.find_map(|item| {
+        let (n, params) = item.split_once(';')?;
+        params.split(';').any(|p| p.trim() == "w=86400").then(|| n.trim().parse::<u64>().ok())?
+    });
+    let remaining = remaining?.trim().parse::<u64>().ok()?;
+    let reset_s = reset?.trim().parse::<f64>().ok().filter(|s| s.is_finite() && *s >= 0.0)?;
+    Some(RateLimit { window, remaining, reset_ms: (reset_s * 1000.0) as i64, day })
 }
 
 #[derive(Clone, Default, Debug)]
@@ -425,42 +527,50 @@ impl Scheduler {
     /// see a circle at nearly the same time. A follower whose lead has no calls this tick
     /// runs on its own.
     pub fn claim(&mut self, now_ms: i64, cfg: &Config) -> Vec<SourceId> {
-        let mut due: Vec<&SourceSpec> = Vec::new();
-        for spec in SOURCES.iter().filter(|s| s.enabled(cfg)) {
+        // Each due source with the calls of its round.
+        let mut due: Vec<(&SourceSpec, usize)> = Vec::new();
+        for spec in &SOURCES {
             let st = &mut self.sources[spec.id.index()];
-            if now_ms + DUE_SLACK_MS < st.next_due_ms {
+            st.off = !spec.enabled(cfg);
+            if st.off || now_ms + DUE_SLACK_MS < st.next_due_ms {
                 continue;
             }
-            st.next_due_ms = now_ms + every_ms(spec, cfg);
-            due.push(spec);
+            let (every_ms, calls) = round(spec, cfg, st);
+            st.next_due_ms = now_ms + every_ms;
+            due.push((spec, calls));
         }
         let mut slots = Vec::new();
-        for spec in due.iter().filter(|s| s.coverage == Coverage::World) {
-            slots.extend(std::iter::repeat_n(spec.id, spec.calls));
+        for (spec, calls) in due.iter().filter(|(s, _)| s.coverage == Coverage::World) {
+            slots.extend(std::iter::repeat_n(spec.id, *calls));
         }
-        let leads: Vec<&SourceSpec> =
-            due.iter().copied().filter(|s| s.coverage != Coverage::World && s.follows.is_none()).collect();
-        for lead in &leads {
+        let leads: Vec<(&SourceSpec, usize)> =
+            due.iter().copied().filter(|(s, _)| s.coverage != Coverage::World && s.follows.is_none()).collect();
+        for &(lead, lead_calls) in &leads {
             // (lead calls before it, source) for each follower call.
             let mut followers: Vec<(usize, SourceId)> = due
                 .iter()
-                .filter(|f| f.follows == Some(lead.id))
-                .flat_map(|f| (0..f.calls).map(|i| (spread(i, f.calls, lead.calls), f.id)))
+                .filter(|(f, _)| f.follows == Some(lead.id))
+                .flat_map(|&(f, calls)| (0..calls).map(move |i| (spread(i, calls, lead_calls), f.id)))
                 .collect();
             followers.sort_unstable();
             let mut followers = followers.into_iter().peekable();
-            for n in 0..=lead.calls {
+            for n in 0..=lead_calls {
                 while let Some((_, id)) = followers.next_if(|&(after, _)| after == n) {
                     slots.push(id);
                 }
-                if n < lead.calls {
+                if n < lead_calls {
                     slots.push(lead.id);
                 }
             }
         }
-        for spec in due.iter().filter(|s| s.follows.is_some_and(|lead| !leads.iter().any(|l| l.id == lead))) {
-            slots.extend(std::iter::repeat_n(spec.id, spec.calls));
-        }
+        // Followers whose lead has no round this tick take turns, so their circles alternate.
+        let mut alone: Vec<(usize, SourceId)> = due
+            .iter()
+            .filter(|(s, _)| s.follows.is_some_and(|lead| !leads.iter().any(|(l, _)| l.id == lead)))
+            .flat_map(|&(s, calls)| (0..calls).map(move |i| (i * 1_000 / calls, s.id)))
+            .collect();
+        alone.sort_by_key(|&(at, _)| at);
+        slots.extend(alone.into_iter().map(|(_, id)| id));
         slots
     }
 
@@ -483,6 +593,28 @@ impl Scheduler {
         let spent = used.saturating_mul(100) >= quota.saturating_mul(QUOTA_STOP_PERCENT);
         if spent {
             st.next_due_ms = st.next_due_ms.max(quota_resume_ms(now_ms));
+        }
+        spent
+    }
+
+    /// Records what a reply said of the feed's quotas. Returns true when one of them is spent.
+    pub fn note_usage(&mut self, source: SourceId, now_ms: i64, usage: &Usage) -> bool {
+        let month = usage.month.is_some_and(|(used, quota)| self.note_quota(source, now_ms, used, quota));
+        let rate = usage.rate.is_some_and(|rate| self.note_rate(source, now_ms, &rate));
+        month || rate
+    }
+
+    /// Records what a reply said of the feed's rate windows. Returns true when 2% or less of
+    /// the window is left. The source then makes no more calls until the window starts again.
+    pub fn note_rate(&mut self, source: SourceId, now_ms: i64, rate: &RateLimit) -> bool {
+        let st = &mut self.sources[source.index()];
+        st.quota_left = Some(rate.remaining);
+        if rate.day.is_some() {
+            st.quota_day = rate.day;
+        }
+        let spent = rate.remaining.saturating_mul(100) <= rate.window.saturating_mul(RATE_STOP_PERCENT);
+        if spent {
+            st.next_due_ms = st.next_due_ms.max(now_ms + rate.reset_ms);
         }
         spent
     }
@@ -817,6 +949,132 @@ mod tests {
         // With adsb.fi backing off, adsb.lol runs on its own.
         s.sources[SourceId::AdsbFi.index()].next_due_ms = t0 + 3_600_000;
         assert_eq!(plan(&s.claim(t0 + 360_000, &forced)), "Ol");
+    }
+
+    #[test]
+    fn an_ocean_reply_recorded_from_adsb_lol() {
+        // api.adsb.lol/v2/point/51/-18/250 on 25 December 2026, 04:46 UTC: the eastbound
+        // flights between 16° W and 12° W, the edge of what receivers in Ireland hear.
+        let fixes = parse_adsblol(&fixture("ocean-adsblol.json")).unwrap();
+        assert_eq!(fixes.len(), 10);
+        assert!(fixes.iter().all(|f| f.kind == FixKind::Adsb && !f.ground && f.lon < -11.0 && f.lon > -16.0));
+        let f = find(&fixes, "c058c2");
+        assert_eq!((f.callsign.as_deref(), f.type_code.as_deref()), (Some("ACA898"), Some("B788")));
+        assert_eq!((f.alt_ft, f.epu_m), (Some(40_000), 30.0), "NACp 9");
+        assert_eq!((f.tele.mach, f.tele.nav_alt_ft), (Some(0.848), Some(40_000)));
+    }
+
+    #[test]
+    fn disabled_feeds_names_the_feeds_to_switch_off() {
+        let off = |v: &str| {
+            let (flags, unknown) = disabled_feeds(v);
+            let names: Vec<&str> = SourceId::ALL.into_iter().filter(|s| flags[s.index()]).map(SourceId::name).collect();
+            (names.join("+"), unknown.join("+"))
+        };
+        assert_eq!(off(""), (String::new(), String::new()));
+        assert_eq!(off("adsb.fi"), ("adsb.fi".into(), String::new()));
+        assert_eq!(off(" ADSBFI , OpenSky "), ("opensky+adsb.fi".into(), String::new()));
+        assert_eq!(off("adsb-fi adsb_lol;flyitaly"), ("adsb.fi+adsb.lol+flyitaly".into(), String::new()));
+        // A name that is no feed's is reported and switches nothing off.
+        assert_eq!(off("adsb.fy,opensky"), ("opensky".into(), "adsb.fy".into()));
+        assert_eq!(off("true"), (String::new(), "true".into()));
+    }
+
+    #[test]
+    fn a_switched_off_feed_gets_no_calls_and_its_followers_run_alone() {
+        let t0 = 1_000_000_000;
+        let keyed = Config { flyitaly_key: true, opensky_every_s: Some(120), ..Config::default() };
+        // The default: nothing is off.
+        assert_eq!(Config::default().disabled, [false; SourceId::COUNT]);
+        let mut s = Scheduler::default();
+        assert_eq!(plan(&s.claim(t0, &keyed)).matches('f').count(), 44);
+        assert!(s.sources.iter().all(|st| !st.off));
+
+        // adsb.fi off: OpenSky, then adsb.lol's call among FlyItalyADSB's six.
+        let no_fi = Config { disabled: disabled_feeds("adsb.fi").0, ..keyed };
+        let mut s = Scheduler::default();
+        assert_eq!(plan(&s.claim(t0, &no_fi)), "Olyyyyyy");
+        assert_eq!(plan(&s.claim(t0 + 60_000, &no_fi)), "yyyyyy");
+        assert_eq!(plan(&s.claim(t0 + 120_000, &no_fi)), "Oyyyyyy");
+        assert!(s.sources[SourceId::AdsbFi.index()].off);
+        assert_eq!(s.sources[SourceId::AdsbFi.index()].next_due_ms, 0, "never claimed");
+        // adsb.fi and OpenSky off, and a feeder's quota at adsb.lol: its 4 calls take turns
+        // with FlyItalyADSB's 6.
+        let clean = Config { disabled: disabled_feeds("adsb.fi,opensky").0, adsblol_daily: Some(7_200), ..keyed };
+        assert_eq!(plan(&s.claim(t0 + 180_000, &clean)), "lyylylyyly");
+        // Switched on again, adsb.fi leads at once.
+        assert_eq!(plan(&s.claim(t0 + 240_000, &keyed)).matches('f').count(), 44);
+        assert!(!s.sources[SourceId::AdsbFi.index()].off);
+    }
+
+    #[test]
+    fn adsb_lol_spends_at_most_96_percent_of_its_daily_quota() {
+        // Without a key, an ad hoc key, a feeder's key, and a sponsor's.
+        assert_eq!(adsblol_round(500), (180_000, 1));
+        assert_eq!(adsblol_round(1_000), (120_000, 1));
+        assert_eq!(adsblol_round(7_200), (60_000, 4));
+        assert_eq!(adsblol_round(360_000), (60_000, 12));
+        assert_eq!(adsblol_round(0), (86_400_000, 1));
+        for daily in [1, 7, 499, 500, 501, 1_000, 1_499, 1_500, 1_563, 7_200, 20_000] {
+            let (every_ms, calls) = adsblol_round(daily);
+            let a_day = 86_400_000 / every_ms as u64 * calls as u64;
+            assert!(a_day * 100 <= daily.max(2) * 96, "{daily}: {a_day} a day");
+        }
+
+        let cfg = Config { opensky_every_s: Some(1_000_000_000), ..Config::default() };
+        let lol = SourceId::AdsbLol;
+        let mut s = Scheduler::default();
+        let t0 = 1_000_000_000;
+        assert_eq!(plan(&s.claim(t0, &cfg)).matches('l').count(), 1);
+        // The reply names a feeder's daily window, so the next rounds make 4 calls a tick,
+        // after adsb.fi's calls 6, 17, 28 and 39.
+        let rate = rate_limit(Some("600, 600;w=300, 7200;w=86400"), Some("599"), Some("12")).unwrap();
+        assert!(!s.note_usage(lol, t0, &Usage { month: None, rate: Some(rate) }));
+        assert_eq!(s.sources[lol.index()].quota_day, Some(7_200));
+        let f = |n: usize| "f".repeat(n);
+        let four = format!("{}l{}l{}l{}l{}", f(6), f(11), f(11), f(11), f(5));
+        assert_eq!(plan(&s.claim(t0 + 180_000, &cfg)), four);
+        assert_eq!(plan(&s.claim(t0 + 240_000, &cfg)), four);
+        // `ADSBLOL_DAILY` wins over what the reply said.
+        let forced = Config { adsblol_daily: Some(500), ..cfg };
+        assert_eq!(plan(&s.claim(t0 + 300_000, &forced)).matches('l').count(), 1);
+        assert_eq!(plan(&s.claim(t0 + 360_000, &forced)).matches('l').count(), 0);
+    }
+
+    #[test]
+    fn adsb_lol_rate_headers_and_a_spent_window() {
+        // The headers of api.adsb.lol's reply on 25 December 2026, without a key.
+        let rate = rate_limit(Some("500, 500;w=86400"), Some("499"), Some("69352")).unwrap();
+        assert_eq!(rate, RateLimit { window: 500, remaining: 499, reset_ms: 69_352_000, day: Some(500) });
+        // No daily window named: the limit is not taken for one.
+        assert_eq!(rate_limit(Some("100"), Some("3"), Some("7")).unwrap().day, None);
+        assert_eq!(rate_limit(Some("60, 60;w=60"), Some("3"), Some("7")).unwrap().day, None);
+        assert_eq!(rate_limit(None, Some("3"), Some("7")), None);
+        assert_eq!(rate_limit(Some("500, 500;w=86400"), None, Some("7")), None);
+        assert_eq!(rate_limit(Some("500, 500;w=86400"), Some("-1"), Some("7")), None);
+        assert_eq!(rate_limit(Some("lots"), Some("3"), Some("7")), None);
+        assert_eq!(rate_limit(Some("0, 0;w=86400"), Some("0"), Some("7")), None);
+
+        let lol = SourceId::AdsbLol;
+        let cfg = Config::default();
+        let t0 = 1_000_000_000;
+        let mut s = Scheduler::default();
+        s.claim(t0, &cfg);
+        let left = |remaining: u64| RateLimit { remaining, ..rate };
+        assert!(!s.note_rate(lol, t0, &left(11)));
+        assert_eq!(s.sources[lol.index()].next_due_ms, t0 + 180_000);
+        // 10 of 500 left is 2%: no call until the window starts again, 69,352 s later.
+        assert!(s.note_rate(lol, t0, &left(10)));
+        let st = &s.sources[lol.index()];
+        assert_eq!((st.quota_day, st.quota_left, st.next_due_ms), (Some(500), Some(10), t0 + 69_352_000));
+        for t in (t0 + 60_000..t0 + 69_352_000 - DUE_SLACK_MS).step_by(60_000) {
+            assert!(!s.claim(t, &cfg).contains(&lol), "called at {t}");
+        }
+        assert!(s.claim(t0 + 69_352_000, &cfg).contains(&lol));
+        // A window of 30 stops only when nothing is left.
+        let small = RateLimit { window: 30, remaining: 1, reset_ms: 60_000, day: None };
+        assert!(!s.note_rate(lol, t0, &small));
+        assert!(s.note_rate(lol, t0, &RateLimit { remaining: 0, ..small }));
     }
 
     #[test]
