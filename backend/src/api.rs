@@ -1410,8 +1410,8 @@ fn km_between(a: AirportId, b: AirportId) -> f64 {
     (great_circle_m(a.lat, a.lon, b.lat, b.lon) / 100.0).round() / 10.0
 }
 
-/// `/v1/routes/{callsign}`: what this backend saw the callsign fly in the last 30 days,
-/// newest first, and what VRS standing data publishes for it. `callsigns` are the one asked
+/// `/v1/routes/{callsign}`: the routes this backend saw the callsign fly in the last 30 days,
+/// newest first, each with the legs counted since it was first learned, and what VRS standing data publishes for it. `callsigns` are the one asked
 /// for and those its flight number stands for. A route is what was flown, not a schedule.
 pub fn callsign_routes(t: &Tracker, callsigns: &[String], now_ms: i64) -> Value {
     let learned = &t.flights.routes;
@@ -1466,12 +1466,14 @@ pub fn callsign_routes(t: &Tracker, callsigns: &[String], now_ms: i64) -> Value 
     })
 }
 
-/// `/v1/airports/{code}/routes`: where the legs that left an airport landed, over the last
-/// 30 days, the most flown first: a route map of what was seen. Only the legs of airline
-/// callsigns count, as in `routes`.
+/// `/v1/airports/{code}/routes`: where the legs that left an airport landed, on the routes
+/// flown in the last 30 days, the most flown lately first: a route map of what was seen.
+/// Only the legs of airline callsigns count, as in `routes`. A route's count runs from when
+/// it was first learned, so the order is by `Route::weight_at`, where a leg counts half for
+/// every week of its age: a year of one daily flight does not outrank ten a day this month.
 pub fn airport_routes(t: &Tracker, airport: AirportId, limit: usize, now_ms: i64) -> Value {
-    // Destination: legs, callsigns, last seen.
-    let mut to: std::collections::BTreeMap<AirportId, (u32, u32, i64)> = std::collections::BTreeMap::new();
+    // Destination: legs, callsigns, last seen, weight now.
+    let mut to: std::collections::BTreeMap<AirportId, (u32, u32, i64, f32)> = std::collections::BTreeMap::new();
     for r in
         t.flights.routes.all().iter().filter(|r| r.origin() == airport && now_ms - r.last_ms() <= routes::EXPIRE_MS)
     {
@@ -1479,15 +1481,16 @@ pub fn airport_routes(t: &Tracker, airport: AirportId, limit: usize, now_ms: i64
         entry.0 += u32::from(r.seen);
         entry.1 += 1;
         entry.2 = entry.2.max(r.last_ms());
+        entry.3 += r.weight_at(now_ms);
     }
     let observations: u32 = to.values().map(|e| e.0).sum();
-    let mut rows: Vec<(AirportId, (u32, u32, i64))> = to.into_iter().collect();
-    rows.sort_by_key(|(dest, (legs, ..))| (std::cmp::Reverse(*legs), *dest));
+    let mut rows: Vec<(AirportId, (u32, u32, i64, f32))> = to.into_iter().collect();
+    rows.sort_by(|a, b| b.1.3.total_cmp(&a.1.3).then(b.1.0.cmp(&a.1.0)).then(a.0.cmp(&b.0)));
     let count = rows.len();
     let rows: Vec<Value> = rows
         .into_iter()
         .take(limit)
-        .map(|(dest, (legs, callsigns, last_ms))| {
+        .map(|(dest, (legs, callsigns, last_ms, _))| {
             json!({
                 "destination": airport_json(dest),
                 "observations": legs,
@@ -2897,6 +2900,31 @@ mod tests {
         assert_eq!(airport_routes(&sim.t, airports::find("JFK").unwrap(), 200, now)["count"], 0);
         assert_eq!(airport_routes(&sim.t, airports::find("LHR").unwrap(), 200, now + 31 * DAY_MS)["count"], 0);
         assert_eq!(callsign_routes(&sim.t, &tried, now + 31 * DAY_MS)["count"], 0);
+    }
+
+    #[test]
+    fn an_airports_routes_are_ordered_by_the_flights_of_late_not_by_the_count_since_they_were_learned() {
+        use crate::routes::{Callsign, Observation};
+        let mut t = Tracker::new();
+        let airport = |code: &str| airports::find(code).unwrap();
+        let mut learn = |callsign: &str, to: &str, left_ms: i64| {
+            let callsign = Callsign::parse(callsign).unwrap();
+            let o = Observation { callsign, origin: airport("EGLL"), dest: airport(to), left_ms, duration_s: None };
+            t.flights.routes.learn(&o);
+        };
+        // One flight a day to New York for 100 days, and 10 a day to Barcelona for the last week.
+        (0..100).for_each(|day| learn("BAW117", "KJFK", T0 + day * DAY_MS));
+        for day in 93..100 {
+            (0..10).for_each(|n| learn(&format!("VLG{}", 100 + n), "LEBL", T0 + day * DAY_MS + n * MIN));
+        }
+        let map = airport_routes(&t, airport("EGLL"), 200, T0 + 100 * DAY_MS);
+        let rows: Vec<(&str, u64)> = map["routes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| (r["destination"]["iata"].as_str().unwrap(), r["observations"].as_u64().unwrap()))
+            .collect();
+        assert_eq!(rows, [("BCN", 70), ("JFK", 100)]);
     }
 
     #[test]

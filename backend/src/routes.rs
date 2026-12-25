@@ -71,7 +71,8 @@ pub struct RouteRow {
     /// Airport idents, as in `airports`.
     pub origin: String,
     pub dest: String,
-    /// How many legs flew it.
+    /// How many legs flew it since it was first learned. It is forgotten, and counts from 1
+    /// again, once it was not flown for `EXPIRE_MS`.
     pub seen: i64,
     /// `seen` with each leg halved for every `HALF_LIFE_MS` of its age, as of `last_ms`.
     pub weight: f64,
@@ -155,8 +156,9 @@ impl Route {
         now_ms - self.last_ms() > EXPIRE_MS
     }
 
-    /// What the route's observations weigh at `now_ms`.
-    fn weight_at(&self, now_ms: i64) -> f32 {
+    /// What the route's observations weigh at `now_ms`: each leg counts half for every
+    /// `HALF_LIFE_MS` of its age.
+    pub fn weight_at(&self, now_ms: i64) -> f32 {
         let age = (now_ms - self.last_ms()).max(0) as f32 / HALF_LIFE_MS as f32;
         self.weight * 0.5f32.powf(age)
     }
@@ -216,6 +218,8 @@ pub struct Evidence {
     pub share: f32,
     /// How many legs flew it.
     pub seen: u16,
+    /// The typical seconds from take-off to landing, when any leg had both observed.
+    pub typical_s: Option<u32>,
 }
 
 /// Every learned route, sorted by callsign, origin and destination.
@@ -284,6 +288,12 @@ impl Routes {
             }
         };
         let r = &mut self.rows[at];
+        // Not flown for so long that it was forgotten, though the daily purge has not taken
+        // it yet: this leg is its first again.
+        if r.seen > 0 && r.expired(o.left_ms) {
+            (r.seen, r.prev_min, r.dur_n, r.dur_mean_s, r.days) = (0, 0, 0, 0.0, 0);
+            (r.last_min, r.dep) = (left_min, (minute_of_day * DEP_STEPS) as u16);
+        }
         if r.seen == 0 {
             r.weight = 1.0;
         } else if left_min > r.last_min {
@@ -350,6 +360,7 @@ impl Routes {
             dest: latest.dest,
             share,
             seen: latest.seen,
+            typical_s: latest.typical_duration_s(),
         })
     }
 
@@ -498,6 +509,20 @@ mod tests {
         assert_eq!(routes.expire(last + EXPIRE_MS), 0);
         assert_eq!(routes.expire(last + EXPIRE_MS + 1), 1);
         assert_eq!(routes.all().iter().map(|r| r.callsign().text()).collect::<Vec<_>>(), ["EZY81"]);
+    }
+
+    #[test]
+    fn a_route_flown_again_after_it_expired_counts_from_one() {
+        let mut routes = Routes::default();
+        for day in 0..5 {
+            routes.learn(&leg("RYR922", "EGLL", "LEBL", T0 + day * DAY_MS));
+        }
+        // Flown again 31 days later, before the daily purge forgot it.
+        let again = T0 + 4 * DAY_MS + EXPIRE_MS + DAY_MS;
+        let row = routes.learn(&leg("RYR922", "EGLL", "LEBL", again));
+        assert_eq!((row.seen, row.weight, row.prev_ms, row.dur_n), (1, 1.0, None, 1));
+        assert_eq!(predicted(&routes, "RYR922", "EGLL", again + DAY_MS), None, "once is not evidence");
+        assert_eq!(routes.len(), 1);
     }
 
     #[test]
