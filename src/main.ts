@@ -1,16 +1,24 @@
 import './style.css';
-import type { Map as MlMap, MapMouseEvent } from 'maplibre-gl';
+import type { Map as MlMap, MapMouseEvent, Marker } from 'maplibre-gl';
 import { altitudeCss, BANDS } from './altitude.ts';
 import { ApiError, getJson } from './api.ts';
 import { airportBoard, ARRIVE_NM, type BoardRow } from './board.ts';
 import { renderProfile } from './chart.ts';
 import { apiBase } from './config.ts';
 import { $, h, s } from './dom.ts';
-import { climbRate, flightFacts, latestFlight, parkedFact, parseHistory, type Flight, type TimedPoint } from './flight.ts';
+import { emergencyLabel, isDistress } from './emergency.ts';
+import { climbRate, flightFacts, latestFlight, localClock, localDay, parkedFact, parseHistory, span, type Flight, type TimedPoint } from './flight.ts';
 import { ageText, altText, headingText, rateText, speedText, title } from './format.ts';
+import {
+  boardPath, callsignPath, EMERGENCIES_PATH, flightsPath, groupByDay, historyPath, legFacts, legPath, legSpan, parseBoard, parseCallsignLegs, parseEmergencies,
+  parseLegs, parseLegTrack, parseStats, routeText, STATS_PATH, STATUS_LABEL,
+  type AirportBoard, type CallsignLegs, type Fact, type GroundRow, type Leg, type LegTrack, type Place, type Stats,
+} from './legs.ts';
+import { advance, DEFAULT_SPEED, fromStep, REPLAY_SPEEDS, replayAt, toStep } from './replay.ts';
 import { distanceNm, MAX_POINT_NM, queryPath, sameQuery, viewQuery, type ViewQuery } from './geo.ts';
 import { GROUPS, KIND_LABEL } from './kinds.ts';
-import { formatLink, parseLink } from './link.ts';
+import { formatLink, parseLink, type Link } from './link.ts';
+import { kindFor } from './kinds.ts';
 import { AIRPORT_LAYERS, airportPoints, emptySources, installLayers, mapCredit, setData, STYLE_IDS, styleFor, type StyleId } from './mapview.ts';
 import { PlaneLayer } from './plane-layer.ts';
 import { heldUntil, nextDelay, POINT_EVERY_MS, WIDE_EVERY_MS, waitBefore } from './poll.ts';
@@ -18,7 +26,7 @@ import { airportsFromRows, type Airport, type AirportRow } from './search.ts';
 import { SearchBox } from './searchbox.ts';
 import { shapePath } from './shapes.ts';
 import { filtersActive, noFilters, parseTraffic, positionAt, synthetic, Traffic, type Craft } from './traffic.ts';
-import { NO_LINES, trailLines } from './trail.ts';
+import { NO_LINES, trailLines, unwrapLons } from './trail.ts';
 
 declare global {
   interface Window {
@@ -28,7 +36,16 @@ declare global {
   }
 }
 
-type Open = { kind: 'aircraft'; hex: string } | { kind: 'airport'; airport: Airport } | { kind: 'list' } | null;
+type Open =
+  | { kind: 'aircraft'; hex: string }
+  | { kind: 'airport'; airport: Airport }
+  | { kind: 'list' }
+  | { kind: 'leg'; id: string }
+  | { kind: 'callsign'; callsign: string }
+  | { kind: 'stats' }
+  | { kind: 'alerts' }
+  | null;
+type BoardTab = 'arrivals' | 'departures' | 'ground';
 
 const started = performance.now();
 const api = apiBase(location.search, import.meta.env.VITE_SKYTRACE_API as string | undefined, import.meta.env.DEV);
@@ -39,6 +56,12 @@ const phone = matchMedia('(max-width: 720px)');
 const START = { center: [8, 47] as [number, number], zoom: 4.2 };
 const HISTORY_EVERY_MS = 60_000;
 const LOOKUP_EVERY_MS = 15_000;
+/** How often the open board, the statistics, the emergencies and a leg still in the air are read again. */
+const SLOW_EVERY_MS = 60_000;
+const LEGS_EVERY_MS = 5 * 60_000;
+const SCRUB_STEPS = 1000;
+const GREY = '#93a0b2';
+const GREEN = '#7cf29a';
 
 window.__skytrace = { ready: false, firstMapLoadMs: 0, fps: 0, count: 0, polls: 0, api };
 
@@ -60,6 +83,35 @@ let historyAt = 0;
 let crumbs: TimedPoint[] = [];
 let lookupAt = 0;
 
+/**
+ * The flight routes are newer than the deployed backend may be. One that answers 404 is not asked
+ * again, and what it would have filled is hidden. `routes` turns true once one of them answers, which
+ * is when the buttons that lead to the others are shown.
+ */
+const gone = { flights: false, callsign: false, emergencies: false, stats: false };
+/** Airports the backend answered 404 for: it is older, or the airport is not in its table. */
+const noBoard = new Set<string>();
+let routes = false;
+let airportByIcao = new Map<string, Airport>();
+let mapLib: typeof import('maplibre-gl') | undefined;
+
+let legs: Leg[] | null = null;
+let legsFor = '';
+let legsAt = 0;
+let board: AirportBoard | null = null;
+let boardAt = 0;
+let boardTab: BoardTab = 'arrivals';
+let alerts: Craft[] = [];
+let alertsAt = 0;
+let alertsOkAt = 0;
+let stats: Stats | null = null;
+let statsAt = 0;
+let callsignLegs: CallsignLegs | null = null;
+let legTrack: LegTrack | null = null;
+let legAt = 0;
+const replay = { t: 0, playing: false, speed: DEFAULT_SPEED as number, frame: 0, last: 0 };
+let ghost: { marker: Marker; icon: SVGElement; tag: HTMLElement } | null = null;
+
 let query: ViewQuery | null = null;
 let failures = 0;
 let timer = 0;
@@ -79,7 +131,7 @@ const el = {
   tip: $('#tip'),
   toast: $('#toast'),
   announce: $('#announce'),
-  views: { aircraft: $('#v-aircraft'), airport: $('#v-airport'), list: $('#v-list') },
+  views: { aircraft: $('#v-aircraft'), airport: $('#v-airport'), list: $('#v-list'), leg: $('#v-leg'), callsign: $('#v-callsign'), stats: $('#v-stats'), alerts: $('#v-alerts') },
 };
 
 // ---------- boot
@@ -91,7 +143,8 @@ const search = new SearchBox(api, () => airports, {
     selectAircraft(merged.hex, true);
   },
   airport: (airport) => selectAirport(airport, true),
-});
+  callsign: (callsign) => void openCallsign(callsign),
+}, () => routes && !gone.callsign);
 void loadAirports();
 void boot();
 if (import.meta.env.PROD && 'serviceWorker' in navigator && !syntheticCount) void registerWorker();
@@ -103,6 +156,7 @@ async function boot() {
     import('maplibre-gl/dist/maplibre-gl.css'),
   ]);
   ml.setWorkerUrl(workerMod.default);
+  mapLib = ml;
   const link = parseLink(location.hash);
   const m = new ml.Map({
     container: 'map',
@@ -132,7 +186,7 @@ async function boot() {
     if (!window.__skytrace.ready) {
       window.__skytrace.firstMapLoadMs = Math.round(performance.now() - started);
       window.__skytrace.ready = true;
-      begin(link.aircraft, link.airport);
+      begin(link);
     }
   });
   m.on('click', onMapClick);
@@ -145,7 +199,7 @@ async function boot() {
   });
 }
 
-function begin(aircraft: string | undefined, airport: string | undefined) {
+function begin(link: Link) {
   if (syntheticCount) {
     store.replace(synthetic(syntheticCount, Date.now()), Date.now(), true);
     window.setInterval(() => {
@@ -159,14 +213,11 @@ function begin(aircraft: string | undefined, airport: string | undefined) {
     }, 30_000);
   } else {
     void poll();
+    void loadAlerts();
     // Again now that the map's own files have loaded.
     if (import.meta.env.PROD && 'serviceWorker' in navigator) void handShell().catch(() => undefined);
   }
-  if (aircraft) void openLinkedAircraft(aircraft);
-  else if (airport) {
-    pendingAirport = airport;
-    openPendingAirport();
-  }
+  openLink(link);
   window.setInterval(tick, 1000);
   window.setInterval(() => {
     if (document.hidden || !layer.animate) return;
@@ -174,6 +225,25 @@ function begin(aircraft: string | undefined, airport: string | undefined) {
     paintTail();
   }, 250);
   tick();
+}
+
+/** Opens what a link names. The map position, when the link has one, is already set. */
+function openLink(link: Link) {
+  const fit = link.zoom === undefined;
+  if (link.aircraft) {
+    if (!(open?.kind === 'aircraft' && open.hex === link.aircraft)) void openLinkedAircraft(link.aircraft, fit);
+  } else if (link.flight) {
+    if (!(open?.kind === 'leg' && open.id === link.flight)) void openLeg(link.flight, fit);
+  } else if (link.airport) {
+    pendingAirport = link.airport;
+    openPendingAirport();
+  } else if (link.callsign) {
+    if (!(open?.kind === 'callsign' && open.callsign === link.callsign)) void openCallsign(link.callsign);
+  } else if (link.view === 'stats') {
+    if (open?.kind !== 'stats') void openStats();
+  } else if (link.view === 'alerts') {
+    if (open?.kind !== 'alerts') void openAlerts();
+  }
 }
 
 let pendingAirport = '';
@@ -189,6 +259,7 @@ async function loadAirports() {
     const res = await fetch(`${import.meta.env.BASE_URL}airports.json`);
     if (!res.ok) throw new Error(String(res.status));
     airports = airportsFromRows((await res.json()) as AirportRow[]);
+    airportByIcao = new Map(airports.map((a) => [a.icao, a]));
     // Before the style loads this only fills `sources`, which installLayers reads when it runs.
     setData(map, sources, 'airports', airportPoints(airports));
     openPendingAirport();
@@ -288,6 +359,7 @@ document.addEventListener('visibilitychange', () => {
   } else {
     schedule(0);
     if (open?.kind === 'aircraft') void loadHistory(open.hex, true);
+    if (Date.now() - alertsAt > SLOW_EVERY_MS) void loadAlerts();
   }
 });
 window.addEventListener('online', () => {
@@ -339,9 +411,19 @@ function show(next: Open) {
   const hex = next?.kind === 'aircraft' ? next.hex : null;
   layer.selected = hex;
   store.pin(hex);
+  if (next?.kind !== 'airport') board = null;
+  if (next?.kind !== 'callsign') callsignLegs = null;
+  if (next?.kind !== 'leg') {
+    stopReplay();
+    ghost?.marker.remove();
+    ghost = null;
+    legTrack = null;
+  }
   if (!hex) {
     flight = null;
     historyFor = '';
+    legs = null;
+    legsFor = '';
     crumbs = [];
     setFollow(false);
     setData(map, sources, 'trail', NO_LINES);
@@ -361,7 +443,9 @@ function selectAircraft(hex: string, fly: boolean) {
     show({ kind: 'aircraft', hex });
     $('#p-profile').replaceChildren(h('p', { class: 'empty', text: 'Loading the track…' }));
     $('#p-facts').replaceChildren();
+    paintLegs();
     void loadHistory(hex, false);
+    void loadLegs(hex);
     announce(`${title(craft)} selected. ${craft.parked ? 'Parked.' : altText(craft) + ', ' + speedText(craft) + '.'}`);
   }
   paintAircraft();
@@ -369,14 +453,13 @@ function selectAircraft(hex: string, fly: boolean) {
   if (changed) $('#p-title').focus({ preventScroll: true });
 }
 
-async function openLinkedAircraft(hex: string) {
-  const hadView = parseLink(location.hash).zoom !== undefined;
+async function openLinkedAircraft(hex: string, fly: boolean) {
   const craft = store.get(hex) ?? (await lookup(hex)) ?? (await lookupParked(hex));
   if (!craft) {
     toast(failures > 0 ? `Aircraft ${hex.toUpperCase()} could not be looked up: the server is not answering.` : `No aircraft ${hex.toUpperCase()} is being heard right now.`);
     return;
   }
-  selectAircraft(craft.hex, !hadView);
+  selectAircraft(craft.hex, fly);
 }
 
 /** A parked aircraft is not in `/v2/hex`. A newer backend's search finds it by its address. */
@@ -397,6 +480,7 @@ function selectAirport(airport: Airport, fly: boolean) {
   if (fly) flyTo(airport.lat, airport.lon, Math.max(map?.getZoom() ?? 0, 10));
   else if (!syntheticCount) schedule(0);
   paintAirport();
+  void loadBoard(airport);
   announce(`${airport.name} selected.`);
   $('#ap-title').focus({ preventScroll: true });
 }
@@ -427,7 +511,7 @@ async function loadHistory(hex: string, quiet: boolean) {
   historyFor = hex;
   historyAt = Date.now();
   try {
-    const history = parseHistory(await getJson(api, `/v1/aircraft/${hex}/history`));
+    const history = parseHistory(await getJson(api, historyPath(hex)));
     if (historyFor !== hex || open?.kind !== 'aircraft' || open.hex !== hex) return;
     flight = history ? latestFlight(history) : null;
     paintFlight();
@@ -483,16 +567,33 @@ function paintAircraft() {
     $('#p-rate-l').textContent = craft.vrate === null ? 'Vertical rate (est.)' : 'Vertical rate';
     $('#p-rate').title = craft.vrate === null ? 'Worked out from the last two points of the recorded track' : '';
   }
-  $('.cells').classList.toggle('odd', rate === null);
+  const squawk = craft.parked ? '' : (craft.squawk ?? '');
+  $('#p-squawk-cell').hidden = !squawk;
+  $('#p-squawk').textContent = squawk;
+  const emergency = craft.parked ? '' : (craft.emergency ?? '');
+  const alertLine = $('#p-alert');
+  alertLine.hidden = !emergency;
+  if (emergency) {
+    alertLine.textContent = `${emergencyLabel(emergency)}${squawk ? ` · squawk ${squawk}` : ''}`;
+    alertLine.dataset.level = isDistress(emergency) ? 'distress' : 'priority';
+  }
+  // The cells sit two to a row: mark the right-hand ones, and let the last span the row when it is alone.
+  const cells = Array.from(document.querySelectorAll<HTMLElement>('#p-cells > div')).filter((cell) => !cell.hidden);
+  cells.forEach((cell, i) => cell.classList.toggle('right', i % 2 === 1));
+  $('#p-cells').classList.toggle('odd', cells.length % 2 === 1);
+  $('#a-history').hidden = !craft.callsign || !routes || gone.callsign;
   $('#p-reg').textContent = craft.reg || '—';
   $('#p-type').textContent = craft.type || '—';
   $('#p-hex').textContent = craft.hex.toUpperCase();
   const p = positionAt(craft, now, layer.animate);
   $('#p-pos').textContent = `${p.lat.toFixed(3)}, ${p.lon.toFixed(3)}`;
 
-  const facts: { label: string; value: string }[] = [];
+  const facts: Fact[] = [];
   if (craft.parked && craft.parkedSince !== null) facts.push({ label: 'Parked since', value: parkedFact(craft.parkedSince, now) });
-  if (flight) facts.push(...flightFacts(flight.times, now));
+  // The backend's own leg names the airports and the take-off. Without one, the times are read from the track.
+  const leg = currentLeg(craft);
+  if (leg) facts.push(...legFacts(leg, now, placeName));
+  else if (flight) facts.push(...flightFacts(flight.times, now));
   const host = $('#p-facts');
   const text = facts.map((f) => f.label + f.value).join('|');
   if (host.dataset.text !== text) {
@@ -514,28 +615,587 @@ function paintTail() {
   setData(map, sources, 'tail', trailLines([last, { t: last.t + 1, lat: p.lat, lon: p.lon, alt: craft.alt, gs: craft.gs }]));
 }
 
+// ---------- flights the backend recorded
+
+/**
+ * One request to a flight route. Null when this backend does not have it: it answered 404, or with
+ * something that is not the reply. Any other failure throws, and a `Retry-After` holds every
+ * automatic request as it does for the map.
+ */
+async function ask<T>(path: string, parse: (body: unknown) => T | null): Promise<T | null> {
+  if (Date.now() < holdUntil) throw new ApiError(429);
+  try {
+    return parse(await getJson(api, path));
+  } catch (error) {
+    if (error instanceof ApiError && error.status === 404) return null;
+    if (error instanceof ApiError && error.retryAfterS) holdUntil = Math.max(holdUntil, heldUntil(Date.now(), error.retryAfterS));
+    throw error;
+  }
+}
+
+/** "BCN · Barcelona", from the airport list bundled with the app. The backend sends codes only. */
+function placeName(place: Place): string {
+  const airport = airportByIcao.get(place.icao);
+  const code = place.iata || place.icao;
+  return airport ? `${code} · ${airport.city || airport.name}` : code;
+}
+
+const placeCode = (place: Place | null) => (place ? place.iata || place.icao : '');
+const legTitle = (leg: { callsign: string; reg: string; hex: string }) => leg.callsign || leg.reg || leg.hex.toUpperCase();
+const legColour = (leg: Leg) => (leg.status === 'airborne' ? GREEN : leg.status === 'lost' ? 'var(--amber)' : GREY);
+
+/** "07:02–09:10", or "07:02–now" for a leg in the air. */
+function legClock(leg: Leg, now: number): string {
+  const { from, to } = legSpan(leg, now);
+  return `${localClock(from)}–${leg.status === 'airborne' ? 'now' : localClock(to)}`;
+}
+
+/** The newest leg, when it is the flight the panel is about: the one in the air, or the last one flown. */
+function currentLeg(craft: Craft): Leg | null {
+  const leg = legs?.[0];
+  if (!leg || leg.hex !== craft.hex) return null;
+  const flying = !craft.parked && !craft.ground;
+  return flying === (leg.status === 'airborne') ? leg : null;
+}
+
+async function loadLegs(hex: string) {
+  if (syntheticCount || gone.flights || !/^[0-9a-f]{6}$/.test(hex)) return;
+  legsFor = hex;
+  legsAt = Date.now();
+  let found: Leg[] | null;
+  try {
+    found = await ask(flightsPath(hex), parseLegs);
+  } catch {
+    // What is shown stays, and it is asked again in five minutes.
+    return;
+  }
+  if (found === null) gone.flights = true;
+  else routes = true;
+  if (legsFor !== hex || open?.kind !== 'aircraft' || open.hex !== hex) return;
+  legs = found;
+  paintLegs();
+  paintAircraft();
+}
+
+function legRow(leg: Leg, name: string, detail: string, time: string): HTMLElement {
+  return h('li', null,
+    h('button', { type: 'button', 'data-key': leg.id, 'data-leg': leg.id, onclick: () => void openLeg(leg.id, true) },
+      h('i', { class: 'swatch', style: `background:${legColour(leg)}` }),
+      h('b', { text: name }),
+      h('span', { text: detail }),
+      h('time', { text: time }),
+    ),
+  );
+}
+
+function paintLegs() {
+  const box = $('#p-legs-box');
+  box.hidden = gone.flights || legs === null;
+  if (box.hidden || !legs) return;
+  const now = Date.now();
+  fillRows($('#p-legs'), [{
+    heading: '',
+    rows: legs.map((leg) => {
+      const { from, to } = legSpan(leg, now);
+      const how = leg.status === 'airborne' ? 'in the air' : leg.status === 'lost' ? 'contact lost' : span(to - from);
+      // A callsign is said only when it is not the one in the panel's title.
+      const other = leg.callsign && leg.callsign !== selectedCraft()?.callsign ? leg.callsign : '';
+      return legRow(leg, routeText(leg) || '— → —', [legClock(leg, now), how, other].filter(Boolean).join(' · '), localDay(leg.takeoff ?? leg.firstSeen));
+    }),
+    empty: 'No flight of this aircraft was recorded in the last 30 days.',
+  }]);
+}
+
+// ---------- one flight leg and its replay
+
+function closeLeg(message: string) {
+  if (open?.kind === 'leg') show(null);
+  toast(message);
+}
+
+async function openLeg(id: string, fit: boolean) {
+  show(null);
+  show({ kind: 'leg', id });
+  $('#g-title').textContent = id.split('-')[0]!.toUpperCase();
+  $('#g-sub').textContent = '';
+  $('#g-day').textContent = '';
+  $('#g-badge').textContent = 'Flight';
+  $('#g-route').hidden = true;
+  $('#g-facts').replaceChildren();
+  $('#g-body').hidden = true;
+  $('#g-wait').hidden = false;
+  $('#g-wait').textContent = 'Loading the flight…';
+  $('#g-title').focus({ preventScroll: true });
+  await loadLeg(id, fit, false);
+}
+
+async function loadLeg(id: string, fit: boolean, quiet: boolean) {
+  if (syntheticCount) return closeLeg('Simulated aircraft have no recorded flights.');
+  legAt = Date.now();
+  let found: LegTrack | null;
+  try {
+    found = await ask(legPath(id), parseLegTrack);
+  } catch {
+    if (!quiet && open?.kind === 'leg' && open.id === id) $('#g-wait').textContent = 'The flight did not load. Close this and try again in a moment.';
+    return;
+  }
+  if (open?.kind !== 'leg' || open.id !== id) return;
+  if (!found) {
+    if (!quiet) closeLeg('That flight is not on the server. Flights are kept for 30 days, and an older server keeps none.');
+    return;
+  }
+  routes = true;
+  const first = !legTrack;
+  legTrack = found;
+  const { points } = found;
+  setData(map, sources, 'trail', trailLines(points));
+  $('#g-wait').hidden = points.length >= 2;
+  $('#g-wait').textContent = 'No track was recorded for this flight.';
+  $('#g-body').hidden = points.length < 2;
+  paintLeg();
+  if (points.length >= 2) {
+    renderProfile($('#g-profile'), points, (p) => {
+      if (p && !replay.playing) setReplay(p.t);
+    });
+    // A leg in the air grows while it is open. The replay stays where it was left.
+    setReplay(first ? points[0]!.t : replay.t);
+    if (first && fit) fitTrack();
+  }
+  if (first) announce(`Flight ${legTitle(found.leg)} ${routeText(found.leg)} opened. ${STATUS_LABEL[found.leg.status]}.`);
+}
+
+function paintLeg() {
+  if (!legTrack) return;
+  const { leg } = legTrack;
+  const now = Date.now();
+  const badge = $('#g-badge');
+  badge.textContent = STATUS_LABEL[leg.status];
+  badge.dataset.state = leg.status === 'airborne' ? 'live' : leg.status === 'lost' ? 'estimated' : 'parked';
+  $('#g-day').textContent = localDay(leg.takeoff ?? leg.firstSeen);
+  $('#g-title').textContent = legTitle(leg);
+  $('#g-sub').textContent = [leg.reg && leg.reg !== legTitle(leg) ? leg.reg : '', leg.type, leg.hex.toUpperCase()].filter(Boolean).join(' · ');
+  $('#g-strip').style.setProperty('--edge', leg.maxAlt === null ? GREY : altitudeCss(leg.maxAlt));
+  const end = (place: Place | null, missing: string) => {
+    const airport = place ? airportByIcao.get(place.icao) : undefined;
+    const body = [h('b', { text: placeCode(place) || '—' }), h('span', { text: place ? (airport ? airport.city || airport.name : 'Airport') : missing })];
+    return airport ? h('button', { type: 'button', title: `Open ${airport.name}`, onclick: () => selectAirport(airport, true) }, ...body) : h('div', null, ...body);
+  };
+  const route = $('#g-route');
+  route.hidden = false;
+  route.replaceChildren(
+    end(leg.origin, leg.takeoff === null ? 'First heard in the air' : 'Not near a known airport'),
+    h('i', { 'aria-hidden': 'true', text: '→' }),
+    end(leg.destination, leg.status === 'airborne' ? 'Still in the air' : leg.status === 'lost' ? 'Contact lost' : 'Not near a known airport'),
+  );
+  const facts = legFacts(leg, now, placeName).filter((f) => f.label !== 'From' && f.label !== 'To');
+  if (leg.distanceKm > 0) facts.push({ label: 'Distance flown', value: `${Math.round(leg.distanceKm).toLocaleString('en-US')} km · ${Math.round(leg.distanceKm / 1.852).toLocaleString('en-US')} nm` });
+  if (leg.maxAlt !== null) facts.push({ label: 'Highest', value: `${leg.maxAlt.toLocaleString('en-US')} ft` });
+  if (leg.touchAndGoes > 0) facts.push({ label: 'Touch-and-goes', value: String(leg.touchAndGoes) });
+  $('#g-facts').replaceChildren(...facts.map((f) => h('div', null, h('dt', { text: f.label }), h('dd', { text: f.value }))));
+  $('#g-history').hidden = !leg.callsign || gone.callsign;
+}
+
+/** Moves the map to hold the whole track, clear of the panel. */
+function fitTrack() {
+  const points = legTrack?.points ?? [];
+  if (!map || points.length < 2) return;
+  const lons = unwrapLons(points.map((p) => p.lon));
+  const lats = points.map((p) => p.lat);
+  const padding = phone.matches
+    ? { top: 130, bottom: Math.round(innerHeight * 0.42) + 40, left: 80, right: 110 }
+    : { top: 90, bottom: 80, left: 100, right: 500 };
+  map.fitBounds([[Math.min(...lons), Math.min(...lats)], [Math.max(...lons), Math.max(...lats)]], { padding, maxZoom: 11, duration: reduced.matches ? 0 : 900 });
+}
+
+/** Puts the replay at `t`: the ghost aircraft on the map, the scrubber and the readout. */
+function setReplay(t: number) {
+  const points = legTrack?.points ?? [];
+  const fix = replayAt(points, t);
+  if (!fix || !map || !mapLib || !legTrack) return;
+  const from = points[0]!.t;
+  const to = points[points.length - 1]!.t;
+  replay.t = fix.t;
+  if (!ghost) {
+    const kind = kindFor(legTrack.leg.type, '');
+    const icon = s('svg', { viewBox: '-14 -14 28 28', width: 34, height: 34, 'aria-hidden': 'true' }, s('path', { d: shapePath(kind === 'vehicle' ? 'unknown' : kind) }));
+    const tag = h('span', { class: 'ghost-tag' });
+    const marker = new mapLib.Marker({ element: h('div', { class: 'ghost' }, icon, tag) }).setLngLat([fix.lon, fix.lat]).addTo(map);
+    ghost = { marker, icon, tag };
+  }
+  const text = [localClock(fix.t), fix.alt <= 0 ? 'On ground' : `${Math.round(fix.alt).toLocaleString('en-US')} ft`, `${Math.round(fix.gs).toLocaleString('en-US')} kt`];
+  ghost.marker.setLngLat([fix.lon, fix.lat]);
+  ghost.icon.style.transform = `rotate(${fix.track.toFixed(1)}deg)`;
+  ghost.icon.style.color = altitudeCss(fix.alt);
+  ghost.tag.textContent = fix.silent ? `${text[0]} · not heard here` : text.join(' · ');
+  const box = ghost.marker.getElement();
+  box.classList.toggle('silent', fix.silent);
+  // Near a side of the map the label hangs inwards, so it is not cut off.
+  const x = map.project([fix.lon, fix.lat]).x;
+  box.classList.toggle('at-left', x < 110);
+  box.classList.toggle('at-right', x > map.getCanvas().clientWidth - 110);
+  const scrub = $<HTMLInputElement>('#r-scrub');
+  const step = String(toStep(fix.t, from, to, SCRUB_STEPS));
+  if (scrub.value !== step) scrub.value = step;
+  const say = fix.silent ? `${text[0]}, not heard here` : text.join(', ');
+  if (scrub.getAttribute('aria-valuetext') !== say) scrub.setAttribute('aria-valuetext', say);
+  scrub.style.setProperty('--done', `${(Number(step) / SCRUB_STEPS) * 100}%`);
+  const read = $('#r-read');
+  const cells = fix.silent ? [text[0]!, 'Not heard here: the line is straight across the silence'] : text;
+  if (read.dataset.text !== cells.join('|')) {
+    read.dataset.text = cells.join('|');
+    read.replaceChildren(...cells.map((cell) => h('span', { text: cell })));
+  }
+  // The replay runs on without the reader: keep the aircraft on the map.
+  if (replay.playing && !map.isMoving()) {
+    const p = map.project([fix.lon, fix.lat]);
+    const canvas = map.getCanvas();
+    const right = canvas.clientWidth - (phone.matches ? 40 : 440);
+    const bottom = canvas.clientHeight - (phone.matches ? Math.round(innerHeight * 0.42) : 40);
+    if (p.x < 40 || p.x > right || p.y < 90 || p.y > bottom) map.easeTo({ center: [fix.lon, fix.lat], duration: reduced.matches ? 0 : 600, offset: offset() });
+  }
+}
+
+function playReplay() {
+  const points = legTrack?.points ?? [];
+  if (points.length < 2) return;
+  const from = points[0]!.t;
+  const to = points[points.length - 1]!.t;
+  // Play from the end starts over.
+  if (replay.t >= to) setReplay(from);
+  replay.playing = true;
+  replay.last = performance.now();
+  paintPlay();
+  const frame = (now: number) => {
+    if (!replay.playing) return;
+    const next = advance(replay.t, now - replay.last, replay.speed, from, to);
+    replay.last = now;
+    setReplay(next.t);
+    if (next.ended) return stopReplay();
+    replay.frame = requestAnimationFrame(frame);
+  };
+  replay.frame = requestAnimationFrame(frame);
+}
+
+function stopReplay() {
+  replay.playing = false;
+  cancelAnimationFrame(replay.frame);
+  paintPlay();
+}
+
+function paintPlay() {
+  const button = $('#r-play');
+  // The label says what the button does next, so it carries no pressed state as well.
+  button.textContent = replay.playing ? 'Pause' : 'Play';
+  button.dataset.playing = String(replay.playing);
+}
+
+// ---------- a flight number across days
+
+async function openCallsign(callsign: string) {
+  if (syntheticCount) return toast('Simulated aircraft have no recorded flights.');
+  show(null);
+  show({ kind: 'callsign', callsign });
+  $('#c-title').textContent = callsign;
+  $('#c-sub').textContent = '';
+  $('#c-count').textContent = '';
+  $('#c-live').hidden = true;
+  $('#c-rows').replaceChildren(h('p', { class: 'empty', text: 'Loading the flights…' }));
+  $('#c-title').focus({ preventScroll: true });
+  let found: CallsignLegs | null;
+  try {
+    found = await ask(callsignPath(callsign), parseCallsignLegs);
+  } catch {
+    if (open?.kind === 'callsign' && open.callsign === callsign) $('#c-rows').replaceChildren(h('p', { class: 'empty', text: 'The flights did not load. Close this and try again in a moment.' }));
+    return;
+  }
+  if (found === null) gone.callsign = true;
+  else routes = true;
+  if (open?.kind !== 'callsign' || open.callsign !== callsign) return;
+  if (!found) {
+    show(null);
+    return toast('This server does not keep flight history yet.');
+  }
+  callsignLegs = found;
+  paintCallsign();
+  announce(`${callsign}: ${found.legs.length} flights in the last 30 days.`);
+}
+
+function paintCallsign() {
+  if (open?.kind !== 'callsign' || !callsignLegs) return;
+  const { legs: found, tried } = callsignLegs;
+  const asked = open.callsign;
+  const others = tried.filter((x) => x !== asked);
+  const now = Date.now();
+  $('#c-count').textContent = `${found.length} ${found.length === 1 ? 'flight' : 'flights'} in 30 days`;
+  $('#c-sub').textContent = others.length ? `Also looked up as ${others.join(', ')}` : 'Callsign as the aircraft sends it';
+  const flying = found.find((leg) => leg.status === 'airborne');
+  const live = $('#c-live');
+  live.hidden = !flying;
+  live.dataset.hex = flying?.hex ?? '';
+  const days = groupByDay(found, (leg) => leg.takeoff ?? leg.firstSeen, localDay);
+  fillRows($('#c-rows'), days.length ? days.map((day) => ({
+    heading: day.day,
+    count: null,
+    rows: day.items.map((leg) => {
+      const { from, to } = legSpan(leg, now);
+      const detail = [leg.callsign !== asked ? leg.callsign : '', leg.status === 'airborne' ? 'in the air' : leg.status === 'lost' ? 'contact lost' : span(to - from), leg.reg, leg.type].filter(Boolean).join(' · ');
+      return legRow(leg, routeText(leg) || '— → —', detail, legClock(leg, now));
+    }),
+    empty: '',
+  })) : [{ heading: '', rows: [], empty: `No flight was heard as ${tried.join(' or ') || asked} in the last 30 days. A callsign must be whole: IBE317 does not find IBE0317.` }]);
+}
+
+// ---------- emergencies and statistics
+
+async function loadAlerts() {
+  if (syntheticCount || gone.emergencies || document.hidden) return;
+  alertsAt = Date.now();
+  try {
+    const found = await ask(EMERGENCIES_PATH, (body) => parseEmergencies(body, Date.now()));
+    if (found === null) gone.emergencies = true;
+    else {
+      routes = true;
+      alertsOkAt = Date.now();
+    }
+    alerts = found ?? [];
+  } catch {
+    // The last list stays until it is three minutes old: paintAlerts drops it then.
+  }
+  paintAlerts();
+}
+
+function paintAlerts() {
+  // A list that could not be read again for three minutes says nothing about now.
+  const fresh = Date.now() - alertsOkAt < 180_000;
+  const shown = fresh ? alerts : [];
+  const distress = shown.filter((c) => isDistress(c.emergency ?? ''));
+  const chip = $('#alert');
+  chip.hidden = !shown.length;
+  if (shown.length) {
+    const n = distress.length || shown.length;
+    const text = distress.length ? `${n} ${n === 1 ? 'emergency' : 'emergencies'}` : `${n} priority ${n === 1 ? 'flight' : 'flights'}`;
+    if (chip.textContent !== text) chip.textContent = text;
+    chip.dataset.level = distress.length ? 'distress' : 'priority';
+  }
+  $('#b-stats').hidden = !routes || gone.stats;
+  if (open?.kind !== 'alerts') return;
+  const priority = shown.filter((c) => !isDistress(c.emergency ?? ''));
+  $('#e-count').textContent = !alertsOkAt ? '' : fresh ? `read ${ageText(Date.now() - alertsOkAt)}` : 'could not be read';
+  const row = (c: Craft) => h('li', null,
+    h('button', { type: 'button', 'data-key': c.hex, 'data-hex': c.hex, onclick: () => {
+      store.upsert(c, Date.now(), layer.animate);
+      selectAircraft(c.hex, true);
+    } },
+      h('i', { class: 'swatch', style: `background:${isDistress(c.emergency ?? '') ? '#ff6b5e' : 'var(--amber)'}` }),
+      h('b', { text: title(c) }),
+      h('span', { text: [emergencyLabel(c.emergency ?? ''), c.type, c.ground ? 'on ground' : c.alt ? altText(c) : ''].filter(Boolean).join(' · ') }),
+      h('time', { text: c.squawk ?? '' }),
+    ),
+  );
+  fillRows($('#e-rows'), !shown.length
+    ? [{ heading: '', rows: [], empty: !alertsOkAt ? 'Reading the list…' : fresh ? 'No aircraft is declaring an emergency right now.' : 'The list could not be read. It is tried again every minute.' }]
+    : [
+        ...(distress.length ? [{ heading: 'Emergency', rows: distress.map(row), empty: '' }] : []),
+        ...(priority.length ? [{ heading: 'Asking for priority', rows: priority.map(row), empty: '' }] : []),
+      ]);
+}
+
+async function openAlerts() {
+  if (gone.emergencies) return toast('This server does not list emergencies yet.');
+  show(null);
+  show({ kind: 'alerts' });
+  paintAlerts();
+  $('#e-title').focus({ preventScroll: true });
+  await loadAlerts();
+  if (gone.emergencies && open?.kind === 'alerts') {
+    show(null);
+    toast('This server does not list emergencies yet.');
+  }
+}
+
+async function loadStats() {
+  if (syntheticCount || gone.stats) return;
+  statsAt = Date.now();
+  try {
+    const found = await ask(STATS_PATH, parseStats);
+    if (found === null) gone.stats = true;
+    else routes = true;
+    stats = found;
+  } catch {
+    if (!stats && open?.kind === 'stats') $('#s-body').replaceChildren(h('p', { class: 'empty', text: 'The statistics did not load. They are tried again every minute.' }));
+    return;
+  }
+  $('#b-stats').hidden = !routes || gone.stats;
+  if (open?.kind !== 'stats') return;
+  if (!stats) {
+    show(null);
+    return toast('This server has no statistics yet.');
+  }
+  paintStats();
+}
+
+async function openStats() {
+  if (gone.stats) return toast('This server has no statistics yet.');
+  closePops();
+  show(null);
+  show({ kind: 'stats' });
+  if (stats) paintStats();
+  else $('#s-body').replaceChildren(h('p', { class: 'empty', text: 'Loading the statistics…' }));
+  $('#s-title').focus({ preventScroll: true });
+  await loadStats();
+}
+
+const FEED_NAME: Record<string, string> = { opensky: 'OpenSky Network', 'adsb.fi': 'adsb.fi', 'adsb.lol': 'adsb.lol', flyitaly: 'FlyItalyADSB' };
+
+function paintStats() {
+  if (!stats) return;
+  const st = stats;
+  const int = (n: number) => n.toLocaleString('en-US');
+  const cell = (label: string, value: number, hint: string) => h('div', { title: hint }, h('dt', { text: label }), h('dd', { text: int(value) }));
+  $('#s-age').textContent = `read ${ageText(Date.now() - statsAt)}`;
+  const working = st.feeds.filter((f) => f.state === 'ok').length;
+  const used = st.feeds.filter((f) => f.state !== 'off').length;
+  const top = Math.max(1, ...st.busiest.map((a) => a.movements));
+  const feedRow = (f: Stats['feeds'][number]) => h('li', { 'data-state': f.state },
+    h('i', { class: 'swatch', style: `background:${f.state === 'ok' ? GREEN : f.state === 'failing' ? '#ff6b5e' : 'transparent'}` }),
+    h('b', { text: FEED_NAME[f.src] ?? f.src }),
+    h('span', {
+      text: f.state === 'off'
+        ? 'not in use'
+        : f.state === 'ok'
+          ? `${int(f.live)} aircraft shown from it · ${int(f.polls)} polls this hour${f.errors ? `, ${int(f.errors)} failed` : ''}`
+          : `failing${f.lastError ? `: ${f.lastError.slice(0, 60)}` : ''}${f.lastOk ? ` · last worked ${ageText(st.serverNow - f.lastOk)}` : ''}`,
+    }),
+  );
+  const airportRow = (a: Stats['busiest'][number]) => {
+    const airport = airportByIcao.get(a.icao);
+    const body = [
+      h('i', { class: 'swatch', style: 'background:var(--gold)' }),
+      h('b', { text: a.iata || a.icao }),
+      h('span', { text: `${airport ? `${airport.city || airport.name} · ` : ''}${int(a.departures)} left, ${int(a.arrivals)} landed` }),
+      h('time', { text: int(a.movements) }),
+    ];
+    const bar = `--share:${(a.movements / top).toFixed(3)}`;
+    return h('li', null, airport
+      ? h('button', { type: 'button', class: 'bar', style: bar, 'data-key': a.icao, onclick: () => selectAirport(airport, true) }, ...body)
+      : h('div', { class: 'bar', style: bar }, ...body));
+  };
+  const hours = Math.round(st.busiestWindowMs / 3_600_000);
+  const parts: (HTMLElement | null)[] = [
+    h('dl', { class: 'cells stats-cells' },
+      cell('In the air', st.airborne, 'Aircraft heard flying in the last 3 minutes'),
+      cell('Moving on the ground', st.onGround, 'Aircraft heard on the ground in the last 3 minutes'),
+      cell('Parked', st.parked, 'Aircraft standing with the transponder quiet, heard in the last 7 days'),
+      cell('Tracked', st.tracked, 'Every aircraft the backend holds: flying, on the ground, parked or gone quiet'),
+      cell('Flights today', st.flightsToday, 'Flights that began since 00:00 UTC'),
+      cell('Flights in the air', st.legsAirborne, 'Flights the backend is following now'),
+    ),
+    gone.emergencies ? null : h('div', { class: 'actions' }, h('button', { type: 'button', onclick: () => void openAlerts() }, alerts.length ? `Emergencies now: ${alerts.length}` : 'No emergencies now')),
+    h('h3', null, 'Feeds', h('span', { class: 'count', text: `${working} of ${used} working` })),
+    h('ul', { class: 'rows feeds' }, ...st.feeds.map(feedRow)),
+    h('h3', null, `Busiest airports, last ${hours === 1 ? 'hour' : `${hours} hours`}`),
+    st.busiest.length ? h('ul', { class: 'rows legs' }, ...st.busiest.map(airportRow)) : h('p', { class: 'empty', text: 'No take-off or landing was heard in that time.' }),
+    h('p', { class: 'note', text: 'The number is take-offs and landings together, counted from what the feeds heard. An airport without a receiver nearby shows fewer than it had.' }),
+  ];
+  const focused = (document.activeElement as HTMLElement | null)?.dataset?.key;
+  const hadFocus = !!focused && $('#s-body').contains(document.activeElement);
+  $('#s-body').replaceChildren(...parts.filter((node) => node !== null));
+  if (hadFocus) $('#s-body').querySelector<HTMLElement>(`[data-key="${CSS.escape(focused)}"]`)?.focus({ preventScroll: true });
+}
+
 // ---------- airport and list panels
 
 function rowFor(row: BoardRow, detail: string): HTMLElement {
   const c = row.craft;
   return h('li', null,
-    h('button', { type: 'button', 'data-hex': c.hex, onclick: () => selectAircraft(c.hex, false) },
-      h('i', { class: 'swatch', style: `background:${c.parked ? '#93a0b2' : altitudeCss(c.alt)}` }),
+    h('button', { type: 'button', 'data-key': c.hex, 'data-hex': c.hex, onclick: () => selectAircraft(c.hex, false) },
+      h('i', { class: 'swatch', style: `background:${c.parked ? GREY : altitudeCss(c.alt)}` }),
       h('b', { text: title(c) }),
       h('span', { text: [c.type, detail].filter(Boolean).join(' · ') }),
     ),
   );
 }
 
-function fillRows(host: HTMLElement, sections: { heading: string; rows: HTMLElement[]; empty: string; more?: number }[]) {
-  const focused = (document.activeElement as HTMLElement | null)?.dataset?.hex;
+/** `count` is the number beside a heading: the rows by default, another number, or null for none. */
+function fillRows(host: HTMLElement, sections: { heading: string; rows: HTMLElement[]; empty: string; more?: number; count?: number | null }[]) {
+  const focused = (document.activeElement as HTMLElement | null)?.dataset?.key;
   const hadFocus = !!focused && host.contains(document.activeElement);
   host.replaceChildren(...sections.flatMap((sec) => [
-    sec.heading ? h('h3', null, sec.heading, h('span', { class: 'count', text: String(sec.rows.length + (sec.more ?? 0)) })) : null,
-    sec.rows.length ? h('ul', { class: 'rows' }, ...sec.rows) : h('p', { class: 'empty', text: sec.empty }),
+    sec.heading ? h('h3', null, sec.heading, sec.count === null ? null : h('span', { class: 'count', text: String(sec.count ?? sec.rows.length + (sec.more ?? 0)) })) : null,
+    sec.rows.length ? h('ul', { class: 'rows' }, ...sec.rows) : sec.empty ? h('p', { class: 'empty', text: sec.empty }) : null,
     sec.more ? h('p', { class: 'note', text: `and ${sec.more} more` }) : null,
   ]).filter((node) => node !== null));
-  if (hadFocus) host.querySelector<HTMLElement>(`[data-hex="${focused}"]`)?.focus({ preventScroll: true });
+  if (hadFocus) host.querySelector<HTMLElement>(`[data-key="${CSS.escape(focused)}"]`)?.focus({ preventScroll: true });
+}
+
+async function loadBoard(airport: Airport) {
+  if (syntheticCount || gone.emergencies || noBoard.has(airport.icao)) return;
+  boardAt = Date.now();
+  let found: AirportBoard | null;
+  try {
+    found = await ask(boardPath(airport.icao), parseBoard);
+  } catch {
+    // The lists read from positions stay, and it is asked again in a minute.
+    return;
+  }
+  if (found === null) noBoard.add(airport.icao);
+  else routes = true;
+  if (open?.kind !== 'airport' || open.airport.icao !== airport.icao) return;
+  board = found;
+  paintAirport();
+}
+
+function groundRow(row: GroundRow, now: number): HTMLElement {
+  const state = row.parked ? (row.since !== null ? `parked ${span(now - row.since)}` : 'parked') : (row.gs ?? 0) > 3 ? 'taxiing' : 'standing';
+  const from = placeCode(row.leg?.origin ?? null);
+  return h('li', null,
+    h('button', { type: 'button', 'data-key': row.hex, 'data-hex': row.hex, onclick: () => void openLinkedAircraft(row.hex, false) },
+      h('i', { class: 'swatch', style: `background:${row.parked ? GREY : altitudeCss(0)}` }),
+      h('b', { text: legTitle(row) }),
+      h('span', { text: [row.type, state, from ? `from ${from}` : ''].filter(Boolean).join(' · ') }),
+    ),
+  );
+}
+
+/** The board the backend recorded: what landed, what left, what stands here. */
+function paintBoard(b: AirportBoard, likely: BoardRow[]) {
+  const now = b.serverNow || Date.now();
+  const hours = Math.round(b.windowMs / 3_600_000);
+  $('#ap-n-arrivals').textContent = String(b.counts.arrivals);
+  $('#ap-n-departures').textContent = String(b.counts.departures);
+  $('#ap-n-ground').textContent = String(b.counts.ground);
+  const note = $('#ap-note');
+  if (boardTab === 'arrivals') {
+    note.textContent = `Flights heard landing here in the last ${hours} hours. Nothing says where a flight in the air is going, so "on approach" is read from position, height and heading.`;
+    fillRows($('#ap-board'), [
+      ...(likely.length ? [{ heading: 'Likely on approach', rows: likely.slice(0, 20).map((r) => rowFor(r, `${Math.round(r.distNm)} nm out · about ${r.etaMin} min`)), empty: '' }] : []),
+      {
+        heading: 'Landed',
+        count: b.counts.arrivals,
+        rows: b.arrivals.map((leg) => legRow(leg, legTitle(leg), [leg.origin ? `from ${placeName(leg.origin)}` : 'origin not heard', leg.type, leg.landed === null ? 'landing not heard' : ''].filter(Boolean).join(' · '), localClock(leg.landed ?? leg.lastSeen))),
+        more: Math.max(0, b.counts.arrivals - b.arrivals.length),
+        empty: `No landing was heard here in the last ${hours} hours.`,
+      },
+    ]);
+  } else if (boardTab === 'departures') {
+    note.textContent = `Flights heard leaving here in the last ${hours} hours, newest first. A destination is known once the flight has landed.`;
+    fillRows($('#ap-board'), [{
+      heading: 'Departed',
+      count: b.counts.departures,
+      rows: b.departures.map((leg) => legRow(leg, legTitle(leg), [leg.destination ? `to ${placeName(leg.destination)}` : leg.status === 'airborne' ? 'in the air' : leg.status === 'lost' ? 'contact lost' : 'landing not heard near an airport', leg.type].filter(Boolean).join(' · '), localClock(leg.takeoff ?? leg.firstSeen))),
+      more: Math.max(0, b.counts.departures - b.departures.length),
+      empty: `No take-off was heard here in the last ${hours} hours.`,
+    }]);
+  } else {
+    note.textContent = 'Aircraft within 7 km of the airport, the latest to arrive first.';
+    fillRows($('#ap-board'), [{
+      heading: 'On the ground',
+      count: b.counts.ground,
+      rows: b.ground.map((row) => groundRow(row, now)),
+      more: Math.max(0, b.counts.ground - b.ground.length),
+      empty: 'No aircraft is known on the ground here.',
+    }]);
+  }
 }
 
 function paintAirport() {
@@ -556,15 +1216,17 @@ function paintAirport() {
       : 'The map has moved away. Centre on the airport to refresh this list.';
   const now = Date.now();
   const live = store.list.filter((c) => c.parked || now - c.fixAt < (store.wide ? 180_000 : 75_000));
-  const board = airportBoard(a.lat, a.lon, live);
+  const seen = airportBoard(a.lat, a.lon, live);
+  $('#ap-tabs').hidden = !board;
+  if (board) return paintBoard(board, covered ? seen.arriving : []);
   const cap = <T,>(rows: T[]) => rows.slice(0, 40);
   fillRows($('#ap-board'), [
-    { heading: 'Likely arriving', rows: board.arriving.slice(0, 40).map((r) => rowFor(r, `${Math.round(r.distNm)} nm out · about ${r.etaMin} min`)), empty: 'Nothing on approach.' },
-    { heading: 'Likely departing', rows: cap(board.departing).map((r) => rowFor(r, `${Math.round(r.distNm)} nm away · ${altText(r.craft)}`)), empty: 'Nothing climbing away.' },
+    { heading: 'Likely arriving', rows: seen.arriving.slice(0, 40).map((r) => rowFor(r, `${Math.round(r.distNm)} nm out · about ${r.etaMin} min`)), empty: 'Nothing on approach.' },
+    { heading: 'Likely departing', rows: cap(seen.departing).map((r) => rowFor(r, `${Math.round(r.distNm)} nm away · ${altText(r.craft)}`)), empty: 'Nothing climbing away.' },
     {
       heading: 'On the ground',
-      rows: cap(board.ground).map((r) => rowFor(r, r.craft.parked ? (r.craft.parkedSince ? `parked ${ageText(now - r.craft.parkedSince).replace(' ago', '')}` : 'parked') : r.craft.gs > 3 ? 'taxiing' : 'standing')),
-      more: Math.max(0, board.ground.length - 40),
+      rows: cap(seen.ground).map((r) => rowFor(r, r.craft.parked ? (r.craft.parkedSince ? `parked ${ageText(now - r.craft.parkedSince).replace(' ago', '')}` : 'parked') : r.craft.gs > 3 ? 'taxiing' : 'standing')),
+      more: Math.max(0, seen.ground.length - 40),
       empty: wide ? 'Zoom in to list aircraft on the ground.' : 'No aircraft heard on the ground.',
     },
   ]);
@@ -595,12 +1257,21 @@ function tick() {
       paintAircraft();
       paintTail();
       if (!document.hidden && now - historyAt > HISTORY_EVERY_MS && now >= holdUntil) void loadHistory(craft.hex, true);
+      if (!document.hidden && now - legsAt > LEGS_EVERY_MS && now >= holdUntil) void loadLegs(craft.hex);
       if (follow && map && !map.isMoving()) {
         const p = positionAt(craft, now, layer.animate);
         map.easeTo({ center: [p.lon, p.lat], duration: reduced.matches ? 0 : 900, easing: (t) => t, offset: offset() });
       }
     }
   }
+  // What is open is read again once a minute, and the emergencies whatever is open.
+  if (!document.hidden && !syntheticCount && now >= holdUntil) {
+    if (open?.kind === 'airport' && now - boardAt > SLOW_EVERY_MS) void loadBoard(open.airport);
+    if (open?.kind === 'stats' && now - statsAt > SLOW_EVERY_MS) void loadStats();
+    if (open?.kind === 'leg' && legTrack?.leg.status === 'airborne' && now - legAt > SLOW_EVERY_MS) void loadLeg(open.id, false, true);
+    if (now - alertsAt > SLOW_EVERY_MS) void loadAlerts();
+  }
+  if (open?.kind === 'stats' && stats) $('#s-age').textContent = `read ${ageText(now - statsAt)}`;
   paintLabels();
   paintStatus();
   if (!layer.animate) map?.triggerRepaint();
@@ -612,7 +1283,7 @@ function paintLabels() {
   const features = zoom < 7.5 ? [] : layer.drawn
     .filter((d) => d.icon && !d.craft.parked && (d.craft.callsign || d.craft.reg))
     .slice(0, 160)
-    .map((d) => ({ type: 'Feature', properties: { n: d.craft.callsign || d.craft.reg }, geometry: { type: 'Point', coordinates: [d.lon, d.lat] } }));
+    .map((d) => ({ type: 'Feature', properties: { n: (d.craft.callsign || d.craft.reg) + (isDistress(d.craft.emergency ?? '') ? ` [${d.craft.squawk || 'emergency'}]` : '') }, geometry: { type: 'Point', coordinates: [d.lon, d.lat] } }));
   if (!features.length && !sources.labels.features.length) return;
   setData(map, sources, 'labels', { type: 'FeatureCollection', features });
 }
@@ -670,7 +1341,8 @@ function onMapClick(event: MapMouseEvent) {
   const airport = airportAt(event);
   if (airport) return selectAirport(airport, false);
   closePops();
-  if (open && open.kind !== 'list') show(null);
+  // A click on the empty map puts away what was picked on the map. A replay or a list stays.
+  if (open?.kind === 'aircraft' || open?.kind === 'airport') show(null);
 }
 
 let hoverFrame = 0;
@@ -682,7 +1354,7 @@ function onMapHover(event: MapMouseEvent) {
     const craft = pick(event.point.x, event.point.y, 16);
     const airport = craft ? null : airportAt(event);
     map.getCanvas().style.cursor = craft || airport ? 'pointer' : '';
-    const text = craft ? [title(craft), craft.type, craft.parked ? 'parked' : altText(craft)].filter(Boolean).join(' · ') : airport ? `${airport.iata || airport.icao} · ${airport.name}` : '';
+    const text = craft ? [title(craft), craft.type, craft.parked ? 'parked' : altText(craft), !craft.parked && craft.emergency ? emergencyLabel(craft.emergency) : ''].filter(Boolean).join(' · ') : airport ? `${airport.iata || airport.icao} · ${airport.name}` : '';
     el.tip.hidden = !text;
     if (text) {
       el.tip.textContent = text;
@@ -831,8 +1503,45 @@ function setupControls() {
   $('#ap-centre').addEventListener('click', () => {
     if (open?.kind === 'airport') flyTo(open.airport.lat, open.airport.lon, Math.max(map?.getZoom() ?? 0, 10));
   });
-  $('#a-share').addEventListener('click', share);
-  $('#ap-share').addEventListener('click', share);
+  for (const id of ['#a-share', '#ap-share', '#g-share', '#c-share', '#e-share']) $(id).addEventListener('click', share);
+  $('#b-stats').addEventListener('click', () => (open?.kind === 'stats' ? show(null) : void openStats()));
+  $('#alert').addEventListener('click', () => void openAlerts());
+  $('#a-history').addEventListener('click', () => {
+    const craft = selectedCraft();
+    if (craft?.callsign) void openCallsign(craft.callsign);
+  });
+  $('#g-history').addEventListener('click', () => legTrack?.leg.callsign && void openCallsign(legTrack.leg.callsign));
+  $('#g-aircraft').addEventListener('click', () => legTrack && void openLinkedAircraft(legTrack.leg.hex, true));
+  $('#g-fit').addEventListener('click', fitTrack);
+  $('#c-live').addEventListener('click', () => {
+    const hex = $('#c-live').dataset.hex;
+    if (hex) void openLinkedAircraft(hex, true);
+  });
+  for (const input of document.querySelectorAll<HTMLInputElement>('input[name="ap-tab"]')) {
+    input.addEventListener('change', () => {
+      if (!input.checked) return;
+      boardTab = input.value as BoardTab;
+      paintAirport();
+    });
+  }
+  $('#r-play').addEventListener('click', () => (replay.playing ? stopReplay() : playReplay()));
+  const scrub = $<HTMLInputElement>('#r-scrub');
+  scrub.addEventListener('input', () => {
+    const points = legTrack?.points ?? [];
+    if (points.length < 2) return;
+    // Taking the scrubber takes the replay over.
+    stopReplay();
+    setReplay(fromStep(Number(scrub.value), points[0]!.t, points[points.length - 1]!.t, SCRUB_STEPS));
+  });
+  $('#r-speeds').append(...REPLAY_SPEEDS.map((speed) => {
+    const input = h('input', { type: 'radio', name: 'r-speed', value: speed, checked: speed === replay.speed });
+    input.addEventListener('change', () => {
+      if (!input.checked) return;
+      replay.speed = speed;
+      $('#r-note').textContent = speed >= 60 ? `One second shows ${speed / 60 === 1 ? 'one minute' : `${speed / 60} minutes`} of the flight.` : `One second shows ${speed} seconds of the flight.`;
+    });
+    return h('label', null, input, h('span', { text: `${speed}×` }));
+  }));
   const dialog = $<HTMLDialogElement>('#credits-dialog');
   $('#b-credits').addEventListener('click', () => dialog.showModal());
   dialog.addEventListener('click', (event) => {
@@ -840,7 +1549,8 @@ function setupControls() {
   });
 
   window.addEventListener('keydown', (event) => {
-    const typing = /^(INPUT|TEXTAREA|SELECT)$/.test((event.target as HTMLElement).tagName);
+    const target = event.target as HTMLInputElement;
+    const typing = /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName) && !/^(range|radio|checkbox)$/.test(target.type);
     if (event.key === '/' && !typing && !event.ctrlKey && !event.metaKey) {
       event.preventDefault();
       $<HTMLInputElement>('#q').focus();
@@ -856,11 +1566,7 @@ function setupControls() {
   window.addEventListener('hashchange', () => {
     const link = parseLink(location.hash);
     if (link.zoom !== undefined) map?.jumpTo({ center: [link.lon!, link.lat!], zoom: link.zoom });
-    if (link.aircraft && !(open?.kind === 'aircraft' && open.hex === link.aircraft)) void openLinkedAircraft(link.aircraft);
-    else if (link.airport) {
-      pendingAirport = link.airport;
-      openPendingAirport();
-    }
+    openLink(link);
   });
   const foot = $('#credits');
   new ResizeObserver(() => document.documentElement.style.setProperty('--foot', `${foot.offsetHeight}px`)).observe(foot);
@@ -897,6 +1603,9 @@ function writeLink() {
     lon: c.lng,
     aircraft: open?.kind === 'aircraft' ? open.hex : undefined,
     airport: open?.kind === 'airport' ? open.airport.icao : undefined,
+    flight: open?.kind === 'leg' ? open.id : undefined,
+    callsign: open?.kind === 'callsign' ? open.callsign : undefined,
+    view: open?.kind === 'stats' || open?.kind === 'alerts' ? open.kind : undefined,
   });
   if (hash !== location.hash) history.replaceState(null, '', location.pathname + location.search + hash);
 }

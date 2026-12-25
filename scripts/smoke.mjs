@@ -8,11 +8,12 @@ import { join } from 'node:path';
 import { inflateSync } from 'node:zlib';
 import { launch } from './chromium.mjs';
 
-const port = 4173;
+// Another checkout's run can hold the usual port: SKYTRACE_SMOKE_PORT picks another.
+const port = Number(process.env.SKYTRACE_SMOKE_PORT) || 4173;
 const base = `http://127.0.0.1:${port}`;
 const OLD_API = 'http://old-backend.test'; // answers 404 for /v1/search, as the backend on main does
 const NEW_API = 'http://new-backend.test';
-const shots = join(tmpdir(), 'skytrace-smoke');
+const shots = process.env.SKYTRACE_SMOKE_SHOTS || join(tmpdir(), 'skytrace-smoke');
 
 const server = spawn(process.execPath, ['node_modules/vite/bin/vite.js', 'preview', '--host', '127.0.0.1', '--port', String(port), '--strictPort'], {
   stdio: 'inherit',
@@ -88,6 +89,87 @@ function historyBody(hex) {
   return null;
 }
 
+// ---------- the flight routes, which only the newer pretend backend has
+
+const START = Date.now();
+const MIN = 60_000;
+const place = { LEMD: { icao: 'LEMD', iata: 'MAD', lat: 40.4719, lon: -3.5626 }, LEBL: { icao: 'LEBL', iata: 'BCN', lat: 41.2971, lon: 2.0785 }, EGLL: { icao: 'EGLL', iata: 'LHR', lat: 51.4707, lon: -0.4599 } };
+const VLG_T0 = START - 50 * MIN;
+const VLG_TRACK = [[0, 0, 8], [2, 0, 30], [3, 1800, 160], [8, 12000, 290], [15, 30000, 420], [22, 36000, 450], [34, 36000, 452], [40, 21000, 380], [45, 9000, 250], [49, 1825, 168]];
+function leg(over) {
+  const first = over.first_seen_ms;
+  return {
+    id: `${over.icao}-${first}`, callsign: null, reg: null, type: null, status: 'landed', takeoff_ms: first + MIN, takeoff_observed: true,
+    landed_ms: first + 80 * MIN, landing_observed: true, last_seen_ms: first + 80 * MIN, origin: null, destination: null, max_alt_ft: 36000,
+    distance_km: 506.3, touch_and_goes: 0, last: { lat: 41.2971, lon: 2.0785, alt_ft: 0 }, ...over,
+  };
+}
+const VLG = { icao: '344099', callsign: 'VLG1075', reg: 'EC-LLJ', type: 'A320' };
+const LEGS = [
+  leg({ ...VLG, first_seen_ms: VLG_T0, takeoff_ms: VLG_T0 + 3 * MIN, status: 'airborne', landed_ms: null, landing_observed: false, last_seen_ms: START, origin: place.LEMD, last: { lat: 41.22, lon: 2.05, alt_ft: 1825 } }),
+  leg({ ...VLG, callsign: 'VLG1074', first_seen_ms: VLG_T0 - 6 * 60 * MIN, origin: place.LEBL, destination: place.LEMD }),
+  leg({ ...VLG, first_seen_ms: VLG_T0 - 24 * 60 * MIN, origin: place.LEMD, destination: place.LEBL }),
+  leg({ ...VLG, first_seen_ms: VLG_T0 - 48 * 60 * MIN, takeoff_ms: null, takeoff_observed: false, status: 'lost', landed_ms: null, landing_observed: false, destination: null }),
+];
+const RYR = leg({ icao: '4ca6fb', callsign: 'RYR922', reg: 'EI-DYX', type: 'B738', first_seen_ms: START - 150 * MIN, landed_ms: START - 22 * MIN, last_seen_ms: START - 22 * MIN, origin: place.EGLL, destination: place.LEBL, distance_km: 1147.9 });
+const DEP = leg({ icao: 'aaa005', callsign: 'DEP123', reg: 'EC-DEP', type: 'B738', first_seen_ms: START - 4 * MIN, takeoff_ms: START - 3 * MIN, status: 'airborne', landed_ms: null, landing_observed: false, last_seen_ms: START, origin: place.LEBL });
+const IBE = leg({ icao: '3420cc', callsign: 'IBE04FR', reg: 'EC-IZR', type: 'A320', first_seen_ms: START - 5 * 60 * MIN, landed_ms: START - 250 * MIN, last_seen_ms: START - 250 * MIN, origin: place.LEMD, destination: place.LEBL });
+
+function legBody(id) {
+  const found = [...LEGS, RYR, DEP, IBE].find((l) => l.id === id);
+  if (!found) return null;
+  const from = found.origin ?? place.LEMD;
+  const to = found.destination ?? place.LEBL;
+  const first = found.first_seen_ms;
+  const track = found === LEGS[0] ? VLG_TRACK : [[0, 0, 12], [1, 1500, 150], [6, 16000, 330], [12, 30000, 420], [20, 36000, 450], [28, 36000, 452], [36, 36000, 455], [44, 36000, 455], [52, 36000, 452], [60, 36000, 450], [68, 14000, 300], [74, 6000, 220], [78, 2000, 160], [80, 0, 120]];
+  const end = track[track.length - 1][0];
+  return { now_ms: Date.now(), flight: found, points: track.map(([m, alt, gs]) => [first + m * MIN, from.lat + (m / end) * (to.lat - from.lat), from.lon + (m / end) * (to.lon - from.lon), alt, gs, 70]) };
+}
+
+function flightRoutes(url) {
+  const path = url.pathname;
+  const now = Date.now();
+  let m;
+  if (path === '/v1/emergencies') {
+    const row = { reg: null, type: null, ground: false, track: 95, fix_ms: now - 4000, src: 'adsb.fi', kind: 'adsb', err_m: 100, sources: 1, agree: 1, conflict: false, state: 'moving' };
+    return { now_ms: now, count: 2, aircraft: [
+      { ...row, icao: 'eee001', callsign: 'MAYDAY1', reg: 'EC-EMG', type: 'A320', lat: 41.42, lon: 2.3, alt_ft: 9000, gs_kt: 250, squawk: '7700', emergency: 'general', vert_rate_fpm: -2500 },
+      { ...row, icao: 'eee002', callsign: 'MEDIC2', lat: 48.1, lon: 11.5, alt_ft: 4000, gs_kt: 130, squawk: '1000', emergency: 'lifeguard' },
+    ] };
+  }
+  if (path === '/v1/stats') {
+    const feed = (src, ok, live, extra = {}) => ({ src, ok, last_ok_ms: ok ? now - 9000 : null, failures: 0, last_error: null, last_error_ms: null, next_due_ms: now, live, hour: { hour_ms: now - 20 * MIN, polls: ok ? 88 : 0, errors: 0, fixes: live * 3 }, ...extra });
+    return {
+      now_ms: now, tracked: 30781, live: 7314, airborne: 6064, on_ground: 1250, parked: 17530, flights: { today: 41250, day_start_ms: now - 600 * MIN, airborne: 6040 },
+      feeds: [feed('opensky', true, 810), feed('adsb.fi', true, 6419), feed('adsb.lol', false, 85, { failures: 3, last_error: 'HTTP 429', last_error_ms: now - 30_000, last_ok_ms: now - 12 * MIN, hour: { hour_ms: now, polls: 9, errors: 3, fixes: 700 } }), feed('flyitaly', false, 0)],
+      busiest_window_ms: 3_600_000,
+      busiest_airports: [{ ...place.EGLL, departures: 38, arrivals: 41, movements: 79 }, { ...place.LEMD, departures: 30, arrivals: 22, movements: 52 }, { ...place.LEBL, departures: 12, arrivals: 19, movements: 31 }],
+    };
+  }
+  if ((m = path.match(/^\/v1\/aircraft\/([0-9a-f]{6})\/flights$/))) {
+    const flights = m[1] === '344099' ? LEGS : m[1] === '3420cc' ? [IBE] : [];
+    return { icao: m[1], now_ms: now, count: flights.length, flights };
+  }
+  if ((m = path.match(/^\/v1\/flights\/([0-9a-f]{6}-\d+)$/))) return legBody(m[1]);
+  if ((m = path.match(/^\/v1\/callsign\/([A-Z0-9]+)\/flights$/))) {
+    const tried = m[1] === 'VY1075' ? ['VY1075', 'VLG1075'] : [m[1]];
+    const flights = LEGS.filter((l) => tried.includes(l.callsign));
+    return { callsign: m[1], tried, now_ms: now, count: flights.length, flights };
+  }
+  if ((m = path.match(/^\/v1\/airports\/([A-Z0-9]+)\/board$/))) {
+    if (m[1] !== 'LEBL') return null;
+    return {
+      now_ms: now, airport: place.LEBL, window_ms: 43_200_000, counts: { arrivals: 53, departures: 2, ground: 2 },
+      arrivals: [RYR, LEGS[2]], departures: [DEP, LEGS[1]],
+      ground: [
+        { icao: 'aaa007', callsign: 'TAXI7', reg: 'EC-TAX', type: 'A21N', category: 'A3', state: 'active', lat: 41.3, lon: 2.078, last_seen_ms: now - 3000, gs_kt: 12 },
+        { icao: '3420cc', callsign: 'IBE04FR', reg: 'EC-IZR', type: 'A320', category: 'A3', state: 'parked', lat: 41.2898, lon: 2.0692, since_ms: now - 240 * MIN, last_seen_ms: now - 240 * MIN, flight: IBE },
+      ],
+    };
+  }
+  return undefined;
+}
+
 const calls = [];
 let failPoint = false;
 
@@ -121,6 +203,10 @@ function answer(url) {
     const key = m[1] === 'callsign' ? 'flight' : m[1] === 'reg' ? 'r' : 'hex';
     const ac = LIVE.filter((row) => String(row[key] || '').trim().toUpperCase() === want).map((row) => ({ seen_pos: 2.5, ...row }));
     return json(200, { now, msg: 'No error', total: ac.length, ac });
+  }
+  if (url.origin === NEW_API) {
+    const body = flightRoutes(url);
+    if (body) return json(200, body);
   }
   return json(404, { error: 'not found' });
 }
@@ -204,6 +290,7 @@ try {
   const trail = await page.evaluate(async () => (await window.__map.getSource('trail').getData()).features.length);
   must(trail >= 5, `trail has ${trail} lines`);
   must(page.url().endsWith('/ac/344099'), `link is ${page.url()}`);
+  must(!(await page.isVisible('#p-legs-box')) && !(await page.isVisible('#a-history')) && !(await page.isVisible('#p-squawk-cell')), 'an older backend shows recent flights, flight history or a squawk');
   await page.focus('#p-profile .plots');
   await page.keyboard.press('Home');
   must(((await page.textContent('#p-profile .readout')) || '').includes('On ground'), 'chart cursor did not move to the take-off');
@@ -245,6 +332,7 @@ try {
     must(text.includes(want), `airport panel lacks "${want}": ${text.slice(0, 600)}`);
   }
   must(page.url().includes('/apt/LEBL'), `airport link is ${page.url()}`);
+  must(!(await page.isVisible('#ap-tabs')), 'an older backend shows the tabs of the recorded board');
   await page.waitForFunction(() => (document.querySelector('#ap-note')?.textContent || '').startsWith('Arriving and departing are read'), null, { timeout: 10_000 });
   must(pointCalls().some((c) => Number(c.path.split('/').pop()) >= 40), 'the airport did not widen the request to cover its approaches');
   await shot(page, 'airport');
@@ -254,6 +342,7 @@ try {
   await page.fill('#q', 'vlg1075');
   await page.waitForFunction(() => [...document.querySelectorAll('#hits [role="option"] b')].some((b) => b.textContent === 'VLG1075'), null, { timeout: 10_000 });
   must(calls.some((c) => c.path.startsWith('/v1/search')) && calls.some((c) => c.path === '/v2/callsign/VLG1075'), 'fallback lookups were not made');
+  must(!((await page.textContent('#hits')) || '').includes('Flight number'), 'an older backend offers a flight number history');
   await page.click('#hits [role="option"]');
   await page.waitForFunction(() => document.querySelector('#p-title')?.textContent === 'VLG1075');
   const searchCalls = calls.filter((c) => c.path.startsWith('/v1/search')).length;
@@ -346,8 +435,15 @@ try {
   const moved = pointCalls().slice(before);
   const there = moved.filter((c) => c.path.startsWith('/v2/point/40.47/-3.56/'));
   must(there.length === 1 && moved.length <= 2, `after the move: ${moved.map((c) => c.path)}`);
+  // This page has been open for over a minute on the older backend. Each route it lacks was asked once at most.
+  const asked = (re) => calls.filter((c) => c.origin === OLD_API && re.test(c.path)).map((c) => c.path);
+  must(asked(/^\/v1\/emergencies/).length === 1, `emergencies asked ${asked(/^\/v1\/emergencies/).length} times of a backend without them`);
+  must(asked(/\/flights/).length === 1, `flights asked of a backend without them: ${asked(/\/flights/)}`);
+  must(asked(/\/board|\/v1\/stats|\/v1\/callsign/).length === 0, `asked of a backend without them: ${asked(/\/board|\/v1\/stats|\/v1\/callsign/)}`);
+  must(!(await page.isVisible('#alert')) && !(await page.isVisible('#b-stats')), 'an older backend shows the emergencies mark or the statistics button');
   await page.close();
   ok('a new view is fetched once after the map settles', there[0].path);
+  ok('a backend without the flight routes is asked for each once at most, and their controls stay hidden');
 
   // --- 11. A shared link reopens the aircraft; a wide view asks for a box
   const linked = await open(`/?api=${encodeURIComponent(OLD_API)}#11.00/41.3000/2.0800/ac/344099`);
@@ -425,7 +521,209 @@ try {
   await moving.close();
   ok('aircraft glide between polls, and hold still under prefers-reduced-motion', `${Math.hypot(d.x - c.x, d.y - c.y).toFixed(1)} px in 3 s`);
 
-  // --- 15. Speed with 10,000 simulated aircraft
+  // --- 15. A backend with the flight routes: emergencies and statistics
+  const NEW = `/?api=${encodeURIComponent(NEW_API)}`;
+  const DESK = { width: 1440, height: 900 };
+  const urlEnds = async (p, end) => must(p.url().endsWith(end), `link is ${p.url()}, not …${end}`);
+  const has = (text, wants, where) => {
+    for (const want of wants) must(text.includes(want), `${where} lacks "${want}": ${text.slice(0, 700)}`);
+  };
+  const desk = await open(`${NEW}#11.00/41.3000/2.0800`, DESK);
+  await desk.waitForFunction(() => window.__skytrace.count >= 9, null, { timeout: 15_000 });
+  await desk.waitForSelector('#alert:not([hidden])', { timeout: 10_000 });
+  must((await desk.textContent('#alert')) === '1 emergency', `the mark says "${await desk.textContent('#alert')}"`);
+  must(await desk.isVisible('#b-stats'), 'no statistics button');
+  await desk.click('#alert');
+  await desk.waitForFunction(() => document.querySelectorAll('#e-rows button').length === 2, null, { timeout: 5000 });
+  has(await panelText(desk), ['Emergencies', 'MAYDAY1', 'General emergency', '7700', 'Asking for priority', 'MEDIC2', 'Medical flight'], 'emergencies panel');
+  await urlEnds(desk, '/alerts');
+  await shot(desk, 'alerts');
+  await desk.click('#e-rows button[data-hex="eee001"]');
+  await desk.waitForFunction(() => document.querySelector('#p-title')?.textContent === 'MAYDAY1', null, { timeout: 5000 });
+  text = await panelText(desk);
+  has(text, ['General emergency · squawk 7700', 'Squawk', '7700', 'Vertical rate', '↓ 2,500 ft/min'], 'aircraft in an emergency');
+  must(!text.includes('(est.)'), 'the vertical rate the backend sent is marked as estimated');
+  await desk.waitForTimeout(1600);
+  await shot(desk, 'emergency');
+  ok('emergencies: a mark on the map, a list, and the squawk, emergency and reported vertical rate on the aircraft');
+
+  await desk.click('#b-stats');
+  await desk.waitForSelector('#s-body .cells', { timeout: 5000 });
+  has(await panelText(desk), ['Statistics', 'In the air', '6,064', 'Parked', '17,530', 'Flights today', '41,250', 'Emergencies now: 2', '2 of 3 working', 'OpenSky Network', '6,419 aircraft shown from it', 'failing: HTTP 429', 'last worked 12 min ago', 'not in use', 'Busiest airports, last hour', 'LHR', 'London', '38 left, 41 landed', '79'], 'statistics');
+  await urlEnds(desk, '/stats');
+  await shot(desk, 'stats');
+  ok('statistics: aircraft now, flights today, each feed and the busiest airports');
+
+  // --- 16. The airport board the backend recorded
+  await desk.click('#s-body button[data-key="LEBL"]');
+  await desk.waitForSelector('#ap-tabs:not([hidden])', { timeout: 10_000 });
+  await desk.waitForFunction(() => (document.querySelector('#ap-board')?.textContent || '').includes('Likely on approach'), null, { timeout: 15_000 });
+  has(await panelText(desk), ['Arrivals 53', 'Departures 2', 'Ground 2', 'Likely on approach', 'VLG1075', 'Landed', 'RYR922', 'from LHR · London', 'B738', 'and 51 more'], 'arrivals');
+  await desk.waitForTimeout(1500);
+  await shot(desk, 'board');
+  await desk.locator('#ap-tabs label', { hasText: 'Departures' }).click();
+  await desk.waitForFunction(() => (document.querySelector('#ap-board')?.textContent || '').includes('DEP123'), null, { timeout: 5000 });
+  has(await panelText(desk), ['Departed', 'DEP123', 'in the air', 'VLG1074', 'to MAD · Madrid'], 'departures');
+  must(!(await panelText(desk)).includes('RYR922'), 'the departures tab still lists an arrival');
+  await desk.locator('#ap-tabs label', { hasText: 'Ground' }).click();
+  await desk.waitForFunction(() => (document.querySelector('#ap-board')?.textContent || '').includes('TAXI7'), null, { timeout: 5000 });
+  has(await panelText(desk), ['On the ground', 'TAXI7', 'taxiing', 'IBE04FR', 'parked 4 h 0 min', 'from MAD'], 'ground');
+  await shot(desk, 'board-ground');
+  await desk.click('#ap-board button[data-hex="3420cc"]');
+  await desk.waitForFunction(() => document.querySelectorAll('#p-legs button').length === 1, null, { timeout: 10_000 });
+  has(await panelText(desk), ['IBE04FR', 'Parked since', 'From', 'MAD · Madrid', 'To', 'BCN · Barcelona', 'Took off', 'Landed', 'Recent flights', 'MAD → BCN'], 'parked aircraft with its last flight');
+  ok('airport board: arrivals, departures and aircraft on the ground from the backend, with likely approaches');
+
+  // --- 17. Recent flights, one leg, and its replay
+  await desk.click('#close');
+  await desk.evaluate(() => window.__map.jumpTo({ center: [2.08, 41.3], zoom: 11 }));
+  await desk.waitForFunction(() => window.__skytrace.count >= 9 && !!window.__samplePlane('344099'), null, { timeout: 10_000 });
+  await clickPlane(desk, '344099');
+  await desk.waitForFunction(() => document.querySelectorAll('#p-legs button').length === 4, null, { timeout: 10_000 });
+  has(await panelText(desk), ['VLG1075', 'From', 'MAD · Madrid', 'Took off', 'Time flying', 'Recent flights', 'MAD → —', 'in the air', 'BCN → MAD', 'VLG1074', 'contact lost', 'Flight history'], 'aircraft with recent flights');
+  await desk.waitForSelector('#p-profile svg.plot', { timeout: 10_000 });
+  await shot(desk, 'aircraft-flights');
+  const legId = LEGS[2].id;
+  await desk.click(`#p-legs button[data-leg="${legId}"]`);
+  await desk.waitForSelector('#g-body:not([hidden])', { timeout: 10_000 });
+  await desk.waitForSelector('.ghost', { timeout: 5000 });
+  await urlEnds(desk, `/flight/${legId}`);
+  has(await panelText(desk), ['Landed', 'VLG1075', 'EC-LLJ', 'MAD', 'Madrid', 'BCN', 'Barcelona', 'Took off', '1 h 19 min', '506 km · 273 nm', '36,000 ft', 'Replay', 'Flight profile'], 'flight leg');
+  const legTrail = await desk.evaluate(async () => (await window.__map.getSource('trail').getData()).features.length);
+  must(legTrail >= 5, `the leg's track has ${legTrail} lines`);
+  must((await desk.locator('#g-profile svg.plot').count()) === 2, 'the leg has no altitude and speed charts');
+  const scrubAt = () => desk.evaluate(() => Number(document.querySelector('#r-scrub').value));
+  const ghostAt = () => desk.evaluate(() => {
+    const r = document.querySelector('.ghost svg').getBoundingClientRect();
+    return { x: r.left + r.width / 2, y: r.top + r.height / 2, tag: document.querySelector('.ghost-tag').textContent };
+  });
+  must((await scrubAt()) === 0 && ((await desk.textContent('#r-read')) || '').includes('On ground'), 'the replay does not start at the take-off');
+  await desk.waitForTimeout(1200);
+  const g0 = await ghostAt();
+  must(g0.x > 40 && g0.x < 1440 - 420 && g0.y > 60 && g0.y < 860, `the whole track is not in view: the ghost is at ${JSON.stringify(g0)}`);
+  await desk.click('#r-play');
+  must((await desk.textContent('#r-play')) === 'Pause', 'play did not start');
+  await desk.waitForTimeout(3000);
+  await desk.click('#r-play');
+  const s1 = await scrubAt();
+  // 3 s at 60× is 3 minutes of an 80 minute leg: about 37 of 1000 steps.
+  must(s1 >= 20 && s1 <= 60, `after 3 s of replay at 60× the scrubber is at ${s1}`);
+  const g1 = await ghostAt();
+  must(Math.hypot(g1.x - g0.x, g1.y - g0.y) > 5, 'the ghost aircraft did not move');
+  await desk.waitForTimeout(600);
+  must((await scrubAt()) === s1, 'pause did not stop the replay');
+  await desk.locator('#r-speeds label', { hasText: '240×' }).click();
+  await desk.click('#r-play');
+  await desk.waitForTimeout(2000);
+  await desk.click('#r-play');
+  const s2 = await scrubAt();
+  must(s2 - s1 >= 60 && s2 - s1 <= 140, `2 s at 240× moved the scrubber by ${s2 - s1}`);
+  await desk.evaluate(() => {
+    const scrub = document.querySelector('#r-scrub');
+    scrub.value = '500';
+    scrub.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  const mid = await ghostAt();
+  must(mid.tag.includes('36,000 ft') && mid.tag.includes('kt'), `the ghost's label at the middle is "${mid.tag}"`);
+  must(((await desk.getAttribute('#r-scrub', 'aria-valuetext')) || '').includes('36,000 ft'), 'the scrubber does not say where it is');
+  await desk.focus('#r-scrub');
+  await desk.keyboard.press('ArrowRight');
+  must((await scrubAt()) === 501, 'the arrow keys do not move the scrubber');
+  await shot(desk, 'leg');
+  await desk.evaluate(() => {
+    const scrub = document.querySelector('#r-scrub');
+    scrub.value = '1000';
+    scrub.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  must(((await desk.textContent('#r-read')) || '').includes('On ground'), 'the end of the leg is not on the ground');
+  await desk.click('#r-play');
+  await desk.waitForTimeout(500);
+  await desk.click('#r-play');
+  must((await scrubAt()) < 100, 'play at the end did not start over');
+  ok('recent flights open a leg with its airports, track and profile; replay plays, pauses, changes speed and scrubs', `${legTrail} track lines, steps ${s1} then ${s2}`);
+
+  // --- 18. A flight number across days, from the leg, the aircraft panel and search
+  await desk.click('#g-history');
+  await desk.waitForFunction(() => document.querySelectorAll('#c-rows button').length === 3, null, { timeout: 10_000 });
+  has(await panelText(desk), ['Flight number', 'VLG1075', '3 flights in 30 days', 'MAD → —', 'in the air', 'MAD → BCN', '1 h 19 min', 'EC-LLJ', 'contact lost', 'Open the aircraft flying it now'], 'flight number');
+  must((await desk.locator('#c-rows h3').count()) === 3, 'the flights are not grouped by day');
+  await urlEnds(desk, '/cs/VLG1075');
+  await shot(desk, 'callsign');
+  await desk.click('#c-live');
+  await desk.waitForFunction(() => document.querySelector('#p-title')?.textContent === 'VLG1075' && !document.querySelector('#v-aircraft').hidden, null, { timeout: 10_000 });
+  await desk.click('#a-history');
+  await desk.waitForFunction(() => document.querySelectorAll('#c-rows button').length === 3, null, { timeout: 10_000 });
+  await desk.fill('#q', 'vy 1075');
+  await desk.waitForFunction(() => [...document.querySelectorAll('#hits [role="option"]')].some((li) => li.textContent.includes('VY1075') && li.textContent.includes('history')), null, { timeout: 10_000 });
+  await shot(desk, 'search-flight-number');
+  await desk.keyboard.press('Enter');
+  await desk.waitForFunction(() => document.querySelector('#c-title')?.textContent === 'VY1075' && document.querySelectorAll('#c-rows button').length === 3, null, { timeout: 10_000 });
+  has(await panelText(desk), ['Also looked up as VLG1075'], 'flight number from search');
+  await desk.close();
+  ok('a flight number lists its flights by day, from a leg, an aircraft and the search box');
+
+  // --- 19. Deep links to a leg, a flight number, statistics and emergencies
+  const byLeg = await open(`${NEW}#/flight/${legId}`, DESK);
+  await byLeg.waitForSelector('#g-body:not([hidden])', { timeout: 15_000 });
+  await byLeg.waitForSelector('.ghost', { timeout: 5000 });
+  await byLeg.waitForFunction(() => !window.__map.isMoving() && window.__map.getZoom() > 5, null, { timeout: 10_000 });
+  const fitted = await byLeg.evaluate(() => ({ lat: window.__map.getCenter().lat, zoom: window.__map.getZoom() }));
+  must(fitted.lat > 39 && fitted.lat < 43, `a leg link without a map position did not show the track: ${JSON.stringify(fitted)}`);
+  await shot(byLeg, 'leg-link');
+  await byLeg.evaluate(() => (location.hash = '#/cs/vlg1075'));
+  await byLeg.waitForFunction(() => document.querySelectorAll('#c-rows button').length === 3 && !document.querySelector('.ghost'), null, { timeout: 10_000 });
+  await byLeg.evaluate(() => (location.hash = '#/stats'));
+  await byLeg.waitForSelector('#s-body .cells', { timeout: 10_000 });
+  await byLeg.close();
+  const placed = await open(`${NEW}#6.00/41.0000/0.0000/flight/${legId}`, DESK);
+  await placed.waitForSelector('.ghost', { timeout: 15_000 });
+  must(Math.abs((await placed.evaluate(() => window.__map.getZoom())) - 6) < 0.01, 'a leg link with a map position moved the map');
+  await placed.close();
+  const byAlerts = await open(`${NEW}#/alerts`, DESK);
+  await byAlerts.waitForFunction(() => document.querySelectorAll('#e-rows button').length === 2, null, { timeout: 10_000 });
+  await byAlerts.close();
+  const gone = await open(`${NEW}#/flight/344099-1234567890123`, DESK);
+  await gone.waitForFunction(() => (document.querySelector('#toast')?.textContent || '').includes('not on the server'), null, { timeout: 10_000 });
+  must(!(await gone.isVisible('#panel')), 'a leg the server does not have left its panel open');
+  await gone.close();
+  const oldLink = await open(`/?api=${encodeURIComponent(OLD_API)}#/stats`, DESK);
+  await oldLink.waitForFunction(() => (document.querySelector('#toast')?.textContent || '').includes('no statistics'), null, { timeout: 10_000 });
+  must(!(await oldLink.isVisible('#panel')) && !(await oldLink.isVisible('#b-stats')), 'a statistics link on an older backend left something open');
+  await oldLink.evaluate(() => (location.hash = '#/cs/VLG1075'));
+  await oldLink.waitForFunction(() => (document.querySelector('#toast')?.textContent || '').includes('does not keep flight history'), null, { timeout: 10_000 });
+  must(!(await oldLink.isVisible('#panel')), 'a flight number link on an older backend left its panel open');
+  await oldLink.close();
+  ok('deep links open a leg, a flight number, statistics and emergencies; an older backend says what it lacks');
+
+  // --- 20. The new panels on a phone
+  const PHONE = { width: 390, height: 844 };
+  const sideways = (p) => p.evaluate(() => document.documentElement.scrollWidth - innerWidth);
+  const pLeg = await open(`${NEW}#/flight/${legId}`, PHONE);
+  await pLeg.waitForSelector('.ghost', { timeout: 15_000 });
+  await pLeg.waitForFunction(() => !window.__map.isMoving(), null, { timeout: 10_000 });
+  await pLeg.waitForTimeout(600);
+  must((await sideways(pLeg)) <= 0, 'the leg panel scrolls sideways on a phone');
+  await shot(pLeg, 'phone-leg');
+  await pLeg.click('#grip');
+  await pLeg.evaluate(() => document.querySelector('#g-replay-h').scrollIntoView());
+  await shot(pLeg, 'phone-replay');
+  must(await pLeg.isVisible('#r-play') && await pLeg.isVisible('#r-scrub'), 'the replay controls are not reachable on a phone');
+  await pLeg.close();
+  const pBoard = await open(`${NEW}#11.00/41.3000/2.0800/apt/LEBL`, PHONE);
+  await pBoard.waitForSelector('#ap-tabs:not([hidden])', { timeout: 15_000 });
+  await pBoard.click('#grip');
+  must((await sideways(pBoard)) <= 0, 'the board scrolls sideways on a phone');
+  await shot(pBoard, 'phone-board');
+  await pBoard.evaluate(() => (location.hash = '#/stats'));
+  await pBoard.waitForSelector('#s-body .cells', { timeout: 10_000 });
+  await pBoard.click('#grip');
+  await pBoard.click('#grip');
+  await shot(pBoard, 'phone-stats');
+  must((await sideways(pBoard)) <= 0, 'the statistics scroll sideways on a phone');
+  await pBoard.close();
+  ok('on a phone the leg, the board and the statistics fit the sheet');
+
+  // --- 21. Speed with 10,000 simulated aircraft
   const perf = await open('/?synthetic=10000#1.80/24.0000/12.0000');
   await perf.waitForFunction(() => window.__skytrace.fps > 0, null, { timeout: 15_000 });
   const measured = await perf.evaluate(() => new Promise((resolve) => {

@@ -1,11 +1,11 @@
 import { ApiError, getJson } from './api.ts';
 import { $, h } from './dom.ts';
 import { ageText, altText, title } from './format.ts';
-import { fallbackPaths, hitsFromLookups, hitsFromSearch, searchable, searchAirports, searchPath, type AircraftHit, type Airport } from './search.ts';
+import { fallbackPaths, flightNumberLike, hitsFromLookups, hitsFromSearch, searchable, searchAirports, searchKey, searchPath, type AircraftHit, type Airport } from './search.ts';
 import type { Craft } from './traffic.ts';
 
-type Option = { kind: 'aircraft'; hit: AircraftHit } | { kind: 'airport'; airport: Airport };
-type Handlers = { aircraft: (craft: Craft) => void; airport: (airport: Airport) => void };
+type Option = { kind: 'aircraft'; hit: AircraftHit } | { kind: 'airport'; airport: Airport } | { kind: 'callsign'; callsign: string };
+type Handlers = { aircraft: (craft: Craft) => void; airport: (airport: Airport) => void; callsign: (callsign: string) => void };
 
 /** The search field: a combobox over aircraft the backend holds and the airports bundled with the app. */
 export class SearchBox {
@@ -24,11 +24,14 @@ export class SearchBox {
   private api: string;
   private airports: () => Airport[];
   private on: Handlers;
+  /** True when the backend keeps the flights flown under a callsign, so a flight number can be offered. */
+  private history: () => boolean;
 
-  constructor(api: string, airports: () => Airport[], on: Handlers) {
+  constructor(api: string, airports: () => Airport[], on: Handlers, history: () => boolean) {
     this.api = api;
     this.airports = airports;
     this.on = on;
+    this.history = history;
     const form = $<HTMLFormElement>('#search');
     form.addEventListener('submit', (event) => {
       event.preventDefault();
@@ -88,7 +91,12 @@ export class SearchBox {
     const text = this.input.value.trim();
     if (text.length < 2) return this.close();
     const airports = searchAirports(this.airports(), text, 5);
-    this.options = [...this.hits.map((hit): Option => ({ kind: 'aircraft', hit })), ...airports.map((airport): Option => ({ kind: 'airport', airport }))];
+    const flightNumber = this.history() && flightNumberLike(text) ? searchKey(text) : '';
+    this.options = [
+      ...this.hits.map((hit): Option => ({ kind: 'aircraft', hit })),
+      ...(flightNumber ? [{ kind: 'callsign', callsign: flightNumber } satisfies Option] : []),
+      ...airports.map((airport): Option => ({ kind: 'airport', airport })),
+    ];
     if (this.active >= this.options.length) this.active = -1;
     const rows: HTMLElement[] = [];
     let i = 0;
@@ -106,6 +114,10 @@ export class SearchBox {
       option(title(craft), [craft.reg !== title(craft) ? craft.reg : '', craft.type, where, via ? `flight ${via}` : ''].filter(Boolean).join(' · '), state);
     }
     if (this.pending) rows.push(h('li', { role: 'presentation', class: 'hint', text: 'Searching…' }));
+    if (flightNumber) {
+      rows.push(h('li', { role: 'presentation', class: 'group', text: 'Flight number' }));
+      option(flightNumber, 'Its flights over the last 30 days', 'history');
+    }
     if (airports.length) rows.push(h('li', { role: 'presentation', class: 'group', text: 'Airports' }));
     for (const a of airports) option(a.iata || a.icao, [a.name, a.city].filter(Boolean).join(' · '), a.iata ? a.icao : '');
     if (!this.options.length && !this.pending) rows.push(h('li', { role: 'presentation', class: 'hint', text: `Nothing found for “${text}”.` }));
@@ -159,6 +171,9 @@ export class SearchBox {
     if (option.kind === 'aircraft') {
       this.input.value = title(option.hit.craft);
       this.on.aircraft(option.hit.craft);
+    } else if (option.kind === 'callsign') {
+      this.input.value = option.callsign;
+      this.on.callsign(option.callsign);
     } else {
       this.input.value = option.airport.iata || option.airport.icao;
       this.on.airport(option.airport);
