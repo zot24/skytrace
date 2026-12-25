@@ -1,0 +1,58 @@
+{
+  "callsign": "BA117",
+  "tried": [
+    "BA117",
+    "BAW117",
+    "SHT117"
+  ],
+  "now_ms": 1800184800000,
+  "window_ms": 2592000000,
+  "count": 1,
+  "routes": [
+    {
+      "callsign": "BAW117",
+      "origin": {
+        "icao": "EGLL",
+        "iata": "LHR",
+        "lat": 51.4707,
+        "lon": -0.4599
+      },
+      "destination": {
+        "icao": "KJFK",
+        "iata": "JFK",
+        "lat": 40.6394,
+        "lon": -73.7793
+      },
+      "observations": 2,
+      "last_seen_ms": 1800086460000,
+      "share": 1.0,
+      "predicts": true,
+      "typical_duration_s": 27540,
+      "typical_departure_utc_min": 481,
+      "days_utc": [
+        5,
+        6
+      ],
+      "distance_km": 5539.8
+    }
+  ],
+  "standing_as_of": "2026-10-24",
+  "standing": [
+    {
+      "callsign": "BAW117",
+      "origin": {
+        "icao": "EGLL",
+        "iata": "LHR",
+        "lat": 51.4707,
+        "lon": -0.4599
+      },
+      "destination": {
+        "icao": "KJFK",
+        "iata": "JFK",
+        "lat": 40.6394,
+        "lon": -73.7793
+      },
+      "distance_km": 5539.8
+    }
+  ]
+}

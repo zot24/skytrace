@@ -20,6 +20,7 @@ use crate::feeds::{
 };
 use crate::flight::{self, FlightRow};
 use crate::model::{Icao, Report, SourceId};
+use crate::routes::{self, RouteRow};
 use crate::store::{self, FLIGHT_RETAIN_MS, HOUR_COLUMNS, SEGMENT_RETAIN_MS, STAY_COLUMNS, STAY_RETAIN_MS};
 use crate::tracker::{SourceHourRow, StayRow, Tracker, Write};
 use crate::web;
@@ -181,7 +182,7 @@ impl DurableObject for Hub {
         let mut tracker = Tracker::new();
         #[cfg(feature = "replay")]
         replay::load_clock(&sql, &env);
-        let restored = (|| -> Result<(usize, usize, [usize; 2], usize, usize)> {
+        let restored = (|| -> Result<(usize, usize, [usize; 2], usize, usize, usize)> {
             let added = migrate(&sql)?;
             let stays: Vec<StayRow> =
                 sql.exec(&format!("SELECT {STAY_COLUMNS} FROM stays WHERE ended_ms IS NULL"), None)?.to_array()?;
@@ -197,17 +198,22 @@ impl DurableObject for Hub {
             let today: Vec<Count> =
                 sql.exec(store::COUNT_FLIGHTS_SINCE, vec![(now - now.rem_euclid(DAY_MS)).into()])?.to_array()?;
             let today = today.first().map_or(0, |c| u32::try_from(c.n).unwrap_or(0));
+            // The whole `routes` table, before the legs, which are predicted from it.
+            let learned: Vec<RouteRow> =
+                sql.exec(store::RESTORE_ROUTES, vec![(now - routes::EXPIRE_MS).into()])?.to_array()?;
             let counts = (stays.len(), hours.len(), added, flights.len());
             tracker.restore_open_stays(stays);
             tracker.restore_source_hours(hours, now);
+            tracker.flights.routes.restore(&learned, now);
+            drop(learned);
             tracker.flights.restore(flights, today, now);
             // A leg in the air whose aircraft has parked since, under code that keeps no legs.
             let landed = tracker.land_parked();
             apply(&sql, &landed)?;
-            Ok((counts.0, counts.1, counts.2, counts.3, landed.len()))
+            Ok((counts.0, counts.1, counts.2, counts.3, landed.len(), tracker.flights.routes.len()))
         })();
         match restored {
-            Ok((stays, hours, added, flights, landed)) => {
+            Ok((stays, hours, added, flights, landed, routes)) => {
                 let log = json!({
                     "restored_open_stays": stays,
                     "restored_source_hours": hours,
@@ -215,6 +221,7 @@ impl DurableObject for Hub {
                     "segment_columns_added": added[1],
                     "restored_flights": flights,
                     "flights_landed_parked": landed,
+                    "restored_routes": routes,
                 });
                 console_log!("{}", log)
             }
@@ -346,6 +353,12 @@ impl DurableObject for Hub {
                 let rows = self.flights(&store::flights_of_callsigns(callsigns.len()), binds)?;
                 respond(200, &api::callsign_flights(&self.tracker.borrow(), &callsigns, rows, now))
             }
+            Route::CallsignRoutes { callsigns } => {
+                respond(200, &api::callsign_routes(&self.tracker.borrow(), &callsigns, now))
+            }
+            Route::AirportRoutes { airport, limit } => {
+                respond(200, &api::airport_routes(&self.tracker.borrow(), airport, limit, now))
+            }
             Route::Stats => respond(200, &api::stats(&self.tracker.borrow(), now)),
         }
     }
@@ -394,7 +407,11 @@ impl Hub {
         let mut errors: [Vec<String>; SourceId::COUNT] = std::array::from_fn(|_| Vec::new());
         let mut rows_written = 0;
         let mut flight_writes = 0;
+        let mut route_writes = 0;
         let flight_count = |w: &[Write]| w.iter().filter(|w| matches!(w, Write::UpsertFlight { .. })).count();
+        let route_count = |w: &[Write]| {
+            w.iter().filter(|w| matches!(w, Write::UpsertRoute { .. } | Write::DeleteRoute { .. })).count()
+        };
         let mut cut_short = 0usize;
         for source in slots {
             let i = source.index();
@@ -432,6 +449,7 @@ impl Hub {
             };
             rows_written += apply(&self.state.storage().sql(), &writes)?;
             flight_writes += flight_count(&writes);
+            route_writes += route_count(&writes);
             // The rest of a failing source's round waits for its backoff, and the rest of a
             // source's month waits once its quota is spent.
             if let PollOutcome::Failed { error, .. } = outcome {
@@ -471,6 +489,7 @@ impl Hub {
         let expired = writes.iter().filter(|w| matches!(w, Write::UpsertStay { expired: true, .. })).count();
         rows_written += apply(&self.state.storage().sql(), &writes)?;
         flight_writes += flight_count(&writes);
+        route_writes += route_count(&writes);
         let purged = self.purge(t)?;
         let tracker = self.tracker.borrow();
         #[allow(unused_mut)]
@@ -484,11 +503,14 @@ impl Hub {
             "stationary": api::open_stay_count(&tracker),
             "rows_written": rows_written,
             "flight_writes": flight_writes,
+            "route_writes": route_writes,
+            "routes": tracker.flights.routes.len(),
             "flights_today": tracker.flights.opened_today(t),
             "stays_expired": expired,
             "segments_purged": purged.map(|p| p.0),
             "stays_purged": purged.map(|p| p.1),
             "flights_purged": purged.map(|p| p.2),
+            "routes_purged": purged.map(|p| p.3),
         });
         // The bodies no call took: their sources were not due, or are not enabled.
         #[cfg(feature = "replay")]
@@ -502,9 +524,10 @@ impl Hub {
     }
 
     /// Once per UTC day, deletes the segments, the closed stays and the flight legs that ended
-    /// longer ago than they are kept. Returns the rows each delete wrote, or `None` when it
-    /// already ran today.
-    fn purge(&self, now: i64) -> Result<Option<(usize, usize, usize)>> {
+    /// longer ago than they are kept, and the learned routes not flown for as long, from
+    /// storage and from memory. Returns the rows each delete wrote, or `None` when it already
+    /// ran today.
+    fn purge(&self, now: i64) -> Result<Option<(usize, usize, usize, usize)>> {
         let day = now.div_euclid(DAY_MS);
         if self.purged_day.get() == day {
             return Ok(None);
@@ -514,7 +537,9 @@ impl Hub {
         let segments = sql.exec(store::PURGE_SEGMENTS, vec![(now - SEGMENT_RETAIN_MS).into()])?.rows_written();
         let stays = sql.exec(store::PURGE_STAYS, vec![(now - STAY_RETAIN_MS).into()])?.rows_written();
         let flights = sql.exec(store::PURGE_FLIGHTS, vec![(now - FLIGHT_RETAIN_MS).into()])?.rows_written();
-        Ok(Some((segments, stays, flights)))
+        let learned = sql.exec(store::PURGE_ROUTES, vec![(now - routes::EXPIRE_MS).into()])?.rows_written();
+        self.tracker.borrow_mut().flights.routes.expire(now);
+        Ok(Some((segments, stays, flights, learned)))
     }
 
     /// Makes one call. Also returns the monthly use and quota when the reply reports them.
@@ -664,6 +689,26 @@ fn apply(sql: &SqlStorage, writes: &[Write]) -> Result<usize> {
                     r.last_alt_ft.into(),
                     r.touch_and_goes.into(),
                 ],
+            )?,
+            Write::UpsertRoute { row: r } => sql.exec(
+                store::UPSERT_ROUTE,
+                vec![
+                    r.callsign.as_str().into(),
+                    r.origin.as_str().into(),
+                    r.dest.as_str().into(),
+                    r.seen.into(),
+                    r.weight.into(),
+                    r.last_ms.into(),
+                    r.prev_ms.into(),
+                    r.dur_s.into(),
+                    r.dur_n.into(),
+                    r.dep_min.into(),
+                    r.days.into(),
+                ],
+            )?,
+            Write::DeleteRoute { callsign, origin, dest } => sql.exec(
+                store::DELETE_ROUTE,
+                vec![callsign.as_str().into(), origin.as_str().into(), dest.as_str().into()],
             )?,
             Write::UpsertSourceHour {
                 hour_ms,

@@ -11,6 +11,7 @@ use crate::flight::{self, FlightRow, Flights, GroundRef, Who};
 use crate::fuse::{self, Decision, fuse};
 use crate::model::{Bbox, Class, Fix, Icao, Latest, Report, SourceId, Telemetry, Text};
 use crate::motion::{self, Motion, StayEvent};
+use crate::routes::RouteRow;
 use crate::search::Names;
 use crate::track::{Point, Segment};
 
@@ -74,6 +75,16 @@ pub enum Write {
     UpsertFlight {
         row: Box<FlightRow>,
         renamed: bool,
+    },
+    /// A learned route as it is now. See `routes`.
+    UpsertRoute {
+        row: Box<RouteRow>,
+    },
+    /// A learned route whose only leg flew on after all.
+    DeleteRoute {
+        callsign: String,
+        origin: String,
+        dest: String,
     },
     UpsertSourceHour {
         hour_ms: i64,
@@ -745,11 +756,14 @@ impl Tracker {
         }
         let (legs, held, slack) = self.flights.memory();
         (bytes.legs, bytes.leg_slack) = (held, slack);
+        let (routes, held, slack) = self.flights.routes.memory();
+        bytes.routes = held + slack;
         Memory {
             aircraft: n,
             tracks,
             track_points: points,
             legs,
+            routes,
             sizes: Sizes {
                 craft: size_of::<Craft>(),
                 fix: size_of::<Fix>(),

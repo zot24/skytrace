@@ -1,0 +1,63 @@
+{
+  "now_ms": 1800184800000,
+  "airport": {
+    "icao": "KJFK",
+    "iata": "JFK",
+    "lat": 40.6394,
+    "lon": -73.7793
+  },
+  "window_ms": 43200000,
+  "counts": {
+    "arrivals": 0,
+    "inbound": 1,
+    "departures": 0,
+    "ground": 0
+  },
+  "arrivals": [],
+  "inbound": [
+    {
+      "id": "4ca6fb-1800172800000",
+      "icao": "4ca6fb",
+      "callsign": "BAW117",
+      "reg": "EI-DYX",
+      "type": "B738",
+      "status": "airborne",
+      "first_seen_ms": 1800172800000,
+      "takeoff_ms": 1800172860000,
+      "takeoff_observed": true,
+      "landed_ms": null,
+      "landing_observed": false,
+      "last_seen_ms": 1800184790000,
+      "origin": {
+        "icao": "EGLL",
+        "iata": "LHR",
+        "lat": 51.4707,
+        "lon": -0.4599
+      },
+      "destination": null,
+      "predicted": {
+        "destination": {
+          "icao": "KJFK",
+          "iata": "JFK",
+          "lat": 40.6394,
+          "lon": -73.7793
+        },
+        "source": "learned",
+        "confidence": 1.0,
+        "observations": 2,
+        "distance_remaining_km": 3361.7,
+        "eta_ms": 1800201360000
+      },
+      "max_alt_ft": 36000,
+      "distance_km": 2375.8,
+      "touch_and_goes": 0,
+      "last": {
+        "lat": 46.76536,
+        "lon": -32.31134,
+        "alt_ft": 36000
+      }
+    }
+  ],
+  "departures": [],
+  "ground": []
+}

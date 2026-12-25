@@ -14,7 +14,7 @@ pub const FLIGHT_RETAIN_MS: i64 = SEGMENT_RETAIN_MS;
 
 /// Creates the tables of a new database. An existing table keeps the columns it was made
 /// with, and `migrations` adds the rest.
-pub const SCHEMA: [&str; 5] = [
+pub const SCHEMA: [&str; 6] = [
     "CREATE TABLE IF NOT EXISTS stays (
         icao INTEGER NOT NULL, started_ms INTEGER NOT NULL, lat REAL NOT NULL, lon REAL NOT NULL,
         ground INTEGER NOT NULL, last_seen_ms INTEGER NOT NULL, ended_ms INTEGER, callsign TEXT,
@@ -39,6 +39,14 @@ pub const SCHEMA: [&str; 5] = [
     // every leg of 30 days. It costs one more row written per leg. The boards and the
     // statistics are answered from memory instead, and a start scans the table once.
     "CREATE INDEX IF NOT EXISTS flights_callsign ON flights (callsign, started_ms) WHERE callsign IS NOT NULL",
+    // What the legs that ended taught: one row per callsign, origin and destination, with no
+    // index. Memory answers every question about it, and a start reads it whole. Code from
+    // before it never reads it, so a rollback needs nothing.
+    "CREATE TABLE IF NOT EXISTS routes (
+        callsign TEXT NOT NULL, origin TEXT NOT NULL, dest TEXT NOT NULL, seen INTEGER NOT NULL,
+        weight REAL NOT NULL, last_ms INTEGER NOT NULL, prev_ms INTEGER, dur_s REAL,
+        dur_n INTEGER NOT NULL DEFAULT 0, dep_min REAL NOT NULL, days INTEGER NOT NULL,
+        PRIMARY KEY (callsign, origin, dest)) WITHOUT ROWID",
 ];
 
 /// A table that gained columns after its first schema.
@@ -155,6 +163,26 @@ pub const RESTORE_FLIGHTS: &str = "SELECT icao, started_ms, callsign, reg, type_
 /// How many legs started at or after the time bound, under `n`. It reads the whole table.
 pub const COUNT_FLIGHTS_SINCE: &str = "SELECT count(*) AS n FROM flights WHERE started_ms >= ?";
 
+pub const ROUTE_COLUMNS: &str = "callsign, origin, dest, seen, weight, last_ms, prev_ms, dur_s, dur_n, dep_min, days";
+
+/// Writes a learned route as memory holds it. Binds `ROUTE_COLUMNS` in order.
+pub const UPSERT_ROUTE: &str = "INSERT INTO routes \
+    (callsign, origin, dest, seen, weight, last_ms, prev_ms, dur_s, dur_n, dep_min, days) \
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (callsign, origin, dest) DO UPDATE SET \
+    seen = excluded.seen, weight = excluded.weight, last_ms = excluded.last_ms, prev_ms = excluded.prev_ms, \
+    dur_s = excluded.dur_s, dur_n = excluded.dur_n, dep_min = excluded.dep_min, days = excluded.days";
+
+/// Binds the callsign, the origin and the destination.
+pub const DELETE_ROUTE: &str = "DELETE FROM routes WHERE callsign = ? AND origin = ? AND dest = ?";
+
+/// The routes to put back in memory at a start: those flown since the time bound, now less
+/// `routes::EXPIRE_MS`. It reads the whole table.
+pub const RESTORE_ROUTES: &str = "SELECT callsign, origin, dest, seen, weight, last_ms, prev_ms, dur_s, dur_n, \
+    dep_min, days FROM routes WHERE last_ms >= ?";
+
+/// Binds the time before which a route's last leg makes it old: now less `routes::EXPIRE_MS`.
+pub const PURGE_ROUTES: &str = "DELETE FROM routes WHERE last_ms < ?";
+
 /// The stored track of an aircraft between two times. Binds the address, the end and the start.
 pub const SEGMENTS_BETWEEN: &str = "SELECT started_ms, ended_ms, points, simplifier FROM segments \
     WHERE icao = ? AND started_ms <= ? AND ended_ms >= ? ORDER BY started_ms";
@@ -200,6 +228,7 @@ pub mod testing {
 
     use super::*;
     use crate::flight::FlightRow;
+    use crate::routes::RouteRow;
     use crate::tracker::Write;
 
     pub fn open() -> Connection {
@@ -210,7 +239,7 @@ pub mod testing {
         db
     }
 
-    /// Runs the flight and segment writes, as `shell::apply` does, and skips the rest.
+    /// Runs the flight, route and segment writes, as `shell::apply` does, and skips the rest.
     pub fn apply(db: &Connection, writes: &[Write]) {
         for w in writes {
             match w {
@@ -243,9 +272,43 @@ pub mod testing {
                 Write::UpsertSegment { icao, started_ms, ended_ms, points_json } => {
                     db.execute(UPSERT_SEGMENT, params![icao.0, started_ms, ended_ms, points_json]).unwrap();
                 }
+                Write::UpsertRoute { row: r } => {
+                    db.execute(
+                        UPSERT_ROUTE,
+                        params![
+                            r.callsign, r.origin, r.dest, r.seen, r.weight, r.last_ms, r.prev_ms, r.dur_s, r.dur_n,
+                            r.dep_min, r.days
+                        ],
+                    )
+                    .unwrap();
+                }
+                Write::DeleteRoute { callsign, origin, dest } => {
+                    db.execute(DELETE_ROUTE, params![callsign, origin, dest]).unwrap();
+                }
                 _ => {}
             }
         }
+    }
+
+    /// The stored routes flown since `since_ms`, as a start reads them.
+    pub fn routes(db: &Connection, since_ms: i64) -> Vec<RouteRow> {
+        let mut q = db.prepare(RESTORE_ROUTES).unwrap();
+        let row = |r: &Row| {
+            Ok(RouteRow {
+                callsign: r.get("callsign")?,
+                origin: r.get("origin")?,
+                dest: r.get("dest")?,
+                seen: r.get("seen")?,
+                weight: r.get("weight")?,
+                last_ms: r.get("last_ms")?,
+                prev_ms: r.get("prev_ms")?,
+                dur_s: r.get("dur_s")?,
+                dur_n: r.get("dur_n")?,
+                dep_min: r.get("dep_min")?,
+                days: r.get("days")?,
+            })
+        };
+        q.query_map([since_ms], row).unwrap().map(Result::unwrap).collect()
     }
 
     fn flight(r: &Row) -> rusqlite::Result<FlightRow> {

@@ -141,6 +141,8 @@ pub struct Parts {
     pub legs: usize,
     /// Room the tables of legs hold for legs they do not have.
     pub leg_slack: usize,
+    /// The learned routes, and the room their table holds for routes it does not have.
+    pub routes: usize,
     /// When each feed last polled each cell, and the views.
     pub aim: usize,
     pub accounted: usize,
@@ -157,6 +159,7 @@ impl Parts {
             + self.track_slack
             + self.legs
             + self.leg_slack
+            + self.routes
             + self.aim;
         self
     }
@@ -169,6 +172,8 @@ pub struct Memory {
     pub tracks: usize,
     pub track_points: usize,
     pub legs: usize,
+    /// Learned routes held.
+    pub routes: usize,
     pub sizes: Sizes,
     pub bytes: Parts,
 }

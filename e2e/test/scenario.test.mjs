@@ -154,7 +154,7 @@ describe('a scripted hour, replayed through the Worker', () => {
     const board = await backend.get('/v1/airports/LHR/board');
     assert.equal(board.airport.icao, 'EGLL');
     assert.deepEqual(board.departures.map((l) => [l.icao, l.status]).sort(), [[OLD, 'airborne'], [RYR, 'airborne']]);
-    assert.deepEqual(board.counts, { arrivals: 0, departures: 2, ground: 0 });
+    assert.deepEqual(board.counts, { arrivals: 0, inbound: 0, departures: 2, ground: 0 });
     const stats = await backend.get('/v1/stats');
     assert.deepEqual({ live: stats.live, airborne: stats.airborne, on_ground: stats.on_ground, flights: stats.flights },
       { live: 4, airborne: 4, on_ground: 0, flights: { today: 4, day_start_ms: Date.UTC(2026, 10, 10), airborne: 4 } });

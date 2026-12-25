@@ -156,7 +156,7 @@ describe('the deployed backend, this build on its database, and back again', () 
     assert.deepEqual([ezy.status, ezy.origin.icao, ezy.destination.icao, ezy.landed_ms], ['landed', 'EGKK', 'EGSS', at(62)]);
 
     await current.stop();
-    assert.deepEqual(tables(current), ['flights', 'flights_callsign', 'replay_clock', 'segments', 'source_hours', 'stays']);
+    assert.deepEqual(tables(current), ['flights', 'flights_callsign', 'replay_clock', 'routes', 'segments', 'source_hours', 'stays']);
     assert.deepEqual(columns(current, 'stays').slice(8), ['reg', 'type_code', 'category', 'expired']);
     assert.deepEqual(columns(current, 'segments').slice(4), ['simplifier']);
     assert.deepEqual(sql(current, `SELECT started_ms, simplifier FROM segments WHERE icao = ${parseInt(KLM, 16)} ORDER BY started_ms`), [[at(0), 0], [at(45), 1]]);

@@ -15,6 +15,7 @@ pub mod fuse;
 pub mod mem;
 pub mod model;
 pub mod motion;
+pub mod routes;
 pub mod search;
 pub mod standing;
 pub mod store;
