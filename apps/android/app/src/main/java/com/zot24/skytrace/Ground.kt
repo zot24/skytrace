@@ -13,6 +13,15 @@ const val PARKED_COUNT_ZOOM = 7.0
 /** A parked aircraft this near an airport belongs to that airport's marker. */
 const val PARKED_AIRPORT_NM = 3.0
 
+/** The backend's reach for the same: an aircraft on the ground is at the nearest airport within 7 km. */
+const val COUNTED_AIRPORT_NM = 7.0 / 1.852
+
+/**
+ * How near an aircraft on the ground has to be to an airport to be on that airport's ground. With the backend's
+ * counts it is the backend's reach, so an aircraft it counted at an airport is not drawn as a dot beside it too.
+ */
+fun groundReachNm(counted: Map<String, GroundAirport>?): Double = if (counted != null) COUNTED_AIRPORT_NM else PARKED_AIRPORT_NM
+
 /** Between [GROUND_ZOOM] and [PARKED_EXPAND_ZOOM], parked icons are kept at least this far apart on screen. */
 const val PARKED_GAP_DP = 26.0
 
@@ -37,13 +46,27 @@ internal fun metresPerDp(lat: Double, zoom: Double): Double = 40_075_016.686 * c
  *
  * Aircraft in [pins] (the open one, a followed one, favourites) are always icons. Flying aircraft are never touched, nor
  * taxiing ones from [GROUND_ZOOM] in.
+ *
+ * [counted] is each airport's ground as the backend counted it, by ident, or null when the server does not say. An
+ * airport's count is then the backend's, less the pinned aircraft drawn as icons there, and its marker sits on the
+ * airport: [planes] hold only the 200 parked aircraft nearest the centre of the view, so counting them gave the
+ * airport nearest the centre whole and the others cut, differently as the map moved. An airport the backend counted
+ * gets its marker even when none of its aircraft is among [planes]. An airport it did not list, and every airport
+ * when [counted] is null, counts the aircraft of [planes] as before. Pass null while a filter hides some aircraft
+ * on the ground: the backend counted them all.
  */
-fun collapseParked(planes: List<VisiblePlane>, zoom: Double, pins: Set<String>, airports: AirportGrid): GroundPicture {
+fun collapseParked(
+    planes: List<VisiblePlane>,
+    zoom: Double,
+    pins: Set<String>,
+    airports: AirportGrid,
+    counted: Map<String, GroundAirport>? = null,
+): GroundPicture {
     if (zoom >= PARKED_EXPAND_ZOOM) return GroundPicture(planes, emptyList())
     // Out here a taxiing aircraft is as much a part of the airport as a parked one, and as much of a pile.
     val low = zoom < GROUND_ZOOM
     val parked = planes.filter { it.hex !in pins && if (low) isGrounded(it) else isParked(it) }.sortedBy { it.hex }
-    if (parked.isEmpty()) return GroundPicture(planes, emptyList())
+    if (parked.isEmpty()) return GroundPicture(planes, if (low) countedMarkers(counted, emptySet(), planes, pins, airports) else emptyList())
     val lat0 = parked[0].lat
     val mPerLat = 111_320.0
     val mPerLon = 111_320.0 * cos(Math.toRadians(lat0)).coerceAtLeast(0.05)
@@ -71,17 +94,51 @@ fun collapseParked(planes: List<VisiblePlane>, zoom: Double, pins: Set<String>, 
     val cell = PARKED_CELL_DP * metresPerDp(lat0, zoom)
     val groups = LinkedHashMap<String, MutableList<VisiblePlane>>()
     val names = HashMap<String, String>()
+    val reach = groundReachNm(counted)
     for (plane in parked) {
-        val airport = airports.nearest(plane.lat, plane.lon, PARKED_AIRPORT_NM)
+        val airport = airports.nearest(plane.lat, plane.lon, reach)
         val key = airport?.icao ?: "@${floor(plane.lat * mPerLat / cell).toLong()}:${floor(plane.lon * mPerLon / cell).toLong()}"
         groups.getOrPut(key) { ArrayList(4) }.add(plane)
         if (airport != null) names[key] = airport.icao
     }
-    val markers = groups.map { (key, group) ->
-        ParkedMarker(group.sumOf { it.lat } / group.size, group.sumOf { it.lon } / group.size, group.size, names[key].orEmpty())
+    // An airport the backend counted is drawn from its count, below. The rest are what this list holds of them.
+    val markers = ArrayList<ParkedMarker>(groups.size)
+    for ((key, group) in groups) {
+        val icao = names[key].orEmpty()
+        if (counted != null && icao in counted) continue
+        markers += ParkedMarker(group.sumOf { it.lat } / group.size, group.sumOf { it.lon } / group.size, group.size, icao)
     }
+    markers += countedMarkers(counted, names.values.toSet(), planes, pins, airports)
     val gone = parked.mapTo(HashSet(parked.size * 2)) { it.hex }
     return GroundPicture(planes.filter { it.hex !in gone }, markers)
+}
+
+/**
+ * A marker on each airport the backend counted somebody on the ground at, with that count less the pinned
+ * aircraft there, which are drawn as icons. An airport in [drawn] has aircraft folded into its marker, so it keeps
+ * a marker of at least one even if the backend's count, a few seconds older, has not caught up.
+ */
+private fun countedMarkers(
+    counted: Map<String, GroundAirport>?,
+    drawn: Set<String>,
+    planes: List<VisiblePlane>,
+    pins: Set<String>,
+    airports: AirportGrid,
+): List<ParkedMarker> {
+    if (counted.isNullOrEmpty()) return emptyList()
+    val pinned = HashMap<String, Int>()
+    for (plane in planes) {
+        if (plane.hex !in pins || !isGrounded(plane)) continue
+        val icao = airports.nearest(plane.lat, plane.lon, COUNTED_AIRPORT_NM)?.icao ?: continue
+        pinned[icao] = (pinned[icao] ?: 0) + 1
+    }
+    val markers = ArrayList<ParkedMarker>(counted.size)
+    for (airport in counted.values) {
+        val least = if (airport.icao in drawn) 1 else 0
+        val count = (airport.total - (pinned[airport.icao] ?: 0)).coerceAtLeast(least)
+        if (count > 0) markers += ParkedMarker(airport.lat, airport.lon, count, airport.icao)
+    }
+    return markers
 }
 
 private fun cellKey(row: Long, col: Long): Long = (row shl 32) xor (col and 0xffffffffL)

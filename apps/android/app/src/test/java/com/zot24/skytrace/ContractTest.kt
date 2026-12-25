@@ -43,6 +43,10 @@ class ContractTest {
         assertEquals(51.472914, parked[0].lat, 1e-9)
         assertEquals(now - 240_630L, parked[0].fixAtMs)
         assertEquals("", parked[1].callsign)
+        // Both area replies count Heathrow's ground: three moving in the first, these two parked in the second.
+        val heathrow = GroundAirport("EGLL", 51.4707, -0.4599, parked = 2, moving = 0)
+        assertEquals(listOf(heathrow), parseFeed(fixture("v2_point_parked"), now)!!.ground)
+        assertEquals(listOf(heathrow.copy(parked = 0, moving = 3)), parseFeed(fixture("v2_point"), now)!!.ground)
 
         val one = parseFeed(fixture("v2_hex"), 1_795_826_476_001L)!!.rows.single()
         assertEquals(listOf("4ca6fb", "RYR922", "EI-DYX", "B738"), listOf(one.hex, one.callsign, one.reg, one.typeCode))
@@ -50,6 +54,8 @@ class ContractTest {
         assertEquals("7661", one.squawk)
         assertEquals(-1024.0, one.vertRateFpm!!, 0.0)
         assertEquals("", one.emergency)
+        // A lookup is not an area reply and counts nobody's ground.
+        assertEquals(null, parseFeed(fixture("v2_hex"), 1_795_826_476_001L)!!.ground)
     }
 
     @Test

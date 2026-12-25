@@ -13,13 +13,32 @@ const val LATE_REPLY_MS = 20_000L
  * What the header counts: every aircraft of [planes] inside [view], whether the map draws it as an icon, folds it
  * into a parked marker or thins it out of a crowd. It counts what the map holds, old fixes and resting aircraft
  * included, so a late reply does not empty it while the aircraft are still drawn.
+ *
+ * With [counted], each airport's ground as the backend counted it, the ground is what the airports' markers say:
+ * every counted airport inside [view] adds its count, and an aircraft of [planes] standing at a counted airport, as
+ * [airports] places it, is not counted again. The rows hold only the 200 parked aircraft nearest the centre, so
+ * without this the header said fewer than the markers under it. Pass [counted] only where the map draws airports
+ * as markers: closer in, an airport's stands spill past the edge of the screen and its whole count is too many.
  */
-fun countShown(planes: List<VisiblePlane>, view: ViewBox?): ShownCount {
+fun countShown(
+    planes: List<VisiblePlane>,
+    view: ViewBox?,
+    counted: Map<String, GroundAirport>? = null,
+    airports: AirportGrid? = null,
+): ShownCount {
     var flying = 0
     var ground = 0
+    val known = if (airports == null) null else counted
     for (plane in planes) {
         if (view != null && !inView(view, plane.lat, plane.lon)) continue
-        if (isGrounded(plane)) ground += 1 else flying += 1
+        if (!isGrounded(plane)) {
+            flying += 1
+        } else if (known == null || airports?.nearest(plane.lat, plane.lon, COUNTED_AIRPORT_NM)?.icao !in known) {
+            ground += 1
+        }
+    }
+    if (known != null) {
+        for (airport in known.values) if (view == null || inView(view, airport.lat, airport.lon)) ground += airport.total
     }
     return ShownCount(flying, ground)
 }

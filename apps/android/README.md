@@ -40,6 +40,12 @@ Six things use routes that only a newer Skytrace backend has. Each is left out, 
 | The mark beside Layers while an aircraft declares an emergency, and its list | `/v1/emergencies` | every minute while the app is open |
 | The statistics card in About | `/v1/stats` | once each time About is opened |
 
+A newer backend's area reply also carries `airports`: for each airport in the area, how many aircraft are parked and how many are moving on its ground, counted over every aircraft the backend holds. Below zoom 11, where an airport's ground is one marker, the marker shows that count and sits on the airport, and the header's ground count adds the airports in view. Without the key, from an older backend or adsb.lol, the app counts the rows it was sent, as before; a point reply lists only the 200 parked aircraft nearest its centre, so those counts fall short at a busy airport and change as the map moves. Under a type filter the rows are counted too, since the backend's count is of every type.
+
+A callsign with no letter and no digit other than 0, such as `00000000` or `@@@@@@@@`, is filler from a transponder with none set, and is read as no callsign in every reply.
+
+A tap opens whatever is drawn nearest the finger: an aircraft, an airport's dot, or a ground marker's badge.
+
 ### Expected destinations
 
 A newer backend says where it expects a flight in the air to land, with a landing time. That is a prediction, and the app never shows it as fact: the airport is in gold with "expected" under it, the progress line ends "if it lands at DUB", and the line below says what it rests on, such as "usually flies to DUB · 86% confidence · 12 flights in 30 days" or "published route, confidence not measured". The sources for the route card win in this order, in `flightRoute`:

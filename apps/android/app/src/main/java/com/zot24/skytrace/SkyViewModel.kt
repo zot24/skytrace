@@ -124,6 +124,19 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
     /** No reply for a while: the header says "updating…" and keeps its counts. */
     var updating by mutableStateOf(false)
     private var lastAnswerMs = 0L
+
+    /** Each airport's ground as the last area reply counted it, by ident. Null against a server that does not say. */
+    private var groundCounts: Map<String, GroundAirport>? = null
+
+    /**
+     * [groundCounts] while every aircraft on the ground is on the map. A type filter hides some of those the backend
+     * counted, so under one the markers and the header count the rows again.
+     */
+    private fun countedGround(): Map<String, GroundAirport>? {
+        val chips = typeChips.value
+        // Until the airports are loaded nothing says which airport an aircraft stands at.
+        return groundCounts.takeIf { airports.isNotEmpty() && typeFocus == null && (chips.isEmpty() || chips == setOf(TypeChip.GROUND)) }
+    }
     var selected by mutableStateOf<String?>(null)
     var detail by mutableStateOf<PlaneDetail?>(null)
     /** Null while looking up; [routeLookedUp] tells "unknown" apart from "not asked yet". */
@@ -689,11 +702,13 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
         val inView = fleet.visible(now, padded.south, padded.north, padded.west, padded.east, hex ?: followHex)
         val chips = typeChips.value
         val kept = planesForFrame(inView, chips, typeFocus, held, favourites)
-        shown = countShown(kept, view)
+        val counted = countedGround()
+        // The header says what the airports' markers say, where airports are markers.
+        shown = countShown(kept, view, counted.takeIf { zoom < GROUND_ZOOM }, airportGrid)
         updating = replyIsLate(lastAnswerMs, now)
         val showGround = typeFocus == null && TypeChip.GROUND in chips
         // Parked aircraft are gathered before the crowd is thinned, so a marker's count is every aircraft it stands for.
-        val ground = collapseParked(hideStrayGround(kept, zoom, pins, airportGrid, showGround), zoom, pins, airportGrid)
+        val ground = collapseParked(hideStrayGround(kept, zoom, pins, airportGrid, showGround), zoom, pins, airportGrid, counted)
         val live = spreadGround(thinCrowd(ground.planes, padded, zoom, pins), zoom)
         // A replay draws its own track in place of the live trail, and one more aircraft moving along it.
         val past = replay
@@ -843,6 +858,7 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
             val now = System.currentTimeMillis()
             val rows = withContext(Dispatchers.Default) { SyntheticTraffic.rows(now) }
             acceptFresh(rows, now)
+            groundCounts = null
             applyPendingLink()
             source = "synthetic"
             lastAnswerMs = now
@@ -878,7 +894,11 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
             return AreaResult.Failed(retryAfter)
         }
         val answered = code in 200..299 && !body.stale
-        if (answered) lastAnswerMs = now
+        if (answered) {
+            lastAnswerMs = now
+            // What this server says of the ground now: nothing, from adsb.lol or a backend older than the counts.
+            groundCounts = body.ground?.associateBy { it.icao }
+        }
         if (answered && body.src != "none" && body.rows.isNotEmpty()) {
             acceptFresh(body.rows, now)
             applyPendingLink()
@@ -1150,7 +1170,8 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
         val view = box
         val held = setOfNotNull(selected, followHex)
         val all = if (view == null) fleet.visible(now) else fleet.visible(now, view.south, view.north, view.west, view.east, selected ?: followHex)
-        shown = countShown(planesForFrame(all, typeChips.value, typeFocus, held, favouriteAircraft.value), view)
+        val counted = countedGround().takeIf { view != null && (boxZoom ?: GROUND_ZOOM) < GROUND_ZOOM }
+        shown = countShown(planesForFrame(all, typeChips.value, typeFocus, held, favouriteAircraft.value), view, counted, airportGrid)
         updating = replyIsLate(lastAnswerMs, now)
     }
 
