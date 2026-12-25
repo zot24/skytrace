@@ -664,7 +664,17 @@ impl Flights {
             Status::Landed => f.resumable = false,
             Status::Airborne if f.takeoff_ms.is_some_and(|off| fix.at_ms - off < MIN_AIR_MS) => {}
             Status::Airborne | Status::Lost => {
-                let seen = f.status == Status::Airborne && fix.at_ms - f.known_ms(down_from_ms) <= GAP_MS;
+                let unheard_ms = fix.at_ms - f.known_ms(down_from_ms);
+                if unheard_ms > RECENT_MS {
+                    // Not known to fly for so long that it may have landed and left again
+                    // anywhere since. This ground is not where that leg came down.
+                    if f.status == Status::Airborne {
+                        (f.status, f.resumable, f.predicted) = (Status::Lost, false, None);
+                        out.push(f.write());
+                    }
+                    return;
+                }
+                let seen = f.status == Status::Airborne && unheard_ms <= GAP_MS;
                 if seen {
                     f.add_distance(fix.lat, fix.lon, fix.at_ms, true);
                     f.landed_ms = Some(fix.at_ms);
@@ -748,14 +758,19 @@ impl Flights {
         }
     }
 
-    /// Ends the leg of an aircraft that is found parked on the ground at `(lat, lon)` since
-    /// `since_ms`, when the leg's last fix is older than that. Nobody heard it land: the leg
-    /// ends as `landed`, landing not observed, at the airport it stands at. This is for a
-    /// start: a leg was in the air when this code stopped, and other code, which keeps stays
-    /// and no legs, saw the aircraft park before this code started again.
+    /// Ends the leg of an aircraft whose first stay on the ground after the leg's last fix
+    /// began at `since_ms` at `(lat, lon)`. Nobody heard it land: the leg ends as `landed`,
+    /// landing not observed, at the airport it stood at. This is for a start: a leg was in the
+    /// air when this code stopped, and other code, which keeps stays and no legs, saw the
+    /// aircraft park before this code started again.
+    ///
+    /// Only when the stay began at most `RECENT_MS` after the leg was last known to fly, as a
+    /// `lost` leg is given. After longer the aircraft may have landed unheard and flown on, and
+    /// the stay says nothing about this leg.
     pub fn on_parked(&mut self, icao: Icao, since_ms: i64, lat: f64, lon: f64, out: &mut Vec<Write>) {
+        let down_from_ms = self.down_from_ms;
         let Some(f) = self.current.get_mut(&icao) else { return };
-        if f.status == Status::Landed || since_ms <= f.last_ms {
+        if f.status == Status::Landed || since_ms <= f.last_ms || since_ms - f.known_ms(down_from_ms) > RECENT_MS {
             return;
         }
         f.add_unheard_end(lat, lon, since_ms);
@@ -1175,7 +1190,20 @@ pub(crate) mod tests {
     /// Stores `before`'s legs, and one of another aircraft that opened at `alive_ms`: the
     /// instance before the restart was still running then. Then restarts at `now`.
     fn restarted(before: &Sim, alive_ms: i64, now: i64) -> Sim {
+        restarted_on(before, alive_ms, now, &[])
+    }
+
+    /// A stay of the aircraft as other code left it: `(since, where, on the ground, ended)`.
+    type Stood = (i64, (f64, f64), bool, Option<i64>);
+
+    /// `restarted`, on a database that also holds `stays`, as `Hub::new` starts on it: the
+    /// legs go back, and those whose aircraft stood on the ground since are ended. The
+    /// writes of that are `writes`.
+    fn restarted_on(before: &Sim, alive_ms: i64, now: i64, stays: &[Stood]) -> Sim {
         let db = testing::open();
+        for &(since_ms, at, ground, ended_ms) in stays {
+            testing::stay(&db, i64::from(ICAO.0), since_ms, at, ground, ended_ms);
+        }
         testing::apply(&db, &before.writes);
         let mut other = before.flight_rows().next().unwrap().clone();
         (other.icao, other.started_ms, other.last_ms) = (0x400001, alive_ms, alive_ms);
@@ -1183,6 +1211,9 @@ pub(crate) mod tests {
         let rows = testing::flights(&db, store::RESTORE_FLIGHTS, &[&(now - RECENT_MS)]);
         let mut after = Sim::new();
         after.t.flights.restore(rows, 0, now);
+        after.writes = after.t.land_parked(&testing::stands(&db, now - RECENT_MS));
+        testing::apply(&db, &after.writes);
+        assert_eq!(after.t.land_parked(&testing::stands(&db, now - RECENT_MS)), [], "asked again, it writes nothing");
         after
     }
 
@@ -1225,42 +1256,58 @@ pub(crate) mod tests {
         before.taxi(HEATHROW, T0);
         before.fly(HEATHROW, BARCELONA, T0, TRIP_MIN, 1..60);
         let parked = T0 + (TRIP_MIN + 5) * MIN;
-        let stay = |since_ms: i64, ground: bool| StayRow {
-            icao: i64::from(ICAO.0),
-            started_ms: since_ms,
-            lat: BARCELONA.0,
-            lon: BARCELONA.1,
-            ground: i64::from(ground),
-            last_seen_ms: since_ms + MIN,
-            ended_ms: None,
-            callsign: None,
-            reg: None,
-            type_code: None,
-            category: None,
-            expired: 0,
-        };
-        let start = |stay: StayRow| {
-            let mut after = restarted(&before, T0 + 59 * MIN, parked + 60 * MIN);
-            after.t.restore_open_stays(vec![stay]);
-            after.writes = after.t.land_parked();
-            after
-        };
-        let after = start(stay(parked, true));
+        let start = |stays: &[Stood]| restarted_on(&before, T0 + 59 * MIN, parked + 60 * MIN, stays);
+        let after = start(&[(parked, BARCELONA, true, None)]);
         let row = after.flight_rows().last().unwrap();
         assert_eq!((row.status, row.dest.as_deref(), row.landed_ms), (1, Some("LEBL"), None));
         assert_eq!((row.started_ms, row.origin.as_deref(), row.last_ms), (T0, Some("EGLL"), T0 + MIN));
         let direct = distance_m(HEATHROW.0, HEATHROW.1, BARCELONA.0, BARCELONA.1) / 1000.0;
         assert!((row.dist_km - direct).abs() < 3.0, "{} against {direct}", row.dist_km);
         assert!(!after.latest().resumable);
-        // Asked again, it writes nothing.
-        let mut after = after;
-        assert_eq!(after.t.land_parked(), []);
 
         // A stay from before the leg's last fix says nothing about where the leg went, and
         // neither does one in the air.
-        assert_eq!(start(stay(T0 - MIN, true)).writes, []);
-        assert_eq!(start(stay(parked, false)).writes, []);
-        assert_eq!(start(stay(T0 - MIN, true)).latest().status, Status::Airborne);
+        assert_eq!(start(&[(T0 - MIN, HEATHROW, true, Some(T0))]).writes, []);
+        assert_eq!(start(&[(parked, BARCELONA, false, None)]).writes, []);
+        assert_eq!(start(&[(T0 - MIN, HEATHROW, true, Some(T0))]).latest().status, Status::Airborne);
+    }
+
+    const KENNEDY: (f64, f64) = (40.6394, -73.7793);
+
+    /// The other code ran for three days. Where the aircraft stands now is not where the leg
+    /// it was flying at the rollback came down.
+    #[test]
+    fn a_leg_ends_at_the_first_place_its_aircraft_stood_and_only_soon_after() {
+        let mut before = Sim::new();
+        before.taxi(HEATHROW, T0);
+        before.fly(HEATHROW, BARCELONA, T0, TRIP_MIN, 1..60);
+        let (stopped, now) = (T0 + 59 * MIN, T0 + 3 * DAY_MS);
+        let at_kennedy = (T0 + 2 * DAY_MS, KENNEDY, true, None);
+
+        // It was seen to park at Barcelona, left, and stands at New York since the second day.
+        let barcelona = T0 + (TRIP_MIN + 5) * MIN;
+        let after =
+            restarted_on(&before, stopped, now, &[(barcelona, BARCELONA, true, Some(barcelona + HOUR_MS)), at_kennedy]);
+        let row = after.flight_rows().last().unwrap();
+        assert_eq!((row.status, row.origin.as_deref(), row.dest.as_deref()), (1, Some("EGLL"), Some("LEBL")));
+
+        // Nobody saw it at Barcelona. The stand at New York, two days on, ends nothing, and
+        // neither does hearing it on the ground there: the leg was not seen to land.
+        let mut after = restarted_on(&before, stopped, now, &[at_kennedy]);
+        assert_eq!(after.writes, []);
+        after.feed(fix(now + MIN, KENNEDY, None, 0.0));
+        let rows: Vec<_> = after.flight_rows().map(|r| (r.status, r.dest.clone())).collect();
+        assert_eq!(rows, [(2, None)]);
+        after.feed(fix(now + 2 * MIN, KENNEDY, None, 0.0));
+        assert_eq!(after.flight_rows().count(), 1);
+        let routes = |sim: &Sim| sim.writes.iter().filter(|w| matches!(w, Write::UpsertRoute { .. })).count();
+        assert_eq!(routes(&after), 0, "no route is learned from it");
+
+        // A stand that began within 12 hours of the stop is where it came down.
+        let soon = restarted_on(&before, stopped, now, &[(stopped + RECENT_MS, KENNEDY, true, None)]);
+        assert_eq!(soon.flight_rows().last().unwrap().dest.as_deref(), Some("KJFK"));
+        let late = restarted_on(&before, stopped, now, &[(stopped + RECENT_MS + MIN, KENNEDY, true, None)]);
+        assert_eq!(late.writes, []);
     }
 
     #[test]

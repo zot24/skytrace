@@ -160,6 +160,15 @@ pub const RESTORE_FLIGHTS: &str = "SELECT icao, started_ms, callsign, reg, type_
     status, origin, dest, max_alt_ft, dist_km, last_ms, last_lat, last_lon, last_alt_ft, touch_and_goes \
     FROM flights WHERE status = 0 OR last_ms >= ?";
 
+/// For each leg not seen to land, the first stay on the ground that began after the leg's
+/// last fix, open or closed: where the aircraft came down, if a start finds the leg still in
+/// the air. Binds the time bound of `RESTORE_FLIGHTS`, so it covers the legs put back. It
+/// reads the whole `flights` table and looks each such leg's aircraft up in `stays` by key.
+pub const FIRST_STANDS: &str = "SELECT s.icao AS icao, s.started_ms AS started_ms, s.lat AS lat, s.lon AS lon \
+    FROM flights f JOIN stays s ON s.icao = f.icao AND s.started_ms = \
+    (SELECT min(x.started_ms) FROM stays x WHERE x.icao = f.icao AND x.started_ms > f.last_ms AND x.ground = 1) \
+    WHERE f.status = 0 OR (f.status = 2 AND f.last_ms >= ?)";
+
 /// How many legs started at or after the time bound, under `n`. It reads the whole table.
 pub const COUNT_FLIGHTS_SINCE: &str = "SELECT count(*) AS n FROM flights WHERE started_ms >= ?";
 
@@ -229,7 +238,7 @@ pub mod testing {
     use super::*;
     use crate::flight::FlightRow;
     use crate::routes::RouteRow;
-    use crate::tracker::Write;
+    use crate::tracker::{StandRow, Write};
 
     pub fn open() -> Connection {
         let db = Connection::open_in_memory().unwrap();
@@ -331,6 +340,30 @@ pub mod testing {
             last_alt_ft: r.get("last_alt_ft")?,
             touch_and_goes: r.get("touch_and_goes")?,
         })
+    }
+
+    /// Stores a stay at `at`, as `UPSERT_STAY` does, open when `ended_ms` is `None`.
+    pub fn stay(db: &Connection, icao: i64, started_ms: i64, at: (f64, f64), ground: bool, ended_ms: Option<i64>) {
+        let none = None::<String>;
+        db.execute(
+            UPSERT_STAY,
+            params![icao, started_ms, at.0, at.1, ground, started_ms, ended_ms, none, none, none, none, 0],
+        )
+        .unwrap();
+    }
+
+    /// `FIRST_STANDS`, as a start reads it.
+    pub fn stands(db: &Connection, since_ms: i64) -> Vec<StandRow> {
+        let mut q = db.prepare(FIRST_STANDS).unwrap();
+        let row = |r: &Row| {
+            Ok(StandRow {
+                icao: r.get("icao")?,
+                started_ms: r.get("started_ms")?,
+                lat: r.get("lat")?,
+                lon: r.get("lon")?,
+            })
+        };
+        q.query_map([since_ms], row).unwrap().map(Result::unwrap).collect()
     }
 
     pub fn flights(db: &Connection, sql: &str, binds: &[&dyn ToSql]) -> Vec<FlightRow> {

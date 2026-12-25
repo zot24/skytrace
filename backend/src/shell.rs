@@ -22,7 +22,7 @@ use crate::flight::{self, FlightRow};
 use crate::model::{Icao, Report, SourceId};
 use crate::routes::{self, RouteRow};
 use crate::store::{self, FLIGHT_RETAIN_MS, HOUR_COLUMNS, SEGMENT_RETAIN_MS, STAY_COLUMNS, STAY_RETAIN_MS};
-use crate::tracker::{SourceHourRow, StayRow, Tracker, Write};
+use crate::tracker::{SourceHourRow, StandRow, StayRow, Tracker, Write};
 use crate::web;
 
 /// Counts what the Worker holds, for `/replay/stats`. See `mem`.
@@ -208,7 +208,9 @@ impl DurableObject for Hub {
             drop(learned);
             tracker.flights.restore(flights, today, now);
             // A leg in the air whose aircraft has parked since, under code that keeps no legs.
-            let landed = tracker.land_parked();
+            let stands: Vec<StandRow> =
+                sql.exec(store::FIRST_STANDS, vec![(now - flight::RECENT_MS).into()])?.to_array()?;
+            let landed = tracker.land_parked(&stands);
             apply(&sql, &landed)?;
             Ok((counts.0, counts.1, counts.2, counts.3, landed.len(), tracker.flights.routes.len()))
         })();

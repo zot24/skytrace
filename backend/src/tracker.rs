@@ -123,6 +123,15 @@ pub struct StayRow {
     pub expired: i64,
 }
 
+/// A row of `store::FIRST_STANDS`: where an aircraft first stood on the ground after a leg.
+#[derive(Clone, PartialEq, Debug, Deserialize, Serialize)]
+pub struct StandRow {
+    pub icao: i64,
+    pub started_ms: i64,
+    pub lat: f64,
+    pub lon: f64,
+}
+
 /// A `source_hours` row as read back from storage.
 #[derive(Clone, PartialEq, Debug, Deserialize, Serialize)]
 pub struct SourceHourRow {
@@ -698,22 +707,18 @@ impl Tracker {
         }
     }
 
-    /// After a start put the open stays and the legs back: ends the leg of every aircraft
-    /// that stands parked on the ground since after its leg's last fix. See
+    /// After a start put the legs back: ends each leg whose aircraft stood on the ground
+    /// soon after the leg's last fix. `stands` is `store::FIRST_STANDS`: for each leg not seen
+    /// to land, the first stay on the ground that began after it, open or closed. The stay
+    /// the aircraft is in now would be the wrong one once it has flown on since. See
     /// `Flights::on_parked`.
-    pub fn land_parked(&mut self) -> Vec<Write> {
+    pub fn land_parked(&mut self, stands: &[StandRow]) -> Vec<Write> {
         let mut out = Vec::new();
-        let mut parked: Vec<(Icao, i64, (f64, f64))> = self
-            .crafts
-            .values()
-            .filter_map(|c| match c.motion {
-                Motion::Stationary { anchor, since_ms, ground: true, .. } => Some((c.icao, since_ms, anchor)),
-                _ => None,
-            })
-            .collect();
-        parked.sort_unstable_by_key(|p| p.0);
-        for (icao, since_ms, (lat, lon)) in parked {
-            self.flights.on_parked(icao, since_ms, lat, lon, &mut out);
+        let mut stands: Vec<&StandRow> = stands.iter().collect();
+        stands.sort_unstable_by_key(|s| (s.icao, s.started_ms));
+        for s in stands {
+            let Ok(raw) = u32::try_from(s.icao) else { continue };
+            self.flights.on_parked(Icao(raw), s.started_ms, s.lat, s.lon, &mut out);
         }
         out
     }
