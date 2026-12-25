@@ -217,7 +217,8 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
     private var lastTrail = 0L
     private var lastSavedCamera: String? = null
     private var cameraWritable = false
-    private val http = OkHttpClient.Builder().callTimeout(20, TimeUnit.SECONDS).build()
+    /** Every request of this screen goes through this client. The screenshot tests put one in that answers from memory. */
+    internal var http = OkHttpClient.Builder().callTimeout(20, TimeUnit.SECONDS).build()
     /** The open aircraft's photo and whose it is. Asked for only once the sheet is expanded. See [AircraftPhoto] for the terms. */
     var photo by mutableStateOf<AircraftPhoto?>(null)
     var photoHex by mutableStateOf<String?>(null)

@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -71,8 +72,17 @@ private val Panel = Color(0xEB080B10)
 private val Line = Color(0x1FFFFFFF)
 private val Pill = RoundedCornerShape(14.dp)
 
+/**
+ * The whole screen. [map] draws what is under the header and the sheets: the live map in the app, and a plain
+ * background in the screenshot tests, where MapLibre cannot run.
+ */
 @Composable
-fun SkyScreen(vm: SkyViewModel = viewModel()) {
+fun SkyScreen(
+    vm: SkyViewModel = viewModel(),
+    map: @Composable (modifier: Modifier, onFpsLine: ((String) -> Unit)?, onUserGesture: () -> Unit) -> Unit = { modifier, onFpsLine, onUserGesture ->
+        SkyMap(vm, modifier, onFpsLine = onFpsLine, onUserGesture = onUserGesture)
+    },
+) {
     val favAircraft by vm.favouriteAircraft.collectAsState()
     val favAirports by vm.favouriteAirports.collectAsState()
     var query by remember { mutableStateOf("") }
@@ -141,12 +151,7 @@ fun SkyScreen(vm: SkyViewModel = viewModel()) {
     }
 
     Box(Modifier.fillMaxSize().background(Ink)) {
-        SkyMap(
-            vm,
-            Modifier.fillMaxSize(),
-            onFpsLine = if (showOverlay) ({ fpsLine = it }) else null,
-            onUserGesture = { if (listOpen) hideResults() },
-        )
+        map(Modifier.fillMaxSize(), if (showOverlay) ({ fpsLine = it }) else null) { if (listOpen) hideResults() }
         vm.styleCover?.let { cover ->
             androidx.compose.foundation.Image(
                 cover,
@@ -319,7 +324,10 @@ fun SkyScreen(vm: SkyViewModel = viewModel()) {
                         .fillMaxWidth()
                         .clip(Pill)
                         .background(Color(0xF0080B10))
-                        .border(1.dp, Line, Pill),
+                        .border(1.dp, Line, Pill)
+                        // Eight airports and as many aircraft are taller than a small phone: the list scrolls in place.
+                        .heightIn(max = 300.dp)
+                        .verticalScroll(rememberScrollState()),
                 ) {
                     if (showFavs) {
                         FavouriteBlock(vm, favAirports, favAircraft) { hideResults() }
@@ -334,9 +342,13 @@ fun SkyScreen(vm: SkyViewModel = viewModel()) {
             }
         }
 
+        // The sheet and the credit line get the room under the header and no more: on a short phone a sheet's body
+        // scrolls instead of covering the search box, and the credit line is measured first, so it is never pushed off.
+        val headerBottom = with(LocalDensity.current) { vm.mapInsets.top.toDp() }
         Column(
             Modifier
                 .align(Alignment.BottomCenter)
+                .padding(top = headerBottom)
                 .fillMaxWidth()
                 .onGloballyPositioned {
                     val hidden = it.findRootCoordinates().size.height - it.boundsInRoot().top
@@ -348,15 +360,16 @@ fun SkyScreen(vm: SkyViewModel = viewModel()) {
             val detail = vm.detail
             val airport = vm.airportSheet
             val replay = vm.replay
+            val sheet = Modifier.weight(1f, fill = false)
             when {
-                vm.picker.isNotEmpty() -> PickerSheet(vm)
-                airport != null -> AirportSheet(vm, airport, favAirports.contains(airport.icao))
-                replay != null -> ReplaySheet(vm, replay)
+                vm.picker.isNotEmpty() -> PickerSheet(vm, sheet)
+                airport != null -> AirportSheet(vm, airport, favAirports.contains(airport.icao), sheet)
+                replay != null -> ReplaySheet(vm, replay, sheet)
                 detail != null && vm.detailHidden -> SelectedPill(detail.title, vm::showDetail, vm::closeDetail)
-                detail != null -> FlightSheet(vm, detail, favAircraft.contains(detail.hex))
+                detail != null -> FlightSheet(vm, detail, favAircraft.contains(detail.hex), sheet)
             }
             Spacer(Modifier.height(8.dp))
-            Credits(mapStyle, feedCredit(vm.source), feedLicences(vm.source), radarOn) { about = true }
+            Credits(mapStyle, feedCredit(vm.source), feedLicences(vm.source), radarOn, sheet) { about = true }
         }
 
         // Bottom right, where a thumb reaches, just above whatever the bottom column shows. They stay out of

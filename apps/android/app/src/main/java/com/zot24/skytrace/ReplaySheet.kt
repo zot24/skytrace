@@ -39,7 +39,7 @@ import java.util.Locale
  * pause, and the speed. The track and the moving aircraft are on the map. Closing it brings the live sheet back.
  */
 @Composable
-fun ReplaySheet(vm: SkyViewModel, replay: Replay) {
+fun ReplaySheet(vm: SkyViewModel, replay: Replay, modifier: Modifier = Modifier) {
     val play = vm.playback ?: return
     val leg = replay.leg
     // The clock runs only while playing and while this sheet is on screen: see playedMs for the app in the background.
@@ -58,7 +58,7 @@ fun ReplaySheet(vm: SkyViewModel, replay: Replay) {
     val frame = vm.replayFrame()
     val readout = frame?.let { playbackReadout(it) }
     val clock = remember { SimpleDateFormat("HH:mm", Locale.US) }
-    SwipeSheet("replay-${leg.id}", onDismiss = { vm.closeReplay() }) {
+    SwipeSheet("replay-${leg.id}", onDismiss = { vm.closeReplay() }, modifier = modifier) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text(
                 "Replay · ${leg.callsign.ifBlank { leg.reg.ifBlank { leg.hex.uppercase(Locale.US) } }}",
