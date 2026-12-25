@@ -9,6 +9,10 @@ const val HIGH_ZOOM_PUSH_MS = 50L
 const val PLANE_LAYER_ID = "plane-symbols"
 const val HIT_HALF_DP = 32f
 const val GROUND_SPREAD_DP = 40.0
+/** The furthest a fanned-out parked aircraft is drawn from where it stands, in metres: about the width of an apron. */
+const val GROUND_SPREAD_MAX_M = 250.0
+/** How near the finger an icon's centre has to be for the tap to be on that icon: about half a drawn aircraft. */
+const val HIT_ON_ICON_DP = 14f
 
 data class PlaneHit(val hex: String, val x: Float, val y: Float)
 
@@ -98,10 +102,18 @@ class DrawnIndex {
     }
 }
 
+/**
+ * The aircraft a tap at [tapX], [tapY] means, nearest first. A finger is wider than an icon, so anything drawn within
+ * [halfPx] either way is a candidate, and so is what the map itself found there, [queried]. They are not all meant:
+ * the nearest one is, and with it only those whose centres lie within [onIconPx] of the finger or of that nearest
+ * one, which are drawn on top of each other and cannot be told apart by a tap. An icon standing clear beside the
+ * tapped one is left out, however near.
+ */
 fun planesInHitBox(
     tapX: Float,
     tapY: Float,
     halfPx: Float,
+    onIconPx: Float,
     rendered: List<PlaneHit>,
     queried: List<PlaneHit>,
 ): List<PlaneHit> {
@@ -125,7 +137,15 @@ fun planesInHitBox(
         val dy = hit.y - tapY
         dx * dx + dy * dy
     }
-    return hits
+    val nearest = hits.firstOrNull() ?: return hits
+    val reach = onIconPx * onIconPx
+    return hits.filter { hit ->
+        val fx = hit.x - tapX
+        val fy = hit.y - tapY
+        val nx = hit.x - nearest.x
+        val ny = hit.y - nearest.y
+        fx * fx + fy * fy <= reach || nx * nx + ny * ny <= reach
+    }
 }
 
 fun routeSignature(route: List<List<Pair<Double, Double>>>): Int {

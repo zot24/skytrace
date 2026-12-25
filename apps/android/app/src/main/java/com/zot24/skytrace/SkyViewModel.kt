@@ -1541,6 +1541,10 @@ private fun thin(planes: List<VisiblePlane>, view: ViewBox, pins: Set<String>): 
 /**
  * Parked planes closer than [GROUND_SPREAD_DP] on screen are fanned out on a small ring around their centre,
  * so a busy apron shows separate icons instead of one blob. Zoomed out, they stay on the real position.
+ * No icon is drawn further from where the aircraft stands than [GROUND_SPREAD_DP] on screen or
+ * [GROUND_SPREAD_MAX_M] on the ground, whichever is less: a ring for a whole terminal would be wide enough to put
+ * aircraft on the far side of a runway, or in the bay beside it. Where that bound is small against the icons, as
+ * it is until the map is zoomed well into the airport, the icons overlap and a tap lists them.
  */
 fun spreadGround(planes: List<VisiblePlane>, zoom: Double): List<VisiblePlane> {
     if (zoom < GROUND_ZOOM) return planes
@@ -1562,10 +1566,19 @@ fun spreadGround(planes: List<VisiblePlane>, zoom: Double): List<VisiblePlane> {
             val angle = 2 * PI * i / group.size
             val dLat = radiusM * cos(angle) / 111_320.0
             val dLon = radiusM * sin(angle) / (111_320.0 * cos(Math.toRadians(lat)).coerceAtLeast(0.2))
-            moved[plane.hex] = plane.copy(lat = lat + dLat, lon = lon + dLon)
+            moved[plane.hex] = towards(plane, lat + dLat, lon + dLon, minOf(gapM, GROUND_SPREAD_MAX_M))
         }
     }
     return if (moved.isEmpty()) planes else planes.map { moved[it.hex] ?: it }
+}
+
+/** [plane] drawn at [lat], [lon], or as far that way as [maxM] metres from where it is. */
+private fun towards(plane: VisiblePlane, lat: Double, lon: Double, maxM: Double): VisiblePlane {
+    val there = plane.copy(lat = lat, lon = lon)
+    val far = metres(plane, there)
+    if (far <= maxM) return there
+    val part = maxM / far
+    return plane.copy(lat = plane.lat + (lat - plane.lat) * part, lon = plane.lon + (lon - plane.lon) * part)
 }
 
 private fun metres(a: VisiblePlane, b: VisiblePlane): Double {
@@ -1597,6 +1610,10 @@ private fun angleGap(a: Double, b: Double): Double {
     return d
 }
 
+/**
+ * What the live positions [near] an [airport] suggest, where the backend has no board for it. On its ground: slow
+ * or low within 4 nm. Arriving or departing: in the air within 40 nm and below 14,000 ft, heading to or from it.
+ */
 fun classifyTraffic(airport: Airport, near: List<VisiblePlane>): AirportTraffic {
     val numbers = java.text.NumberFormat.getIntegerInstance(Locale.US)
     val departures = ArrayList<TrafficRow>()
@@ -1615,6 +1632,8 @@ fun classifyTraffic(airport: Airport, near: List<VisiblePlane>): AirportTraffic 
             ground += row
             continue
         }
+        // On the ground and not here: it stands at another field, LaGuardia seen from JFK, and is none of this one's traffic.
+        if (isOnGround(plane.altFt, plane.gsKt)) continue
         if (nm > 40.0 || plane.altFt > 14_000) continue
         val toField = bearing(plane.lat, plane.lon, airport.lat, airport.lon)
         if (angleGap(plane.trackDeg, toField) < 50.0) arrivals += row

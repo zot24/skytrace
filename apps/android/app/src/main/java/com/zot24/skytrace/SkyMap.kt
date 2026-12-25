@@ -400,7 +400,7 @@ fun SkyMap(
                         val screen = map.projection.toScreenLocation(LatLng(latitude, longitude))
                         rendered.add(PlaneHit(hex, screen.x, screen.y))
                     }
-                    val hits = planesInHitBox(tapX, tapY, half, rendered, queried)
+                    val hits = planesInHitBox(tapX, tapY, half, HIT_ON_ICON_DP * mapView.resources.displayMetrics.density, rendered, queried)
                     if (hits.isNotEmpty()) {
                         vm.onPlaneHit(hits.map { it.hex }, System.currentTimeMillis())
                     } else {

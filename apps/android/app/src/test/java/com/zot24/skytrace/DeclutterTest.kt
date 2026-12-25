@@ -94,4 +94,20 @@ class DeclutterTest {
         val planes = listOf(plane("a", 40.6413, -73.7781, 0.0, 0.0), plane("b", 40.6413, -73.7781, 0.0, 0.0))
         assertEquals(planes, spreadGround(planes, 6.0))
     }
+
+    /** Twenty aircraft at one terminal, seen from far enough out that a ring with room for all would reach the bay. */
+    @Test
+    fun aFannedOutPlaneStaysNearWhereItStands() {
+        val terminal = (0 until 20).map { plane("t%02d".format(it), 40.6413 + it * 2e-4, -73.7781 - it * 2e-4, altFt = 0.0, gsKt = 0.0) }
+        for (zoom in listOf(11.0, 12.5, 14.0, 16.0)) {
+            val gapM = GROUND_SPREAD_DP * 40_075_016.686 * Math.cos(Math.toRadians(40.6413)) / (512.0 * Math.pow(2.0, zoom))
+            val most = minOf(gapM, GROUND_SPREAD_MAX_M)
+            val out = spreadGround(terminal, zoom).associateBy { it.hex }
+            for (was in terminal) {
+                val now = out.getValue(was.hex)
+                val metres = distanceNm(was.lat, was.lon, now.lat, now.lon) * 1852.0
+                assertTrue("${was.hex} at zoom $zoom drawn $metres m away", metres <= most * 1.01)
+            }
+        }
+    }
 }
