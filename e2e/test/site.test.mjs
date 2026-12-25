@@ -96,11 +96,26 @@ describe('the deployed build serves the site and the API from one origin', () =>
     }
   });
 
-  it('opens the app for a link to an unknown page, but not for a missing file', async () => {
-    const page = await backend.fetch('/flight/4ca6fb', { headers: HTML });
-    assert.deepEqual(head(page), { status: 200, type: 'text/html; charset=utf-8', cache: 'no-cache' });
-    assert.ok((await page.text()).startsWith('<!doctype html>'));
-    for (const [route, headers] of [['/assets/index-gone.js', HTML], ['/favicon.ico', HTML], ['/flight/4ca6fb', { accept: 'application/json' }]]) {
+  it('opens the app for a link to an unknown page, with every file the page links, but not for a missing file', async () => {
+    const index = readFileSync(path.join(dist, 'index.html'), 'utf8');
+    const linked = [...index.matchAll(/(?:src|href)="(\.\/[^"]+)"/g)].map((m) => m[1]);
+    assert.ok(linked.length >= 3, 'the page links its files relatively');
+    for (const route of ['/flight/4ca6fb', '/about/', '/about', '/index.html/x']) {
+      // The page is not served under the path, where its links would miss: the browser is sent to /.
+      const first = await backend.fetch(route, { headers: HTML, redirect: 'manual' });
+      assert.equal(first.status, 302, route);
+      assert.equal(first.headers.get('location'), '/', route);
+      assert.equal(first.headers.get('cache-control'), 'no-store', route);
+      const page = await backend.fetch(route, { headers: HTML });
+      assert.deepEqual(head(page), { status: 200, type: 'text/html; charset=utf-8', cache: 'no-cache' }, route);
+      assert.equal(await page.text(), index, route);
+      for (const link of linked) {
+        const file = await backend.fetch(new URL(link, page.url).pathname);
+        assert.equal(file.status, 200, `${link} of the page that ${route} opens`);
+        await file.arrayBuffer();
+      }
+    }
+    for (const [route, headers] of [['/assets/index-gone.js', HTML], ['/flight/assets/index-gone.js', HTML], ['/favicon.ico', HTML], ['/flight/4ca6fb', { accept: 'application/json' }]]) {
       assert.deepEqual(head(await backend.fetch(route, { headers })), notFound, route);
     }
     assert.deepEqual(head(await backend.fetch('/', { method: 'POST', headers: HTML })), notFound, 'POST /');

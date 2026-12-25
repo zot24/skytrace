@@ -23,28 +23,37 @@ pub fn is_api(path: &str) -> bool {
     API_ROOTS.contains(&first)
 }
 
-/// The file to send for `GET path`, if any.
+/// What `GET path` gets from the site.
+#[derive(Debug, PartialEq)]
+pub enum Found<'a> {
+    File(&'a Asset),
+    /// A redirect to `/`.
+    Home,
+}
+
+/// What to send for `GET path`, if anything.
 ///
-/// `/` is the page. Any other path is a file only by its exact name. The page also answers a
-/// path that names no file when the client asks for HTML and the last part has no extension:
-/// a link someone typed or shortened still opens the app, and the app reads the rest from the
-/// fragment. A missing script or image stays a `404`, so a stale page fails loudly instead of
-/// parsing HTML as JavaScript.
-pub fn find<'a>(assets: &'a [Asset], path: &str, accept: Option<&str>) -> Option<&'a Asset> {
+/// `/` is the page. Any other path is a file only by its exact name. A path that names no file
+/// is sent to `/` when the client asks for HTML and the last part has no extension, so a link
+/// someone typed or shortened still opens the app. The page is never served under such a path:
+/// it links its files relatively, so at `/flight/x` or `/about/` the browser would ask for
+/// `/flight/assets/...` and the app would not start. A missing script or image stays a `404`,
+/// so a stale page fails loudly instead of parsing HTML as JavaScript.
+pub fn find<'a>(assets: &'a [Asset], path: &str, accept: Option<&str>) -> Option<Found<'a>> {
     if is_api(path) {
         return None;
     }
     let name = path.trim_start_matches('/');
-    let get = |name: &str| assets.iter().find(|a| a.path == name);
+    let get = |name: &str| assets.iter().find(|a| a.path == name).map(Found::File);
     if name.is_empty() {
         return get(INDEX);
     }
-    if let Some(asset) = get(name) {
-        return Some(asset);
+    if let Some(file) = get(name) {
+        return Some(file);
     }
     let last = name.rsplit('/').next().unwrap_or("");
     let wants_html = accept.is_some_and(|a| a.to_ascii_lowercase().contains("text/html"));
-    if wants_html && !last.contains('.') { get(INDEX) } else { None }
+    (wants_html && !last.contains('.') && get(INDEX).is_some()).then_some(Found::Home)
 }
 
 /// Vite puts a content hash in every name under `assets/`, so those never change and are kept
@@ -100,8 +109,12 @@ mod tests {
     ];
     const HTML: Option<&str> = Some("text/html,application/xhtml+xml,*/*;q=0.8");
 
+    /// The file's name, or `-> /` for the redirect.
     fn found(path: &str, accept: Option<&str>) -> Option<&'static str> {
-        find(SITE, path, accept).map(|a| a.path)
+        find(SITE, path, accept).map(|f| match f {
+            Found::File(a) => a.path,
+            Found::Home => "-> /",
+        })
     }
 
     #[test]
@@ -113,9 +126,11 @@ mod tests {
     }
 
     #[test]
-    fn the_page_answers_a_navigation_to_an_unknown_path() {
-        assert_eq!(found("/flight/4ca6fb", HTML), Some("index.html"));
-        assert_eq!(found("/about/", HTML), Some("index.html"));
+    fn a_navigation_to_an_unknown_path_is_sent_to_the_root() {
+        // Never the page itself: its relative links would resolve under the path.
+        for path in ["/flight/4ca6fb", "/about/", "/about", "/index.html/x"] {
+            assert_eq!(found(path, HTML), Some("-> /"), "{path}");
+        }
     }
 
     #[test]

@@ -88,8 +88,17 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
     let method = req.method();
     if matches!(method, Method::Get | Method::Head) {
         let accept = req.headers().get("accept")?;
-        if let Some(asset) = web::find(web::ASSETS, &path, accept.as_deref()) {
-            return file(asset, method == Method::Head, req.headers().get("if-none-match")?.as_deref());
+        match web::find(web::ASSETS, &path, accept.as_deref()) {
+            Some(web::Found::File(asset)) => {
+                return file(asset, method == Method::Head, req.headers().get("if-none-match")?.as_deref());
+            }
+            Some(web::Found::Home) => {
+                let headers = Headers::new();
+                headers.set("location", "/")?;
+                headers.set("cache-control", "no-store")?;
+                return Ok(Response::empty()?.with_status(302).with_headers(headers));
+            }
+            None => {}
         }
     }
     respond(404, &json!({ "error": "not found" }))

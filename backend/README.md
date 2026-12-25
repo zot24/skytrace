@@ -352,7 +352,7 @@ The Worker serves the web app at `/`, so one origin has the site and the API, an
 | `GET /assets/...` | a file Vite named by its content hash, `public, max-age=31536000, immutable` |
 | `GET /sw.js` | the service worker, `no-cache` |
 | `GET` of any other file of the build: icons, manifest, `airports.json` | the file, `public, max-age=3600` |
-| `GET` of a path that is no file, has no extension in its last part, and asks for `text/html` | the page: the app reads its link from the fragment, so a mistyped path still opens it |
+| `GET` of a path that is no file, has no extension in its last part, and asks for `text/html` | `302` to `/`, so a mistyped path still opens the app. The page links its files relatively and would not load under another path |
 | anything else outside the API, and every method but `GET` and `HEAD` | `404` with `{"error": "not found"}` |
 | anything under `/v1`, `/v2` or `/health` | the API, never the page |
 
