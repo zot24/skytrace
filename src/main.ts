@@ -7,12 +7,13 @@ import { renderProfile } from './chart.ts';
 import { apiBase } from './config.ts';
 import { $, h, s } from './dom.ts';
 import { emergencyLabel, isDistress } from './emergency.ts';
+import { airportRouteMap, callsignRouteMap, distanceText, expectFacts, expectShort, inboundBasis, kmBetween, NO_ROUTES, progress, publishedOnly, routeBounds, routeDetail, tallyText, type RouteMap } from './expect.ts';
 import { climbRate, flightFacts, latestFlight, localClock, localDay, parkedFact, parseHistory, span, type Flight, type TimedPoint } from './flight.ts';
 import { ageText, altText, headingText, rateText, speedText, title } from './format.ts';
 import {
-  boardPath, callsignPath, EMERGENCIES_PATH, flightsPath, groupByDay, historyPath, legFacts, legPath, legSpan, parseBoard, parseCallsignLegs, parseEmergencies,
-  parseLegs, parseLegTrack, parseStats, routeText, STATS_PATH, STATUS_LABEL,
-  type AirportBoard, type CallsignLegs, type Fact, type GroundRow, type Leg, type LegTrack, type Place, type Stats,
+  airportRoutesPath, boardPath, callsignPath, callsignRoutesPath, EMERGENCIES_PATH, flightsPath, groupByDay, historyPath, legFacts, legPath, legSpan, parseAirportRoutes, parseBoard,
+  parseCallsignLegs, parseCallsignRoutes, parseEmergencies, parseLegs, parseLegTrack, parseStats, routeText, STATS_PATH, STATUS_LABEL,
+  type AirportBoard, type AirportRoutes, type CallsignLegs, type CallsignRoutes, type Fact, type GroundRow, type Leg, type LegTrack, type Place, type Stats,
 } from './legs.ts';
 import { advance, DEFAULT_SPEED, fromStep, REPLAY_SPEEDS, replayAt, toStep } from './replay.ts';
 import { distanceNm, MAX_POINT_NM, queryPath, sameQuery, viewQuery, type ViewQuery } from './geo.ts';
@@ -45,7 +46,7 @@ type Open =
   | { kind: 'stats' }
   | { kind: 'alerts' }
   | null;
-type BoardTab = 'arrivals' | 'departures' | 'ground';
+type BoardTab = 'arrivals' | 'departures' | 'ground' | 'routes';
 
 const started = performance.now();
 const api = apiBase(location.search, import.meta.env.VITE_SKYTRACE_API as string | undefined, import.meta.env.DEV, location.origin);
@@ -59,6 +60,7 @@ const LOOKUP_EVERY_MS = 15_000;
 /** How often the open board, the statistics, the emergencies and a leg still in the air are read again. */
 const SLOW_EVERY_MS = 60_000;
 const LEGS_EVERY_MS = 5 * 60_000;
+const ROUTES_EVERY_MS = 10 * 60_000;
 const SCRUB_STEPS = 1000;
 const GREY = '#93a0b2';
 const GREEN = '#7cf29a';
@@ -88,7 +90,7 @@ let lookupAt = 0;
  * again, and what it would have filled is hidden. `routes` turns true once one of them answers, which
  * is when the buttons that lead to the others are shown.
  */
-const gone = { flights: false, callsign: false, emergencies: false, stats: false };
+const gone = { flights: false, callsign: false, emergencies: false, stats: false, airportRoutes: false, callsignRoutes: false };
 /** Airports the backend answered 404 for: it is older, or the airport is not in its table. */
 const noBoard = new Set<string>();
 let routes = false;
@@ -101,6 +103,13 @@ let legsAt = 0;
 let board: AirportBoard | null = null;
 let boardAt = 0;
 let boardTab: BoardTab = 'arrivals';
+/** Where the open airport's departures were heard to land. Null until read, and on a backend without the route. */
+let apRoutes: AirportRoutes | null = null;
+let apRoutesAt = 0;
+/** What the open flight number usually flew. Null until read, and on a backend without the route. */
+let csRoutes: CallsignRoutes | null = null;
+/** What the route lines on the map were made from, so they are made again only when it changes. */
+let routeMapOf: object | null = null;
 let alerts: Craft[] = [];
 let alertsAt = 0;
 let alertsOkAt = 0;
@@ -416,8 +425,16 @@ function show(next: Open) {
   const hex = next?.kind === 'aircraft' ? next.hex : null;
   layer.selected = hex;
   store.pin(hex);
-  if (next?.kind !== 'airport') board = null;
-  if (next?.kind !== 'callsign') callsignLegs = null;
+  if (next?.kind !== 'airport') {
+    board = null;
+    apRoutes = null;
+    apRoutesAt = 0;
+  }
+  if (next?.kind !== 'callsign') {
+    callsignLegs = null;
+    csRoutes = null;
+  }
+  paintRouteMap();
   if (next?.kind !== 'leg') {
     stopReplay();
     ghost?.marker.remove();
@@ -482,6 +499,8 @@ async function lookupParked(hex: string): Promise<Craft | null> {
 function selectAirport(airport: Airport, fly: boolean) {
   show(null);
   show({ kind: 'airport', airport });
+  // The routes are read after the board: until then the tab is not there to stay on.
+  if (boardTab === 'routes') setBoardTab('arrivals');
   if (fly) flyTo(airport.lat, airport.lon, Math.max(map?.getZoom() ?? 0, 10));
   else if (!syntheticCount) schedule(0);
   paintAirport();
@@ -605,6 +624,48 @@ function paintAircraft() {
     host.dataset.text = text;
     host.replaceChildren(...facts.map((f) => h('div', null, h('dt', { text: f.label }), h('dd', { text: f.value }))));
   }
+  // What is left is measured from where the aircraft is now, as the backend measures it from its last fix.
+  const to = leg?.predicted?.destination;
+  paintExpect($('#p-expect'), leg, to ? kmBetween(p.lat, p.lon, to.lat, to.lon) : 0, now);
+}
+
+/**
+ * The "expected" box of a flight in the air: where it is expected to land, how much of the way is
+ * behind it, when it should land and what the guess rests on. Hidden when the backend predicts
+ * nothing, as an older one never does. It stands apart from the observed facts and says it is a prediction.
+ */
+function paintExpect(host: HTMLElement, leg: Leg | null, remainingKm: number, now: number) {
+  const p = leg?.predicted ?? null;
+  host.hidden = !p || !leg;
+  if (!p || !leg) {
+    host.dataset.text = '';
+    return;
+  }
+  const facts = expectFacts(p, remainingKm, now, placeName);
+  const done = progress(leg, p.destination, remainingKm);
+  const pct = done === null ? null : Math.round(done * 100);
+  const text = [leg.id, pct, ...facts.map((f) => f.label + f.value)].join('|');
+  if (host.dataset.text === text) return;
+  host.dataset.text = text;
+  const hadFocus = host.contains(document.activeElement);
+  const airport = airportByIcao.get(p.destination.icao);
+  const to = placeCode(p.destination);
+  const parts = [
+    h('p', { class: 'eyebrow' }, h('span', { class: 'badge', 'data-state': 'expected', text: 'Expected' }), h('span', { text: 'a prediction, not a schedule' })),
+    h('div', { class: 'expect-line' },
+      h('b', { text: placeCode(leg.origin) || '—' }),
+      pct === null
+        ? h('i', { class: 'meter none', 'aria-hidden': 'true' })
+        : h('div', { class: 'meter', role: 'progressbar', 'aria-valuemin': 0, 'aria-valuemax': 100, 'aria-valuenow': pct, 'aria-label': `Share of the way to ${to} flown, if it lands there`, style: `--done:${pct}%` }),
+      airport
+        ? h('button', { type: 'button', class: 'expect-to', title: `Open ${airport.name}`, onclick: () => selectAirport(airport, true) }, to)
+        : h('b', { class: 'expect-to', text: to }),
+    ),
+    pct === null ? null : h('p', { class: 'expect-pct', text: `${pct}% of the way, if it lands at ${to}` }),
+    h('dl', { class: 'facts' }, ...facts.map((f) => h('div', null, h('dt', { text: f.label }), h('dd', { text: f.value })))),
+  ];
+  host.replaceChildren(...parts.filter((node) => node !== null));
+  if (hadFocus) host.querySelector<HTMLElement>('button')?.focus({ preventScroll: true });
 }
 
 function paintTail() {
@@ -682,10 +743,11 @@ async function loadLegs(hex: string) {
   paintAircraft();
 }
 
-function legRow(leg: Leg, name: string, detail: string, time: string): HTMLElement {
+/** `expected` rows are predictions: their mark is a ring, not the solid dot of something heard. */
+function legRow(leg: Leg, name: string, detail: string, time: string, expected = false): HTMLElement {
   return h('li', null,
-    h('button', { type: 'button', 'data-key': leg.id, 'data-leg': leg.id, onclick: () => void openLeg(leg.id, true) },
-      h('i', { class: 'swatch', style: `background:${legColour(leg)}` }),
+    h('button', { type: 'button', class: expected ? 'wrap' : null, 'data-key': leg.id, 'data-leg': leg.id, onclick: () => void openLeg(leg.id, true) },
+      h('i', { class: expected ? 'swatch ring' : 'swatch', style: expected ? `color:${GREEN}` : `background:${legColour(leg)}` }),
       h('b', { text: name }),
       h('span', { text: detail }),
       h('time', { text: time }),
@@ -702,7 +764,7 @@ function paintLegs() {
     heading: '',
     rows: legs.map((leg) => {
       const { from, to } = legSpan(leg, now);
-      const how = leg.status === 'airborne' ? 'in the air' : leg.status === 'lost' ? 'contact lost' : span(to - from);
+      const how = leg.status === 'airborne' ? (leg.predicted ? `in the air, ${expectShort(leg.predicted)}` : 'in the air') : leg.status === 'lost' ? 'contact lost' : span(to - from);
       // A callsign is said only when it is not the one in the panel's title.
       const other = leg.callsign && leg.callsign !== selectedCraft()?.callsign ? leg.callsign : '';
       return legRow(leg, routeText(leg) || '— → —', [legClock(leg, now), how, other].filter(Boolean).join(' · '), localDay(leg.takeoff ?? leg.firstSeen));
@@ -790,8 +852,10 @@ function paintLeg() {
   route.replaceChildren(
     end(leg.origin, leg.takeoff === null ? 'First heard in the air' : 'Not near a known airport'),
     h('i', { 'aria-hidden': 'true', text: '→' }),
-    end(leg.destination, leg.status === 'airborne' ? 'Still in the air' : leg.status === 'lost' ? 'Contact lost' : 'Not near a known airport'),
+    end(leg.destination, leg.status === 'airborne' ? (leg.predicted ? `Still in the air, expected ${placeCode(leg.predicted.destination)}` : 'Still in the air') : leg.status === 'lost' ? 'Contact lost' : 'Not near a known airport'),
   );
+  // The leg is read again once a minute while it flies, so what is left is as of its last fix.
+  paintExpect($('#g-expect'), leg, leg.predicted?.remainingKm ?? 0, now);
   const facts = legFacts(leg, now, placeName).filter((f) => f.label !== 'From' && f.label !== 'To');
   if (leg.distanceKm > 0) facts.push({ label: 'Distance flown', value: `${Math.round(leg.distanceKm).toLocaleString('en-US')} km · ${Math.round(leg.distanceKm / 1.852).toLocaleString('en-US')} nm` });
   if (leg.maxAlt !== null) facts.push({ label: 'Highest', value: `${leg.maxAlt.toLocaleString('en-US')} ft` });
@@ -923,6 +987,84 @@ async function openCallsign(callsign: string) {
   callsignLegs = found;
   paintCallsign();
   announce(`${callsign}: ${found.legs.length} flights in the last 30 days.`);
+  void loadCallsignRoutes(callsign);
+}
+
+/** The routes a flight number was heard flying, and the ones published for it. A backend without the route shows nothing. */
+async function loadCallsignRoutes(callsign: string) {
+  if (gone.callsignRoutes) return;
+  let found: CallsignRoutes | null;
+  try {
+    found = await ask(callsignRoutesPath(callsign), parseCallsignRoutes);
+  } catch {
+    // The flights are listed without their usual routes.
+    return;
+  }
+  if (found === null) gone.callsignRoutes = true;
+  if (open?.kind !== 'callsign' || open.callsign !== callsign) return;
+  csRoutes = found;
+  paintCallsignRoutes();
+}
+
+function paintCallsignRoutes() {
+  const found = csRoutes;
+  const published = found ? publishedOnly(found) : [];
+  const box = $('#c-routes');
+  box.hidden = !found || (!found.routes.length && !published.length);
+  paintRouteMap();
+  if (box.hidden || !found) return;
+  const now = Date.now();
+  const routeName = (r: { origin: Place; destination: Place }) => `${placeCode(r.origin)} → ${placeCode(r.destination)}`;
+  fillRows($('#c-route-rows'), [
+    {
+      heading: 'Usual routes',
+      rows: found.routes.map((r) => h('li', null,
+        h('div', { class: 'bar', style: `--share:${r.share.toFixed(3)}` },
+          h('i', { class: 'swatch', style: 'background:var(--gold)' }),
+          h('b', { text: routeName(r) }),
+          h('span', { text: `${routeDetail(r, now)}${r.predicts ? ` · expected for its next flight from ${placeCode(r.origin)}` : ''}` }),
+          h('time', { title: `Share of this flight number's flights from ${placeCode(r.origin)}, recent ones counting more`, text: `${Math.round(r.share * 100)}%` }),
+        ))),
+      empty: 'No route has been heard often enough to call usual. A landing must be heard at both ends.',
+    },
+    ...(published.length ? [{
+      heading: 'Published, not heard here',
+      rows: published.map((r) => h('li', null,
+        h('div', { class: 'bar' },
+          h('i', { class: 'swatch ring', style: 'color:var(--gold)' }),
+          h('b', { text: routeName(r) }),
+          h('span', { text: `VRS standing data${found.standingAsOf ? ` as of ${found.standingAsOf}` : ''} · ${distanceText(r.distanceKm)}` }),
+        ))),
+      empty: '',
+    }] : []),
+  ]);
+}
+
+// ---------- routes drawn on the map
+
+/** The lines for what is open: an airport's Routes tab, or a flight number's routes. Nothing otherwise. */
+function paintRouteMap() {
+  const from = open?.kind === 'airport' && board && boardTab === 'routes' ? apRoutes : open?.kind === 'callsign' ? csRoutes : null;
+  if (from === routeMapOf) return;
+  routeMapOf = from;
+  const next: RouteMap = !from ? NO_ROUTES : 'airport' in from ? airportRouteMap(from) : callsignRouteMap(from);
+  setData(map, sources, 'routes', next.lines);
+  setData(map, sources, 'routeEnds', next.ends);
+}
+
+/** Moves the map to hold every route line, clear of the panel. */
+function fitRoutes() {
+  const box = routeBounds({ lines: sources.routes, ends: sources.routeEnds });
+  if (!map || !box) return;
+  const padding = phone.matches
+    ? { top: 110, bottom: Math.round(innerHeight * 0.42) + 30, left: 40, right: 60 }
+    : { top: 90, bottom: 70, left: 90, right: 470 };
+  map.fitBounds([[box[0], box[1]], [box[2], box[3]]], { padding, maxZoom: 9, duration: reduced.matches ? 0 : 900 });
+}
+
+function setBoardTab(tab: BoardTab) {
+  boardTab = tab;
+  for (const input of document.querySelectorAll<HTMLInputElement>('input[name="ap-tab"]')) input.checked = input.value === tab;
 }
 
 function paintCallsign() {
@@ -943,7 +1085,7 @@ function paintCallsign() {
     count: null,
     rows: day.items.map((leg) => {
       const { from, to } = legSpan(leg, now);
-      const detail = [leg.callsign !== asked ? leg.callsign : '', leg.status === 'airborne' ? 'in the air' : leg.status === 'lost' ? 'contact lost' : span(to - from), leg.reg, leg.type].filter(Boolean).join(' · ');
+      const detail = [leg.callsign !== asked ? leg.callsign : '', leg.status === 'airborne' ? (leg.predicted ? `in the air, ${expectShort(leg.predicted)}` : 'in the air') : leg.status === 'lost' ? 'contact lost' : span(to - from), leg.reg, leg.type].filter(Boolean).join(' · ');
       return legRow(leg, routeText(leg) || '— → —', detail, legClock(leg, now));
     }),
     empty: '',
@@ -1110,11 +1252,33 @@ function paintStats() {
     h('h3', null, `Busiest airports, last ${hours === 1 ? 'hour' : `${hours} hours`}`),
     st.busiest.length ? h('ul', { class: 'rows legs' }, ...st.busiest.map(airportRow)) : h('p', { class: 'empty', text: 'No take-off or landing was heard in that time.' }),
     h('p', { class: 'note', text: 'The number is take-offs and landings together, counted from what the feeds heard. An airport without a receiver nearby shows fewer than it had.' }),
+    ...predictionParts(st),
   ];
   const focused = (document.activeElement as HTMLElement | null)?.dataset?.key;
   const hadFocus = !!focused && $('#s-body').contains(document.activeElement);
   $('#s-body').replaceChildren(...parts.filter((node) => node !== null));
   if (hadFocus) $('#s-body').querySelector<HTMLElement>(`[data-key="${CSS.escape(focused)}"]`)?.focus({ preventScroll: true });
+}
+
+/** How many flights in the air have an expected destination, and how often the expected ones landed there. Nothing from a backend that predicts nothing. */
+function predictionParts(st: Stats): HTMLElement[] {
+  const p = st.predictions;
+  if (!p) return [];
+  const int = (n: number) => n.toLocaleString('en-US');
+  const flying = p.airborne.learned + p.airborne.standing + p.airborne.none;
+  const line = (name: string, now: number, text: string | null) => h('li', { 'data-state': text ? 'ok' : 'off' },
+    h('i', { class: 'swatch', style: `background:${text ? 'var(--gold)' : 'transparent'}` }),
+    h('b', { text: name }),
+    h('span', { text: `${int(now)} in the air now · ${text ?? 'none has landed yet'}` }),
+  );
+  return [
+    h('h3', null, 'Expected destinations', h('span', { class: 'count', text: `${int(p.airborne.learned + p.airborne.standing)} of ${int(flying)} flights` })),
+    h('ul', { class: 'rows feeds' },
+      line('Usual route', p.airborne.learned, tallyText(p.learned)),
+      line('Published route', p.airborne.standing, tallyText(p.standing)),
+    ),
+    h('p', { class: 'note', text: `A flight in the air is expected where its flight number usually landed (${int(p.routes)} routes heard in 30 days), or else where its published route goes. The shares count the flights that landed since the backend last started, so they say how far to trust "expected".` }),
+  ];
 }
 
 // ---------- airport and list panels
@@ -1157,6 +1321,24 @@ async function loadBoard(airport: Airport) {
   if (open?.kind !== 'airport' || open.airport.icao !== airport.icao) return;
   board = found;
   paintAirport();
+  if (found && Date.now() - apRoutesAt > ROUTES_EVERY_MS) void loadAirportRoutes(airport);
+}
+
+/** Where this airport's departures were heard to land. Asked once the board answered, so a 404 means the backend is older. */
+async function loadAirportRoutes(airport: Airport) {
+  if (gone.airportRoutes) return;
+  apRoutesAt = Date.now();
+  let found: AirportRoutes | null;
+  try {
+    found = await ask(airportRoutesPath(airport.icao), parseAirportRoutes);
+  } catch {
+    // The tab stays as it is, and it is asked again in ten minutes.
+    return;
+  }
+  if (found === null) gone.airportRoutes = true;
+  if (open?.kind !== 'airport' || open.airport.icao !== airport.icao) return;
+  apRoutes = found;
+  paintAirport();
 }
 
 function groundRow(row: GroundRow, now: number): HTMLElement {
@@ -1178,11 +1360,56 @@ function paintBoard(b: AirportBoard, likely: BoardRow[]) {
   $('#ap-n-arrivals').textContent = String(b.counts.arrivals);
   $('#ap-n-departures').textContent = String(b.counts.departures);
   $('#ap-n-ground').textContent = String(b.counts.ground);
+  $('#ap-tab-routes').hidden = !apRoutes;
+  $('#ap-n-routes').textContent = apRoutes ? String(apRoutes.count) : '';
+  const tab = boardTab === 'routes' && !apRoutes ? 'arrivals' : boardTab;
+  $('#ap-routes-actions').hidden = !(tab === 'routes' && apRoutes?.routes.length);
+  paintRouteMap();
   const note = $('#ap-note');
-  if (boardTab === 'arrivals') {
-    note.textContent = `Flights heard landing here in the last ${hours} hours. Nothing says where a flight in the air is going, so "on approach" is read from position, height and heading.`;
+  if (tab === 'routes' && apRoutes) {
+    const found = apRoutes;
+    const int = (n: number) => n.toLocaleString('en-US');
+    const days = Math.round(found.windowMs / 86_400_000);
+    const top = Math.max(1, ...found.routes.map((r) => r.observations));
+    note.textContent = `Where flights that left here were heard to land in the last ${days} days: ${int(found.observations)} ${found.observations === 1 ? 'flight' : 'flights'} to ${int(found.count)} ${found.count === 1 ? 'airport' : 'airports'}, airline flight numbers only. A line on the map is thicker the more flights were heard. This is what was heard, not a timetable.`;
+    fillRows($('#ap-board'), [{
+      heading: 'Destinations heard',
+      count: found.count,
+      rows: found.routes.map((r) => {
+        const airport = airportByIcao.get(r.destination.icao);
+        const body = [
+          h('i', { class: 'swatch', style: 'background:var(--gold)' }),
+          h('b', { text: placeCode(r.destination) }),
+          h('span', { text: [airport ? airport.city || airport.name : '', `${int(r.callsigns)} flight ${r.callsigns === 1 ? 'number' : 'numbers'}`, `${int(Math.round(r.distanceKm))} km`].filter(Boolean).join(' · ') }),
+          h('time', { title: 'Flights heard', text: int(r.observations) }),
+        ];
+        const bar = `--share:${(r.observations / top).toFixed(3)}`;
+        return h('li', null, airport
+          ? h('button', { type: 'button', class: 'bar', style: bar, 'data-key': r.destination.icao, title: `Open ${airport.name}`, onclick: () => selectAirport(airport, true) }, ...body)
+          : h('div', { class: 'bar', style: bar }, ...body));
+      }),
+      more: Math.max(0, found.count - found.routes.length),
+      empty: `No flight that left here was heard to land in the last ${days} days.`,
+    }]);
+  } else if (tab === 'arrivals') {
+    // An aircraft that is expected here is listed once, as expected, not again as likely.
+    const expected = new Set(b.inbound.map((leg) => leg.hex));
+    const approach = likely.filter((r) => !expected.has(r.craft.hex));
+    note.textContent = b.predicts
+      ? `Flights heard landing here in the last ${hours} hours. "Expected" is a prediction, not a schedule: where each flight number usually landed before, or its published route, with a time worked out from its distance and speed. "On approach" is read from position, height and heading.`
+      : `Flights heard landing here in the last ${hours} hours. Nothing says where a flight in the air is going, so "on approach" is read from position, height and heading.`;
     fillRows($('#ap-board'), [
-      ...(likely.length ? [{ heading: 'Likely on approach', rows: likely.slice(0, 20).map((r) => rowFor(r, `${Math.round(r.distNm)} nm out · about ${r.etaMin} min`)), empty: '' }] : []),
+      ...(b.predicts ? [{
+        heading: 'Expected',
+        count: b.counts.inbound,
+        rows: b.inbound.map((leg) => {
+          const p = leg.predicted!;
+          return legRow(leg, legTitle(leg), [inboundBasis(p), leg.origin ? `from ${placeName(leg.origin)}` : 'origin not heard', leg.type].filter(Boolean).join(' · '), p.eta !== null ? `about ${localClock(p.eta)}` : `${Math.round(p.remainingKm).toLocaleString('en-US')} km out`, true);
+        }),
+        more: Math.max(0, b.counts.inbound - b.inbound.length),
+        empty: 'No flight in the air is expected here right now.',
+      }] : []),
+      ...(approach.length ? [{ heading: 'Likely on approach', rows: approach.slice(0, 20).map((r) => rowFor(r, `${Math.round(r.distNm)} nm out · about ${r.etaMin} min`)), empty: '' }] : []),
       {
         heading: 'Landed',
         count: b.counts.arrivals,
@@ -1191,12 +1418,12 @@ function paintBoard(b: AirportBoard, likely: BoardRow[]) {
         empty: `No landing was heard here in the last ${hours} hours.`,
       },
     ]);
-  } else if (boardTab === 'departures') {
-    note.textContent = `Flights heard leaving here in the last ${hours} hours, newest first. A destination is known once the flight has landed.`;
+  } else if (tab === 'departures') {
+    note.textContent = `Flights heard leaving here in the last ${hours} hours, newest first. A destination is known once the flight has landed${b.predicts ? ': until then "expected" is a prediction from earlier flights or the published route' : ''}.`;
     fillRows($('#ap-board'), [{
       heading: 'Departed',
       count: b.counts.departures,
-      rows: b.departures.map((leg) => legRow(leg, legTitle(leg), [leg.destination ? `to ${placeName(leg.destination)}` : leg.status === 'airborne' ? 'in the air' : leg.status === 'lost' ? 'contact lost' : 'landing not heard near an airport', leg.type].filter(Boolean).join(' · '), localClock(leg.takeoff ?? leg.firstSeen))),
+      rows: b.departures.map((leg) => legRow(leg, legTitle(leg), [leg.destination ? `to ${placeName(leg.destination)}` : leg.predicted ? expectShort(leg.predicted, placeName(leg.predicted.destination)) : leg.status === 'airborne' ? 'in the air' : leg.status === 'lost' ? 'contact lost' : 'landing not heard near an airport', leg.type].filter(Boolean).join(' · '), localClock(leg.takeoff ?? leg.firstSeen))),
       more: Math.max(0, b.counts.departures - b.departures.length),
       empty: `No take-off was heard here in the last ${hours} hours.`,
     }]);
@@ -1233,6 +1460,7 @@ function paintAirport() {
   const seen = airportBoard(a.lat, a.lon, live);
   $('#ap-tabs').hidden = !board;
   if (board) return paintBoard(board, covered ? seen.arriving : []);
+  $('#ap-routes-actions').hidden = true;
   const cap = <T,>(rows: T[]) => rows.slice(0, 40);
   fillRows($('#ap-board'), [
     { heading: 'Likely arriving', rows: seen.arriving.slice(0, 40).map((r) => rowFor(r, `${Math.round(r.distNm)} nm out · about ${r.etaMin} min`)), empty: 'Nothing on approach.' },
@@ -1271,7 +1499,8 @@ function tick() {
       paintAircraft();
       paintTail();
       if (!document.hidden && now - historyAt > HISTORY_EVERY_MS && now >= holdUntil) void loadHistory(craft.hex, true);
-      if (!document.hidden && now - legsAt > LEGS_EVERY_MS && now >= holdUntil) void loadLegs(craft.hex);
+      // A leg with an expected landing is read again each minute, so its time follows the aircraft's speed.
+      if (!document.hidden && now - legsAt > (legs?.[0]?.predicted ? SLOW_EVERY_MS : LEGS_EVERY_MS) && now >= holdUntil) void loadLegs(craft.hex);
       if (follow && map && !map.isMoving()) {
         const p = positionAt(craft, now, layer.animate);
         map.easeTo({ center: [p.lon, p.lat], duration: reduced.matches ? 0 : 900, easing: (t) => t, offset: offset() });
@@ -1527,6 +1756,8 @@ function setupControls() {
   $('#g-history').addEventListener('click', () => legTrack?.leg.callsign && void openCallsign(legTrack.leg.callsign));
   $('#g-aircraft').addEventListener('click', () => legTrack && void openLinkedAircraft(legTrack.leg.hex, true));
   $('#g-fit').addEventListener('click', fitTrack);
+  $('#ap-fit').addEventListener('click', fitRoutes);
+  $('#c-fit').addEventListener('click', fitRoutes);
   $('#c-live').addEventListener('click', () => {
     const hex = $('#c-live').dataset.hex;
     if (hex) void openLinkedAircraft(hex, true);
@@ -1536,6 +1767,8 @@ function setupControls() {
       if (!input.checked) return;
       boardTab = input.value as BoardTab;
       paintAirport();
+      // The routes reach far past the view: show them all the first time the tab is opened.
+      if (boardTab === 'routes') fitRoutes();
     });
   }
   $('#r-play').addEventListener('click', () => (replay.playing ? stopReplay() : playReplay()));

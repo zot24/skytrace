@@ -5,8 +5,24 @@ export const TRACE_GAP_MS = 10 * 60_000;
 /** Over a silence, an aircraft that kept flying covers about its own speed. Below this share, it stopped unheard. */
 const STOP_SPEED_SHARE = 0.5;
 
-/** One point of a flown track. The backend stores 0 ft for a fix on the ground. */
-export type TimedPoint = { t: number; lat: number; lon: number; alt: number; gs: number; track?: number };
+/**
+ * One point of a flown track. The backend stores 0 ft for a fix on the ground. `bridged` marks a
+ * point that starts a step the older backend simplified away: however long it is, the aircraft was
+ * heard along it, so it is drawn as flown and not as a silence.
+ */
+export type TimedPoint = { t: number; lat: number; lon: number; alt: number; gs: number; track?: number; bridged?: true };
+
+/** True when the step from `a` to `b` is a time the aircraft was not heard: longer than the gap, and not bridged. */
+export function isSilence(a: TimedPoint, b: TimedPoint, maxGap = TRACE_GAP_MS): boolean {
+  return b.t - a.t > maxGap && a.bridged !== true;
+}
+
+/** The times in a reply's `bridged` list. A backend from before the list sends none. */
+export function bridgedTimes(v: unknown): Set<number> {
+  const out = new Set<number>();
+  if (Array.isArray(v)) for (const t of v) if (typeof t === 'number' && Number.isFinite(t)) out.add(t);
+  return out;
+}
 export type Stay = { started: number; ended: number | null; ground: boolean };
 export type History = { stays: Stay[]; points: TimedPoint[] };
 
@@ -25,19 +41,26 @@ export function parseHistory(body: unknown): History | null {
     }
   }
   const all: TimedPoint[] = [];
-  for (const seg of b.segments as { points?: unknown }[]) {
+  for (const seg of b.segments as { points?: unknown; bridged?: unknown }[]) {
     if (!seg || !Array.isArray(seg.points)) continue;
+    const bridged = bridgedTimes(seg.bridged);
     for (const row of seg.points as unknown[]) {
       if (!Array.isArray(row) || row.length < 4) continue;
       const [t, lat, lon, alt, gs] = row as number[];
       if (![t, lat, lon].every(Number.isFinite)) continue;
-      all.push({ t: t!, lat: lat!, lon: lon!, alt: Number.isFinite(alt) ? alt! : 0, gs: Number.isFinite(gs) ? gs! : 0 });
+      const point: TimedPoint = { t: t!, lat: lat!, lon: lon!, alt: Number.isFinite(alt) ? alt! : 0, gs: Number.isFinite(gs) ? gs! : 0 };
+      if (bridged.has(t!)) point.bridged = true;
+      all.push(point);
     }
   }
   all.sort((a, b2) => a.t - b2.t);
-  // A segment starts on the point the one before it ended on.
+  // A segment starts on the point the one before it ended on. The mark is on the copy that starts a step.
   const points: TimedPoint[] = [];
-  for (const p of all) if (!points.length || points[points.length - 1]!.t !== p.t) points.push(p);
+  for (const p of all) {
+    const last = points[points.length - 1];
+    if (!last || last.t !== p.t) points.push(p);
+    else if (p.bridged) last.bridged = true;
+  }
   return { stays, points };
 }
 
@@ -106,19 +129,19 @@ export function latestFlight(history: History): Flight | null {
 
 function stopped(a: TimedPoint, b: TimedPoint): boolean {
   const gap = b.t - a.t;
-  if (gap <= TRACE_GAP_MS) return false;
+  if (!isSilence(a, b)) return false;
   const impliedKt = distanceNm(a.lat, a.lon, b.lat, b.lon) / (gap / 3_600_000);
   return impliedKt < (STOP_SPEED_SHARE * (a.gs + b.gs)) / 2;
 }
 
-/** Solid runs, and the pair of points either side of each silence longer than the gap. */
+/** Solid runs, and the pair of points either side of each silence longer than the gap. A bridged step stays in its run. */
 export function splitAtGaps(points: TimedPoint[], maxGap = TRACE_GAP_MS): { runs: TimedPoint[][]; gaps: [TimedPoint, TimedPoint][] } {
   const runs: TimedPoint[][] = [];
   const gaps: [TimedPoint, TimedPoint][] = [];
   let run: TimedPoint[] = [];
   for (const p of points) {
     const prev = run[run.length - 1];
-    if (prev && p.t - prev.t > maxGap) {
+    if (prev && isSilence(prev, p, maxGap)) {
       runs.push(run);
       gaps.push([prev, p]);
       run = [];

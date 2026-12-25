@@ -120,6 +120,7 @@
             <div><dt>Position</dt><dd id="p-pos"></dd></div>
           </dl>
           <dl class="facts" id="p-facts"></dl>
+          <div id="p-expect" class="expect" hidden></div>
           <div class="actions">
             <button id="a-follow" type="button" aria-pressed="false">Follow</button>
             <button id="a-centre" type="button">Centre</button>
@@ -142,6 +143,7 @@
           </div>
           <div id="g-route" class="route" hidden></div>
           <dl class="facts" id="g-facts"></dl>
+          <div id="g-expect" class="expect" hidden></div>
           <div class="actions">
             <button id="g-aircraft" type="button" title="Open the aircraft as it is now">Aircraft</button>
             <button id="g-history" type="button" title="The flights under this callsign, day by day" hidden>History</button>
@@ -175,8 +177,12 @@
             <button id="c-live" type="button" hidden>Open the aircraft flying it now</button>
             <button id="c-share" type="button">Copy link</button>
           </div>
+          <div id="c-routes" hidden>
+            <div id="c-route-rows"></div>
+            <div class="actions"><button id="c-fit" type="button" title="Move the map to show these routes">Show routes on map</button></div>
+          </div>
           <div id="c-rows"></div>
-          <p class="note">Flights are those the backend heard under this callsign in the last 30 days. Times are your local time. Skytrace has no schedule data.</p>
+          <p class="note">Flights are those the backend heard under this callsign in the last 30 days. Times are your local time. Skytrace has no schedule data: a usual route is what was heard before, not a timetable.</p>
         </section>
 
         <section id="v-stats" hidden>
@@ -215,8 +221,10 @@
             <label><input type="radio" name="ap-tab" value="arrivals" checked /><span>Arrivals <b id="ap-n-arrivals"></b></span></label>
             <label><input type="radio" name="ap-tab" value="departures" /><span>Departures <b id="ap-n-departures"></b></span></label>
             <label><input type="radio" name="ap-tab" value="ground" /><span>Ground <b id="ap-n-ground"></b></span></label>
+            <label id="ap-tab-routes" hidden><input type="radio" name="ap-tab" value="routes" /><span>Routes <b id="ap-n-routes"></b></span></label>
           </fieldset>
           <p id="ap-note" class="note"></p>
+          <div class="actions" id="ap-routes-actions" hidden><button id="ap-fit" type="button" title="Move the map to show every route">Show routes on map</button></div>
           <div id="ap-board"></div>
         </section>
 
@@ -256,8 +264,8 @@
           and Flight data: <a href="https://flyitalyadsb.com" target="_blank" rel="noopener noreferrer">FlyItalyADSB (flyitalyadsb.com)</a>, CC BY-SA 4.0.</dd>
         <dt>Airports</dt>
         <dd><a href="https://ourairports.com/data/" target="_blank" rel="noopener noreferrer">OurAirports</a>, public domain.</dd>
-        <dt>Airline codes for flight numbers</dt>
-        <dd><a href="https://github.com/vradarserver/standing-data" target="_blank" rel="noopener noreferrer">VRS standing data</a>, CC0, used by the backend's search.</dd>
+        <dt>Airline codes and published routes</dt>
+        <dd><a href="https://github.com/vradarserver/standing-data" target="_blank" rel="noopener noreferrer">VRS standing data</a>, CC0: the airline codes behind flight-number search, and the routes shown as "published" when the backend has not yet heard a flight number fly.</dd>
         <dt>Dark and light maps</dt>
         <dd><a href="https://openfreemap.org" target="_blank" rel="noopener noreferrer">OpenFreeMap</a> © <a href="https://www.openmaptiles.org" target="_blank" rel="noopener noreferrer">OpenMapTiles</a>. Data from <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener noreferrer">OpenStreetMap</a>, ODbL.</dd>
         <dt>Satellite map</dt>
@@ -267,7 +275,7 @@
         <dt>Aircraft symbols and design</dt>
         <dd>Drawn for Skytrace. The code is MIT licensed.</dd>
       </dl>
-      <p class="note">Flights, their airports and their times are worked out by the Skytrace backend from the positions it heard: a take-off or landing nobody heard is shown as not heard. Lists marked "likely" are read from each aircraft's position, height and heading. Skytrace has no schedule data.</p>
+      <p class="note">Flights, their airports and their times are worked out by the Skytrace backend from the positions it heard: a take-off or landing nobody heard is shown as not heard. Lists marked "likely" are read from each aircraft's position, height and heading. Anything marked "expected" is a prediction, not an observation: where a flight in the air usually landed when the backend heard the same callsign before, or the route published for it, with an arrival time worked out from its distance and speed. Skytrace has no schedule data, so it knows no delay, diversion or cancellation until the aircraft shows it.</p>
       <p class="note" id="cr-api"></p>
       <form method="dialog"><button type="submit">Close</button></form>
     </dialog>

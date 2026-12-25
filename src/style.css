@@ -829,6 +829,106 @@ dialog button:hover {
   white-space: nowrap;
 }
 
+/* ---------- what is expected of a flight in the air: a prediction, set apart from what was heard */
+
+.expect {
+  margin: 12px 16px 2px 22px;
+  padding: 10px 12px 2px;
+  border: 1px dashed var(--line-2);
+  border-radius: 4px;
+}
+
+.badge[data-state="expected"] {
+  border-style: dashed;
+  border-color: var(--gold);
+  color: var(--gold);
+}
+
+.expect-line {
+  display: grid;
+  grid-template-columns: auto 1fr auto;
+  align-items: center;
+  gap: 10px;
+  margin-top: 9px;
+  font: 600 17px var(--mono);
+}
+
+.expect-to {
+  padding: 0;
+  background: none;
+  border: 0;
+  border-bottom: 1px dashed var(--gold);
+  color: var(--gold);
+  font: inherit;
+}
+
+button.expect-to:hover {
+  border-bottom-style: solid;
+}
+
+/* The share of the way flown. The rest is hatched: it is expected, not flown. */
+.meter {
+  position: relative;
+  height: 6px;
+  border-radius: 3px;
+  background: repeating-linear-gradient(90deg, var(--line-2) 0 4px, transparent 4px 8px);
+  overflow: hidden;
+}
+
+.meter::before {
+  content: "";
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: var(--done, 0%);
+  border-radius: 3px;
+  background: #7cf29a;
+}
+
+.expect-pct {
+  margin-top: 5px;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.expect .facts > div {
+  padding: 7px 0;
+  border-bottom: 0;
+  border-top: 1px solid var(--line);
+}
+
+.expect .facts > div:first-child {
+  margin-top: 8px;
+}
+
+.expect .facts dd {
+  font-size: 13px;
+}
+
+/* What the guess rests on is a sentence: it gets the full width under its label. */
+.expect .facts > div:last-child {
+  display: block;
+}
+
+.expect .facts > div:last-child dd {
+  margin-top: 3px;
+  text-align: left;
+}
+
+/* A prediction's row may take two lines, so how sure it is is never cut off. */
+.rows button.wrap > span {
+  white-space: normal;
+}
+
+/* A ring marks a row that is a prediction or a published route; a solid dot, something heard. */
+.rows .swatch.ring {
+  background: transparent;
+  box-shadow: inset 0 0 0 1.5px currentColor;
+}
+
+#c-routes .actions {
+  padding-top: 10px;
+}
+
 /* ---------- a flight leg: its two ends, and the replay */
 
 .route {
@@ -1015,6 +1115,16 @@ dialog button:hover {
 
 #ap-tabs {
   margin: 14px 16px 0 22px;
+  /* Three tabs, or four once the airport's routes are read: one row either way. */
+  grid-template-columns: none;
+  grid-auto-flow: column;
+  grid-auto-columns: 1fr;
+}
+
+#ap-tabs span {
+  padding: 8px 2px;
+  font-size: 13px;
+  white-space: nowrap;
 }
 
 #ap-tabs b {

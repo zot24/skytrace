@@ -1,5 +1,5 @@
 import { ALT_STOPS, altitudeRgb } from './altitude.ts';
-import { TRACE_GAP_MS, type TimedPoint } from './flight.ts';
+import { isSilence, type TimedPoint } from './flight.ts';
 
 /** A round axis top at or above `max`, with the step between its gridlines. */
 export function niceAxis(max: number, steps = 2): { top: number; step: number } {
@@ -27,7 +27,7 @@ export function linePath(points: TimedPoint[], x: (t: number) => number, y: (p: 
   let d = '';
   for (let i = 0; i < points.length; i++) {
     const p = points[i]!;
-    const gap = i > 0 && p.t - points[i - 1]!.t > TRACE_GAP_MS;
+    const gap = i > 0 && isSilence(points[i - 1]!, p);
     d += `${i === 0 || gap ? 'M' : 'L'}${x(p.t).toFixed(1)} ${y(p).toFixed(1)}`;
   }
   return d;
@@ -39,7 +39,7 @@ export function gapPath(points: TimedPoint[], x: (t: number) => number, y: (p: T
   for (let i = 1; i < points.length; i++) {
     const a = points[i - 1]!;
     const b = points[i]!;
-    if (b.t - a.t > TRACE_GAP_MS) d += `M${x(a.t).toFixed(1)} ${y(a).toFixed(1)}L${x(b.t).toFixed(1)} ${y(b).toFixed(1)}`;
+    if (isSilence(a, b)) d += `M${x(a.t).toFixed(1)} ${y(a).toFixed(1)}L${x(b.t).toFixed(1)} ${y(b).toFixed(1)}`;
   }
   return d;
 }

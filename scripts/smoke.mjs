@@ -13,6 +13,8 @@ const port = Number(process.env.SKYTRACE_SMOKE_PORT) || 4173;
 const base = `http://127.0.0.1:${port}`;
 const OLD_API = 'http://old-backend.test'; // answers 404 for /v1/search, as the backend on main does
 const NEW_API = 'http://new-backend.test';
+// The backend deployed before predictions: it has the flight routes, but no `predicted`, `inbound`, `bridged` or route lists.
+const MID_API = 'http://mid-backend.test';
 const shots = process.env.SKYTRACE_SMOKE_SHOTS || join(tmpdir(), 'skytrace-smoke');
 
 const server = spawn(process.execPath, ['node_modules/vite/bin/vite.js', 'preview', '--host', '127.0.0.1', '--port', String(port), '--strictPort'], {
@@ -93,37 +95,53 @@ function historyBody(hex) {
 
 const START = Date.now();
 const MIN = 60_000;
-const place = { LEMD: { icao: 'LEMD', iata: 'MAD', lat: 40.4719, lon: -3.5626 }, LEBL: { icao: 'LEBL', iata: 'BCN', lat: 41.2971, lon: 2.0785 }, EGLL: { icao: 'EGLL', iata: 'LHR', lat: 51.4707, lon: -0.4599 } };
+const place = { LEMD: { icao: 'LEMD', iata: 'MAD', lat: 40.4719, lon: -3.5626 }, LEBL: { icao: 'LEBL', iata: 'BCN', lat: 41.2971, lon: 2.0785 }, EGLL: { icao: 'EGLL', iata: 'LHR', lat: 51.4707, lon: -0.4599 }, LIRF: { icao: 'LIRF', iata: 'FCO', lat: 41.8003, lon: 12.2389 } };
+const predicted = (to, over = {}) => ({ destination: to, source: 'learned', confidence: 0.86, observations: 12, distance_remaining_km: 9.4, eta_ms: START + 6 * MIN, ...over });
 const VLG_T0 = START - 50 * MIN;
 const VLG_TRACK = [[0, 0, 8], [2, 0, 30], [3, 1800, 160], [8, 12000, 290], [15, 30000, 420], [22, 36000, 450], [34, 36000, 452], [40, 21000, 380], [45, 9000, 250], [49, 1825, 168]];
 function leg(over) {
   const first = over.first_seen_ms;
   return {
     id: `${over.icao}-${first}`, callsign: null, reg: null, type: null, status: 'landed', takeoff_ms: first + MIN, takeoff_observed: true,
-    landed_ms: first + 80 * MIN, landing_observed: true, last_seen_ms: first + 80 * MIN, origin: null, destination: null, max_alt_ft: 36000,
+    landed_ms: first + 80 * MIN, landing_observed: true, last_seen_ms: first + 80 * MIN, origin: null, destination: null, predicted: null, max_alt_ft: 36000,
     distance_km: 506.3, touch_and_goes: 0, last: { lat: 41.2971, lon: 2.0785, alt_ft: 0 }, ...over,
   };
 }
 const VLG = { icao: '344099', callsign: 'VLG1075', reg: 'EC-LLJ', type: 'A320' };
 const LEGS = [
-  leg({ ...VLG, first_seen_ms: VLG_T0, takeoff_ms: VLG_T0 + 3 * MIN, status: 'airborne', landed_ms: null, landing_observed: false, last_seen_ms: START, origin: place.LEMD, last: { lat: 41.22, lon: 2.05, alt_ft: 1825 } }),
+  leg({ ...VLG, first_seen_ms: VLG_T0, takeoff_ms: VLG_T0 + 3 * MIN, status: 'airborne', landed_ms: null, landing_observed: false, last_seen_ms: START, origin: place.LEMD, predicted: predicted(place.LEBL), last: { lat: 41.22, lon: 2.05, alt_ft: 1825 } }),
   leg({ ...VLG, callsign: 'VLG1074', first_seen_ms: VLG_T0 - 6 * 60 * MIN, origin: place.LEBL, destination: place.LEMD }),
   leg({ ...VLG, first_seen_ms: VLG_T0 - 24 * 60 * MIN, origin: place.LEMD, destination: place.LEBL }),
   leg({ ...VLG, first_seen_ms: VLG_T0 - 48 * 60 * MIN, takeoff_ms: null, takeoff_observed: false, status: 'lost', landed_ms: null, landing_observed: false, destination: null }),
 ];
 const RYR = leg({ icao: '4ca6fb', callsign: 'RYR922', reg: 'EI-DYX', type: 'B738', first_seen_ms: START - 150 * MIN, landed_ms: START - 22 * MIN, last_seen_ms: START - 22 * MIN, origin: place.EGLL, destination: place.LEBL, distance_km: 1147.9 });
-const DEP = leg({ icao: 'aaa005', callsign: 'DEP123', reg: 'EC-DEP', type: 'B738', first_seen_ms: START - 4 * MIN, takeoff_ms: START - 3 * MIN, status: 'airborne', landed_ms: null, landing_observed: false, last_seen_ms: START, origin: place.LEBL });
+const DEP = leg({ icao: 'aaa005', callsign: 'DEP123', reg: 'EC-DEP', type: 'B738', first_seen_ms: START - 4 * MIN, takeoff_ms: START - 3 * MIN, status: 'airborne', landed_ms: null, landing_observed: false, last_seen_ms: START, origin: place.LEBL, predicted: predicted(place.LEMD, { confidence: 0.9, observations: 21, distance_remaining_km: 471.2, eta_ms: START + 52 * MIN }) });
+// Expected at Barcelona only because VRS publishes that route for its flight number: no confidence, and too slow a report for a time.
+const INB = leg({ icao: 'ccc001', callsign: 'BAW478', reg: 'G-EUUA', type: 'A320', first_seen_ms: START - 100 * MIN, takeoff_ms: START - 99 * MIN, status: 'airborne', landed_ms: null, landing_observed: false, last_seen_ms: START, origin: place.EGLL, predicted: predicted(place.LEBL, { source: 'standing', confidence: null, observations: 0, distance_remaining_km: 412.3, eta_ms: null }), distance_km: 760 });
+// A track as the older code stored it: level stretches of 20 minutes kept as their two ends.
+const SPARSE = [[0, 0, 12], [1, 1500, 150], [10, 30000, 420], [20, 36000, 450], [40, 36000, 452], [60, 36000, 450], [68, 14000, 300], [74, 6000, 220], [78, 2000, 160], [80, 0, 120]];
 const IBE = leg({ icao: '3420cc', callsign: 'IBE04FR', reg: 'EC-IZR', type: 'A320', first_seen_ms: START - 5 * 60 * MIN, landed_ms: START - 250 * MIN, last_seen_ms: START - 250 * MIN, origin: place.LEMD, destination: place.LEBL });
 
 function legBody(id) {
-  const found = [...LEGS, RYR, DEP, IBE].find((l) => l.id === id);
+  const found = [...LEGS, RYR, DEP, IBE, INB].find((l) => l.id === id);
   if (!found) return null;
   const from = found.origin ?? place.LEMD;
   const to = found.destination ?? place.LEBL;
   const first = found.first_seen_ms;
-  const track = found === LEGS[0] ? VLG_TRACK : [[0, 0, 12], [1, 1500, 150], [6, 16000, 330], [12, 30000, 420], [20, 36000, 450], [28, 36000, 452], [36, 36000, 455], [44, 36000, 455], [52, 36000, 452], [60, 36000, 450], [68, 14000, 300], [74, 6000, 220], [78, 2000, 160], [80, 0, 120]];
+  const track = found === LEGS[0] ? VLG_TRACK : found === LEGS[1] ? SPARSE : [[0, 0, 12], [1, 1500, 150], [6, 16000, 330], [12, 30000, 420], [20, 36000, 450], [28, 36000, 452], [36, 36000, 455], [44, 36000, 455], [52, 36000, 452], [60, 36000, 450], [68, 14000, 300], [74, 6000, 220], [78, 2000, 160], [80, 0, 120]];
   const end = track[track.length - 1][0];
-  return { now_ms: Date.now(), flight: found, points: track.map(([m, alt, gs]) => [first + m * MIN, from.lat + (m / end) * (to.lat - from.lat), from.lon + (m / end) * (to.lon - from.lon), alt, gs, 70]) };
+  // The backend marks the two long steps as flown: the aircraft was heard all the way along them.
+  const bridged = track === SPARSE ? [first + 20 * MIN, first + 40 * MIN] : [];
+  return { now_ms: Date.now(), flight: found, points: track.map(([m, alt, gs]) => [first + m * MIN, from.lat + (m / end) * (to.lat - from.lat), from.lon + (m / end) * (to.lon - from.lon), alt, gs, 70]), bridged };
+}
+
+/** A reply as the backend before predictions sent it: none of the keys that came with them. */
+function older(v) {
+  if (Array.isArray(v)) return v.map(older);
+  if (!v || typeof v !== 'object') return v;
+  const out = {};
+  for (const [k, x] of Object.entries(v)) if (!['predicted', 'inbound', 'bridged', 'predictions'].includes(k)) out[k] = older(x);
+  return out;
 }
 
 function flightRoutes(url) {
@@ -141,6 +159,7 @@ function flightRoutes(url) {
     const feed = (src, ok, live, extra = {}) => ({ src, ok, last_ok_ms: ok ? now - 9000 : null, failures: 0, last_error: null, last_error_ms: null, next_due_ms: now, live, hour: { hour_ms: now - 20 * MIN, polls: ok ? 88 : 0, errors: 0, fixes: live * 3 }, ...extra });
     return {
       now_ms: now, tracked: 30781, live: 7314, airborne: 6064, on_ground: 1250, parked: 17530, flights: { today: 41250, day_start_ms: now - 600 * MIN, airborne: 6040 },
+      predictions: { routes: 61200, airborne: { learned: 2950, standing: 2100, none: 990 }, since_start: { learned: { right: 8120, wrong: 310, dropped: 95 }, standing: { right: 0, wrong: 0, dropped: 0 } } },
       feeds: [feed('opensky', true, 810), feed('adsb.fi', true, 6419), feed('adsb.lol', false, 85, { failures: 3, last_error: 'HTTP 429', last_error_ms: now - 30_000, last_ok_ms: now - 12 * MIN, hour: { hour_ms: now, polls: 9, errors: 3, fixes: 700 } }), feed('flyitaly', false, 0)],
       busiest_window_ms: 3_600_000,
       busiest_airports: [{ ...place.EGLL, departures: 38, arrivals: 41, movements: 79 }, { ...place.LEMD, departures: 30, arrivals: 22, movements: 52 }, { ...place.LEBL, departures: 12, arrivals: 19, movements: 31 }],
@@ -159,12 +178,28 @@ function flightRoutes(url) {
   if ((m = path.match(/^\/v1\/airports\/([A-Z0-9]+)\/board$/))) {
     if (m[1] !== 'LEBL') return null;
     return {
-      now_ms: now, airport: place.LEBL, window_ms: 43_200_000, counts: { arrivals: 53, departures: 2, ground: 2 },
-      arrivals: [RYR, LEGS[2]], departures: [DEP, LEGS[1]],
+      now_ms: now, airport: place.LEBL, window_ms: 43_200_000, counts: { arrivals: 53, inbound: 7, departures: 2, ground: 2 },
+      arrivals: [RYR, LEGS[2]], inbound: [LEGS[0], INB], departures: [DEP, LEGS[1]],
       ground: [
         { icao: 'aaa007', callsign: 'TAXI7', reg: 'EC-TAX', type: 'A21N', category: 'A3', state: 'active', lat: 41.3, lon: 2.078, last_seen_ms: now - 3000, gs_kt: 12 },
         { icao: '3420cc', callsign: 'IBE04FR', reg: 'EC-IZR', type: 'A320', category: 'A3', state: 'parked', lat: 41.2898, lon: 2.0692, since_ms: now - 240 * MIN, last_seen_ms: now - 240 * MIN, flight: IBE },
       ],
+    };
+  }
+  if ((m = path.match(/^\/v1\/airports\/([A-Z0-9]+)\/routes$/))) {
+    if (m[1] !== 'LEBL') return null;
+    const to = (p, observations, callsigns, distance_km) => ({ destination: p, observations, callsigns, last_seen_ms: now - 90 * MIN, distance_km });
+    return { now_ms: now, airport: place.LEBL, window_ms: 2_592_000_000, count: 14, observations: 96, routes: [to(place.LEMD, 41, 9, 483.4), to(place.EGLL, 18, 4, 1147.9), to(place.LIRF, 12, 3, 846.2)] };
+  }
+  if ((m = path.match(/^\/v1\/routes\/([A-Z0-9]+)$/))) {
+    const tried = m[1] === 'VY1075' ? ['VY1075', 'VLG1075'] : [m[1]];
+    if (!tried.includes('VLG1075')) return { callsign: m[1], tried, now_ms: now, window_ms: 2_592_000_000, count: 0, routes: [], standing_as_of: '2026-10-24', standing: [] };
+    const flown = (origin, destination, over) => ({ callsign: 'VLG1075', origin, destination, last_seen_ms: now - 50 * MIN, typical_duration_s: 4500, typical_departure_utc_min: 615, days_utc: [1, 2, 3, 4, 5], distance_km: 483.4, ...over });
+    return {
+      callsign: m[1], tried, now_ms: now, window_ms: 2_592_000_000, count: 2,
+      routes: [flown(place.LEMD, place.LEBL, { observations: 12, share: 0.86, predicts: true }), flown(place.LEMD, place.LIRF, { observations: 2, share: 0.14, predicts: false, distance_km: 1360.5, typical_duration_s: null })],
+      standing_as_of: '2026-10-24',
+      standing: [{ callsign: 'VLG1075', origin: place.LEMD, destination: place.LEBL, distance_km: 483.4 }, { callsign: 'VLG1075', origin: place.LEBL, destination: place.EGLL, distance_km: 1147.9 }],
     };
   }
   return undefined;
@@ -208,6 +243,10 @@ function answer(url) {
     const body = flightRoutes(url);
     if (body) return json(200, body);
   }
+  if (url.origin === MID_API && !/\/routes/.test(path)) {
+    const body = flightRoutes(url);
+    if (body) return json(200, older(body));
+  }
   return json(404, { error: 'not found' });
 }
 
@@ -230,7 +269,7 @@ try {
   await context.route('**/*', (route) => {
     const url = new URL(route.request().url());
     if (url.origin === base) return route.continue();
-    if (url.origin === OLD_API || url.origin === NEW_API) {
+    if (url.origin === OLD_API || url.origin === NEW_API || url.origin === MID_API) {
       calls.push({ at: Date.now(), origin: url.origin, path: url.pathname + url.search });
       return route.fulfill(answer(url));
     }
@@ -550,6 +589,8 @@ try {
   await desk.click('#b-stats');
   await desk.waitForSelector('#s-body .cells', { timeout: 5000 });
   has(await panelText(desk), ['Statistics', 'In the air', '6,064', 'Parked', '17,530', 'Flights today', '41,250', 'Emergencies now: 2', '2 of 3 working', 'OpenSky Network', '6,419 aircraft shown from it', 'failing: HTTP 429', 'last worked 12 min ago', 'not in use', 'Busiest airports, last hour', 'LHR', 'London', '38 left, 41 landed', '79'], 'statistics');
+  // How far to trust "expected": the share of predicted flights that landed where they were expected.
+  has(await panelText(desk), ['Expected destinations', '5,050 of 6,040 flights', 'Usual route', '2,950 in the air now', '96% landed where expected (8,120 of 8,430), 95 dropped on the way', 'Published route', 'none has landed yet', '61,200 routes heard'], 'statistics of the predictions');
   await urlEnds(desk, '/stats');
   await shot(desk, 'stats');
   ok('statistics: aircraft now, flights today, each feed and the busiest airports');
@@ -575,13 +616,18 @@ try {
   // --- 16. The airport board the backend recorded
   await desk.click('#s-body button[data-key="LEBL"]');
   await desk.waitForSelector('#ap-tabs:not([hidden])', { timeout: 10_000 });
-  await desk.waitForFunction(() => (document.querySelector('#ap-board')?.textContent || '').includes('Likely on approach'), null, { timeout: 15_000 });
-  has(await panelText(desk), ['Arrivals 53', 'Departures 2', 'Ground 2', 'Likely on approach', 'VLG1075', 'Landed', 'RYR922', 'from LHR · London', 'B738', 'and 51 more'], 'arrivals');
+  await desk.waitForFunction(() => (document.querySelector('#ap-board')?.textContent || '').includes('Expected'), null, { timeout: 15_000 });
+  await desk.waitForSelector('#ap-tab-routes:not([hidden])', { timeout: 10_000 });
+  text = await panelText(desk);
+  has(text, ['Arrivals 53', 'Departures 2', 'Ground 2', 'Routes 14', 'Expected7', 'VLG1075', 'usually flies here, 86% · from MAD · Madrid · A320', 'about ', 'BAW478', 'published route · from LHR · London · A320', '412 km out', 'and 5 more', 'is a prediction, not a schedule', 'Landed', 'RYR922', 'B738', 'and 51 more'], 'arrivals');
+  // VLG1075 is low and pointed at the field too. It is listed once, as expected, not again as likely.
+  must(!text.includes('Likely on approach') && (await desk.locator('#ap-board button[data-hex="344099"]').count()) === 0, 'an expected arrival is listed twice');
+  must((await desk.locator('#ap-board .swatch.ring').count()) === 2, 'the expected rows are not marked apart from the landed ones');
   await desk.waitForTimeout(1500);
   await shot(desk, 'board');
   await desk.locator('#ap-tabs label', { hasText: 'Departures' }).click();
   await desk.waitForFunction(() => (document.querySelector('#ap-board')?.textContent || '').includes('DEP123'), null, { timeout: 5000 });
-  has(await panelText(desk), ['Departed', 'DEP123', 'in the air', 'VLG1074', 'to MAD · Madrid'], 'departures');
+  has(await panelText(desk), ['Departed', 'DEP123', 'expected MAD · Madrid, 90%', 'VLG1074', 'to MAD · Madrid', '"expected" is a prediction'], 'departures');
   must(!(await panelText(desk)).includes('RYR922'), 'the departures tab still lists an arrival');
   await desk.locator('#ap-tabs label', { hasText: 'Ground' }).click();
   await desk.waitForFunction(() => (document.querySelector('#ap-board')?.textContent || '').includes('TAXI7'), null, { timeout: 5000 });
@@ -590,7 +636,33 @@ try {
   await desk.click('#ap-board button[data-hex="3420cc"]');
   await desk.waitForFunction(() => document.querySelectorAll('#p-legs button').length === 1, null, { timeout: 10_000 });
   has(await panelText(desk), ['IBE04FR', 'Parked since', 'From', 'MAD · Madrid', 'To', 'BCN · Barcelona', 'Took off', 'Landed', 'Recent flights', 'MAD → BCN'], 'parked aircraft with its last flight');
-  ok('airport board: arrivals, departures and aircraft on the ground from the backend, with likely approaches');
+  ok('airport board: expected arrivals with their basis, landings, departures and aircraft on the ground');
+
+  // --- 16b. The airport's route map: where its departures were heard to land
+  await desk.click('#close');
+  const routeLines = (p) => p.evaluate(async () => (await window.__map.getSource('routes').getData()).features.map((f) => [f.properties.w, f.properties.pub]));
+  await desk.evaluate(() => (location.hash = '#11.00/41.3000/2.0800/apt/LEBL'));
+  await desk.waitForSelector('#ap-tab-routes:not([hidden])', { timeout: 10_000 });
+  must((await routeLines(desk)).length === 0, 'route lines are drawn before the Routes tab is opened');
+  await desk.locator('#ap-tabs label', { hasText: 'Routes' }).click();
+  await desk.waitForFunction(() => (document.querySelector('#ap-board')?.textContent || '').includes('Destinations heard'), null, { timeout: 5000 });
+  has(await panelText(desk), ['Destinations heard14', 'MAD', 'Madrid · 9 flight numbers · 483 km', '41', 'LHR', 'London · 4 flight numbers · 1,148 km', 'FCO', 'and 11 more', '96 flights to 14 airports', 'not a timetable', 'Show routes on map'], 'airport routes');
+  const drawn = await routeLines(desk);
+  // The most flown last and at full weight, the others by the root of their share.
+  must(JSON.stringify(drawn) === JSON.stringify([[0.541, 0], [0.663, 0], [1, 0]]), `the route lines are ${JSON.stringify(drawn)}`);
+  await desk.waitForFunction(() => !window.__map.isMoving() && window.__map.getZoom() < 7, null, { timeout: 10_000 });
+  const ends = await desk.evaluate(async () => {
+    const points = (await window.__map.getSource('routeEnds').getData()).features;
+    return points.map((f) => ({ code: f.properties.code, ...window.__map.project(f.geometry.coordinates) }));
+  });
+  must(ends.length === 4 && ends.every((e) => e.x > 40 && e.x < 1440 - 420 && e.y > 60 && e.y < 860), `the routes do not fit the map beside the panel: ${JSON.stringify(ends)}`);
+  await desk.waitForTimeout(1200);
+  await shot(desk, 'routes');
+  await desk.click('#ap-board button[data-key="LEMD"]');
+  await desk.waitForFunction(() => document.querySelector('#ap-codes')?.textContent === 'MAD / LEMD', null, { timeout: 5000 });
+  // Madrid has no board on this backend: the tab and the lines of Barcelona's routes are gone.
+  must(!(await desk.isVisible('#ap-tabs')) && !(await desk.isVisible('#ap-fit')) && (await routeLines(desk)).length === 0, 'another airport kept the routes of the last one');
+  ok('an airport lists where its departures landed and draws the routes, weighted by how often', JSON.stringify(drawn));
 
   // --- 17. Recent flights, one leg, and its replay
   await desk.click('#close');
@@ -600,6 +672,14 @@ try {
   await desk.waitForFunction(() => document.querySelectorAll('#p-legs button').length === 4, null, { timeout: 10_000 });
   has(await panelText(desk), ['VLG1075', 'From', 'MAD · Madrid', 'Took off', 'Time flying', 'Recent flights', 'MAD → —', 'in the air', 'BCN → MAD', 'VLG1074', 'contact lost', 'Flight history'], 'aircraft with recent flights');
   await desk.waitForSelector('#p-profile svg.plot', { timeout: 10_000 });
+  // Where it is expected to land is in a box of its own, worded as a prediction, with how sure and how far along.
+  await desk.waitForSelector('#p-expect:not([hidden])', { timeout: 5000 });
+  has((await desk.textContent('#p-expect')) || '', ['Expected', 'a prediction, not a schedule', 'MAD', 'BCN', '% of the way, if it lands at BCN', 'Expected to', 'BCN · Barcelona', 'Expected landing', 'about ', 'Still to fly', ' km · ', 'Usually flies to BCN: heard 12 times in 30 days · 86% confidence'], 'expected box');
+  const meter = Number(await desk.getAttribute('#p-expect [role="progressbar"]', 'aria-valuenow'));
+  must(meter >= 95 && meter <= 100, `an aircraft 9 km from its expected airport is ${meter}% of the way`);
+  // The observed facts name no destination: the flight has not landed.
+  must(!((await desk.textContent('#p-facts')) || '').includes('BCN'), 'the expected airport is among the observed facts');
+  has((await desk.textContent('#p-legs')) || '', ['MAD → —', 'in the air, expected BCN, 86%'], 'recent flights');
   await shot(desk, 'aircraft-flights');
   const legId = LEGS[2].id;
   await desk.click(`#p-legs button[data-leg="${legId}"]`);
@@ -665,6 +745,14 @@ try {
   await desk.waitForFunction(() => document.querySelectorAll('#c-rows button').length === 3, null, { timeout: 10_000 });
   has(await panelText(desk), ['Flight number', 'VLG1075', '3 flights in 30 days', 'MAD → —', 'in the air', 'MAD → BCN', '1 h 19 min', 'EC-LLJ', 'contact lost', 'Open the aircraft flying it now'], 'flight number');
   must((await desk.locator('#c-rows h3').count()) === 3, 'the flights are not grouped by day');
+  await desk.waitForSelector('#c-routes:not([hidden])', { timeout: 10_000 });
+  has((await desk.textContent('#c-routes')) || '', ['Usual routes2', 'MAD → BCN', 'heard 12 times · leaves about ', ' · about 1 h 15 min · Mon to Fri (UTC) · expected for its next flight from MAD', '86%', 'MAD → FCO', 'heard 2 times', '14%', 'Published, not heard here1', 'BCN → LHR', 'VRS standing data as of 2026-10-24 · 1,148 km', 'Show routes on map'], 'usual routes');
+  must(!((await desk.textContent('#c-routes')) || '').includes('MAD → FCO · expected'), 'a route that does not predict is said to');
+  // Two routes heard, the more flown on top, and the published one nobody heard, apart.
+  must(JSON.stringify(await routeLines(desk)) === JSON.stringify([[0, 1], [0.408, 0], [1, 0]]), `a flight number's route lines are ${JSON.stringify(await routeLines(desk))}`);
+  await desk.click('#c-fit');
+  await desk.waitForFunction(() => !window.__map.isMoving() && window.__map.getZoom() < 7, null, { timeout: 10_000 });
+  await desk.waitForTimeout(1200);
   await urlEnds(desk, '/cs/VLG1075');
   await shot(desk, 'callsign');
   await desk.click('#c-live');
@@ -678,7 +766,7 @@ try {
   await desk.waitForFunction(() => document.querySelector('#c-title')?.textContent === 'VY1075' && document.querySelectorAll('#c-rows button').length === 3, null, { timeout: 10_000 });
   has(await panelText(desk), ['Also looked up as VLG1075'], 'flight number from search');
   await desk.close();
-  ok('a flight number lists its flights by day, from a leg, an aircraft and the search box');
+  ok('a flight number lists its flights by day and its usual and published routes, from a leg, an aircraft and the search box');
 
   // --- 19. Deep links to a leg, a flight number, statistics and emergencies
   const byLeg = await open(`${NEW}#/flight/${legId}`, DESK);
@@ -713,6 +801,79 @@ try {
   await oldLink.close();
   ok('deep links open a leg, a flight number, statistics and emergencies; an older backend says what it lacks');
 
+  // --- 19b. A flight expected only from its published route, and a track the older code simplified
+  const byBoard = await open(`${NEW}#11.00/41.3000/2.0800/apt/LEBL`, DESK);
+  await byBoard.waitForFunction(() => (document.querySelector('#ap-board')?.textContent || '').includes('BAW478'), null, { timeout: 15_000 });
+  await byBoard.click(`#ap-board button[data-leg="${INB.id}"]`);
+  await byBoard.waitForSelector('#g-expect:not([hidden])', { timeout: 10_000 });
+  has((await byBoard.textContent('#g-expect')) || '', ['Expected', 'LHR', 'BCN', 'Expected landing', 'no estimate', '412 km · 223 nm', 'Route published for this flight number (VRS standing data), not heard here before · confidence not measured'], 'a published route');
+  has((await byBoard.textContent('#g-route')) || '', ['LHR', '—', 'Still in the air, expected BCN'], 'the ends of a flight in the air');
+  must(!((await byBoard.textContent('#g-expect')) || '').includes('%  confidence') && !/\d+% confidence/.test((await byBoard.textContent('#g-expect')) || ''), 'a published route is given a confidence');
+  await byBoard.waitForTimeout(1200);
+  await shot(byBoard, 'expected-published');
+  await byBoard.close();
+
+  const gapLines = (p) => p.evaluate(async () => (await window.__map.getSource('trail').getData()).features.filter((f) => f.properties.gap === 1).length);
+  const scrubTo = (p, step) => p.evaluate((value) => {
+    const scrub = document.querySelector('#r-scrub');
+    scrub.value = String(value);
+    scrub.dispatchEvent(new Event('input', { bubbles: true }));
+  }, step);
+  const sparse = await open(`${NEW}#/flight/${LEGS[1].id}`, DESK);
+  await sparse.waitForSelector('.ghost', { timeout: 15_000 });
+  must((await gapLines(sparse)) === 0, `a simplified stretch is drawn as ${await gapLines(sparse)} silences`);
+  await scrubTo(sparse, 375);
+  let read = (await sparse.textContent('#r-read')) || '';
+  must(read.includes('36,000 ft') && !read.includes('Not heard'), `half way along a simplified stretch the replay says "${read}"`);
+  must((await sparse.locator('#g-profile path.gap').count()) === 0, 'the profile draws a simplified stretch as a silence');
+  await sparse.waitForFunction(() => !window.__map.isMoving(), null, { timeout: 10_000 });
+  await sparse.waitForTimeout(800);
+  await shot(sparse, 'leg-simplified');
+  await sparse.close();
+  ok('a flight expected from its published route says so, with no confidence and no time; simplified stretches are drawn as flown');
+
+  // --- 19c. The backend deployed before predictions: the same panels with nothing expected, and nothing asked twice
+  const MID = `/?api=${encodeURIComponent(MID_API)}`;
+  const midPage = await open(`${MID}#/flight/${LEGS[1].id}`, DESK);
+  await midPage.waitForSelector('.ghost', { timeout: 15_000 });
+  // Without the backend's marks the two long steps cannot be told from silences, and are drawn as before.
+  must((await gapLines(midPage)) === 2, `without marks the long steps are ${await gapLines(midPage)} silences`);
+  await scrubTo(midPage, 375);
+  read = (await midPage.textContent('#r-read')) || '';
+  must(read.includes('Not heard here'), `without marks the replay says "${read}"`);
+  await midPage.evaluate(() => (location.hash = '#11.00/41.3000/2.0800/apt/LEBL'));
+  await midPage.waitForFunction(() => (document.querySelector('#ap-board')?.textContent || '').includes('Likely on approach'), null, { timeout: 15_000 });
+  text = await panelText(midPage);
+  has(text, ['Arrivals 53', 'Likely on approach', 'VLG1075', 'Landed', 'RYR922', 'Nothing says where a flight in the air is going'], 'arrivals on the backend before predictions');
+  must(!/Expected|expected|prediction/.test(text), `a backend that predicts nothing shows something expected: ${text.slice(0, 500)}`);
+  await midPage.locator('#ap-tabs label', { hasText: 'Departures' }).click();
+  await midPage.waitForFunction(() => (document.querySelector('#ap-board')?.textContent || '').includes('DEP123'), null, { timeout: 5000 });
+  has(await panelText(midPage), ['DEP123', 'in the air'], 'departures on the backend before predictions');
+  must(!(await midPage.isVisible('#ap-tab-routes')) && !(await midPage.isVisible('#ap-fit')), 'a backend without route lists shows the Routes tab');
+  await midPage.click('#close');
+  await midPage.waitForFunction(() => !!window.__samplePlane('344099'), null, { timeout: 10_000 });
+  await clickPlane(midPage, '344099');
+  await midPage.waitForFunction(() => document.querySelectorAll('#p-legs button').length === 4, null, { timeout: 10_000 });
+  text = await panelText(midPage);
+  must(!(await midPage.isVisible('#p-expect')) && !/Expected|expected/.test(text), 'a backend that predicts nothing shows an expected destination');
+  await midPage.click('#a-history');
+  await midPage.waitForFunction(() => document.querySelectorAll('#c-rows button').length === 3, null, { timeout: 10_000 });
+  await midPage.waitForTimeout(800);
+  must(!(await midPage.isVisible('#c-routes')) && !(await midPage.isVisible('#c-fit')), 'a backend without route lists shows usual routes');
+  await midPage.click('#b-stats');
+  await midPage.waitForSelector('#s-body .cells', { timeout: 5000 });
+  must(!(await panelText(midPage)).includes('Expected destinations'), 'statistics show predictions the backend does not make');
+  // Each route list was asked for once, answered 404, and not again.
+  await midPage.evaluate(() => (location.hash = '#11.00/41.3000/2.0800/apt/LEBL'));
+  await midPage.waitForSelector('#ap-tabs:not([hidden])', { timeout: 10_000 });
+  await midPage.evaluate(() => (location.hash = '#/cs/VLG1075'));
+  await midPage.waitForFunction(() => document.querySelectorAll('#c-rows button').length === 3, null, { timeout: 10_000 });
+  await midPage.waitForTimeout(500);
+  const askedMid = calls.filter((c) => c.origin === MID_API && /\/routes/.test(c.path)).map((c) => c.path);
+  must(askedMid.length === 2 && askedMid.some((p) => p.startsWith('/v1/airports/LEBL/routes')) && askedMid.some((p) => p === '/v1/routes/VLG1075'), `route lists asked of a backend without them: ${askedMid}`);
+  await midPage.close();
+  ok('the backend before predictions shows no expected box, arrivals, routes tab or usual routes, and each route list is asked once');
+
   // --- 20. The new panels on a phone
   const PHONE = { width: 390, height: 844 };
   const sideways = (p) => p.evaluate(() => document.documentElement.scrollWidth - innerWidth);
@@ -730,8 +891,30 @@ try {
   const pBoard = await open(`${NEW}#11.00/41.3000/2.0800/apt/LEBL`, PHONE);
   await pBoard.waitForSelector('#ap-tabs:not([hidden])', { timeout: 15_000 });
   await pBoard.click('#grip');
+  await pBoard.waitForFunction(() => (document.querySelector('#ap-board')?.textContent || '').includes('BAW478'), null, { timeout: 10_000 });
   must((await sideways(pBoard)) <= 0, 'the board scrolls sideways on a phone');
   await shot(pBoard, 'phone-board');
+  await pBoard.waitForSelector('#ap-tab-routes:not([hidden])', { timeout: 10_000 });
+  const tabs = await pBoard.evaluate(() => {
+    const box = document.querySelector('#ap-tabs').getBoundingClientRect();
+    return [...document.querySelectorAll('#ap-tabs label')].map((l) => l.getBoundingClientRect()).every((r) => r.left >= box.left - 1 && r.right <= box.right + 1 && r.right <= innerWidth);
+  });
+  must(tabs, 'four tabs do not fit the sheet on a phone');
+  await pBoard.locator('#ap-tabs label', { hasText: 'Routes' }).click();
+  await pBoard.waitForFunction(() => (document.querySelector('#ap-board')?.textContent || '').includes('Destinations heard') && !window.__map.isMoving(), null, { timeout: 10_000 });
+  await pBoard.waitForTimeout(1200);
+  must((await sideways(pBoard)) <= 0, 'the routes scroll sideways on a phone');
+  await shot(pBoard, 'phone-routes');
+  await pBoard.evaluate(() => (location.hash = '#11.00/41.3000/2.0800/ac/344099'));
+  await pBoard.waitForSelector('#p-expect:not([hidden])', { timeout: 15_000 });
+  await pBoard.evaluate(() => document.querySelector('#p-expect').scrollIntoView({ block: 'center' }));
+  const box = await pBoard.evaluate(() => {
+    const r = document.querySelector('#p-expect').getBoundingClientRect();
+    const dd = [...document.querySelectorAll('#p-expect dd')].map((d) => d.getBoundingClientRect());
+    return { left: r.left, right: r.right, inside: dd.every((d) => d.left >= r.left && d.right <= r.right) };
+  });
+  must(box.left >= 0 && box.right <= 390 && box.inside && (await sideways(pBoard)) <= 0, `the expected box does not fit a phone: ${JSON.stringify(box)}`);
+  await shot(pBoard, 'phone-expected');
   await pBoard.evaluate(() => (location.hash = '#/stats'));
   await pBoard.waitForSelector('#s-body .cells', { timeout: 10_000 });
   await pBoard.click('#grip');
@@ -739,7 +922,7 @@ try {
   await shot(pBoard, 'phone-stats');
   must((await sideways(pBoard)) <= 0, 'the statistics scroll sideways on a phone');
   await pBoard.close();
-  ok('on a phone the leg, the board and the statistics fit the sheet');
+  ok('on a phone the leg, the board, the routes, the expected box and the statistics fit the sheet');
 
   // --- 21. Speed with 10,000 simulated aircraft
   const perf = await open('/?synthetic=10000#1.80/24.0000/12.0000');

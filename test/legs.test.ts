@@ -79,7 +79,7 @@ test('a board or statistics reply that is something else is not read as empty', 
   const board = parseBoard({ now_ms: 5, arrivals: [row(), { junk: 1 }], departures: [], ground: [{ icao: 'AAA111', lat: 1, lon: 2, state: 'parked', since_ms: 3 }, { icao: 'x' }] })!;
   assert.deepEqual([board.arrivals.length, board.ground.length, board.ground[0]!.hex, board.ground[0]!.parked, board.ground[0]!.leg], [1, 1, 'aaa111', true, null]);
   // Without `counts`, the lists are as long as they are.
-  assert.deepEqual(board.counts, { arrivals: 1, departures: 0, ground: 1 });
+  assert.deepEqual(board.counts, { arrivals: 1, inbound: 0, departures: 0, ground: 1 });
 });
 
 test('legs are grouped under the day they began on, keeping their order', () => {

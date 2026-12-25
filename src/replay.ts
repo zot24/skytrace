@@ -1,4 +1,4 @@
-import { TRACE_GAP_MS, type TimedPoint } from './flight.ts';
+import { isSilence, type TimedPoint } from './flight.ts';
 import { bearing } from './geo.ts';
 
 /** Where the replayed aircraft is at one moment of a recorded track. */
@@ -53,7 +53,7 @@ export function replayAt(points: TimedPoint[], t: number): ReplayFix | null {
   let lon = a.lon + dLon * k;
   if (lon > 180) lon -= 360;
   else if (lon < -180) lon += 360;
-  const silent = b.t - a.t > TRACE_GAP_MS;
+  const silent = isSilence(a, b);
   const moved = a.lat !== b.lat || a.lon !== b.lon;
   // Across a silence, or without reported tracks, the aircraft points along the line it is moved on.
   const along = moved ? bearing(a.lat, a.lon, b.lat, b.lon) : headingAt(points, lo);

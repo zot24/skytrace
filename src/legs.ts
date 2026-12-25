@@ -1,4 +1,4 @@
-import { localClock, span, type Clock, type TimedPoint } from './flight.ts';
+import { bridgedTimes, localClock, span, type Clock, type TimedPoint } from './flight.ts';
 import { craftFromV1, type Craft } from './traffic.ts';
 
 /**
@@ -28,10 +28,30 @@ export type Leg = {
   landed: number | null;
   lastSeen: number;
   origin: Place | null;
+  /** Where it was heard to land. Null while it flies: a destination is observed, never guessed. */
   destination: Place | null;
+  /** Where it is expected to land, while it is in the air and the backend predicts it. Never an observation. */
+  predicted: Predicted | null;
   maxAlt: number | null;
   distanceKm: number;
   touchAndGoes: number;
+};
+
+/**
+ * The backend's guess at where a leg in the air will land. `learned`: this callsign was heard flying
+ * there from the same origin before. `standing`: VRS standing data publishes that route for it.
+ */
+export type Predicted = {
+  destination: Place;
+  source: 'learned' | 'standing';
+  /** 0.5 to 1 for a learned route. Null for a published one: nothing measures it. */
+  confidence: number | null;
+  /** How many legs the backend heard fly this route under the callsign in 30 days. */
+  observations: number;
+  /** The great circle from the leg's last fix to the airport. */
+  remainingKm: number;
+  /** The expected landing. Null when the backend gives none. */
+  eta: number | null;
 };
 
 type Json = Record<string, unknown>;
@@ -47,6 +67,15 @@ function parsePlace(v: unknown): Place | null {
   const icao = str(p?.icao);
   if (!p || !icao || lat === null || lon === null) return null;
   return { icao, iata: str(p.iata), lat, lon };
+}
+
+/** A leg's or an aircraft row's `predicted`. Null when it is missing, as from an older backend, or not one. */
+export function parsePredicted(v: unknown): Predicted | null {
+  const p = obj(v);
+  const destination = parsePlace(p?.destination);
+  const remainingKm = num(p?.distance_remaining_km);
+  if (!p || !destination || remainingKm === null || (p.source !== 'learned' && p.source !== 'standing')) return null;
+  return { destination, source: p.source, confidence: p.source === 'learned' ? num(p.confidence) : null, observations: num(p.observations) ?? 0, remainingKm, eta: num(p.eta_ms) };
 }
 
 export function parseLeg(v: unknown): Leg | null {
@@ -68,6 +97,8 @@ export function parseLeg(v: unknown): Leg | null {
     lastSeen: num(r.last_seen_ms) ?? firstSeen,
     origin: parsePlace(r.origin),
     destination: parsePlace(r.destination),
+    // Only a leg in the air has somewhere it is expected: a landed one has where it landed.
+    predicted: r.status === 'airborne' ? parsePredicted(r.predicted) : null,
     maxAlt: num(r.max_alt_ft),
     distanceKm: num(r.distance_km) ?? 0,
     touchAndGoes: num(r.touch_and_goes) ?? 0,
@@ -102,12 +133,16 @@ export function parseCallsignLegs(body: unknown): CallsignLegs | null {
 
 export type LegTrack = { leg: Leg; points: TimedPoint[] };
 
-/** `/v1/flights/{id}`: one leg and its fixes `[t_ms, lat, lon, alt_ft, gs_kt, track]`, oldest first. */
+/**
+ * `/v1/flights/{id}`: one leg and its fixes `[t_ms, lat, lon, alt_ft, gs_kt, track]`, oldest first.
+ * A point whose time is in `bridged` starts a step to draw as flown, however long.
+ */
 export function parseLegTrack(body: unknown): LegTrack | null {
   const b = obj(body);
   const leg = parseLeg(b?.flight);
   if (!b || !leg || !Array.isArray(b.points)) return null;
   const points: TimedPoint[] = [];
+  const bridged = bridgedTimes(b.bridged);
   for (const row of b.points as unknown[]) {
     if (!Array.isArray(row)) continue;
     const [t, lat, lon, alt, gs, track] = row as unknown[];
@@ -120,6 +155,7 @@ export function parseLegTrack(body: unknown): LegTrack | null {
     const point: TimedPoint = { t: at, lat: la, lon: lo, alt: num(alt) ?? 0, gs: num(gs) ?? 0 };
     const heading = num(track);
     if (heading !== null) point.track = heading;
+    if (bridged.has(at)) point.bridged = true;
     points.push(point);
   }
   return { leg, points };
@@ -146,14 +182,18 @@ export type GroundRow = {
 export type AirportBoard = {
   serverNow: number;
   windowMs: number;
+  /** The backend lists expected arrivals. False for an older one, which has no `inbound`. */
+  predicts: boolean;
   /** How long each list is at the backend, before its `limit` cut it. */
-  counts: { arrivals: number; departures: number; ground: number };
+  counts: { arrivals: number; inbound: number; departures: number; ground: number };
   arrivals: Leg[];
+  /** Legs in the air that are expected here, soonest first. Predictions, each with its `predicted`. Empty from an older backend. */
+  inbound: Leg[];
   departures: Leg[];
   ground: GroundRow[];
 };
 
-/** `/v1/airports/{code}/board` without `kind`: all three lists. */
+/** `/v1/airports/{code}/board` without `kind`: all four lists. */
 export function parseBoard(body: unknown): AirportBoard | null {
   const b = obj(body);
   const arrivals = legList(b?.arrivals);
@@ -182,15 +222,20 @@ export function parseBoard(body: unknown): AirportBoard | null {
     });
   }
   const counts = obj(b.counts);
+  // A row here without a prediction for it is not one this app can word honestly: it is left out.
+  const inbound = (legList(b.inbound) ?? []).filter((leg) => leg.predicted !== null);
   return {
     serverNow: num(b.now_ms) ?? 0,
     windowMs: num(b.window_ms) ?? 12 * 3_600_000,
+    predicts: Array.isArray(b.inbound),
     counts: {
       arrivals: num(counts?.arrivals) ?? arrivals.length,
+      inbound: Math.max(inbound.length, num(counts?.inbound) ?? 0),
       departures: num(counts?.departures) ?? departures.length,
       ground: num(counts?.ground) ?? ground.length,
     },
     arrivals,
+    inbound,
     departures,
     ground,
   };
@@ -200,6 +245,10 @@ export function parseBoard(body: unknown): AirportBoard | null {
 export type FeedState = 'ok' | 'failing' | 'off';
 export type FeedHealth = { src: string; state: FeedState; lastOk: number | null; failures: number; lastError: string; live: number; polls: number; errors: number; fixes: number };
 export type BusyAirport = Place & { departures: number; arrivals: number; movements: number };
+
+/** How the predictions did since the backend started: legs that landed where expected, elsewhere, or whose prediction was dropped on the way. */
+export type Tally = { right: number; wrong: number; dropped: number };
+export type PredictionStats = { routes: number; airborne: { learned: number; standing: number; none: number }; learned: Tally; standing: Tally };
 
 export type Stats = {
   serverNow: number;
@@ -213,6 +262,8 @@ export type Stats = {
   feeds: FeedHealth[];
   busiestWindowMs: number;
   busiest: BusyAirport[];
+  /** Null from a backend that predicts nothing. */
+  predictions: PredictionStats | null;
 };
 
 /** `/v1/stats`. */
@@ -251,7 +302,17 @@ export function parseStats(body: unknown): Stats | null {
     const arrivals = num(r.arrivals) ?? 0;
     busiest.push({ ...place, departures, arrivals, movements: num(r.movements) ?? departures + arrivals });
   }
+  const pred = obj(b.predictions);
+  const flying = obj(pred?.airborne);
+  const since = obj(pred?.since_start);
+  const tally = (v: unknown): Tally => {
+    const t = obj(v);
+    return { right: num(t?.right) ?? 0, wrong: num(t?.wrong) ?? 0, dropped: num(t?.dropped) ?? 0 };
+  };
   return {
+    predictions: pred && flying
+      ? { routes: num(pred.routes) ?? 0, airborne: { learned: num(flying.learned) ?? 0, standing: num(flying.standing) ?? 0, none: num(flying.none) ?? 0 }, learned: tally(since?.learned), standing: tally(since?.standing) }
+      : null,
     serverNow: num(b.now_ms) ?? 0,
     tracked,
     live: num(b.live) ?? 0,
@@ -280,6 +341,82 @@ export function parseEmergencies(body: unknown, clientNow: number): Craft[] | nu
   return out;
 }
 
+/** One route a flight number was heard flying. */
+export type FlownRoute = {
+  callsign: string;
+  origin: Place;
+  destination: Place;
+  observations: number;
+  lastSeen: number | null;
+  /** Its share of what the callsign flew from this origin, 0 to 1, recent flights weighing more. */
+  share: number;
+  /** A leg of this callsign leaving this origin now would be expected here. */
+  predicts: boolean;
+  typicalDurationS: number | null;
+  /** The minute of the UTC day it usually leaves at. */
+  typicalDepartureUtcMin: number | null;
+  /** UTC days of the week it left on, 1 for Monday to 7 for Sunday. */
+  daysUtc: number[];
+  distanceKm: number;
+};
+/** One step of the route VRS standing data publishes for a callsign. Published, not heard. */
+export type PublishedRoute = { callsign: string; origin: Place; destination: Place; distanceKm: number };
+export type CallsignRoutes = { callsign: string; tried: string[]; windowMs: number; routes: FlownRoute[]; standingAsOf: string; standing: PublishedRoute[] };
+
+/** `/v1/routes/{callsign}`: what a flight number flew, and what is published for it. */
+export function parseCallsignRoutes(body: unknown): CallsignRoutes | null {
+  const b = obj(body);
+  if (!b || !Array.isArray(b.routes)) return null;
+  const routes: FlownRoute[] = [];
+  for (const row of b.routes as unknown[]) {
+    const r = obj(row);
+    const origin = parsePlace(r?.origin);
+    const destination = parsePlace(r?.destination);
+    if (!r || !origin || !destination) continue;
+    const days = Array.isArray(r.days_utc) ? r.days_utc.filter((d): d is number => typeof d === 'number' && d >= 1 && d <= 7) : [];
+    routes.push({
+      callsign: str(r.callsign),
+      origin,
+      destination,
+      observations: num(r.observations) ?? 0,
+      lastSeen: num(r.last_seen_ms),
+      share: num(r.share) ?? 0,
+      predicts: r.predicts === true,
+      typicalDurationS: num(r.typical_duration_s),
+      typicalDepartureUtcMin: num(r.typical_departure_utc_min),
+      daysUtc: days,
+      distanceKm: num(r.distance_km) ?? 0,
+    });
+  }
+  const standing: PublishedRoute[] = [];
+  for (const row of Array.isArray(b.standing) ? (b.standing as unknown[]) : []) {
+    const r = obj(row);
+    const origin = parsePlace(r?.origin);
+    const destination = parsePlace(r?.destination);
+    if (r && origin && destination) standing.push({ callsign: str(r.callsign), origin, destination, distanceKm: num(r.distance_km) ?? 0 });
+  }
+  const tried = Array.isArray(b.tried) ? b.tried.filter((x): x is string => typeof x === 'string') : [];
+  return { callsign: str(b.callsign), tried, windowMs: num(b.window_ms) ?? 30 * 86_400_000, routes, standingAsOf: str(b.standing_as_of), standing };
+}
+
+export type AirportRoute = { destination: Place; observations: number; callsigns: number; lastSeen: number | null; distanceKm: number };
+export type AirportRoutes = { airport: Place; windowMs: number; count: number; observations: number; routes: AirportRoute[] };
+
+/** `/v1/airports/{code}/routes`: where the legs that left an airport were heard to land, the most flown first. */
+export function parseAirportRoutes(body: unknown): AirportRoutes | null {
+  const b = obj(body);
+  const airport = parsePlace(b?.airport);
+  if (!b || !airport || !Array.isArray(b.routes)) return null;
+  const routes: AirportRoute[] = [];
+  for (const row of b.routes as unknown[]) {
+    const r = obj(row);
+    const destination = parsePlace(r?.destination);
+    if (!r || !destination) continue;
+    routes.push({ destination, observations: num(r.observations) ?? 0, callsigns: num(r.callsigns) ?? 0, lastSeen: num(r.last_seen_ms), distanceKm: num(r.distance_km) ?? 0 });
+  }
+  return { airport, windowMs: num(b.window_ms) ?? 30 * 86_400_000, count: num(b.count) ?? routes.length, observations: num(b.observations) ?? routes.reduce((n, r) => n + r.observations, 0), routes };
+}
+
 // ---------- the requests
 
 const key = (text: string) => text.toUpperCase().replace(/[^A-Z0-9]/g, '');
@@ -291,6 +428,9 @@ export const flightsPath = (hex: string, limit = 8) => `/v1/aircraft/${hex}/flig
 export const legPath = (id: string) => `/v1/flights/${encodeURIComponent(id)}`;
 export const callsignPath = (callsign: string, limit = 40) => `/v1/callsign/${key(callsign)}/flights?limit=${limit}`;
 export const boardPath = (code: string, limit = 50) => `/v1/airports/${encodeURIComponent(code.toUpperCase())}/board?limit=${limit}`;
+
+export const callsignRoutesPath = (callsign: string) => `/v1/routes/${key(callsign)}`;
+export const airportRoutesPath = (code: string, limit = 60) => `/v1/airports/${encodeURIComponent(code.toUpperCase())}/routes?limit=${limit}`;
 
 // ---------- words for a leg
 

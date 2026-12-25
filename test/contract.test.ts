@@ -5,7 +5,12 @@ import { parseTraffic } from '../src/traffic.ts';
 import { queryPath } from '../src/geo.ts';
 import { fallbackPaths, hitsFromLookups, hitsFromSearch, searchPath } from '../src/search.ts';
 import { latestFlight, parseHistory, splitAtGaps } from '../src/flight.ts';
-import { boardPath, callsignPath, EMERGENCIES_PATH, flightsPath, historyPath, legFacts, legPath, parseBoard, parseCallsignLegs, parseEmergencies, parseLegs, parseLegTrack, parseStats, routeText, STATS_PATH } from '../src/legs.ts';
+import {
+  airportRoutesPath, boardPath, callsignPath, callsignRoutesPath, EMERGENCIES_PATH, flightsPath, historyPath, legFacts, legPath, parseAirportRoutes, parseBoard, parseCallsignLegs,
+  parseCallsignRoutes, parseEmergencies, parseLegs, parseLegTrack, parsePredicted, parseStats, routeText, STATS_PATH,
+} from '../src/legs.ts';
+import { airportRouteMap, callsignRouteMap, expectFacts, progress, publishedOnly } from '../src/expect.ts';
+import { trailLines } from '../src/trail.ts';
 import { replayAt } from '../src/replay.ts';
 import { formatLink, parseLink, type Link } from '../src/link.ts';
 
@@ -106,7 +111,7 @@ test('contract: /v1/callsign/{callsign}/flights gives the same legs under a flig
 
 test('contract: /v1/airports/{code}/board gives arrivals, departures and the aircraft on the ground', () => {
   const board = parseBoard(fixture('v1_board'))!;
-  assert.deepEqual([board.serverNow, board.windowMs, board.counts], [1_800_007_740_000, 43_200_000, { arrivals: 1, departures: 0, ground: 1 }]);
+  assert.deepEqual([board.serverNow, board.windowMs, board.counts], [1_800_007_740_000, 43_200_000, { arrivals: 1, inbound: 0, departures: 0, ground: 1 }]);
   assert.deepEqual([board.arrivals.length, board.departures.length, board.ground.length], [1, 0, 1]);
   assert.deepEqual([board.arrivals[0]!.callsign, board.arrivals[0]!.origin!.iata, board.arrivals[0]!.landed], ['RYR922', 'LHR', 1_800_007_500_000]);
   const active = board.ground[0]!;
@@ -117,6 +122,81 @@ test('contract: /v1/airports/{code}/board gives arrivals, departures and the air
   const parked = parseBoard(fixture('v1_board_parked'))!.ground[0]!;
   assert.deepEqual([parked.parked, parked.since, parked.lastSeen, parked.gs], [true, 1_800_007_740_000, 1_800_007_740_000, null]);
   assert.equal(parseBoard(fixture('v1_stats')), null);
+});
+
+test('contract: a leg in the air carries where it is expected, apart from where it landed', () => {
+  const JFK = { icao: 'KJFK', iata: 'JFK', lat: 40.6394, lon: -73.7793 };
+  const expected = { destination: JFK, source: 'learned', confidence: 1, observations: 2, remainingKm: 3361.7, eta: 1_800_201_360_000 };
+  const [leg] = parseLegs(fixture('v1_flights_predicted'))!;
+  assert.deepEqual([leg!.status, leg!.destination, routeText(leg!)], ['airborne', null, 'LHR → —'], 'the prediction is never written into the destination');
+  assert.deepEqual(leg!.predicted, expected);
+  // The aircraft's row in /v1/aircraft carries the same object.
+  const row = (fixture('v1_aircraft_predicted') as { aircraft: { predicted: unknown }[] }).aircraft[0]!;
+  assert.deepEqual(parsePredicted(row.predicted), expected);
+  const clock = (ms: number) => `@${(ms - 1_800_184_800_000) / 60_000}`;
+  assert.deepEqual(expectFacts(leg!.predicted!, leg!.predicted!.remainingKm, 1_800_184_800_000, (p) => p.icao, clock), [
+    { label: 'Expected to', value: 'KJFK' },
+    { label: 'Expected landing', value: 'about @276 · in 4 h 36 min' },
+    { label: 'Still to fly', value: '3,362 km · 1,815 nm' },
+    { label: 'Based on', value: 'Usually flies to JFK: heard 2 times in 30 days · 100% confidence' },
+  ]);
+  assert.ok(Math.abs(progress(leg!, JFK, leg!.predicted!.remainingKm)! - 0.393) < 0.005);
+  // The legs from before the backend predicted have the key as null, and read as before.
+  assert.equal(parseLegs(fixture('v1_flights'))![0]!.predicted, null);
+});
+
+test('contract: the board lists the flights expected in, each with its prediction', () => {
+  const board = parseBoard(fixture('v1_board_inbound'))!;
+  assert.deepEqual([board.predicts, board.counts, board.arrivals.length], [true, { arrivals: 0, inbound: 1, departures: 0, ground: 0 }, 0]);
+  const [leg] = board.inbound;
+  assert.deepEqual([leg!.callsign, leg!.origin!.iata, leg!.destination, leg!.predicted!.destination.iata, leg!.predicted!.source, leg!.predicted!.eta], ['BAW117', 'LHR', null, 'JFK', 'learned', 1_800_201_360_000]);
+  assert.deepEqual(parseBoard(fixture('v1_board'))!.inbound, []);
+});
+
+test('contract: /v1/routes/{callsign} gives the routes heard and the ones published', () => {
+  const found = parseCallsignRoutes(fixture('v1_routes'))!;
+  assert.deepEqual([found.callsign, found.tried, found.windowMs, found.standingAsOf], ['BA117', ['BA117', 'BAW117', 'SHT117'], 2_592_000_000, '2026-10-24']);
+  const [r] = found.routes;
+  assert.deepEqual(
+    [r!.callsign, r!.origin.iata, r!.destination.iata, r!.observations, r!.lastSeen, r!.share, r!.predicts, r!.typicalDurationS, r!.typicalDepartureUtcMin, r!.daysUtc, r!.distanceKm],
+    ['BAW117', 'LHR', 'JFK', 2, 1_800_086_460_000, 1, true, 27_540, 481, [5, 6], 5539.8],
+  );
+  assert.deepEqual(found.standing.map((s) => [s.callsign, s.origin.iata, s.destination.iata, s.distanceKm]), [['BAW117', 'LHR', 'JFK', 5539.8]]);
+  assert.deepEqual(publishedOnly(found), [], 'the published route was heard too');
+  assert.equal(callsignRouteMap(found).lines.features.length, 1);
+  assert.equal(parseCallsignRoutes(fixture('v1_callsign_flights')), null);
+  assert.equal(parseCallsignRoutes({ error: 'not found' }), null);
+});
+
+test('contract: /v1/airports/{code}/routes gives where the departures landed', () => {
+  const found = parseAirportRoutes(fixture('v1_airport_routes'))!;
+  assert.deepEqual([found.airport.iata, found.windowMs, found.count, found.observations], ['LHR', 2_592_000_000, 1, 2]);
+  assert.deepEqual(found.routes.map((r) => [r.destination.iata, r.observations, r.callsigns, r.lastSeen, r.distanceKm]), [['JFK', 2, 1, 1_800_086_460_000, 5539.8]]);
+  const map = airportRouteMap(found);
+  assert.deepEqual(map.ends.features.map((f) => f.properties.code).sort(), ['JFK', 'LHR']);
+  assert.equal(parseAirportRoutes(fixture('v1_board')), null, 'a board is not a route list');
+});
+
+test('contract: a stretch the older backend simplified is drawn as flown, not as a silence', () => {
+  const { points } = parseLegTrack(fixture('v1_flight_bridged'))!;
+  const long = points.filter((p, i) => i + 1 < points.length && points[i + 1]!.t - p.t > 600_000);
+  assert.ok(long.length >= 4, `the fixture has ${long.length} steps longer than ten minutes`);
+  assert.ok(long.every((p) => p.bridged === true), 'every long step of this flight is marked as heard');
+  assert.deepEqual(splitAtGaps(points).gaps, []);
+  assert.equal(trailLines(points).features.filter((f) => f.properties.gap === 1).length, 0);
+  // Half way along a 30 minute step: the replay shows the aircraft, level, not "not heard here".
+  const at = long[1]!;
+  const fix = replayAt(points, at.t + 900_000)!;
+  assert.deepEqual([fix.silent, fix.alt, fix.track], [false, 36000, 160]);
+  // Without the list, as a client from before it reads the same reply, the same steps are silences.
+  const before = parseLegTrack({ ...(fixture('v1_flight_bridged') as object), bridged: undefined })!.points;
+  assert.equal(splitAtGaps(before).gaps.length, long.length);
+
+  // The aircraft's history marks each segment's own steps, and the mark survives the join of two segments.
+  const history = parseHistory(fixture('v1_history_bridged'))!;
+  assert.deepEqual(splitAtGaps(history.points).gaps, []);
+  assert.ok(history.points.filter((p) => p.bridged).length >= long.length);
+  assert.deepEqual(splitAtGaps(parseHistory(fixture('v1_history'))!.points).gaps, []);
 });
 
 test('contract: /v1/stats gives the counts, each feed and the busiest airports', () => {
@@ -184,6 +264,8 @@ test('contract: the paths the app builds are the ones the backend routes', () =>
     // Case and spaces are the backend's to ignore, and the app drops them too.
     callsignPath('ba 117'),
     boardPath('lebl'),
+    callsignRoutesPath('ba 117'),
+    airportRoutesPath('lebl'),
     EMERGENCIES_PATH,
     STATS_PATH,
   ];

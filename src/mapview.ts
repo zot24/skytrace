@@ -1,5 +1,6 @@
 import type { GeoJSONSource, Map as MlMap, StyleSpecification } from 'maplibre-gl';
 import { h } from './dom.ts';
+import { NO_ROUTES, type RouteMap } from './expect.ts';
 import type { PlaneLayer } from './plane-layer.ts';
 import type { Airport } from './search.ts';
 import { NO_LINES, type Lines } from './trail.ts';
@@ -44,10 +45,10 @@ export function mapCredit(id: StyleId): (Node | string)[] {
 type Points = { type: 'FeatureCollection'; features: unknown[] };
 const NO_POINTS: Points = { type: 'FeatureCollection', features: [] };
 
-export type Sources = { trail: Lines; tail: Lines; labels: Points; airports: Points; probe: Points };
+export type Sources = { trail: Lines; tail: Lines; labels: Points; airports: Points; probe: Points; routes: RouteMap['lines']; routeEnds: RouteMap['ends'] };
 
 export function emptySources(): Sources {
-  return { trail: NO_LINES, tail: NO_LINES, labels: NO_POINTS, airports: NO_POINTS, probe: NO_POINTS };
+  return { trail: NO_LINES, tail: NO_LINES, labels: NO_POINTS, airports: NO_POINTS, probe: NO_POINTS, routes: NO_ROUTES.lines, routeEnds: NO_ROUTES.ends };
 }
 
 export function airportPoints(airports: Airport[]): Points {
@@ -71,6 +72,37 @@ export function installLayers(map: MlMap, layer: PlaneLayer, id: StyleId, data: 
   for (const [name, value] of Object.entries(data)) {
     map.addSource(name, { type: 'geojson', data: value as never });
   }
+  // Routes heard from an airport or under a flight number: wider and stronger the more often flown.
+  // They are in the airports' gold, not an altitude colour: they are not a track anything flew today.
+  const gold = light ? '#a8741c' : '#e6b15a';
+  map.addLayer({
+    id: 'routes-heard',
+    type: 'line',
+    source: 'routes',
+    filter: ['==', ['get', 'pub'], 0],
+    layout: { 'line-cap': 'round', 'line-join': 'round' },
+    paint: { 'line-color': gold, 'line-width': ['interpolate', ['linear'], ['get', 'w'], 0, 0.8, 1, 4.2], 'line-opacity': ['interpolate', ['linear'], ['get', 'w'], 0, 0.4, 1, 0.9] },
+  });
+  map.addLayer({
+    id: 'routes-published',
+    type: 'line',
+    source: 'routes',
+    filter: ['==', ['get', 'pub'], 1],
+    paint: { 'line-color': gold, 'line-width': 1.4, 'line-dasharray': [2, 3], 'line-opacity': 0.7 },
+  });
+  map.addLayer({
+    id: 'route-ends',
+    type: 'circle',
+    source: 'routeEnds',
+    paint: { 'circle-radius': ['interpolate', ['linear'], ['get', 'w'], 0, 3, 1, 6], 'circle-color': gold, 'circle-stroke-width': 1.2, 'circle-stroke-color': halo },
+  });
+  map.addLayer({
+    id: 'route-end-label',
+    type: 'symbol',
+    source: 'routeEnds',
+    layout: { 'text-field': ['get', 'code'], 'text-font': ['Noto Sans Regular'], 'text-size': 11, 'text-letter-spacing': 0.06, 'text-offset': [0, 0.75], 'text-anchor': 'top', 'text-optional': true },
+    paint: { 'text-color': light ? '#7a5210' : '#f0cf96', 'text-halo-color': halo, 'text-halo-width': 1.4 },
+  });
   map.addLayer({
     id: 'airports-medium',
     type: 'circle',
