@@ -9,7 +9,7 @@ use crate::aim::{ActiveView, Aim, Circle, ServedFix, ViewedCell};
 use crate::feeds::{self, Call, Config, PollOutcome, Scheduler, SourceSchedule};
 use crate::flight::{self, FlightRow, Flights, GroundRef, Who};
 use crate::fuse::{self, Decision, fuse};
-use crate::model::{Bbox, Class, Fix, Icao, Latest, Report, SourceId, Telemetry, Text};
+use crate::model::{self, Bbox, Class, Fix, Icao, Latest, Report, SourceId, Telemetry, Text};
 use crate::motion::{self, Motion, StayEvent};
 use crate::routes::RouteRow;
 use crate::search::Names;
@@ -769,7 +769,7 @@ impl Tracker {
             craft.stay_written_ms = r.last_seen_ms;
             let text = |s: Option<String>| s.map(Text::from);
             (craft.callsign, craft.reg, craft.type_code, craft.category) =
-                (text(r.callsign), text(r.reg), text(r.type_code), text(r.category));
+                (r.callsign.as_deref().and_then(model::callsign), text(r.reg), text(r.type_code), text(r.category));
             craft.names = Names::new(craft.callsign.as_deref(), craft.reg.as_deref(), craft.icao);
         }
     }
@@ -1161,6 +1161,28 @@ mod tests {
             matches!(w.as_slice(), [Write::UpsertSegment { started_ms, ended_ms, .. }] if *started_ms == t0 && *ended_ms == t0 + 4 * MIN)
         );
         assert!(t.craft(Icao(0x40649f)).is_none());
+    }
+
+    #[test]
+    fn a_stay_stored_with_a_filler_callsign_comes_back_with_none() {
+        let t0 = 1_800_000_000_000;
+        let mut t = Tracker::new();
+        t.restore_open_stays(vec![StayRow {
+            icao: 0x40649f,
+            started_ms: t0,
+            lat: 51.4745,
+            lon: -0.4803,
+            ground: 1,
+            last_seen_ms: t0 + MIN,
+            ended_ms: None,
+            callsign: Some("00000000".into()),
+            reg: Some("G-EUYK".into()),
+            type_code: None,
+            category: None,
+            expired: 0,
+        }]);
+        let c = t.craft(Icao(0x40649f)).unwrap();
+        assert_eq!((c.callsign.as_deref(), c.reg.as_deref()), (None, Some("G-EUYK")));
     }
 
     #[test]

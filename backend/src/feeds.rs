@@ -4,7 +4,7 @@ use std::fmt;
 
 use serde::de::{DeserializeSeed, Deserializer, Error, MapAccess, SeqAccess, Visitor};
 
-use crate::model::{Emergency, Fix, FixKind, Icao, MPS_PER_KT, Report, SourceId, Squawk, Telemetry, Text, epu_m};
+use crate::model::{self, Emergency, Fix, FixKind, Icao, MPS_PER_KT, Report, SourceId, Squawk, Telemetry, Text, epu_m};
 
 /// Sent with every request. FlyItalyADSB's Cloudflare blocks requests without a user agent.
 pub const USER_AGENT: &str = "skytrace-backend (github.com/zot24/skytrace)";
@@ -605,7 +605,7 @@ impl<'de> Visitor<'de> for ReadsbRow {
                     alt_baro = v.num();
                     ground = v.text() == Some(true);
                 }
-                Some(24) => callsign = map.next_value_seed(Read(named))?.text().flatten(),
+                Some(24) => callsign = map.next_value_seed(Read(model::callsign))?.text().flatten(),
                 Some(25) => reg = map.next_value_seed(Read(named))?.text().flatten(),
                 Some(26) => type_code = map.next_value_seed(Read(named))?.text().flatten(),
                 Some(27) => category = map.next_value_seed(Read(named))?.text().flatten(),
@@ -751,7 +751,7 @@ impl<'de> Visitor<'de> for OpenSkyState {
         for i in 0.. {
             let more = match i {
                 0 => seq.next_element_seed(Read(Icao::parse))?.map(|v| icao = v.text().flatten()),
-                1 => seq.next_element_seed(Read(named))?.map(|v| callsign = v.text().flatten()),
+                1 => seq.next_element_seed(Read(model::callsign))?.map(|v| callsign = v.text().flatten()),
                 8 => seq.next_element_seed(Read(no_text))?.map(|v| ground = matches!(v, Scalar::Bool(true))),
                 14 => seq.next_element_seed(Read(Squawk::parse))?.map(|v| squawk = v.text().flatten()),
                 16 => seq.next_element_seed(Read(no_text))?.map(|v| position_source = v.int()),
@@ -1365,6 +1365,35 @@ mod tests {
     }
 
     #[test]
+    fn a_callsign_of_filler_from_any_feed_is_read_as_none() {
+        let row = |flight: &str| {
+            format!(
+                r#"{{"now": 5000, "ac": [{{"hex": "4ca6fb", "flight": "{flight}", "r": "EI-DYX", "lat": 1, "lon": 2, "seen_pos": 0}}]}}"#
+            )
+        };
+        let state = |callsign: &str| {
+            format!(
+                r#"{{"time": 1700000001, "states": [["4ca6fb", "{callsign}", "IE", 1700000000, 1700000000, -6.2, 53.4, 300, false, 5, 90, 0, null, 310, "7000", false, 0]]}}"#
+            )
+        };
+        for junk in ["00000000", "0", "        ", "@@@@@@@@", "????????", "--------", "0000    "] {
+            for parse in [parse_adsbfi, parse_adsblol, parse_flyitaly] {
+                let reports = parse(&row(junk)).unwrap();
+                assert_eq!(
+                    (reports[0].callsign.as_deref(), reports[0].reg.as_deref()),
+                    (None, Some("EI-DYX")),
+                    "{junk:?}"
+                );
+            }
+            let reports = parse_opensky(&state(junk)).unwrap();
+            assert_eq!(reports[0].callsign, None, "{junk:?}");
+            assert_eq!(reports, feeds_value::parse_opensky(&state(junk)).unwrap());
+        }
+        assert_eq!(parse_adsblol(&row("RYR922  ")).unwrap()[0].callsign.as_deref(), Some("RYR922"));
+        assert_eq!(parse_opensky(&state("N100AB  ")).unwrap()[0].callsign.as_deref(), Some("N100AB"));
+    }
+
+    #[test]
     fn a_reply_read_as_a_stream_means_what_it_meant_read_as_a_tree() {
         type Parse = fn(&str) -> Result<Vec<Report>, FeedError>;
         let readsb: [(Parse, Parse); 3] = [
@@ -1429,6 +1458,8 @@ mod tests {
             r#"{"states": null}"#,
             r#"{"time": null}"#,
             r#"{"states": [["4ca6fb", "RYR1 ", "IE", 1700000000, 1700000000, -6.2, 53.4, 300, true, 5, 90, 0, null, 310, "7000", false, 0]]}"#,
+            r#"{"time": 2, "states": [["4ca6fb", "00000000", "IE", 1700000000, 1700000000, -6.2, 53.4, 300, true, 5, 90, 0, null, 310, "7000", false, 0]]}"#,
+            r#"{"now": 5000, "ac": [{"hex": "4ca6fb", "lat": 1, "lon": 2, "seen_pos": 0, "flight": "@@@@@@@@"}, {"hex": "4ca6fc", "lat": 1, "lon": 2, "seen_pos": 0, "flight": "00000000"}]}"#,
             r#"{"states": [["4ca6fb", null, "IE", 1700000000.4], 4, ["4ca6fb", 1, 2, 3, 4, 5, 6, "7", 1, 9, 10, 11, 12, 13, 14, 15, -2, 17, 18]], "time": 2}"#,
             r#"{"states": {"0": []}, "time": 2}"#,
         ];

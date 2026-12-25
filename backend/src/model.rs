@@ -276,6 +276,14 @@ impl Text {
     }
 }
 
+/// A callsign as a feed or a stored row gave it, or `None` when it names nothing. A
+/// transponder with no callsign set sends filler: spaces, `00000000`, `@@@@@@@@`, dashes.
+/// So a callsign counts only when it has a letter, or a digit other than 0.
+pub fn callsign(s: &str) -> Option<Text> {
+    let s = s.trim();
+    s.bytes().any(|b| b.is_ascii_alphanumeric() && b != b'0').then(|| Text::new(s))
+}
+
 impl std::ops::Deref for Text {
     type Target = str;
 
@@ -628,6 +636,37 @@ mod tests {
         assert_eq!(icao, Icao(0x45cf24));
         assert_eq!(icao.to_string(), "45cf24");
         assert_eq!(Icao(0xab).to_string(), "0000ab");
+    }
+
+    #[test]
+    fn a_callsign_of_filler_is_no_callsign() {
+        for junk in [
+            "",
+            " ",
+            "        ",
+            "00000000",
+            "0",
+            " 000 ",
+            "@@@@@@@@",
+            "????????",
+            "--------",
+            "________",
+            "........",
+            "0-0 0",
+            "\u{0}\u{0}",
+        ] {
+            assert_eq!(callsign(junk), None, "{junk:?}");
+        }
+        for (given, kept) in [
+            ("RYR922  ", "RYR922"),
+            (" N100AB", "N100AB"),
+            ("1", "1"),
+            ("A0", "A0"),
+            ("0001", "0001"),
+            ("G-EUYK", "G-EUYK"),
+        ] {
+            assert_eq!(callsign(given).as_deref(), Some(kept), "{given:?}");
+        }
     }
 
     #[test]

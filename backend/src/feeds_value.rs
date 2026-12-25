@@ -6,7 +6,7 @@
 use serde_json::Value;
 
 use crate::feeds::{FT_PER_M, FeedError, MAX_SEEN_POS_S, NowUnit, in_range, whole};
-use crate::model::{Emergency, Fix, FixKind, Icao, MPS_PER_KT, Report, SourceId, Squawk, Telemetry, Text, epu_m};
+use crate::model::{self, Emergency, Fix, FixKind, Icao, MPS_PER_KT, Report, SourceId, Squawk, Telemetry, Text, epu_m};
 
 pub(crate) fn parse_readsb(source: SourceId, unit: NowUnit, body: &str) -> Result<Vec<Report>, FeedError> {
     let doc: Value = serde_json::from_str(body).map_err(|e| FeedError::Json(e.to_string()))?;
@@ -53,7 +53,7 @@ fn readsb_fix(source: SourceId, now_ms: f64, row: &Value) -> Option<Report> {
             epu_m: epu_m(kind, nac_p),
             tele: readsb_telemetry(row),
         },
-        callsign: text(&row["flight"]),
+        callsign: row["flight"].as_str().and_then(model::callsign),
         reg: text(&row["r"]),
         type_code: text(&row["t"]),
         category: text(&row["category"]),
@@ -102,7 +102,7 @@ fn opensky_fix(state: &Value) -> Option<Report> {
                 ..Telemetry::default()
             },
         },
-        callsign: text(at(1)),
+        callsign: at(1).as_str().and_then(model::callsign),
         reg: None,
         type_code: None,
         // OpenSky sends a category only with `extended=1`. Over Frankfurt on 6 December 2026 it
