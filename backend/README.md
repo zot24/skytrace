@@ -67,7 +67,7 @@ Every response of the API is JSON with `access-control-allow-origin: *` and `cac
 
 | Route | Returns |
 |---|---|
-| `GET /v1/aircraft?bbox=` | Aircraft whose served fix is at most 180 s old. Each row has `icao`, `callsign`, `reg`, `type`, `lat`, `lon`, `alt_ft`, `ground`, `gs_kt`, `track`, `fix_ms`, `src`, `kind`, `err_m`, `sources`, `agree`, `conflict`, `state`, and `since_ms` when the state is not `moving`. Then, each only when it applies, `class`, the [reported fields](#reported-fields-emergencies-and-class), and `predicted`, where its leg is [expected to land](#predicted-destinations). |
+| `GET /v1/aircraft?bbox=` | Aircraft whose served fix is at most 180 s old. Each row has `icao`, `callsign`, `reg`, `type`, `lat`, `lon`, `alt_ft`, `ground`, `gs_kt`, `track`, `fix_ms`, `src`, `kind`, `err_m`, `sources`, `agree`, `conflict`, `state`, and `since_ms` when the state is not `moving`. Then, each only when it applies, `class`, the [reported fields](#reported-fields-emergencies-and-class), and `predicted`, where its leg is [expected to land](#predicted-destinations). The body is `{"now_ms", "count", "aircraft", "airports"}`, with [each airport's ground](#airports-ground-in-an-area-reply) in `airports`. |
 | `GET /v1/emergencies` | The aircraft of `/v1/aircraft`, anywhere in the world, that declare an emergency now. See [Reported fields, emergencies and class](#reported-fields-emergencies-and-class). |
 | `GET /v1/stationary?bbox=&vehicles=` | Open stays, including aircraft that went silent while parked, until they have been silent for 7 days: `icao`, `callsign`, `reg`, `type`, `category`, `lat`, `lon`, `ground`, `since_ms`, `last_seen_ms`, and `class` for a vehicle or obstacle, which is listed only with `vehicles=1`. See [Parked aircraft](#parked-aircraft). |
 | `GET /v1/aircraft/{icao}` | `live` (the row above, or `null` when the fix is older than 180 s), `last` (the last served row at any age), `motion`, each feed's latest fix with its `deviation_m` from the served fix and whether it was an `outlier`, and the last 10 `stays`, each as in [Parked aircraft](#parked-aircraft). `404` when the aircraft is unknown. |
@@ -83,6 +83,8 @@ Every response of the API is JSON with `access-control-allow-origin: *` and `cac
 | `GET /v1/stats` | Counts of aircraft and of today's legs, each feed's health, and the busiest airports of the last hour. |
 | `GET /v1/views` | `active_views`, how many places were requested in the last 30 s, and `cells`, the 100 most viewed 2° cells with their centre `lat` and `lon`, their view `weight`, and whether they are `active`, viewed in the last 30 s. It lists cells only, never the points requested, since a point can be where someone stands. |
 | `GET /health` | Aircraft counts and the last tick's log line. |
+
+A transponder with no callsign set sends filler, and the feeds pass it on: `00000000`, spaces, `@@@@@@@@`, dashes. A callsign counts only when it has a letter or a digit other than 0. Anything else is read as no callsign, from every feed and from a stored stay, so no route serves it.
 
 `/v1/aircraft`, `/v1/stationary`, and `/v2/point` record their `bbox`, so later calls favour the places people watch, and the place they show stays watched for 30 s. See [Where each call is aimed](#where-each-call-is-aimed).
 
@@ -162,12 +164,12 @@ The app calls adsb.lol. These routes answer the same URLs in adsb.lol's shape, s
 
 | Route | Returns |
 |---|---|
-| `GET /v2/point/{lat}/{lon}/{radius}?vehicles=` | Aircraft within `radius` nautical miles of the point, sorted by `hex`, and up to 200 aircraft parked there. The radius must be above 0 and at most 250, as on adsb.lol. `vehicles=1` adds parked vehicles and obstacles. |
+| `GET /v2/point/{lat}/{lon}/{radius}?vehicles=` | Aircraft within `radius` nautical miles of the point, sorted by `hex`, up to 200 aircraft parked there, and [each airport's ground](#airports-ground-in-an-area-reply) counted whole. The radius must be above 0 and at most 250, as on adsb.lol. `vehicles=1` adds parked vehicles and obstacles. |
 | `GET /v2/hex/{hex,hex,...}` | The aircraft asked for, in the order asked. An address that is not 6 hex digits is skipped. |
 | `GET /v2/callsign/{callsign}` | Aircraft with that callsign, ignoring case. |
 | `GET /v2/reg/{reg}` | Aircraft with that registration, ignoring case. |
 
-The body is `{"ac": [...], "msg": "No error", "now", "total", "ctime"}`, with `now` and `ctime` in Unix milliseconds. Each row comes from the aircraft's served fix: `hex`, `flight`, `r`, `t`, `category`, `alt_baro` in feet or `"ground"`, `gs` in knots, `track` in degrees, `lat`, `lon`, and `seen_pos`, the fix's age in seconds. `category` is the ADS-B emitter category, such as `A3` or `A7` for a rotorcraft. It is the first one any readsb feed gave for the aircraft, and a later fix without one does not clear it. The app draws an aircraft by its category when its type code is missing or unknown. OpenSky sends a category only with `extended=1`, and over Frankfurt on 6 December 2026 it was 0 or 1, no information, for all 30 aircraft, so the backend does not ask for it. A point query adds `dst` in nautical miles and `dir` in degrees from the point. A field the backend does not hold is left out, never guessed: `seen`, `type`, `nac_p`, and the rest of readsb's fields. `alt_baro` falls back to the geometric altitude when a feed gave no barometric one. adsb.lol's `ptime` is left out too.
+The body is `{"ac": [...], "msg": "No error", "now", "total", "ctime"}`, with `now` and `ctime` in Unix milliseconds, and a point query adds `airports`. Each row comes from the aircraft's served fix: `hex`, `flight`, `r`, `t`, `category`, `alt_baro` in feet or `"ground"`, `gs` in knots, `track` in degrees, `lat`, `lon`, and `seen_pos`, the fix's age in seconds. `category` is the ADS-B emitter category, such as `A3` or `A7` for a rotorcraft. It is the first one any readsb feed gave for the aircraft, and a later fix without one does not clear it. The app draws an aircraft by its category when its type code is missing or unknown. OpenSky sends a category only with `extended=1`, and over Frankfurt on 6 December 2026 it was 0 or 1, no information, for all 30 aircraft, so the backend does not ask for it. A point query adds `dst` in nautical miles and `dir` in degrees from the point. A field the backend does not hold is left out, never guessed: `seen`, `type`, `nac_p`, and the rest of readsb's fields. `alt_baro` falls back to the geometric altitude when a feed gave no barometric one. adsb.lol's `ptime` is left out too.
 
 A row also carries what the aircraft reports besides its position, under readsb's names and in its units, each only when a feed gave it, merged as in [Reported fields, emergencies and class](#reported-fields-emergencies-and-class). They come after `track` and before `lat`:
 
@@ -213,6 +215,33 @@ A parked row keeps adsb.lol's shape and adds one field:
 An aircraft is listed once. A fix younger than 60 s makes it a live row again, without `parked_since`, and the stay goes on until a fix leaves the stand. The app reads `parked_since`, draws the aircraft as resting, and says how long it has stood there. A release of the app that does not read it takes the row as an old position on the ground: it draws the aircraft resting at its last fix with the time since its last signal, until that is 18 hours old.
 
 A served fix is only as new as the backend's last poll of that place, while adsb.lol serves positions as it hears them. On 30 November 2026, for `/v2/point/40.720/-73.980/250` right after the second of two local ticks, the backend listed 421 aircraft and adsb.lol 437, with 417 in both. The median `seen_pos` was 4.8 s from the backend and 0.27 s from adsb.lol. Moved to the same instant, the two positions of the same aircraft were 9 m apart at the median and 37 m at p90. Of the 20 aircraft only adsb.lol listed, 19 were on the ground. In a run where the place was last polled earlier in the tick, the median `seen_pos` was 34 s. The app draws an aircraft faded once its fix is 30 s old. A place someone watches gets an adsb.fi call about every 11 s. See [Places watched now](#places-watched-now) for how old its positions were.
+
+### Airports' ground in an area reply
+
+`/v2/point` and `/v1/aircraft` carry one more key, `airports`: for each airport of the area, how many aircraft are on its ground. A client draws an airport's count from it. It must not count the rows instead: a point query lists the 200 nearest parked aircraft only, so around New York the nearest airport to the centre of the view was whole and the others were cut, and the cut moved with the map.
+
+```json
+"airports":[{"icao":"KJFK","lat":40.6394,"lon":-73.7793,"parked":260,"moving":2},{"icao":"KTEB","lat":40.8501,"lon":-74.0608,"parked":30,"moving":0}]
+```
+
+| Key | Type | Meaning |
+|---|---|---|
+| `icao`, `lat`, `lon` | string, numbers | the airport, as in a leg's `origin`: the ICAO code, or OurAirports' ident where it has none |
+| `parked` | integer | aircraft in an open stay on its ground, heard in the last 7 days, whether their transponder is on or off |
+| `moving` | integer | aircraft heard on its ground in the last 180 s that are not parked: taxiing, rolling, or stopped for under 5 minutes |
+
+An aircraft belongs to the nearest airport of the table within 7 km, as on [the airport's board](#the-routes), so `parked + moving` is that board's `counts.ground`. Vehicles and transmitters are never counted, with `vehicles=1` or without. The counts are over every aircraft the backend holds, and they are the airport's own: the same from wherever the area is centred. An airport is listed when it lies in the circle or the `bbox`, or within 7 km of it, because an aircraft in the area can stand at such an airport. One with nobody on its ground is left out, and the list is in the order of the idents. With no aircraft on any ground the key is `[]`. A backend older than this, and adsb.lol, send no `airports` key, and the apps then count the rows as they did before. `/v2/hex`, `/v2/callsign` and `/v2/reg` have no such key.
+
+The counting rides on the pass a reply makes over the aircraft anyway. On 25 December 2026, `cargo test --release ground_summary_cost -- --ignored --nocapture` held 32,000 aircraft, 20,000 parked and 2,000 taxiing at airports and 10,000 in the air, in a native release build: a pass that only looks at each aircraft took 3.4 ms, and one that also counts the ground took 4.4 ms for 250 nm around London, 6.1 ms for Europe and 8.2 ms for the whole world, where 22,000 aircraft are looked up, about 220 ns each. The same change asks the box around a point query's circle before working out a distance, and a `bbox` before building a row, so no reply got slower. In the load test of the same day with 32,000 aircraft in workerd (`SKYTRACE_E2E_LOAD_COUNT=32000`), 7,965 of them on the ground at 3,187 airports, the median of 25 requests, twice before and twice after:
+
+| Route | Before | With `airports` | Added to the reply |
+|---|---|---|---|
+| `/v2/point` at 250 nm around London, 138 airports | 31 to 33 ms | 30 to 32 ms | 9,061 bytes of 562,800 |
+| `/v1/aircraft` for Europe | 29 to 34 ms | 18 to 21 ms | 47,316 bytes of 1.5 MB |
+| `/v1/aircraft` for a 2° box | 21 to 22 ms | 8 to 9 ms | 1,682 bytes |
+| `/v1/aircraft` for the whole world, 3,187 airports | 103 to 111 ms | 100 to 101 ms | 211,307 bytes of 10.7 MB |
+
+The build measured as "before" had no standing routes, so its rows carried fewer predictions and it had a little less to do.
 
 ## Search
 

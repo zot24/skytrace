@@ -69,5 +69,6 @@
       "squawk": "1000",
       "emergency": "lifeguard"
     }
-  ]
+  ],
+  "airports": []
 }

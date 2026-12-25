@@ -138,5 +138,14 @@
   "msg": "No error",
   "now": 1795826476001,
   "total": 8,
-  "ctime": 1795826476001
+  "ctime": 1795826476001,
+  "airports": [
+    {
+      "icao": "EGLL",
+      "lat": 51.4707,
+      "lon": -0.4599,
+      "parked": 0,
+      "moving": 3
+    }
+  ]
 }

@@ -243,6 +243,13 @@ describe('a scripted hour, replayed through the Worker', () => {
     assert.deepEqual(parked.map((p) => [p.icao, p.reg, p.type, p.since_ms]), [[RYR, 'EI-DYX', 'B738', at(28)]]);
     const board = await backend.get('/v1/airports/BHX/board?kind=ground');
     assert.deepEqual(board.ground.map((g) => [g.icao, g.state, g.since_ms]), [[RYR, 'parked', at(28)]]);
+    // Both area replies count it on Birmingham's ground, wherever in the area they are centred.
+    const birmingham = { icao: 'EGBB', lat: 52.4539, lon: -1.748, parked: 1, moving: 0 };
+    for (const route of ['/v2/point/52.45/-1.75/20', '/v2/point/51.5/-0.1/120', `/v1/aircraft?bbox=${LONDON}`]) {
+      const reply = await backend.get(route);
+      assert.deepEqual(reply.airports.find((a) => a.icao === 'EGBB'), birmingham, route);
+    }
+    sameShape(await backend.get('/v2/point/52.45/-1.75/20'), fixture('v2_point_parked'), 'point');
     const history = await backend.get(`/v1/aircraft/${RYR}/history?from=${T0 - HOUR}&to=${T0 + 2 * HOUR}`);
     sameShape(history, fixture('v1_history'), 'history');
     assert.equal(history.stays.length, 1);

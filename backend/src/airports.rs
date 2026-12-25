@@ -41,8 +41,8 @@ impl AirportId {
 struct Table {
     /// Sorted by ident, as the file is.
     by_ident: Vec<Airport>,
-    /// Every airport's latitude and id, sorted by latitude, so a search reads one band.
-    by_lat: Vec<(f64, AirportId)>,
+    /// Every airport's position and id, sorted by latitude, so a search reads one band.
+    by_lat: Vec<(f64, f64, AirportId)>,
 }
 
 fn table() -> &'static Table {
@@ -59,8 +59,8 @@ fn table() -> &'static Table {
             .collect();
         by_ident.sort_unstable_by_key(|a| a.ident);
         by_ident.truncate(usize::from(u16::MAX));
-        let mut by_lat: Vec<(f64, AirportId)> =
-            by_ident.iter().enumerate().map(|(i, a)| (a.lat, AirportId(i as u16))).collect();
+        let mut by_lat: Vec<(f64, f64, AirportId)> =
+            by_ident.iter().enumerate().map(|(i, a)| (a.lat, a.lon, AirportId(i as u16))).collect();
         by_lat.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
         Table { by_ident, by_lat }
     })
@@ -88,13 +88,21 @@ pub fn find_ident(ident: &str) -> Option<AirportId> {
 pub fn nearest(lat: f64, lon: f64, max_km: f64) -> Option<(AirportId, f64)> {
     let t = table();
     let band = (max_km * 1000.0 / EARTH_RADIUS_M).to_degrees();
-    let from = t.by_lat.partition_point(|&(l, _)| l < lat - band);
+    let from = t.by_lat.partition_point(|&(l, _, _)| l < lat - band);
+    // Most of a band is far to the east or west. Twice the reach in longitude, at the band's
+    // higher latitude, leaves those out before any distance is worked out. Near a pole a
+    // degree of longitude is short, and nothing is left out.
+    let cos = (lat.abs() + band).min(90.0).to_radians().cos();
+    let side = if cos > 0.05 { 2.0 * band / cos } else { 360.0 };
     let mut best: Option<(AirportId, f64)> = None;
-    for &(l, id) in &t.by_lat[from..] {
+    for &(l, airport_lon, id) in &t.by_lat[from..] {
         if l > lat + band {
             break;
         }
-        let km = distance_m(lat, lon, l, id.get().lon) / 1000.0;
+        if ((airport_lon - lon + 540.0).rem_euclid(360.0) - 180.0).abs() > side {
+            continue;
+        }
+        let km = distance_m(lat, lon, l, airport_lon) / 1000.0;
         if km <= max_km && best.is_none_or(|(_, b)| km < b) {
             best = Some((id, km));
         }
@@ -129,6 +137,22 @@ mod tests {
         // Mid-Atlantic, and a place 20 km from Heathrow with a 7 km reach.
         assert_eq!(nearest(45.0, -30.0, 15.0), None);
         assert_eq!(nearest(51.65, -0.46, 7.0), None);
+        // What the longitude test leaves out is never the answer: the same as looking at all.
+        for (i, a) in all().iter().enumerate().step_by(13) {
+            let (lat, lon) = (a.lat + (i % 7) as f64 * 0.02 - 0.06, a.lon + (i % 5) as f64 * 0.04 - 0.08);
+            for max_km in [7.0, 15.0] {
+                let slow = all()
+                    .iter()
+                    .map(|b| distance_m(lat, lon, b.lat, b.lon) / 1000.0)
+                    .filter(|km| *km <= max_km)
+                    .min_by(|x, y| x.total_cmp(y));
+                assert_eq!(nearest(lat, lon, max_km).map(|(_, km)| km), slow, "{} {max_km}", a.ident);
+            }
+        }
+        // Across the antimeridian: Labasa, Fiji, at 179.34 E, from 70 km east of it at 180 and
+        // from just past it, where the longitudes differ by almost 360.
+        assert_eq!(nearest(-16.4667, 180.0, 80.0).map(|(id, _)| id.get().ident), Some("NFNL"));
+        assert_eq!(nearest(-16.4667, -179.99, 80.0).map(|(id, _)| id.get().ident), Some("NFNL"));
         // Every airport is its own nearest.
         for a in all().iter().step_by(97) {
             let (id, km) = nearest(a.lat, a.lon, 1.0).unwrap();

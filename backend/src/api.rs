@@ -5,7 +5,7 @@ use serde::Serialize;
 use serde_json::{Map, Value, json};
 
 use crate::aim::{ACTIVE_MS, Circle, ViewedCell};
-use crate::airports::{self, AirportId};
+use crate::airports::{self, Airport, AirportId};
 use crate::feeds;
 use crate::flight::{Basis, Flight, FlightRow, GROUND_AIRPORT_KM, Prediction, RECENT_MS, Status};
 use crate::fuse;
@@ -540,24 +540,117 @@ fn is_live(c: &Craft, now_ms: i64) -> bool {
     c.served().is_some_and(|f| f.at_ms >= now_ms - LIVE_MAX_AGE_MS)
 }
 
+/// One airport's line of an area reply's `airports`: how many aircraft are on its ground.
+#[derive(Serialize, Clone, PartialEq, Debug)]
+pub struct GroundAirport {
+    /// The airport's ident, as a leg's `origin.icao`.
+    icao: &'static str,
+    lat: f64,
+    lon: f64,
+    /// Aircraft in an open stay on its ground, as a point query lists them, heard or silent.
+    parked: u32,
+    /// Aircraft heard on its ground in the last `LIVE_MAX_AGE_MS` that are not parked: taxiing,
+    /// rolling, or stopped for less than it takes to count as parked.
+    moving: u32,
+}
+
+/// True when a place is in one of the boxes or within `km` of one.
+fn within(boxes: &[Bbox], lat: f64, lon: f64, km: f64) -> bool {
+    let reach = (km * 1000.0 / EARTH_RADIUS_M).to_degrees();
+    boxes.iter().any(|b| {
+        if lat < b[1] - reach || lat > b[3] + reach {
+            return false;
+        }
+        let side = reach / lat.to_radians().cos().max(0.01);
+        (lon - (b[0] - side)).rem_euclid(360.0) <= b[2] - b[0] + 2.0 * side
+    })
+}
+
+/// Where an aircraft is on the ground now, and whether it is parked there. `None` for one in
+/// the air, one not heard for `LIVE_MAX_AGE_MS` that is not parked, and a vehicle or a
+/// transmitter. These are the aircraft an airport's board lists under `ground`.
+fn on_the_ground(t: &Tracker, c: &Craft, now_ms: i64) -> Option<(f64, f64, bool)> {
+    if c.class() != Class::Aircraft {
+        return None;
+    }
+    match parked_stand(t, c, now_ms) {
+        Some(stand) => Some((stand.anchor.0, stand.anchor.1, true)),
+        None => c.served().filter(|f| f.ground && is_live(c, now_ms)).map(|f| (f.lat, f.lon, false)),
+    }
+}
+
+/// The ground of the airports of an area, counted over every aircraft held and not over the
+/// rows of a reply, which a point query cuts at `V2_PARKED_MAX` parked. An aircraft belongs
+/// to the nearest airport within `GROUND_AIRPORT_KM`, as on the airport's board, so
+/// `parked + moving` is that board's `counts.ground`. It is fed from the pass a reply makes
+/// over the aircraft anyway: a pass of its own over 32,000 cost more than the counting.
+struct GroundTally<'a> {
+    /// These bound the airports that will be listed. An aircraft farther than three times
+    /// `GROUND_AIRPORT_KM` from them stands at none of those, and is not looked up.
+    boxes: &'a [Bbox],
+    /// Parked and moving, by the airport's place in the table. Empty until the first.
+    counts: Vec<[u32; 2]>,
+}
+
+impl<'a> GroundTally<'a> {
+    fn new(boxes: &'a [Bbox]) -> GroundTally<'a> {
+        GroundTally { boxes, counts: Vec::new() }
+    }
+
+    fn see(&mut self, t: &Tracker, c: &Craft, now_ms: i64) {
+        let Some((lat, lon, parked)) = on_the_ground(t, c, now_ms) else { return };
+        if !within(self.boxes, lat, lon, 3.0 * GROUND_AIRPORT_KM) {
+            return;
+        }
+        if let Some((id, _)) = airports::nearest(lat, lon, GROUND_AIRPORT_KM) {
+            if self.counts.is_empty() {
+                self.counts.resize(airports::all().len(), [0, 0]);
+            }
+            self.counts[usize::from(id.index())][usize::from(!parked)] += 1;
+        }
+    }
+
+    /// The airports that `listed` picks, in the order of their idents. One with nobody on
+    /// its ground is left out.
+    fn list(self, listed: impl Fn(&Airport) -> bool) -> Vec<GroundAirport> {
+        let rows = self.counts.iter().zip(airports::all()).filter(|(n, a)| **n != [0, 0] && listed(a));
+        rows.map(|(n, a)| GroundAirport { icao: a.ident, lat: a.lat, lon: a.lon, parked: n[0], moving: n[1] }).collect()
+    }
+
+    /// For a `bbox`: the airports in it, and those within `GROUND_AIRPORT_KM` of it, since
+    /// an aircraft in the box can stand at one of those.
+    fn list_near_boxes(self) -> Vec<GroundAirport> {
+        let boxes = self.boxes;
+        self.list(|a| within(boxes, a.lat, a.lon, GROUND_AIRPORT_KM))
+    }
+}
+
 /// The reply of `/v1/aircraft`, written out row by row. With no bbox it is every live
-/// aircraft, 6.5 MB for 20,000, and as a `Value` it took about 50 MB to build.
+/// aircraft, 6.5 MB for 20,000, and as a `Value` it took about 50 MB to build. `airports` is
+/// the ground of the airports in the boxes and of those within `GROUND_AIRPORT_KM` of them.
 #[derive(Serialize)]
 pub struct AircraftList<'a> {
     now_ms: i64,
     count: usize,
     aircraft: Vec<LiveRow<'a>>,
+    airports: Vec<GroundAirport>,
 }
 
 pub fn aircraft_list<'a>(t: &'a Tracker, boxes: &[Bbox], now_ms: i64) -> AircraftList<'a> {
-    let mut rows: Vec<LiveRow> = t
-        .crafts()
-        .filter(|c| is_live(c, now_ms))
-        .filter_map(|c| live_row(t, c, now_ms))
-        .filter(|r| inside(boxes, r.lat, r.lon))
-        .collect();
+    let mut rows: Vec<LiveRow> = Vec::new();
+    let mut ground = GroundTally::new(boxes);
+    for c in t.crafts() {
+        ground.see(t, c, now_ms);
+        // The box is asked first: a row is built only for an aircraft that is listed.
+        if is_live(c, now_ms)
+            && c.served().is_some_and(|f| inside(boxes, f.lat, f.lon))
+            && let Some(row) = live_row(t, c, now_ms)
+        {
+            rows.push(row);
+        }
+    }
     rows.sort_unstable_by_key(|r| r.icao);
-    AircraftList { now_ms, count: rows.len(), aircraft: rows }
+    AircraftList { now_ms, count: rows.len(), aircraft: rows, airports: ground.list_near_boxes() }
 }
 
 /// `aircraft_list` as a `Value`, for what reads the reply and does not send it.
@@ -930,18 +1023,32 @@ fn v2_parked_row(c: &Craft, stand: &Stand, now_ms: i64) -> Map<String, Value> {
 /// fix is older than that. An aircraft is listed once: a fix younger than 60 s makes it a
 /// live row again. A parked surface vehicle or fixed transmitter is listed only when
 /// `vehicles` is true. A live one always is, with its `class`.
+///
+/// `airports` is not adsb.lol's: the ground of every airport in the circle or within
+/// `GROUND_AIRPORT_KM` of it, counted over every aircraft held. The parked rows are cut at
+/// `V2_PARKED_MAX`, so a client that counted them would count the nearest 200 only.
 pub fn v2_point(t: &Tracker, lat: f64, lon: f64, radius_nm: f64, vehicles: bool, now_ms: i64) -> Value {
     let mut rows: Vec<(Icao, Map<String, Value>)> = Vec::new();
     let mut parked: Vec<(f64, f64, &Craft, Stand)> = Vec::new();
+    // The box around the circle, asked before the distance: most aircraft held are far away.
+    let boxes = circle_boxes(lat, lon, radius_nm);
+    let maybe_near = |at: (f64, f64)| within(&boxes, at.0, at.1, 1.0);
+    let mut ground = GroundTally::new(&boxes);
     for c in t.crafts() {
+        ground.see(t, c, now_ms);
         if let Some(f) = c.served().filter(|f| f.at_ms >= now_ms - V2_POSITION_MAX_AGE_MS) {
+            if !maybe_near((f.lat, f.lon)) {
+                continue;
+            }
             let (nm, bearing) = range_and_bearing((lat, lon), (f.lat, f.lon));
             if nm <= radius_nm
                 && let Some(row) = v2_row(c, now_ms)
             {
                 rows.push((c.icao, with_point(row, nm, bearing)));
             }
-        } else if let Some(stand) = parked_stand(t, c, now_ms).filter(|_| parked_listed(c, vehicles)) {
+        } else if let Some(stand) =
+            parked_stand(t, c, now_ms).filter(|s| parked_listed(c, vehicles) && maybe_near(s.anchor))
+        {
             let (nm, bearing) = range_and_bearing((lat, lon), stand.anchor);
             if nm <= radius_nm {
                 parked.push((nm, bearing, c, stand));
@@ -953,7 +1060,11 @@ pub fn v2_point(t: &Tracker, lat: f64, lon: f64, radius_nm: f64, vehicles: bool,
         rows.push((c.icao, with_point(v2_parked_row(c, &stand, now_ms), nm, bearing)));
     }
     rows.sort_unstable_by_key(|r| r.0);
-    v2_body(rows.into_iter().map(|r| r.1).collect(), now_ms)
+    let reach_nm = radius_nm + GROUND_AIRPORT_KM * 1000.0 / M_PER_NM;
+    let airports = ground.list(|a| range_and_bearing((lat, lon), (a.lat, a.lon)).0 <= reach_nm);
+    let mut body = v2_body(rows.into_iter().map(|r| r.1).collect(), now_ms);
+    body["airports"] = json!(airports);
+    body
 }
 
 fn with_point(mut row: Map<String, Value>, nm: f64, bearing: f64) -> Map<String, Value> {
@@ -1870,7 +1981,15 @@ mod tests {
         assert_eq!(wide["total"], 25, "the whole fixture lies within 100 nm");
         assert_eq!(app_rows(&wide).len(), 25);
         let keys: Vec<&str> = wide.as_object().unwrap().keys().map(String::as_str).collect();
-        assert_eq!(keys, ["ac", "msg", "now", "total", "ctime"]);
+        assert_eq!(keys, ["ac", "msg", "now", "total", "ctime", "airports"]);
+        // Heathrow's three aircraft and Gatwick's two, as their boards count them.
+        let grounds: Vec<(&str, u64, u64)> = wide["airports"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| (a["icao"].as_str().unwrap(), a["parked"].as_u64().unwrap(), a["moving"].as_u64().unwrap()))
+            .collect();
+        assert_eq!(grounds, [("EGKK", 0, 2), ("EGLL", 0, 3), ("EGSS", 0, 2)]);
         assert_eq!(wide["now"], now);
 
         let heathrow = v2_point(&t, 51.47, -0.4543, 5.0, false, now);
@@ -2483,6 +2602,178 @@ mod tests {
             std::hint::black_box(board(&t, heathrow, Some(BoardKind::Arrivals), 50, t0));
         }
         println!("board with 10,000 parked aircraft elsewhere: {:?} per call", started.elapsed() / 20);
+    }
+
+    /// A fix on the ground at `gs_kt`, or in the air at 3,000 ft when `ground` is false.
+    fn low_fix(icao: u32, lat: f64, lon: f64, ground: bool, gs_kt: f32, at_ms: i64) -> Report {
+        Report::from(Fix {
+            source: SourceId::AdsbFi,
+            icao: Icao(icao),
+            at_ms,
+            lat,
+            lon,
+            alt_ft: (!ground).then_some(3_000),
+            ground,
+            gs_kt: Some(gs_kt),
+            track_deg: Some(90.0),
+            kind: crate::model::FixKind::Adsb,
+            epu_m: 10.0,
+            tele: Telemetry::default(),
+        })
+    }
+
+    /// New York: 260 aircraft parked at Kennedy and 30 at Teterboro, silent for an hour, two
+    /// taxiing at Kennedy and one overhead, a parked tug, and a stay not heard for 8 days.
+    fn new_york() -> (Tracker, i64) {
+        let t0 = 1_800_000_000_000;
+        let now = t0 + 60 * MIN;
+        let mut t = Tracker::new();
+        let (jfk, teb) = ((40.6394, -73.7793), (40.8501, -74.0608));
+        let apron = |from: u32, n: u32, at: (f64, f64)| {
+            (0..n).map(move |i| {
+                open_stay(from + i, at.0 + f64::from(i / 20) * 5e-4, at.1 + f64::from(i % 20) * 7e-4, true, t0, t0)
+            })
+        };
+        let mut stays: Vec<StayRow> = apron(0x400000, 260, jfk).chain(apron(0x500000, 30, teb)).collect();
+        let mut tug = open_stay(0x600000, jfk.0, jfk.1, true, t0, t0);
+        tug.type_code = Some("GND".into());
+        stays.push(tug);
+        stays.push(open_stay(0x600001, jfk.0, jfk.1, true, now - 9 * DAY_MS, now - 8 * DAY_MS));
+        t.restore_open_stays(stays);
+        // Heard 100 s ago: too old for a row of a point query, and still on the ground here.
+        t.ingest(vec![low_fix(0x700001, jfk.0 - 0.004, jfk.1, true, 9.0, now - 100_000)], now - 100_000);
+        t.settle(now - 100_000);
+        let live = vec![
+            low_fix(0x700000, jfk.0 + 0.004, jfk.1, true, 14.0, now - 5_000),
+            low_fix(0x700002, jfk.0, jfk.1, false, 160.0, now - 5_000),
+        ];
+        t.ingest(live, now);
+        t.settle(now);
+        (t, now)
+    }
+
+    fn ground_of<'a>(body: &'a Value, icao: &str) -> &'a Value {
+        body["airports"].as_array().unwrap().iter().find(|a| a["icao"] == icao).unwrap_or(&Value::Null)
+    }
+
+    #[test]
+    fn an_area_reply_counts_each_airports_ground_over_every_aircraft_and_not_over_the_200_parked_rows() {
+        let (t, now) = new_york();
+        let kennedy = json!({ "icao": "KJFK", "lat": 40.6394, "lon": -73.7793, "parked": 260, "moving": 2 });
+        let teterboro = json!({ "icao": "KTEB", "lat": 40.8501, "lon": -74.0608, "parked": 30, "moving": 0 });
+        // The same counts wherever the map is centred, though the parked rows listed differ.
+        for (lat, lon, parked_at_teterboro) in [(40.85, -74.06, 30), (40.64, -73.78, 0), (40.72, -73.98, 30)] {
+            let body = v2_point(&t, lat, lon, 30.0, false, now);
+            let parked: Vec<AppRow> = app_rows(&body).into_iter().filter(|r| r.parked_since > 0).collect();
+            assert_eq!(parked.len(), 200, "the parked rows are cut at 200");
+            assert_eq!(parked.iter().filter(|r| r.hex.starts_with('5')).count(), parked_at_teterboro, "{lat},{lon}");
+            assert_eq!(body["airports"], json!([kennedy, teterboro]), "{lat},{lon}");
+        }
+        // A box says the same, and the whole world lists no other airport.
+        assert_eq!(aircraft(&t, &[[-75.0, 40.0, -73.0, 41.5]], now)["airports"], json!([kennedy, teterboro]));
+        assert_eq!(aircraft(&t, &[WORLD], now)["airports"], json!([kennedy, teterboro]));
+        // The count is the one the airport's board gives.
+        for (code, on_the_ground) in [("KJFK", 262), ("KTEB", 30), ("KLGA", 0)] {
+            let counts = &board(&t, airports::find(code).unwrap(), Some(BoardKind::Ground), 1, now)["counts"];
+            assert_eq!(counts["ground"], on_the_ground, "{code}");
+        }
+        // Vehicles are never counted, asked for or not.
+        assert_eq!(v2_point(&t, 40.64, -73.78, 30.0, true, now)["airports"], json!([kennedy, teterboro]));
+    }
+
+    #[test]
+    fn an_area_lists_the_airports_in_it_and_those_an_aircraft_in_it_can_stand_at() {
+        let (t, now) = new_york();
+        // Kennedy is 12.9 nm from Teterboro's reference point. A circle that ends short of it
+        // by more than 7 km leaves it out, and one that ends 3 km short lists it whole.
+        let small = v2_point(&t, 40.8501, -74.0608, 8.0, false, now);
+        assert_eq!(small["airports"].as_array().unwrap().len(), 1);
+        assert_eq!(ground_of(&small, "KTEB")["parked"], 30);
+        let nearly = v2_point(&t, 40.8501, -74.0608, 16.6, false, now);
+        assert!((16.6..18.5).contains(&range_and_bearing((40.8501, -74.0608), (40.6394, -73.7793)).0));
+        assert_eq!(ground_of(&nearly, "KJFK")["parked"], 260);
+        // The same for a box: one that ends 0.03 degrees west of Kennedy, and one far from it.
+        let nearly = aircraft(&t, &[[-74.2, 40.5, -73.81, 41.0]], now);
+        assert_eq!(
+            (&ground_of(&nearly, "KJFK")["parked"], &ground_of(&nearly, "KJFK")["moving"]),
+            (&json!(260), &json!(2))
+        );
+        assert_eq!(aircraft(&t, &[[-74.2, 40.5, -73.95, 41.0]], now)["airports"].as_array().unwrap().len(), 1);
+        // Nobody on the ground, no line: an empty list, which a client tells from no key at all.
+        let away = v2_point(&t, 51.0, 0.0, 30.0, false, now);
+        assert_eq!(away["airports"], json!([]));
+        assert_eq!(aircraft(&t, &[[0.0, 50.0, 1.0, 51.0]], now)["airports"], json!([]));
+        // The lookups by address, callsign and registration are not area replies.
+        assert_eq!(v2_hex(&t, &[Icao(0x700000)], now).get("airports"), None);
+    }
+
+    #[test]
+    fn near_a_box_is_measured_across_the_antimeridian_too() {
+        let fiji = parse_bbox(Some("177,-19,-178,-16")).unwrap();
+        assert_eq!(fiji.len(), 2);
+        // Nadi, in the box, and places 5 km and 50 km outside its edges.
+        assert!(within(&fiji, -17.7554, 177.4434, 0.0));
+        assert!(within(&fiji, -17.0, 176.96, 7.0) && !within(&fiji, -17.0, 176.96, 3.0));
+        assert!(within(&fiji, -17.0, -177.96, 7.0) && !within(&fiji, -17.0, -177.5, 7.0));
+        assert!(within(&fiji, -15.95, 179.9, 7.0) && !within(&fiji, -15.5, 179.9, 7.0));
+        assert!(within(&fiji, -17.0, 180.0, 0.0) && within(&fiji, -17.0, -180.0, 0.0));
+        assert!(within(&[WORLD], 89.9, 12.0, 0.0) && within(&[WORLD], -45.0, -180.0, 0.0));
+    }
+
+    #[test]
+    #[ignore = "timing: cargo test --release ground_summary_cost -- --ignored --nocapture"]
+    fn ground_summary_cost() {
+        // 32,000 aircraft, as the live backend tracked on 25 December 2026: 20,000 parked and
+        // 2,000 taxiing at airports of the table, more of them the nearer London, and 10,000
+        // in the air.
+        let t0 = 1_800_000_000_000;
+        let now = t0 + 60 * MIN;
+        let mut fields: Vec<&Airport> = airports::all().iter().collect();
+        fields.sort_by(|a, b| distance_m(51.5, -0.1, a.lat, a.lon).total_cmp(&distance_m(51.5, -0.1, b.lat, b.lon)));
+        let field = |i: u32| fields[((f64::from(i % 1_000) / 1_000.0).powi(3) * fields.len() as f64) as usize];
+        let spot = |i: u32| (field(i).lat + f64::from(i % 17) * 3e-4, field(i).lon + f64::from(i % 13) * 4e-4);
+        let mut t = Tracker::new();
+        t.restore_open_stays(
+            (0..20_000).map(|i| open_stay(0x300000 + i, spot(i).0, spot(i).1, true, t0, t0)).collect(),
+        );
+        let mut live: Vec<Report> =
+            (0..2_000).map(|i| low_fix(0x400000 + i, spot(i * 7).0, spot(i * 7).1, true, 12.0, now)).collect();
+        live.extend(
+            (0..10_000u32).map(|i| {
+                low_fix(0x500000 + i, f64::from(i % 110) - 45.0, f64::from(i % 360) - 180.0, false, 450.0, now)
+            }),
+        );
+        t.ingest(live, now);
+        t.settle(now);
+        assert_eq!(t.crafts().count(), 32_000);
+        let n = 50;
+        let time = |what: &str, run: &dyn Fn() -> usize| {
+            let started = std::time::Instant::now();
+            for _ in 0..n {
+                std::hint::black_box(run());
+            }
+            println!("{what}: {:?} per call, counted {}", started.elapsed() / n, run());
+        };
+        let summary = |boxes: &[Bbox]| {
+            let mut ground = GroundTally::new(boxes);
+            t.crafts().for_each(|c| ground.see(&t, c, now));
+            ground.list_near_boxes()
+        };
+        let london = circle_boxes(51.5, -0.1, 250.0);
+        let europe = [[-10.0, 36.0, 30.0, 60.0]];
+        // A pass that only looks at each aircraft, to take off the passes below: a reply makes
+        // one anyway, and the summary rides on it.
+        time("a pass over the aircraft, nothing counted", &|| t.crafts().filter(|c| is_live(c, now)).count());
+        time("a pass that counts the ground, 250 nm around London", &|| summary(&london).len());
+        time("a pass that counts the ground, Europe", &|| summary(&europe).len());
+        time("a pass that counts the ground, the whole world", &|| summary(&[WORLD]).len());
+        time("/v2/point 250 nm around London, whole reply", &|| {
+            v2_point(&t, 51.5, -0.1, 250.0, false, now)["airports"].as_array().map_or(0, Vec::len)
+        });
+        time("/v1/aircraft for Europe, rows not written out", &|| aircraft_list(&t, &europe, now).airports.len());
+        let world = summary(&[WORLD]);
+        assert_eq!(world.iter().map(|a| a.parked).sum::<u32>(), 20_000);
+        assert_eq!(world.iter().map(|a| a.moving).sum::<u32>(), 2_000);
     }
 
     #[test]
