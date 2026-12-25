@@ -9,19 +9,35 @@ const int = (n: number) => Math.round(n).toLocaleString('en-US');
 
 type Plot = { svg: SVGElement; cursor: SVGElement; dot: SVGElement; y: (p: TimedPoint) => number };
 
+/** What a host shows now: the track drawn, and the time under the cursor while it is out. */
+const drawn = new WeakMap<HTMLElement, { key: string; cursorT: number | null }>();
+
 /**
  * Altitude and ground speed over the flight, as two small charts on one time axis: two measures on
  * different scales never share a y axis. A pointer or the arrow keys move a cursor across both, and
  * the same numbers are in a table below.
+ *
+ * The track is drawn again every time it is refreshed, once a minute. A track that has not changed
+ * is left as it is, and one that has keeps the keyboard focus, the cursor and the open table, so
+ * reading it by keyboard or screen reader is not cut short.
  */
 export function renderProfile(host: HTMLElement, points: TimedPoint[], onProbe: (p: TimedPoint | null) => void) {
+  const t0 = points[0]?.t ?? 0;
+  const t1 = points[points.length - 1]?.t ?? 0;
+  const key = `${points.length}/${t0}/${t1}`;
+  const before = drawn.get(host);
+  if (before?.key === key && host.querySelector('.plots')) return;
+  const focused = document.activeElement;
+  const focusOn = !focused || !host.contains(focused) ? null : focused.matches('.plots') ? '.plots' : focused.matches('summary') ? 'summary' : null;
+  const tableOpen = host.querySelector<HTMLDetailsElement>('details.tableview')?.open ?? false;
+  const cursorT = before?.cursorT ?? null;
+  const state = { key, cursorT: null as number | null };
+  drawn.set(host, state);
   host.replaceChildren();
   if (points.length < 2) {
     host.append(h('p', { class: 'empty', text: 'No track recorded for this flight yet.' }));
     return;
   }
-  const t0 = points[0]!.t;
-  const t1 = points[points.length - 1]!.t;
   const x = (t: number) => PAD_L + ((t - t0) / Math.max(1, t1 - t0)) * (W - PAD_L - PAD_R);
   const maxAlt = Math.max(...points.map((p) => p.alt));
   const maxGs = Math.max(...points.map((p) => p.gs));
@@ -52,6 +68,7 @@ export function renderProfile(host: HTMLElement, points: TimedPoint[], onProbe: 
       pl.cursor.toggleAttribute('hidden', !active);
       pl.dot.toggleAttribute('hidden', !active);
     }
+    state.cursorT = active ? p.t : null;
     onProbe(active ? p : null);
   };
 
@@ -89,8 +106,13 @@ export function renderProfile(host: HTMLElement, points: TimedPoint[], onProbe: 
       h('td', { text: `${int(p.gs)} kt` }),
     ))),
   );
-  host.append(readout, wrap, axis, h('details', { class: 'tableview' }, h('summary', { text: 'Show as table' }), table));
-  show(points.length - 1, false);
+  const details = h('details', { class: 'tableview' }, h('summary', { text: 'Show as table' }), table);
+  details.open = tableOpen;
+  host.append(readout, wrap, axis, details);
+  // Focus first: a browser that fires `blur` for the removed chart has already done so.
+  if (focusOn) host.querySelector<HTMLElement>(focusOn)?.focus({ preventScroll: true });
+  if (cursorT !== null) show(nearest(points, cursorT), true);
+  else show(points.length - 1, false);
 }
 
 function plot(

@@ -207,6 +207,18 @@ try {
   await page.focus('#p-profile .plots');
   await page.keyboard.press('Home');
   must(((await page.textContent('#p-profile .readout')) || '').includes('On ground'), 'chart cursor did not move to the take-off');
+  // The track is read again once a minute. That must not take the chart away from someone reading it.
+  await page.evaluate(() => (document.querySelector('#p-profile details').open = true));
+  const firstChart = await page.evaluateHandle(() => document.querySelector('#p-profile .plots'));
+  await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+  await page.waitForFunction((old) => document.querySelector('#p-profile .plots') !== old, firstChart, { timeout: 10_000 });
+  const reading = await page.evaluate(() => ({
+    focus: document.activeElement?.className,
+    table: document.querySelector('#p-profile details').open,
+    cursor: !document.querySelector('#p-profile .cursor').hasAttribute('hidden'),
+    readout: document.querySelector('#p-profile .readout').textContent,
+  }));
+  must(reading.focus === 'plots' && reading.table && reading.cursor && reading.readout.includes('On ground'), `a track refresh lost the chart's focus, cursor or table: ${JSON.stringify(reading)}`);
   await shot(page, 'aircraft');
   ok('selecting an aircraft shows details, take-off time, track and profile', `${trail} track lines`);
 
@@ -374,7 +386,10 @@ try {
   const pwa = await open(`/?api=${encodeURIComponent(OLD_API)}#11.00/41.3000/2.0800`);
   await pwa.waitForFunction(() => window.__skytrace.polls >= 1, null, { timeout: 15_000 });
   await pwa.waitForFunction(async () => !!(await navigator.serviceWorker.getRegistration())?.active, null, { timeout: 15_000 });
-  await pwa.waitForFunction(async () => (await (await caches.open('skytrace-shell-v1')).keys()).some((r) => r.url.includes('/assets/')), null, { timeout: 15_000 });
+  await pwa.waitForFunction(async () => {
+    const names = (await caches.keys()).filter((name) => name.startsWith('skytrace-shell-'));
+    return names.length === 1 && (await (await caches.open(names[0])).keys()).some((r) => r.url.includes('/assets/'));
+  }, null, { timeout: 15_000 });
   const kept = await pwa.evaluate(async () => {
     const out = [];
     for (const name of await caches.keys()) for (const req of await (await caches.open(name)).keys()) out.push(req.url);
