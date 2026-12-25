@@ -1652,7 +1652,10 @@ fun feedCredit(source: String): String? {
 /** The same feeds with their licences, for the credits sheet. */
 fun feedLicences(source: String): String {
     return if (source.removeSuffix(" · stale") == "skytrace") {
-        "ADS-B: adsb.fi · © adsb.lol contributors (ODbL) · FlyItalyADSB (CC BY-SA 4.0) · The OpenSky Network"
+        "ADS-B: adsb.fi open data (https://adsb.fi) · © adsb.lol contributors (ODbL 1.0, https://adsb.lol) · " +
+            "FlyItalyADSB (CC BY-SA 4.0), flyitalyadsb.com · The OpenSky Network (https://opensky-network.org): " +
+            "Schäfer, Strohmeier, Lenders, Martinovic and Wilhelm, “Bringing Up OpenSky: A Large-scale ADS-B Sensor " +
+            "Network for Research”, IPSN 2014"
     } else {
         "ADS-B: © adsb.lol contributors (ODbL)"
     }
