@@ -315,7 +315,7 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
             fleet.upsert(listOf(row), now, if (drawable) emptySet() else setOf(row.hex))
             if (!drawable && row.hex !in favouriteAircraft.value) searchRested = row.hex
         }
-        focusAircraft(row.hex, if (isOnGround(row.altFt, row.gsKt)) 11.0 else 7.0)
+        focusAircraft(row.hex, if (rowOnGround(row)) 11.0 else 7.0)
     }
 
     fun onPlaneHit(hexes: List<String>, now: Long) {
@@ -460,6 +460,15 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /**
+     * An airport sheet or a picker on screen is drawn in place of the flight sheet, so a link to an aircraft
+     * closes them, as tapping an aircraft does.
+     */
+    private fun showLinkedAircraft() {
+        airportSheet = null
+        picker = emptyList()
+    }
+
+    /**
      * Opens the waiting link once what it names is known. A shared aircraft is usually somewhere the map is not
      * showing, so it is asked for by address once; until that answers, or if it fails, the link waits for the
      * aircraft to turn up in the area feed, as a widget link always has.
@@ -474,6 +483,7 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
             is AppLink.AircraftLink -> {
                 if (fleet.one(link.hex, System.currentTimeMillis()) != null) {
                     pendingLink = null
+                    showLinkedAircraft()
                     focusAircraft(link.hex)
                     return
                 }
@@ -486,6 +496,7 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
                     val row = fetchFeed(hexesUrl(baseUrl, listOf(link.hex)))?.second?.rows?.firstOrNull { it.hex == link.hex }
                     if (row != null && pendingLink == link) {
                         pendingLink = null
+                        showLinkedAircraft()
                         openRow(row)
                     }
                 }
