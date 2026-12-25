@@ -26,6 +26,9 @@ class FakeBackend(private val photoPng: ByteArray, private val now: () -> Long =
     /** When false, every `/v1/` route answers 404, as adsb.lol and an older backend do. */
     @Volatile
     var skytraceRoutes = true
+    /** When false, the backend is one from before predictions: no leg says where it is expected, no board lists who is. */
+    @Volatile
+    var predictions = true
     /** When set, no flight's track is kept any more: `/v1/flights/{id}` answers 404. */
     var lostTracks = false
 
@@ -132,6 +135,20 @@ class FakeBackend(private val photoPng: ByteArray, private val now: () -> Long =
 
     private val day = 24 * 60
 
+    /**
+     * [leg] with where the backend expects it to land, or as it is on a backend that predicts nothing. A learned
+     * route has a [confidence]; a published one has none, and [observations] of 0.
+     */
+    private fun JSONObject.expected(to: String, confidence: Double?, observations: Int, leftKm: Double, etaIn: Int?): JSONObject {
+        if (!predictions) return this
+        return put(
+            "predicted",
+            JSONObject().put("destination", airport(to)).put("source", if (confidence != null) "learned" else "standing")
+                .put("confidence", confidence ?: JSONObject.NULL).put("observations", observations)
+                .put("distance_remaining_km", leftKm).put("eta_ms", etaIn?.let { now() / 60_000L * 60_000L + min(it) } ?: JSONObject.NULL),
+        )
+    }
+
     /** The open aircraft's own flights, newest first: one in the air, landed ones, one that began unheard, one lost. */
     private fun heroLegs(): List<JSONObject> = listOf(
         leg(HERO, "EIN154", "EI-DVM", "A320", "airborne", 44, 38, null, "EIDW", null, 23_000, 262.0),
@@ -145,7 +162,16 @@ class FakeBackend(private val photoPng: ByteArray, private val now: () -> Long =
     private fun flightsOf(hex: String): JSONObject {
         val legs = when (hex) {
             HERO -> heroLegs()
-            LONG_HAUL -> listOf(leg(LONG_HAUL, "BAW117", "G-XWBA", "A35K", "airborne", 96, 92, null, "EGLL", null, 38_000, 1_120.0))
+            LONG_HAUL -> listOf(
+                leg(LONG_HAUL, "BAW117", "G-XWBA", "A35K", "airborne", 96, 92, null, "EGLL", null, 38_000, 1_120.0)
+                    .expected("KJFK", 0.92, 26, 4_420.0, 322),
+            )
+            // Left Heathrow, where its published route starts at Stansted: only what it usually does says where it is going.
+            DIVERTED_START -> listOf(
+                leg(DIVERTED_START, "RYR205", "EI-DWE", "B738", "airborne", 31, 27, null, "EGLL", null, 24_350, 214.0)
+                    .expected("EIDW", 0.86, 12, 282.0, 34),
+                leg(DIVERTED_START, "RYR204", "EI-DWE", "B738", "landed", 150, 146, 78, "EIDW", "EGLL", 36_000, 452.0),
+            )
             else -> emptyList()
         }
         return JSONObject().put("icao", hex).put("now_ms", now()).put("count", legs.size).put("flights", JSONArray(legs))
@@ -214,8 +240,8 @@ class FakeBackend(private val photoPng: ByteArray, private val now: () -> Long =
 
     private fun board(icao: String): JSONObject {
         val departures = listOf(
-            leg("406b2a", "BAW472", "G-EUUR", "A320", "airborne", 9, 6, null, icao, null),
-            leg("3c6593", "DLH903", "D-AIMS", "A388", "airborne", 21, 17, null, icao, null),
+            leg("406b2a", "BAW472", "G-EUUR", "A320", "airborne", 9, 6, null, icao, null).expected("LEBL", 0.9, 18, 1_090.0, 104),
+            leg("3c6593", "DLH903", "D-AIMS", "A388", "airborne", 21, 17, null, icao, null).expected("EDDF", null, 0, 540.0, 52),
             leg("4ca87d", "EIN159", "EI-DEH", "A320", "landed", 96, 91, 22, icao, "EIDW"),
             leg("484f6d", "KLM1010", "PH-BXK", "B738", "landed", 110, 104, 48, icao, "EHAM"),
             leg("39856a", "AFR1681", "F-HEPF", "A320", "landed", 131, 127, 70, icao, "LFPG"),
@@ -230,6 +256,13 @@ class FakeBackend(private val photoPng: ByteArray, private val now: () -> Long =
             leg("4840d6", "KLM1009", "PH-BXK", "B738", "landed", 95, 90, 27, "EHAM", icao),
             leg("34510c", "VLG7822", "EC-NCG", "A20N", "landed", 160, 153, 33, "LEBL", icao),
             leg("406a93", "BAW1445", "G-EUPJ", "A319", "landed", 120, 112, 41, "EGPH", icao),
+        )
+        // In the air and expected here, soonest first: two the backend learned, one from the published route, one with no speed to time.
+        val inbound = listOf(
+            leg("4ca215", "EIN168", "EI-DVL", "A320", "airborne", 58, 54, null, "EIDW", null, 23_000, 404.0).expected(icao, 0.94, 31, 61.0, 9),
+            leg("3944ef", "AFR1280", "F-GKXS", "A320", "airborne", 49, 44, null, "LFPG", null, 27_000, 251.0).expected(icao, 0.71, 7, 118.0, 17),
+            leg("34324e", "IBE3166", "EC-NBE", "A21N", "airborne", 96, 90, null, "LEMD", null, 37_000, 902.0).expected(icao, null, 0, 348.0, 41),
+            leg("4d2228", "", "9H-VJM", "GLF6", "airborne", 310, null, null, null, null, 45_000, 3_480.0).expected(icao, 0.5, 2, 1_260.0, null),
         )
         val ground = JSONArray()
         fun onGround(hex: String, callsign: String?, reg: String, type: String, parkedAgo: Int?, gs: Double?, from: JSONObject?) {
@@ -248,8 +281,9 @@ class FakeBackend(private val photoPng: ByteArray, private val now: () -> Long =
         onGround("4007f9", "BAW9151", "G-XLEA", "A388", 2 * day + 95, null, null)
         return JSONObject().put("now_ms", now()).put("airport", airport(icao) ?: JSONObject().put("icao", icao))
             .put("window_ms", 12 * 3_600_000L)
-            .put("counts", JSONObject().put("arrivals", 312).put("departures", 298).put("ground", 87))
+            .put("counts", JSONObject().put("arrivals", 312).put("departures", 298).put("ground", 87).also { if (predictions) it.put("inbound", 23) })
             .put("arrivals", JSONArray(arrivals)).put("departures", JSONArray(departures)).put("ground", ground)
+            .also { if (predictions) it.put("inbound", JSONArray(inbound)) }
     }
 
     private fun emergencies(): JSONObject {
@@ -329,6 +363,9 @@ class FakeBackend(private val photoPng: ByteArray, private val now: () -> Long =
 
         /** British Airways BAW117, Heathrow to New York, out over the Atlantic. Nothing is wrong with it. */
         const val LONG_HAUL = "406d8a"
+
+        /** Ryanair RYR205 over the Midlands, out of Heathrow though its published route leaves Stansted. */
+        const val DIVERTED_START = "4ca4e5"
 
         private val AIRCRAFT = listOf(
             Craft(HERO, "EIN154", "EI-DVM", "A320", 52.60, -3.20, 14_200, 372.0, 118.0, "7700", "general", -1_408),

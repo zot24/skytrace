@@ -260,4 +260,44 @@ class FlightTraceTest {
         assertEquals(1, trail.size)
         assertEquals(listOf(39.0, 39.1), trail[0].map { it.lat })
     }
+
+    // Steps the backend simplified: long, but flown and heard, so not a silence.
+
+    @Test
+    fun aBridgedStepStaysInItsRunAndAnUnmarkedOneIsASilence() {
+        val a = air(0L, 50.0, 0.0)
+        val b = air(25 * 60_000L, 50.0, 4.0)
+        val c = air(26 * 60_000L, 50.0, 4.2)
+        assertEquals(1, splitAtGaps(listOf(a, b, c)).gaps.size)
+        val marked = splitAtGaps(listOf(a.copy(bridged = true), b, c))
+        assertTrue(marked.gaps.isEmpty())
+        assertEquals(1, marked.runs.size)
+        assertEquals(3, marked.runs.single().size)
+        assertTrue(isSilence(a, b))
+        assertFalse(isSilence(a.copy(bridged = true), b))
+        // The mark is on the point a step starts from: a long step into a marked point is still a silence.
+        assertTrue(isSilence(a, b.copy(bridged = true)))
+    }
+
+    @Test
+    fun theMarkSurvivesWhereTwoSegmentsShareAPoint() {
+        val json = """{"stays":[],"segments":[
+            {"points":[[0,50.0,0.0,30000,450,90],[60000,50.0,0.1,30000,450,90]],"bridged":[]},
+            {"points":[[60000,50.0,0.1,30000,450,90],[1560000,50.0,4.0,30000,450,90]],"bridged":[60000]}]}"""
+        val history = parseHistory(json)!!
+        assertEquals(listOf(false, true, false), history.points.map { it.bridged })
+        assertTrue(splitAtGaps(history.points).gaps.isEmpty())
+        // The same reply from a backend that marks nothing: the long step is a silence, as before.
+        val old = parseHistory(json.replace("\"bridged\":[60000]", "\"bridged\":[]"))!!
+        assertEquals(1, splitAtGaps(old.points).gaps.size)
+    }
+
+    @Test
+    fun aSlowBridgedStepDoesNotStartANewFlight() {
+        // 25 minutes for 20 nm would be a stop somewhere unheard, were it a silence. Marked, it was heard: one flight.
+        val points = listOf(air(0L, 50.0, 0.0), air(60_000L, 50.0, 0.1), air(26 * 60_000L, 50.0, 0.6), air(27 * 60_000L, 50.0, 0.7))
+        assertEquals(2, currentFlight(History(emptyList(), listOf(points))).size)
+        val bridged = points.mapIndexed { i, p -> if (i == 1) p.copy(bridged = true) else p }
+        assertEquals(4, currentFlight(History(emptyList(), listOf(bridged))).size)
+    }
 }

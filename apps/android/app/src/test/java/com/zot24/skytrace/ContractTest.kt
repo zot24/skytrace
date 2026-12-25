@@ -117,6 +117,41 @@ class ContractTest {
     }
 
     @Test
+    fun aPredictedDestinationIsReadFromALegAndFromTheBoard() {
+        val leg = parseFlights(fixture("v1_flights_predicted"))!!.single()
+        assertEquals(LegStatus.AIRBORNE, leg.status)
+        assertNull(leg.destination)
+        assertEquals(
+            Predicted(LegAirport("KJFK", "JFK", 40.6394, -73.7793), PredictedSource.LEARNED, 1.0, 2, 3361.7, 1_800_201_360_000L),
+            leg.predicted,
+        )
+        val board = parseBoard(fixture("v1_board_inbound"), "KJFK")!!
+        assertTrue(board.predicts)
+        assertEquals(1, board.inboundCount)
+        assertEquals(leg, board.inbound.single())
+        assertEquals(BoardRow("4ca6fb", "BAW117", "B738", "from LHR · 100%", "~15:56", expected = true), inboundRow(board.inbound.single(), java.util.TimeZone.getTimeZone("UTC")))
+        // The boards from before predictions say so, and list nobody as expected.
+        val before = parseBoard(fixture("v1_board"), "LEBL")!!
+        assertTrue(before.inbound.isEmpty())
+        assertNull(parseFlights(fixture("v1_flights"))!!.single().predicted)
+    }
+
+    @Test
+    fun simplifiedStretchesAreMarkedAsFlown() {
+        val track = parseLegTrack(fixture("v1_flight_bridged"))!!
+        assertEquals(44, track.points.size)
+        assertEquals(6, track.points.count { it.bridged })
+        assertTrue(track.points.zipWithNext().any { (a, b) -> b.tMs - a.tMs > TRACE_GAP_MS })
+        assertTrue(splitAtGaps(track.points).gaps.isEmpty())
+        // Without the marks the same points break into silences.
+        assertTrue(splitAtGaps(track.points.map { it.copy(bridged = false) }).gaps.isNotEmpty())
+        val history = parseHistory(fixture("v1_history_bridged"))!!
+        assertEquals(6, history.points.count { it.bridged })
+        assertTrue(splitAtGaps(history.points).gaps.isEmpty())
+        assertTrue(parseHistory(fixture("v1_history"))!!.points.none { it.bridged })
+    }
+
+    @Test
     fun aCallsignsFlightsAreTheSameLegs() {
         val legs = parseFlights(fixture("v1_callsign_flights"))!!
         assertTheFlight(legs.single())

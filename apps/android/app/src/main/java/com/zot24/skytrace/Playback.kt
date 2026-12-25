@@ -21,7 +21,7 @@ const val DEFAULT_PLAYBACK_SPEED = 120
 const val GHOST_HEX = "replay"
 
 /**
- * Where a replayed flight was at one moment. [silent] is true inside a silence of over [TRACE_GAP_MS]: the
+ * Where a replayed flight was at one moment. [silent] is true inside a silence of over [TRACE_GAP_MS] that the backend did not mark as flown: the
  * position there is on the straight line across it, and the altitude and speed are a guess between its two ends.
  */
 data class PlaybackFrame(
@@ -53,7 +53,7 @@ fun frameAt(points: List<TimedPoint>, tMs: Long): PlaybackFrame? {
     val a = points[low]
     val b = points[high]
     val f = (tMs - a.tMs).toDouble() / (b.tMs - a.tMs).toDouble()
-    val silent = b.tMs - a.tMs > TRACE_GAP_MS
+    val silent = isSilence(a, b)
     val lat: Double
     val lon: Double
     if (silent) {

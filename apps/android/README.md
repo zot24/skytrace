@@ -40,6 +40,20 @@ Six things use routes that only a newer Skytrace backend has. Each is left out, 
 | The mark beside Layers while an aircraft declares an emergency, and its list | `/v1/emergencies` | every minute while the app is open |
 | The statistics card in About | `/v1/stats` | once each time About is opened |
 
+### Expected destinations
+
+A newer backend says where it expects a flight in the air to land, with a landing time. That is a prediction, and the app never shows it as fact: the airport is in gold with "expected" under it, the progress line ends "if it lands at DUB", and the line below says what it rests on, such as "usually flies to DUB · 86% confidence · 12 flights in 30 days" or "published route, confidence not measured". The sources for the route card win in this order, in `flightRoute`:
+
+1. Airports the backend observed this flight use. A landing somewhere else than planned is shown where it happened.
+2. The backend's learned destination, from earlier flights of the same flight number. It replaces the phone's schedule only where the two name different airports. Where they agree the schedule stays and adds "usually flown, 86%".
+3. The phone's own copy of the VRS schedule, when it fits what was observed.
+4. The backend's published route, which is the same VRS data, only when the phone has no schedule that fits.
+
+The airport sheet's Arrivals list starts with the flights expected there, soonest first, under "Expected · predictions, not a schedule", each with its basis and a time written "~08:31". A departure still in the air says "expected BCN · 90%". An older backend sends none of this, and nothing is then called expected.
+
+A long step in a track that the backend marks as simplified (`bridged`) is drawn solid in the trail, the replay and the profile, and does not split a flight. Unmarked steps of over 10 minutes stay dashed silences.
+
+
 Without them the app does what it did before: the take-off time comes from the track on the phone (`FlightTrace.kt`), the route from VRS standing data, and the airport lists from live positions near the field.
 
 Favourite alerts, a switch in About that is off by default, notify when a starred aircraft takes off or lands. WorkManager asks `/v1/aircraft/{icao}/flights` for each starred aircraft, 20 at most, about every 15 minutes, the shortest period Android allows, and only with a network connection. An alert is therefore up to 15 minutes late, and Android can hold a check back for hours in Doze or battery saver. The first check of an aircraft says nothing, an event over 3 hours old is dropped, and a flight that takes off and lands between two checks gives one alert, for the landing. The notification permission of Android 13 and later is asked for when the switch is turned on. No work is scheduled while the switch is off, nothing is starred, or the feed is not a Skytrace backend.
@@ -81,6 +95,6 @@ Every frame dead-reckons from the last fresh ground speed and track. A new fix e
 ./gradlew recordRoborazziDebug --tests '*ScreenshotTest*'
 ```
 
-This writes 34 PNGs, about 3 MB, to `app/build/screenshots`. They are not committed: they show clock times, so they differ from one run to the next, and they would nearly double the repository. A plain `./gradlew testDebugUnitTest` runs the same steps without writing images, and still checks that the header and the bottom sheet never overlap, that a swipe down folds the expanded flight sheet before it hides it, and that `api.adsb.lol` is asked for none of a Skytrace backend's own routes.
+This writes 46 PNGs, about 4 MB, to `app/build/screenshots`. They are not committed: they show clock times, so they differ from one run to the next, and they would nearly double the repository. A plain `./gradlew testDebugUnitTest` runs the same steps without writing images, and still checks that the header and the bottom sheet never overlap, that a swipe down folds the expanded flight sheet before it hides it, and that `api.adsb.lol` is asked for none of a Skytrace backend's own routes.
 
 The app has one colour scheme, dark, over all three map styles. The pictures cover the flight sheet folded and expanded, the replay, the airport board, search, the layers and aircraft lists, the emergencies list, credits, About, and the selected pill. What they cannot show: the map itself, the status and navigation bar insets, which are zero here, and fonts other than the ones Robolectric ships.

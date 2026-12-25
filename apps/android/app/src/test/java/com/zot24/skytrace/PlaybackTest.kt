@@ -243,4 +243,12 @@ class PlaybackTest {
         assertEquals(12.0, jump.lat, 1e-9)
         assertTrue(jump.zoom in 1.5..12.0)
     }
+
+    @Test
+    fun aBridgedStepIsPlayedAsFlownNotAsASilence() {
+        val a = TimedPoint(0L, 50.0, 0.0, 30_000.0, 450.0, bridged = true)
+        val b = TimedPoint(25 * 60_000L, 50.0, 4.0, 30_000.0, 450.0)
+        assertEquals(false, frameAt(listOf(a, b), 10 * 60_000L)!!.silent)
+        assertEquals(true, frameAt(listOf(a.copy(bridged = false), b), 10 * 60_000L)!!.silent)
+    }
 }

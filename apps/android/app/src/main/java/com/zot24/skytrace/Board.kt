@@ -30,8 +30,9 @@ data class GroundCraft(
 
 /**
  * An airport's board from a Skytrace backend: the flights it observed landing and leaving in the last [windowMs],
- * and the aircraft on the ground now. It has no schedule, so nothing here is a flight still on its way.
- * The counts are of the whole lists, which the reply may have cut.
+ * and the aircraft on the ground now. It has no schedule. [inbound] are the flights in the air that the backend
+ * expects here, soonest first: predictions, each with its [FlightLeg.predicted], and empty from a backend that
+ * predicts nothing, which [predicts] tells apart. The counts are of the whole lists, which the reply may have cut.
  */
 data class AirportBoard(
     val icao: String,
@@ -42,6 +43,9 @@ data class AirportBoard(
     val arrivalCount: Int,
     val departureCount: Int,
     val groundCount: Int,
+    val inbound: List<FlightLeg> = emptyList(),
+    val inboundCount: Int = 0,
+    val predicts: Boolean = false,
 )
 
 private fun text(o: JSONObject, key: String): String = if (o.isNull(key)) "" else o.optString(key).trim()
@@ -76,6 +80,8 @@ fun parseBoard(json: String, icao: String): AirportBoard? {
     }.orEmpty()
     val arrivals = legs("arrivals")
     val departures = legs("departures")
+    // A row here with nothing that says why it is expected cannot be worded honestly, so it is left out.
+    val inbound = legs("inbound").filter { it.predicted != null }
     return AirportBoard(
         icao = icao,
         windowMs = body.optLong("window_ms", 12 * 3_600_000L),
@@ -85,6 +91,9 @@ fun parseBoard(json: String, icao: String): AirportBoard? {
         arrivalCount = counts.optInt("arrivals", arrivals.size),
         departureCount = counts.optInt("departures", departures.size),
         groundCount = counts.optInt("ground", ground.size),
+        inbound = inbound,
+        inboundCount = maxOf(inbound.size, counts.optInt("inbound", 0)),
+        predicts = body.optJSONArray("inbound") != null,
     )
 }
 
@@ -97,8 +106,8 @@ fun boardUrl(base: String, icao: String, limit: Int = BOARD_ROWS): String? {
     return "%s/v1/airports/%s/board?limit=%d".format(Locale.US, base.trimEnd('/'), code, limit)
 }
 
-/** One line of a board: who, what type, what it did, and when. */
-data class BoardRow(val hex: String, val title: String, val type: String, val line: String, val time: String)
+/** One line of a board: who, what type, what it did, and when. [expected] rows are predictions, not observations. */
+data class BoardRow(val hex: String, val title: String, val type: String, val line: String, val time: String, val expected: Boolean = false)
 
 private fun clock(zone: TimeZone) = SimpleDateFormat("HH:mm", Locale.US).apply { timeZone = zone }
 
@@ -116,6 +125,23 @@ fun arrivalRow(leg: FlightLeg, zone: TimeZone = TimeZone.getDefault()): BoardRow
     )
 }
 
+/**
+ * A flight in the air that is expected here: where it came from, what the expectation rests on, and the expected
+ * landing, or how far out it is when the backend gives no time. Null for a leg that carries no prediction.
+ */
+fun inboundRow(leg: FlightLeg, zone: TimeZone = TimeZone.getDefault()): BoardRow? {
+    val predicted = leg.predicted ?: return null
+    val eta = predicted.etaMs
+    return BoardRow(
+        hex = leg.hex,
+        title = name(leg.callsign, leg.reg, leg.hex),
+        type = leg.type.ifBlank { "—" },
+        line = "from ${leg.origin?.code ?: "?"} · ${confidenceLabel(predicted)}",
+        time = if (eta != null) "~${clock(zone).format(Date(eta))}" else "${predicted.remainingKm.roundToInt()} km out",
+        expected = true,
+    )
+}
+
 /** A flight that left here: when, and what became of it. Its destination is known only once it has landed. */
 fun departureRow(leg: FlightLeg, zone: TimeZone = TimeZone.getDefault()): BoardRow {
     val took = leg.takeoffMs
@@ -124,7 +150,7 @@ fun departureRow(leg: FlightLeg, zone: TimeZone = TimeZone.getDefault()): BoardR
         title = name(leg.callsign, leg.reg, leg.hex),
         type = leg.type.ifBlank { "—" },
         line = when (leg.status) {
-            LegStatus.AIRBORNE -> "in the air"
+            LegStatus.AIRBORNE -> leg.predicted?.let { "expected ${it.destination.code} · ${confidenceLabel(it)}" } ?: "in the air"
             LegStatus.LANDED -> leg.destination?.let { "landed ${it.code}" } ?: "landed"
             LegStatus.LOST -> "lost contact"
         },

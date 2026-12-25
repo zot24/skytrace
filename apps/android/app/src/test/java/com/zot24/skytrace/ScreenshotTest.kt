@@ -35,6 +35,7 @@ import org.junit.rules.ExternalResource
 import org.robolectric.Shadows.shadowOf
 import android.content.ComponentName
 import androidx.activity.ComponentActivity
+import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.getBoundsInRoot
 import androidx.compose.ui.test.swipeUp
@@ -359,6 +360,64 @@ class ScreenshotTest {
         assertSheetFits()
     }
 
+    /** A destination nobody observed and no schedule fits is the backend's prediction, and every line of the card says so. */
+    @Test
+    fun flightSheetWithAnExpectedDestination() {
+        start()
+        open(FakeBackend.DIVERTED_START)
+        val route = vm.route!!
+        assertTrue(route.expected)
+        assertEquals("LHR → DUB (expected)", route.label)
+        assertEquals("Expected · usually flies to DUB · 86% confidence · 12 flights in 30 days · scheduled STN → DUB", route.basis)
+        compose.onNodeWithText("expected · Dublin").assertIsDisplayed()
+        shot("flight_expected")
+        assertSheetFits()
+        expand()
+        compose.onNodeWithText("Recent flights").performScrollTo()
+        compose.onNodeWithText("In the air, expected DUB", substring = true).performScrollTo().assertIsDisplayed()
+        shot("flight_expected_flights")
+    }
+
+    /** The schedule the phone holds stays when the backend expects the same airport, and says it is usually flown. */
+    @Test
+    fun aScheduleTheBackendAgreesWithSaysSo() {
+        start()
+        open(FakeBackend.LONG_HAUL)
+        await("the leg") { vm.route?.basis?.contains("usually flown") == true }
+        assertEquals("Scheduled route · departure observed · usually flown, 92%", vm.route?.basis)
+        assertEquals(false, vm.route?.expected)
+        shot("flight_schedule_usual")
+    }
+
+    /** Against a backend from before predictions, nothing is called expected anywhere. */
+    @Test
+    fun anOlderBackendShowsNoPredictions() {
+        backend.predictions = false
+        start()
+        open(FakeBackend.DIVERTED_START)
+        assertEquals(false, vm.route?.expected)
+        assertEquals("LHR → ?", vm.route?.label)
+        compose.runOnIdle { vm.focusAirport(vm.airports.first { it.icao == "EGLL" }) }
+        await("the board") { vm.board != null }
+        assertEquals(false, vm.board?.predicts)
+        compose.onNodeWithText("Arrivals 312").performClick()
+        compose.onAllNodes(hasText("Expected", substring = true)).assertCountEquals(0)
+        shot("airport_arrivals_older_backend")
+    }
+
+    /** With the sheet expanded and scrolled, what slides under the pinned emergency banner fades out instead of being cut. */
+    @Test
+    fun whatScrollsUnderThePinnedBannerFades() {
+        start()
+        open(FakeBackend.HERO)
+        expand()
+        compose.onNodeWithText("Flight profile", substring = true).performScrollTo()
+        compose.onNodeWithText("DUB").performScrollTo()
+        // The route card sits half under the banner: scrolled a little, as a finger leaves it.
+        compose.onNodeWithText("Flight profile", substring = true).performTouchInput { swipeUp(startY = centerY, endY = centerY - 46.dp.toPx(), durationMillis = 400) }
+        shot("flight_expanded_route_under_banner")
+    }
+
     @Test
     fun selectedPill() {
         start()
@@ -385,8 +444,16 @@ class ScreenshotTest {
         await("the board and the weather") { vm.board != null && vm.metar != null }
         shot("airport_departures")
         assertSheetFits()
+        assertEquals(true, vm.board?.predicts)
         compose.onNodeWithText("Arrivals 312").performClick()
+        compose.onNodeWithText("Expected · 23").assertIsDisplayed()
+        compose.onNodeWithText("from DUB · 94%").assertIsDisplayed()
+        compose.onNodeWithText("from MAD · published route").assertExists()
         shot("airport_arrivals")
+        // The lists scroll with the weather: the end of the list is where the note says what "expected" means.
+        compose.onNodeWithText("A prediction, not a schedule", substring = true).performScrollTo()
+        compose.onNodeWithText("Landed · 312").assertIsDisplayed()
+        shot("airport_arrivals_landed")
         compose.onNodeWithText("Ground 87").performClick()
         shot("airport_ground")
         assertSheetFits()

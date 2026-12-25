@@ -18,6 +18,24 @@ data class LegAirport(val icao: String, val iata: String?, val lat: Double, val 
     val code: String get() = iata ?: icao
 }
 
+/** What a prediction rests on: flights this backend heard under the callsign, or the route VRS standing data publishes for it. */
+enum class PredictedSource { LEARNED, STANDING }
+
+/**
+ * Where a Skytrace backend expects a flight in the air to land. It is a prediction from past flights or from a
+ * published route, never an observation, and the app words it so. [confidence] is 0.5 to 1 for a learned route and
+ * null for a published one, which nothing measures. [observations] counts the flights heard on the route in 30 days.
+ * [remainingKm] is the great circle from the flight's last fix, and [etaMs] the expected landing, when there is one.
+ */
+data class Predicted(
+    val destination: LegAirport,
+    val source: PredictedSource,
+    val confidence: Double?,
+    val observations: Int,
+    val remainingKm: Double,
+    val etaMs: Long?,
+)
+
 /** `lost`: not heard for 30 minutes and not seen to land. */
 enum class LegStatus { AIRBORNE, LANDED, LOST }
 
@@ -41,6 +59,8 @@ data class FlightLeg(
     val destination: LegAirport?,
     val maxAltFt: Int?,
     val distanceKm: Double,
+    /** Where it is expected to land, only while it is in the air and the backend predicts it. Never an observation. */
+    val predicted: Predicted? = null,
 ) {
     /** The take-off when it was heard, or else the first fix in the air. */
     val startMs: Long get() = takeoffMs ?: firstSeenMs
@@ -60,6 +80,33 @@ private fun parseLegAirport(o: JSONObject?): LegAirport? {
     val lon = o.optDouble("lon")
     if (icao.isEmpty() || !lat.isFinite() || !lon.isFinite()) return null
     return LegAirport(icao, text(o, "iata").uppercase(Locale.US).ifBlank { null }, lat, lon)
+}
+
+/** Null when the key is missing, as from an older backend, or is not a prediction this app has words for. */
+fun parsePredicted(o: JSONObject?): Predicted? {
+    if (o == null) return null
+    val destination = parseLegAirport(o.optJSONObject("destination")) ?: return null
+    val source = when (text(o, "source")) {
+        "learned" -> PredictedSource.LEARNED
+        "standing" -> PredictedSource.STANDING
+        else -> return null
+    }
+    val remaining = o.optDouble("distance_remaining_km").takeIf { it.isFinite() && it >= 0.0 } ?: return null
+    return Predicted(
+        destination = destination,
+        source = source,
+        confidence = if (source == PredictedSource.LEARNED && !o.isNull("confidence")) o.optDouble("confidence").takeIf { it.isFinite() } else null,
+        observations = o.optInt("observations", 0),
+        remainingKm = remaining,
+        etaMs = time(o, "eta_ms"),
+    )
+}
+
+/** "86%", or what stands in for it: a published route has no measured confidence, and the app invents none. */
+fun confidenceLabel(predicted: Predicted): String = when {
+    predicted.source == PredictedSource.STANDING -> "published route"
+    predicted.confidence != null -> "%d%%".format(Locale.US, Math.round(predicted.confidence * 100))
+    else -> "usual route"
 }
 
 /** Null for an object that is not a leg. */
@@ -90,6 +137,8 @@ fun parseLeg(o: JSONObject?): FlightLeg? {
         destination = parseLegAirport(o.optJSONObject("destination")),
         maxAltFt = if (o.isNull("max_alt_ft")) null else o.optInt("max_alt_ft"),
         distanceKm = o.optDouble("distance_km", 0.0).takeIf { it.isFinite() } ?: 0.0,
+        // Only a flight in the air has somewhere it is expected: a landed one has where it landed.
+        predicted = if (status == LegStatus.AIRBORNE) parsePredicted(o.optJSONObject("predicted")) else null,
     )
 }
 
@@ -116,10 +165,7 @@ fun parseLegTrack(json: String): LegTrack? {
     }
     val leg = parseLeg(body.optJSONObject("flight")) ?: return null
     val rows = body.optJSONArray("points") ?: return null
-    val sorted = parsePoints(rows).sortedBy { it.tMs }
-    val points = ArrayList<TimedPoint>(sorted.size)
-    for (point in sorted) if (points.isEmpty() || points.last().tMs != point.tMs) points.add(point)
-    return LegTrack(leg, points)
+    return LegTrack(leg, onePerTime(parsePoints(rows, body.optJSONArray("bridged")).sortedBy { it.tMs }))
 }
 
 private val FLIGHT_HEX = Regex("^[0-9a-f]{6}$")
@@ -212,7 +258,8 @@ fun legSummary(leg: FlightLeg, nowMs: Long, zone: TimeZone = TimeZone.getDefault
         else -> "heard for $length"
     }
     val status = when (leg.status) {
-        LegStatus.AIRBORNE -> "In the air"
+        // The route keeps its "?": where it is expected is said beside it, as expected.
+        LegStatus.AIRBORNE -> leg.predicted?.let { "In the air, expected ${it.destination.code}" } ?: "In the air"
         LegStatus.LANDED -> if (leg.landedMs != null) "Landed" else "Landed, not seen"
         LegStatus.LOST -> "Lost contact"
     }

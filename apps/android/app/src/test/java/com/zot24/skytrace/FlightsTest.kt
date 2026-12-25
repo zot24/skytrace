@@ -276,4 +276,146 @@ class FlightsTest {
         assertEquals("Scheduled route", route.basis)
         assertNull(flightRoute(null, previous, airports, plane(altFt = 0.0, gsKt = 0.0), true, t0))
     }
+
+    // Where the backend expects a flight to land: a prediction, placed against the schedule and what was observed.
+
+    private val dub = LegAirport("EIDW", "DUB", 53.4213, -6.2701)
+
+    private fun learned(to: LegAirport = bcn, confidence: Double? = 0.86, eta: Long? = t0 + 95 * minute) =
+        Predicted(to, PredictedSource.LEARNED, confidence, 12, 610.0, eta)
+
+    private fun published(to: LegAirport = bcn) = Predicted(to, PredictedSource.STANDING, null, 0, 610.0, t0 + 95 * minute)
+
+    private fun flying(predicted: Predicted?, origin: LegAirport? = lhr, callsign: String = "RYR922") =
+        leg(status = LegStatus.AIRBORNE, landed = null, destination = null, origin = origin, callsign = callsign).copy(predicted = predicted)
+
+    @Test
+    fun aPredictionIsReadOnlyFromAFlightInTheAir() {
+        val predicted = """"predicted":{"destination":{"icao":"KJFK","iata":"JFK","lat":40.6394,"lon":-73.7793},"source":"learned","confidence":0.86,"observations":12,"distance_remaining_km":3361.7,"eta_ms":1800201360000}"""
+        val airborne = legJson.replace("\"status\":\"landed\"", "\"status\":\"airborne\",$predicted")
+        val read = parseFlights("""{"flights":[$airborne]}""")!!.single().predicted!!
+        assertEquals(Predicted(LegAirport("KJFK", "JFK", 40.6394, -73.7793), PredictedSource.LEARNED, 0.86, 12, 3361.7, 1_800_201_360_000L), read)
+        // A landed flight has where it landed, whatever else the reply says.
+        val landed = legJson.replace("\"status\":\"landed\"", "\"status\":\"landed\",$predicted")
+        assertNull(parseFlights("""{"flights":[$landed]}""")!!.single().predicted)
+        // An older backend sends no such key, or null.
+        assertNull(parseFlights("""{"flights":[$legJson]}""")!!.single().predicted)
+        assertNull(parsePredicted(null))
+    }
+
+    @Test
+    fun aPredictionTheAppHasNoWordsForIsDropped() {
+        fun of(source: String, rest: String = ""","confidence":0.9,"distance_remaining_km":10.0,"eta_ms":null""") =
+            parsePredicted(org.json.JSONObject("""{"destination":{"icao":"LEBL","iata":"BCN","lat":41.3,"lon":2.08},"source":"$source"$rest}"""))
+        assertNull(of("guessed"))
+        assertNull(of("learned", ""","confidence":0.9"""))
+        assertNull(parsePredicted(org.json.JSONObject("""{"source":"learned","distance_remaining_km":10.0}""")))
+        // A published route has no measured confidence, even when one is sent.
+        val standing = of("standing")!!
+        assertNull(standing.confidence)
+        assertNull(standing.etaMs)
+        assertEquals("published route", confidenceLabel(standing))
+        assertEquals("90%", confidenceLabel(of("learned")!!))
+        assertEquals("usual route", confidenceLabel(of("learned", ""","confidence":null,"distance_remaining_km":10.0""")!!))
+    }
+
+    @Test
+    fun withNoScheduleTheLearnedDestinationIsShownAsExpected() {
+        val route = flightRoute(null, flying(learned()), airports, plane(), false, t0, utc)!!
+        assertTrue(route.expected)
+        assertFalse(route.observed)
+        assertEquals("LHR → BCN (expected)", route.label)
+        assertEquals(RouteEnd("BCN", "Barcelona"), route.to)
+        assertEquals("Expected · usually flies to BCN · 86% confidence · 12 flights in 30 days", route.basis)
+        assertEquals("~09:35 expected (in 1 h 35 min)", route.eta)
+        assertEquals(RouteCredit.EXPECTED, route.credit)
+        assertEquals(listOf("EGLL", "LEBL"), route.stops)
+        assertTrue(route.progress!!.endsWith("nm to go, if it lands at BCN"))
+        assertTrue(route.progressPct!! in 0..100)
+        assertEquals("Expected, not observed: the destination is known once the flight has landed.", route.note)
+    }
+
+    @Test
+    fun aScheduleThatAgreesStaysAndSaysItIsUsuallyFlown() {
+        val route = flightRoute(scheduled, flying(learned()), airports, plane(), false, t0, utc)!!
+        assertFalse(route.expected)
+        assertEquals("LHR → BCN", route.label)
+        assertEquals("Scheduled route · departure observed · usually flown, 86%", route.basis)
+        assertEquals(RouteCredit.VRS, route.credit)
+        // The published route is the schedule again: it adds nothing to say.
+        assertEquals("Scheduled route · departure observed", flightRoute(scheduled, flying(published()), airports, plane(), false, t0, utc)!!.basis)
+    }
+
+    @Test
+    fun aLearnedDestinationElsewhereWinsOverTheSchedule() {
+        val route = flightRoute(scheduled, flying(learned(dub)), airports, plane(), false, t0, utc)!!
+        assertTrue(route.expected)
+        assertEquals("LHR → DUB (expected)", route.label)
+        assertEquals("Expected · usually flies to DUB · 86% confidence · 12 flights in 30 days · scheduled LHR → BCN", route.basis)
+    }
+
+    @Test
+    fun aPublishedDestinationElsewhereLosesToThePhonesSchedule() {
+        val route = flightRoute(scheduled, flying(published(dub)), airports, plane(), false, t0, utc)!!
+        assertFalse(route.expected)
+        assertEquals("LHR → BCN", route.label)
+        assertEquals("Scheduled route · departure observed", route.basis)
+    }
+
+    @Test
+    fun aPublishedDestinationFillsInWhenNoScheduleFits() {
+        val none = flightRoute(null, flying(published()), airports, plane(), false, t0, utc)!!
+        assertTrue(none.expected)
+        assertEquals("Expected · published route, confidence not measured", none.basis)
+        assertEquals(RouteCredit.PUBLISHED, none.credit)
+        // The flight left from somewhere the schedule does not name: the schedule does not fit, the prediction is for this flight.
+        val elsewhere = flightRoute(scheduled, flying(published(dub), origin = LegAirport("EGSS", "STN", 51.885, 0.235)), airports, plane(), false, t0, utc)!!
+        assertEquals("STN → DUB (expected)", elsewhere.label)
+        assertEquals("Expected · published route, confidence not measured · scheduled LHR → BCN", elsewhere.basis)
+    }
+
+    @Test
+    fun anObservedLandingAlwaysWinsOverAPrediction() {
+        // The backend sends none for a landed flight; one that slipped through must still lose.
+        val landed = leg(destination = dub).copy(predicted = learned())
+        val route = flightRoute(scheduled, landed, airports, plane(altFt = 0.0, gsKt = 0.0), true, t0, utc)!!
+        assertFalse(route.expected)
+        assertTrue(route.observed)
+        assertEquals("LHR → DUB", route.label)
+        // On the ground with a leg still open, nothing is expected either.
+        assertFalse(flightRoute(null, flying(learned()), airports, plane(altFt = 0.0, gsKt = 0.0), true, t0, utc)!!.expected)
+    }
+
+    @Test
+    fun aPredictionForThePreviousCallsignIsLeftOut() {
+        assertNull(flightRoute(null, flying(learned(), callsign = "RYR921"), airports, plane(), false, t0, utc))
+    }
+
+    @Test
+    fun anExpectedRouteWithoutAnOriginOrAnEtaSaysOnlyWhatItKnows() {
+        val route = flightRoute(null, flying(learned(confidence = null, eta = null), origin = null), airports, plane(), false, t0, utc)!!
+        assertEquals("? → BCN (expected)", route.label)
+        assertNull(route.from)
+        assertNull(route.eta)
+        assertEquals("Expected · usually flies to BCN · 12 flights in 30 days", route.basis)
+        assertEquals(listOf("LEBL"), route.stops)
+    }
+
+    @Test
+    fun progressToAnExpectedAirportIsFromTheOriginOrFromWhatWasFlown() {
+        assertEquals(50, expectedProgressPct(lhr, 0.0, bcn, distanceNm(lhr.lat, lhr.lon, bcn.lat, bcn.lon) / 2))
+        assertEquals(0, expectedProgressPct(lhr, 0.0, bcn, 5_000.0))
+        assertEquals(100, expectedProgressPct(lhr, 0.0, bcn, 0.0))
+        assertEquals(75, expectedProgressPct(null, 3 * 185.2, bcn, 100.0))
+        assertNull(expectedProgressPct(null, 0.0, bcn, 0.0))
+        assertNull(expectedProgressPct(lhr, 0.0, lhr, 10.0))
+        assertNull(expectedProgressPct(lhr, 0.0, bcn, Double.NaN))
+    }
+
+    @Test
+    fun aFlightInTheAirSaysWhereItIsExpectedInItsRow() {
+        assertEquals("In the air, expected BCN", legSummary(flying(learned()), t0 + hour, utc).status)
+        assertEquals("LHR → ?", legSummary(flying(learned()), t0 + hour, utc).route)
+        assertEquals("In the air", legSummary(flying(null), t0 + hour, utc).status)
+    }
 }

@@ -121,4 +121,40 @@ class BoardTest {
         assertEquals("stopped", groundRow(held, t0).line)
         assertEquals("", groundRow(held, t0).time)
     }
+
+    // Flights expected here: predictions, kept apart from what was observed.
+
+    private fun inbound(source: PredictedSource, confidence: Double?, eta: Long?) =
+        leg(status = LegStatus.AIRBORNE, landed = null, destination = null)
+            .copy(predicted = Predicted(LegAirport("LEBL", "BCN", 41.3, 2.08), source, confidence, 12, 412.4, eta))
+
+    @Test
+    fun anExpectedArrivalSaysWhatItRestsOnAndWhen() {
+        val usual = inboundRow(inbound(PredictedSource.LEARNED, 0.86, t0 + 95 * minute), utc)!!
+        assertEquals(BoardRow("4ca6fb", "RYR922", "B738", "from LHR · 86%", "~09:35", expected = true), usual)
+        val published = inboundRow(inbound(PredictedSource.STANDING, null, null), utc)!!
+        assertEquals("from LHR · published route", published.line)
+        assertEquals("412 km out", published.time)
+        assertNull(inboundRow(leg(status = LegStatus.AIRBORNE, landed = null, destination = null), utc))
+    }
+
+    @Test
+    fun aDepartureInTheAirSaysWhereItIsExpected() {
+        assertEquals("expected BCN · 86%", departureRow(inbound(PredictedSource.LEARNED, 0.86, null), utc).line)
+        assertEquals("expected BCN · published route", departureRow(inbound(PredictedSource.STANDING, null, null), utc).line)
+    }
+
+    @Test
+    fun aBoardWithoutPredictionsIsToldApartFromAnEmptyList() {
+        val old = parseBoard(body, "LEBL")!!
+        assertEquals(false, old.predicts)
+        assertTrue(old.inbound.isEmpty())
+        assertEquals(0, old.inboundCount)
+        val empty = parseBoard(body.replace("\"departures\":[]", "\"departures\":[],\"inbound\":[]"), "LEBL")!!
+        assertEquals(true, empty.predicts)
+        assertTrue(empty.inbound.isEmpty())
+        // A row with no prediction in it is not something to call expected.
+        val bare = parseBoard(body.replace("\"departures\":[]", "\"departures\":[],\"inbound\":[$legJson]"), "LEBL")!!
+        assertTrue(bare.inbound.isEmpty())
+    }
 }

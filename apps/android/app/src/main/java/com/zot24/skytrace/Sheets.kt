@@ -123,7 +123,7 @@ fun SwipeSheet(
  * The part of a sheet that gives way when the screen is short: it takes what the header, the sheet's fixed rows and
  * the credit line leave, at most [maxScreenFraction] of the screen, and scrolls when its content is taller. While
  * everything fits, or while it is not [scrollable], it does not scroll, so a swipe on it still moves the sheet.
- * Its bottom edge fades while there is more below.
+ * Its bottom edge fades while there is more below, and its top edge while something has scrolled away above.
  */
 @Composable
 fun ColumnScope.SheetScroll(
@@ -138,6 +138,11 @@ fun ColumnScope.SheetScroll(
             .heightIn(max = (LocalConfiguration.current.screenHeightDp * maxScreenFraction).dp)
             .drawWithContent {
                 drawContent()
+                // What has scrolled up meets the title, or a banner pinned under it, at a hard edge: it fades there too.
+                if (state.canScrollBackward) {
+                    val fade = 20.dp.toPx().coerceAtMost(size.height)
+                    drawRect(Brush.verticalGradient(listOf(SheetFade, Color.Transparent), 0f, fade), Offset.Zero, Size(size.width, fade))
+                }
                 if (state.canScrollForward) {
                     val fade = 28.dp.toPx().coerceAtMost(size.height)
                     drawRect(Brush.verticalGradient(listOf(Color.Transparent, SheetFade), size.height - fade, size.height), Offset(0f, size.height - fade), Size(size.width, fade))
@@ -355,8 +360,9 @@ fun SelectedPill(title: String, onOpen: () -> Unit, onClose: () -> Unit) {
 
 @Composable
 private fun RouteCard(route: FlightRoute?, lookedUp: Boolean, callsign: String) {
-    // An observed route can have one end nobody saw. It is drawn as unknown, not left to the schedule.
-    val unknown = RouteEnd("?", "not observed").takeIf { route?.observed == true }
+    // An observed route can have one end nobody saw, and so can an expected one. It is drawn as unknown, not left to the schedule.
+    val unknown = RouteEnd("?", "not observed").takeIf { route?.observed == true || route?.expected == true }
+    val expected = route?.expected == true
     val from = route?.from ?: unknown
     val to = route?.to ?: unknown
     if (route == null || from == null || to == null) {
@@ -379,8 +385,16 @@ private fun RouteCard(route: FlightRoute?, lookedUp: Boolean, callsign: String) 
         }
         Text("✈", color = SheetGold, fontSize = 16.sp, modifier = Modifier.padding(horizontal = 8.dp))
         Column(Modifier.weight(1f), horizontalAlignment = Alignment.End) {
-            Text(to.code, color = SheetPaper, fontSize = 22.sp, fontWeight = FontWeight.Bold, textAlign = TextAlign.End)
-            Text(to.place, color = SheetMuted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, textAlign = TextAlign.End)
+            // An expected airport is in gold and says so under its code: it is not where the flight was seen to go.
+            Text(to.code, color = if (expected) SheetGold else SheetPaper, fontSize = 22.sp, fontWeight = FontWeight.Bold, textAlign = TextAlign.End)
+            Text(
+                if (expected) listOf("expected", to.place).filter { it.isNotBlank() }.joinToString(" · ") else to.place,
+                color = SheetMuted,
+                fontSize = 12.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                textAlign = TextAlign.End,
+            )
         }
     }
     route.progressPct?.let { pct ->
@@ -404,7 +418,7 @@ private fun RouteCard(route: FlightRoute?, lookedUp: Boolean, callsign: String) 
     route.eta?.let { Text(it, color = SheetGold, fontSize = 12.sp, modifier = Modifier.padding(top = 2.dp)) }
     // Says whether the airports above are the schedule's or the ones the flight was seen to use.
     route.basis?.let {
-        Text(it, color = if (route.observed) SheetGold else SheetMuted, fontSize = 11.sp, maxLines = 2, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 4.dp))
+        Text(it, color = if (route.observed || expected) SheetGold else SheetMuted, fontSize = 11.sp, maxLines = 3, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 4.dp))
     }
 }
 
@@ -590,14 +604,16 @@ fun AirportSheet(vm: SkyViewModel, airport: Airport, favourite: Boolean, modifie
 @Composable
 private fun ColumnScope.BoardList(vm: SkyViewModel, board: AirportBoard, tab: Int) {
     val now = System.currentTimeMillis()
-    val rows = when (tab) {
+    // Under Arrivals, the flights expected here come first, marked as expected, then the landings that were observed.
+    val inbound = if (tab == 1) board.inbound.mapNotNull { inboundRow(it) } else emptyList()
+    val rows = inbound + when (tab) {
         0 -> board.departures.map { departureRow(it) }
         1 -> board.arrivals.map { arrivalRow(it) }
         else -> board.ground.map { groundRow(it, now) }
     }
     val total = when (tab) {
         0 -> board.departureCount
-        1 -> board.arrivalCount
+        1 -> board.arrivalCount + board.inboundCount
         else -> board.groundCount
     }
     val hours = board.windowMs / 3_600_000L
@@ -605,11 +621,14 @@ private fun ColumnScope.BoardList(vm: SkyViewModel, board: AirportBoard, tab: In
         Text(if (tab == 2) "Nothing heard on the ground" else "None observed in the last $hours h", color = SheetMuted, fontSize = 13.sp, modifier = Modifier.padding(vertical = 6.dp))
     }
     Column(Modifier.heightIn(max = (LocalConfiguration.current.screenHeightDp * 0.3f).dp).verticalScroll(rememberScrollState())) {
-        for (row in rows) {
+        if (inbound.isNotEmpty()) BoardHeading("Expected · ${board.inboundCount}", "predictions, not a schedule")
+        rows.forEachIndexed { index, row ->
+            if (inbound.isNotEmpty() && index == inbound.size) BoardHeading("Landed · ${board.arrivalCount}", "observed")
             Row(Modifier.fillMaxWidth().clickable { vm.openBoardRow(row.hex) }.padding(vertical = 7.dp)) {
-                Text(row.title, color = SheetGold, fontSize = 13.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.width(84.dp))
+                Text(row.title, color = if (row.expected) SheetPaper else SheetGold, fontSize = 13.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.width(84.dp))
                 Text(row.type, color = SheetPaper, fontSize = 13.sp, maxLines = 1, modifier = Modifier.width(48.dp))
-                Text(row.line, color = SheetMuted, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                // What an expectation rests on is never cut off: a line that names one may take a second line.
+                Text(row.line, color = SheetMuted, fontSize = 13.sp, maxLines = if ("expected" in row.line || row.expected) 2 else 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f).padding(end = 6.dp))
                 Text(row.time, color = SheetPaper, fontSize = 13.sp, maxLines = 1)
             }
         }
@@ -620,11 +639,24 @@ private fun ColumnScope.BoardList(vm: SkyViewModel, board: AirportBoard, tab: In
         more + if (tab == 2) {
             "Aircraft heard on the ground here. No schedule data."
         } else {
-            "Take-offs and landings observed in the last $hours h. No schedule data: a flight on its way here is not listed."
+            when {
+                !board.predicts -> "Take-offs and landings observed in the last $hours h. No schedule data: a flight on its way here is not listed."
+                tab == 1 -> "Expected: where a flight number usually landed before (with how often, in %), or its published route. A prediction, not a schedule. Landings were observed in the last $hours h."
+                else -> "Take-offs observed in the last $hours h. A destination is known once the flight has landed: until then \"expected\" is a prediction, not a schedule."
+            }
         },
         color = SheetMuted,
         fontSize = 10.sp,
     )
+}
+
+/** A heading inside a board list, with what kind of rows follow it. */
+@Composable
+private fun BoardHeading(title: String, kind: String) {
+    Row(Modifier.fillMaxWidth().padding(top = 6.dp, bottom = 2.dp), verticalAlignment = Alignment.CenterVertically) {
+        Text(title, color = SheetGold, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+        Text("  $kind", color = SheetMuted, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+    }
 }
 
 /** One control for aircraft kinds. The list can grow without becoming a horizontal scroll. */
@@ -846,6 +878,7 @@ fun Credits(style: MapStyle, feed: String?, feedLicences: String, radar: Boolean
                     "Map: ${style.credit}" + if (style == MapStyle.SATELLITE) " · CC BY-NC-SA 4.0, non-commercial" else "",
                     feedLicences,
                     "Routes: VRS standing data (CC0)" + RouteSource.snapshotLabel.let { if (it.isBlank()) "" else ", snapshot $it" },
+                    "Expected destinations and landing times: predictions by the Skytrace backend, from flights it heard before under the same flight number and from VRS standing data (CC0). Not a schedule",
                     "Airline codes for flight numbers: VRS standing data (CC0)",
                     "Airports: OurAirports (public domain)",
                     "METAR: NOAA Aviation Weather Center (public domain)",
