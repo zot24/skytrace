@@ -315,6 +315,18 @@ impl Flight {
         }
     }
 
+    /// Adds the way to a place the aircraft reached unheard: what is left up to the last fix,
+    /// then the straight line on. The last fix stays the leg's end, so the distance is
+    /// measured up to it and `distance_km` adds nothing after it.
+    fn add_unheard_end(&mut self, lat: f64, lon: f64, at_ms: i64) {
+        let dt_s = (at_ms - self.last_ms).max(1_000) as f64 / 1000.0;
+        let step = distance_m(self.last_lat, self.last_lon, lat, lon);
+        if step / dt_s <= MAX_STEP_M_PER_S {
+            self.dist_m += distance_m(self.mark.0, self.mark.1, self.last_lat, self.last_lon) + step;
+            self.mark = (self.last_lat, self.last_lon);
+        }
+    }
+
     /// Takes a newer fix into the leg.
     fn advance(&mut self, fix: &Fix) {
         let dt = fix.at_ms - self.last_ms;
@@ -458,10 +470,12 @@ impl Flights {
             Status::Airborne if f.takeoff_ms.is_some_and(|off| fix.at_ms - off < MIN_AIR_MS) => {}
             Status::Airborne | Status::Lost => {
                 let seen = f.status == Status::Airborne && fix.at_ms - f.known_ms(down_from_ms) <= GAP_MS;
-                f.add_distance(fix.lat, fix.lon, fix.at_ms, true);
                 if seen {
+                    f.add_distance(fix.lat, fix.lon, fix.at_ms, true);
                     f.landed_ms = Some(fix.at_ms);
                     (f.last_ms, f.last_lat, f.last_lon, f.last_alt_ft) = (fix.at_ms, fix.lat, fix.lon, Some(0));
+                } else {
+                    f.add_unheard_end(fix.lat, fix.lon, fix.at_ms);
                 }
                 f.status = Status::Landed;
                 f.dest = airports::nearest(fix.lat, fix.lon, GROUND_AIRPORT_KM).map(|(id, _)| id);
@@ -1064,6 +1078,30 @@ pub(crate) mod tests {
         sim.feed(fix(T0 + 130 * MIN, BARCELONA, None, 0.0));
         assert_eq!(sim.rows()[2..], [(0, 1, Some(60), None, name("EGLL"), name("LEBL"))]);
         assert_eq!(sim.flight_rows().last().unwrap().last_ms, T0 + 2 * MIN - 10_000);
+    }
+
+    #[test]
+    fn a_landing_that_was_not_heard_counts_the_way_there_once() {
+        let direct = distance_m(HEATHROW.0, HEATHROW.1, BARCELONA.0, BARCELONA.1) / 1000.0;
+        // Lost two minutes after take-off, and heard at a stand in Barcelona two hours on.
+        let mut sim = Sim::new();
+        sim.taxi(HEATHROW, T0);
+        sim.fly(HEATHROW, BARCELONA, T0, TRIP_MIN, 1..2);
+        sim.silence(T0 + 2 * MIN, T0 + 33 * MIN);
+        sim.feed(fix(T0 + 130 * MIN, BARCELONA, None, 0.0));
+        let row = sim.flight_rows().last().unwrap();
+        assert_eq!((row.status, row.landed_ms, row.last_ms), (1, None, T0 + 2 * MIN - 10_000));
+        assert!((row.dist_km - direct).abs() < 3.0, "{} against {direct}", row.dist_km);
+        assert!((sim.latest().distance_km() - row.dist_km).abs() < 0.05, "memory and the row agree");
+
+        // Still in the air when last heard, 12 minutes before it is found on the ground.
+        let mut sim = Sim::new();
+        sim.taxi(HEATHROW, T0);
+        sim.fly(HEATHROW, BARCELONA, T0, TRIP_MIN, 1..TRIP_MIN - 12);
+        sim.feed(fix(T0 + TRIP_MIN * MIN, BARCELONA, None, 0.0));
+        let row = sim.flight_rows().last().unwrap();
+        assert_eq!((row.status, row.landed_ms), (1, None));
+        assert!((row.dist_km - direct).abs() < 3.0, "{} against {direct}", row.dist_km);
     }
 
     #[test]

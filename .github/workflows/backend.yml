@@ -5,12 +5,14 @@ on:
     paths:
       - "backend/**"
       - "contract/**"
+      - "e2e/**"
       - ".github/workflows/backend.yml"
   push:
     branches: [main]
     paths:
       - "backend/**"
       - "contract/**"
+      - "e2e/**"
       - ".github/workflows/backend.yml"
 
 permissions:
@@ -56,9 +58,27 @@ jobs:
       - name: Lint for the Worker
         run: cargo clippy --target wasm32-unknown-unknown -- -D warnings
 
-      # The build a deployment runs, from wrangler.toml. Nothing is deployed.
-      - name: Build the Worker
+      - name: Lint the replay build
+        run: cargo clippy --target wasm32-unknown-unknown --features replay -- -D warnings
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            e2e/package-lock.json
+
+      # The web app is part of the build a deployment runs, and wrangler and workerd run it here.
+      - name: Install the web app's and the test's packages
+        working-directory: .
+        run: npm ci && npm ci --prefix e2e
+
+      # Builds what a deployment builds, from wrangler.toml, and runs it in a local workerd on
+      # replayed feed replies. No feed is polled and nothing is deployed.
+      - name: End-to-end test
+        working-directory: .
         run: |
           command -v worker-build >/dev/null || cargo install worker-build --version 0.9.0 --locked
-          worker-build --release
-          ls -l build/index_bg.wasm
+          node e2e/run.mjs
+          ls -l backend/build/index_bg.wasm

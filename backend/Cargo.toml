@@ -8,6 +8,11 @@ license = "MIT"
 [lib]
 crate-type = ["cdylib", "rlib"]
 
+[features]
+# Test only, never deployed: every feed fetch is replaced by bodies posted to /replay/tick, on
+# a clock the test sets. See ../e2e/README.md.
+replay = []
+
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }

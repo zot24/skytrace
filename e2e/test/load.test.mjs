@@ -1,0 +1,148 @@
+// A measurement more than a test: 20,000 synthetic aircraft through real ticks, then how long
+// the public routes take and how much memory the Worker holds. The limits asserted are loose,
+// to catch a route that went quadratic, not to pin a number.
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { after, before, describe, it } from 'node:test';
+import { MIN, random, row } from '../lib/feed.mjs';
+import { Backend } from '../lib/workerd.mjs';
+
+const T0 = Date.UTC(2026, 10, 10, 12, 0, 0);
+const COUNT = 20_000;
+const TICKS = 6;
+const dir = mkdtempSync(path.join(tmpdir(), 'skytrace-e2e-load-'));
+const backend = new Backend({ bundle: 'replay', dir, vars: { SKYTRACE_REPLAY: '1', SKYTRACE_REPLAY_START_MS: String(T0 - 5000) } });
+
+// Three in four fly, spread over the inhabited latitudes. The rest stand or taxi on the ground.
+const rand = random(20_000);
+const TYPES = ['B738', 'A320', 'A21N', 'B77W', 'E190', 'C172', 'AT76', 'A359'];
+const fleet = Array.from({ length: COUNT }, (_, i) => {
+  const flying = rand() < 0.75;
+  return {
+    hex: (0x400000 + i * 7).toString(16).padStart(6, '0'),
+    callsign: `${['BAW', 'RYR', 'DLH', 'AFR', 'UAL', 'EZY', 'KLM', 'SWA'][i % 8]}${1000 + (i % 9000)}`,
+    reg: `G-${(i + 46656).toString(36).toUpperCase().padStart(4, 'A')}`,
+    type: TYPES[i % TYPES.length],
+    category: 'A3',
+    squawk: i % 4000 === 17 ? '7700' : '2000',
+    lat: -45 + rand() * 110,
+    lon: -180 + rand() * 360,
+    track: rand() * 360,
+    alt: flying ? 3000 + Math.round(rand() * 35) * 1000 : 'ground',
+    gs: flying ? 250 + rand() * 250 : rand() < 0.5 ? 0 : 12,
+  };
+});
+
+function reply(minute, nowMs, part = fleet) {
+  const ac = part.map((a) => {
+    const km = (a.gs * 1.852 * minute) / 60;
+    const lat = a.lat + (km / 111) * Math.cos((a.track * Math.PI) / 180);
+    const lon = a.lon + (km / (111 * Math.cos((a.lat * Math.PI) / 180))) * Math.sin((a.track * Math.PI) / 180);
+    return row({ ...a, pos: [Math.max(-85, Math.min(85, lat)), ((lon + 540) % 360) - 180], rate: 0 });
+  });
+  return JSON.stringify({ ac, msg: 'No error', now: nowMs, total: ac.length, ctime: nowMs, ptime: 40 });
+}
+
+const quantile = (sorted, q) => sorted[Math.min(sorted.length - 1, Math.floor(q * sorted.length))];
+const mb = (bytes) => `${(bytes / 1048576).toFixed(1)} MB`;
+
+describe(`${COUNT} aircraft at once`, () => {
+  before(() => backend.start());
+  after(async () => {
+    await backend.stop();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('takes them in through ticks and answers every route', async () => {
+    const rssEmpty = backend.rssBytes();
+    const wasmEmpty = (await backend.get('/replay/stats')).wasm_memory_bytes;
+    // First in 8 replies of 2,500, a second apart, as the feeds' regional replies arrive. The
+    // Worker's memory never shrinks, so this is the reading closest to what the aircraft take:
+    // a 7 MB reply parsed at once, as below, mostly measures the parse.
+    const first = { rows: 0, legs: 0 };
+    for (let i = 0; i < 8; i++) {
+      const nowMs = T0 - 20_000 + i * 1000;
+      const log = await backend.tick(nowMs, { 'adsb.fi': reply(0, nowMs, fleet.slice(i * 2500, (i + 1) * 2500)) });
+      assert.equal(log.tracked, (i + 1) * 2500);
+      first.rows += log.rows_written;
+      first.legs += log.flight_writes;
+    }
+    const held = (await backend.get('/replay/stats')).wasm_memory_bytes;
+    const rssHeld = backend.rssBytes();
+    const logs = [];
+    let bodyBytes = 0;
+    for (let minute = 0; minute < TICKS; minute++) {
+      const nowMs = T0 + minute * MIN + 1000;
+      const body = reply(minute, nowMs);
+      bodyBytes = body.length;
+      const started = performance.now();
+      const log = await backend.tick(nowMs, { 'adsb.fi': body });
+      logs.push({ rows: log.rows_written, legs: log.flight_writes, tookMs: log.took_ms, wallMs: Math.round(performance.now() - started) });
+      assert.equal(log.polls['adsb.fi'].fixes, COUNT, `tick ${minute} parsed every row`);
+      assert.equal(log.tracked, COUNT);
+    }
+    console.log(`load: ${COUNT} aircraft, one adsb.fi reply of ${mb(bodyBytes)} a tick`);
+    console.log(`load first sight of ${COUNT} aircraft: ${first.rows} rows written, ${first.legs} of them legs opened (each also writes its callsign index entry)`);
+    console.log(`load ticks: rows written ${logs.map((l) => l.rows).join(' ')}; leg writes ${logs.map((l) => l.legs).join(' ')};`
+      + ` tick took ${logs.map((l) => l.tookMs).join(' ')} ms in the Worker, ${logs.map((l) => l.wallMs).join(' ')} ms with the upload`);
+
+    const stats = await backend.get('/v1/stats');
+    assert.equal(stats.tracked, COUNT);
+    assert.equal(stats.live, COUNT);
+    assert.equal(stats.flights.airborne, stats.airborne, 'every aircraft in the air has a leg');
+    assert.equal((await backend.get('/v1/emergencies')).count, fleet.filter((a) => a.squawk === '7700').length);
+
+    const one = fleet[4242];
+    const routes = {
+      '/health': '/health',
+      '/v1/aircraft (world)': '/v1/aircraft',
+      '/v1/aircraft?bbox (Europe)': '/v1/aircraft?bbox=-10,36,30,60',
+      '/v1/aircraft?bbox (2° box)': '/v1/aircraft?bbox=-1,51,1,53',
+      '/v2/point 250 nm': '/v2/point/51.5/-0.1/250',
+      '/v1/stationary (world)': '/v1/stationary',
+      '/v1/emergencies': '/v1/emergencies',
+      '/v1/stats': '/v1/stats',
+      '/v1/search?q=BAW1': '/v1/search?q=BAW1',
+      '/v1/search?q=reg': `/v1/search?q=${one.reg}`,
+      '/v1/aircraft/{icao}': `/v1/aircraft/${one.hex}`,
+      '/v1/aircraft/{icao}/flights': `/v1/aircraft/${one.hex}/flights`,
+      '/v1/callsign/{c}/flights': `/v1/callsign/${one.callsign}/flights`,
+      '/v1/airports/LHR/board': '/v1/airports/LHR/board',
+      '/v1/views': '/v1/views',
+    };
+    const lines = [];
+    for (const [name, route] of Object.entries(routes)) {
+      const times = [];
+      let bytes = 0;
+      for (let i = 0; i < 25; i++) {
+        const started = performance.now();
+        const res = await backend.fetch(route);
+        bytes = (await res.arrayBuffer()).byteLength;
+        times.push(performance.now() - started);
+        assert.equal(res.status, 200, route);
+      }
+      times.sort((a, b) => a - b);
+      const [p50, p95] = [quantile(times, 0.5), quantile(times, 0.95)];
+      lines.push(`  ${name.padEnd(30)} p50 ${p50.toFixed(1).padStart(7)} ms   p95 ${p95.toFixed(1).padStart(7)} ms   ${String(bytes).padStart(9)} bytes`);
+      assert.ok(p50 < 2000, `${name}: p50 ${p50.toFixed(0)} ms`);
+    }
+    console.log(`load route latency, 25 requests each, one at a time, on loopback:\n${lines.join('\n')}`);
+
+    const after = await backend.get('/replay/stats');
+    console.log(`load memory: wasm ${mb(wasmEmpty)} empty, ${mb(held)} with ${COUNT} aircraft taken in 2,500 at a time,`
+      + ` ${mb(after.wasm_memory_bytes)} after parsing whole ${mb(bodyBytes)} replies; workerd RSS ${mb(rssEmpty)}, ${mb(rssHeld)}, ${mb(backend.rssBytes())};`
+      + ` database ${mb(after.database_bytes)}`);
+  });
+
+  it('comes back after a restart with every leg', async () => {
+    const before = (await backend.get('/v1/stats')).flights;
+    await backend.stop();
+    const started = performance.now();
+    await backend.start();
+    const flights = (await backend.get('/v1/stats')).flights;
+    console.log(`load restart: ${Math.round(performance.now() - started)} ms until ${flights.airborne} legs in the air were back`);
+    assert.deepEqual(flights, before);
+  });
+});

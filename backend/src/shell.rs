@@ -1,5 +1,10 @@
 //! The Workers runtime shell: cron, the `Hub` Durable Object, fetches and SQLite.
 //! Everything it decides comes from the pure modules.
+//!
+//! The `replay` cargo feature is for the end-to-end test in `e2e/` and is never in a deployed
+//! build. With it no code path fetches a feed: `POST /replay/tick` carries the feed bodies of
+//! one tick and the time it runs at, and the cron handler does nothing.
+#![cfg_attr(feature = "replay", allow(dead_code, unused_imports))]
 
 use std::cell::{Cell, RefCell};
 use std::time::Duration;
@@ -17,6 +22,7 @@ use crate::flight::{self, FlightRow};
 use crate::model::{Fix, Icao, SourceId};
 use crate::store::{self, FLIGHT_RETAIN_MS, HOUR_COLUMNS, SEGMENT_RETAIN_MS, STAY_COLUMNS, STAY_RETAIN_MS};
 use crate::tracker::{SourceHourRow, StayRow, Tracker, Write};
+use crate::web;
 
 const DAY_MS: i64 = 24 * 3_600_000;
 /// No call starts later than this into a tick. A call may take `FETCH_TIMEOUT_MS` more.
@@ -54,8 +60,15 @@ fn migrate(sql: &SqlStorage) -> Result<usize> {
     Ok(added)
 }
 
+#[cfg(not(feature = "replay"))]
 fn now_ms() -> i64 {
     Date::now().as_millis() as i64
+}
+
+/// The replayed clock: the real one, moved by what the last `/replay/tick` asked for.
+#[cfg(feature = "replay")]
+fn now_ms() -> i64 {
+    Date::now().as_millis() as i64 + replay::CLOCK_OFFSET_MS.with(Cell::get)
 }
 
 fn hub(env: &Env) -> Result<Stub> {
@@ -65,14 +78,46 @@ fn hub(env: &Env) -> Result<Stub> {
 #[event(fetch)]
 async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
     let path = req.path();
+    #[cfg(feature = "replay")]
+    if path.starts_with("/replay/") {
+        return hub(&env)?.fetch_with_request(req).await;
+    }
     if path == "/health" || path.starts_with("/v1/") || path.starts_with("/v2/") {
         return hub(&env)?.fetch_with_request(req).await;
+    }
+    let method = req.method();
+    if matches!(method, Method::Get | Method::Head) {
+        let accept = req.headers().get("accept")?;
+        if let Some(asset) = web::find(web::ASSETS, &path, accept.as_deref()) {
+            return file(asset, method == Method::Head, req.headers().get("if-none-match")?.as_deref());
+        }
     }
     respond(404, &json!({ "error": "not found" }))
 }
 
+/// A file of the web app, or `304` when the client already holds it.
+fn file(asset: &web::Asset, head: bool, if_none_match: Option<&str>) -> Result<Response> {
+    let headers = Headers::new();
+    headers.set("cache-control", web::cache_control(asset.path))?;
+    headers.set("etag", asset.etag)?;
+    headers.set("x-content-type-options", "nosniff")?;
+    if web::not_modified(if_none_match, asset.etag) {
+        return Ok(Response::empty()?.with_status(304).with_headers(headers));
+    }
+    headers.set("content-type", web::content_type(asset.path))?;
+    if head {
+        headers.set("content-length", &asset.body.len().to_string())?;
+        return Ok(Response::empty()?.with_headers(headers));
+    }
+    Ok(Response::from_bytes(asset.body.to_vec())?.with_headers(headers))
+}
+
 #[event(scheduled)]
 async fn scheduled(_event: ScheduledEvent, env: Env, _ctx: ScheduleContext) {
+    // A replayed tick comes with its feed bodies. A cron tick has none to give.
+    if cfg!(feature = "replay") {
+        return;
+    }
     let result = match hub(&env) {
         Ok(stub) => stub.fetch_with_str("https://hub/tick").await.map(|r| r.status_code()),
         Err(e) => Err(e),
@@ -110,12 +155,16 @@ pub struct Hub {
     token: RefCell<Option<(String, i64)>>,
     purged_day: Cell<i64>,
     last_tick: RefCell<Value>,
+    #[cfg(feature = "replay")]
+    replay: RefCell<replay::Feeds>,
 }
 
 impl DurableObject for Hub {
     fn new(state: State, env: Env) -> Self {
         let sql = state.storage().sql();
         let mut tracker = Tracker::new();
+        #[cfg(feature = "replay")]
+        replay::load_clock(&sql, &env);
         let restored = (|| -> Result<(usize, usize, usize, usize)> {
             let added = migrate(&sql)?;
             let stays: Vec<StayRow> =
@@ -158,12 +207,18 @@ impl DurableObject for Hub {
             token: RefCell::new(None),
             purged_day: Cell::new(i64::MIN),
             last_tick: RefCell::new(Value::Null),
+            #[cfg(feature = "replay")]
+            replay: RefCell::default(),
         }
     }
 
     async fn fetch(&self, req: Request) -> Result<Response> {
-        let now = now_ms();
         let url = req.url()?;
+        #[cfg(feature = "replay")]
+        if url.path().starts_with("/replay/") {
+            return self.replay(req).await;
+        }
+        let now = now_ms();
         let query: Vec<(String, String)> = url.query_pairs().map(|(k, v)| (k.into_owned(), v.into_owned())).collect();
         let route = match api::route(req.method().as_ref(), url.path(), &query, now) {
             Ok(r) => r,
@@ -330,6 +385,12 @@ impl Hub {
             if stopped[i] {
                 continue;
             }
+            // The first call of a source takes its whole replayed body. Its other calls, and
+            // a source with no body, are not made.
+            #[cfg(feature = "replay")]
+            if self.replay.borrow()[i].is_none() {
+                continue;
+            }
             // A tick still running when the next cron fires makes that cron a no-op, so a
             // slow tick drops its last calls instead of costing the whole next tick.
             if now_ms() - started > TICK_BUDGET_MS {
@@ -337,7 +398,7 @@ impl Hub {
                 continue;
             }
             let wait = self.tracker.borrow().wait_ms(source, now_ms());
-            if wait > 0 {
+            if wait > 0 && cfg!(not(feature = "replay")) {
                 Delay::from(Duration::from_millis(wait as u64)).await;
             }
             // Aimed just before the fetch, so the choice sees the fixes of the call before.
@@ -396,7 +457,8 @@ impl Hub {
         flight_writes += flight_count(&writes);
         let purged = self.purge(t)?;
         let tracker = self.tracker.borrow();
-        Ok(json!({
+        #[allow(unused_mut)]
+        let mut log = json!({
             "tick_ms": started,
             "took_ms": now_ms() - started,
             "cut_short": cut_short,
@@ -411,7 +473,16 @@ impl Hub {
             "segments_purged": purged.map(|p| p.0),
             "stays_purged": purged.map(|p| p.1),
             "flights_purged": purged.map(|p| p.2),
-        }))
+        });
+        // The bodies no call took: their sources were not due, or are not enabled.
+        #[cfg(feature = "replay")]
+        {
+            let mut feeds = self.replay.borrow_mut();
+            let unused: Vec<&str> =
+                SourceId::ALL.into_iter().filter(|s| feeds[s.index()].take().is_some()).map(SourceId::name).collect();
+            log["replay_unused"] = json!(unused);
+        }
+        Ok(log)
     }
 
     /// Once per UTC day, deletes the segments, the closed stays and the flight legs that ended
@@ -430,8 +501,21 @@ impl Hub {
         Ok(Some((segments, stays, flights)))
     }
 
-    /// Fetches one call. Also returns the monthly use and quota when the reply reports them.
+    /// Makes one call. Also returns the monthly use and quota when the reply reports them.
     async fn poll(&self, call: &Call) -> (PollOutcome, Vec<Fix>, Option<(u64, u64)>) {
+        #[cfg(feature = "replay")]
+        {
+            let body = self.replay.borrow_mut()[call.source.index()].take();
+            replay::poll(call.source, body)
+        }
+        #[cfg(not(feature = "replay"))]
+        {
+            self.poll_network(call).await
+        }
+    }
+
+    /// Fetches one call from its feed.
+    async fn poll_network(&self, call: &Call) -> (PollOutcome, Vec<Fix>, Option<(u64, u64)>) {
         let source = call.source;
         let failed = |error: String, retry_after_ms: Option<i64>| {
             (PollOutcome::Failed { error, retry_after_ms }, Vec::new(), None)
@@ -648,6 +732,120 @@ async fn fetch_text(req: Request) -> std::result::Result<Reply, String> {
         Either::Right(_) => {
             controller.abort();
             Err("timeout".into())
+        }
+    }
+}
+
+/// The test-only replay of recorded feed bodies. See the top of this file.
+#[cfg(feature = "replay")]
+mod replay {
+    use std::cell::Cell;
+    use std::collections::BTreeMap;
+
+    use serde_json::json;
+    use worker::wasm_bindgen::JsCast;
+    use worker::*;
+
+    use super::{Hub, respond};
+    use crate::feeds::{self, PollOutcome};
+    use crate::model::{Fix, SourceId};
+
+    /// The body each source's next call returns, by `SourceId::index()`.
+    pub type Feeds = [Option<String>; SourceId::COUNT];
+
+    thread_local! {
+        pub static CLOCK_OFFSET_MS: Cell<i64> = const { Cell::new(0) };
+    }
+
+    const CLOCK_TABLE: &str = "CREATE TABLE IF NOT EXISTS replay_clock \
+        (id INTEGER PRIMARY KEY CHECK (id = 0), offset_ms INTEGER NOT NULL)";
+
+    #[derive(serde::Deserialize)]
+    struct Offset {
+        offset_ms: i64,
+    }
+
+    /// `POST /replay/tick`: the time the tick runs at, and each feed's raw reply by source name.
+    #[derive(serde::Deserialize)]
+    struct Tick {
+        now_ms: i64,
+        #[serde(default)]
+        feeds: BTreeMap<String, String>,
+    }
+
+    /// Sets the clock before the start reads the database: back where the last tick before a
+    /// restart left it, or, in a database no tick has run on, at `SKYTRACE_REPLAY_START_MS`.
+    /// So the replayed time never runs backwards, as the real one does not.
+    pub fn load_clock(sql: &SqlStorage, env: &Env) {
+        let stored = sql
+            .exec(CLOCK_TABLE, None)
+            .and_then(|_| sql.exec("SELECT offset_ms FROM replay_clock", None))
+            .and_then(|c| c.to_array::<Offset>());
+        let start = || env.var("SKYTRACE_REPLAY_START_MS").ok().and_then(|v| v.to_string().trim().parse::<i64>().ok());
+        let offset = match stored.ok().and_then(|rows| rows.first().map(|row| row.offset_ms)) {
+            Some(offset) => offset,
+            None => match start() {
+                Some(start_ms) => start_ms - Date::now().as_millis() as i64,
+                None => return,
+            },
+        };
+        CLOCK_OFFSET_MS.with(|c| c.set(offset));
+    }
+
+    /// What a call of `source` gets from the body replayed for it: the feed's own parser reads it.
+    pub fn poll(source: SourceId, body: Option<String>) -> (PollOutcome, Vec<Fix>, Option<(u64, u64)>) {
+        let Some(body) = body else {
+            return (PollOutcome::Failed { error: "no replayed body".into(), retry_after_ms: None }, Vec::new(), None);
+        };
+        match (feeds::spec(source).parse)(&body) {
+            Ok(fixes) => (PollOutcome::Ok { fixes: fixes.len() }, fixes, None),
+            Err(e) => (PollOutcome::Failed { error: e.to_string(), retry_after_ms: None }, Vec::new(), None),
+        }
+    }
+
+    impl Hub {
+        /// The replay routes. They answer only where `SKYTRACE_REPLAY` is bound to `1`, which
+        /// the test's workerd config does and `wrangler.toml` does not.
+        pub async fn replay(&self, mut req: Request) -> Result<Response> {
+            if self.text("SKYTRACE_REPLAY").as_deref() != Some("1") {
+                return respond(404, &json!({ "error": "not found" }));
+            }
+            let sql = self.state.storage().sql();
+            match (req.method(), req.path().as_str()) {
+                (Method::Post, "/replay/tick") => {
+                    let tick: Tick = match serde_json::from_str(&req.text().await?) {
+                        Ok(t) => t,
+                        Err(e) => return respond(400, &json!({ "error": e.to_string() })),
+                    };
+                    let mut bodies = Feeds::default();
+                    for (name, body) in tick.feeds {
+                        let Some(source) = SourceId::from_name(&name) else {
+                            return respond(400, &json!({ "error": format!("no feed is named {name}") }));
+                        };
+                        bodies[source.index()] = Some(body);
+                    }
+                    let offset = tick.now_ms - Date::now().as_millis() as i64;
+                    CLOCK_OFFSET_MS.with(|c| c.set(offset));
+                    sql.exec(CLOCK_TABLE, None)?;
+                    sql.exec("INSERT OR REPLACE INTO replay_clock (id, offset_ms) VALUES (0, ?)", vec![offset.into()])?;
+                    *self.replay.borrow_mut() = bodies;
+                    self.tick().await
+                }
+                // What no public route reports: the size of the Worker's memory and database.
+                (Method::Get, "/replay/stats") => {
+                    let memory: js_sys::WebAssembly::Memory = wasm_bindgen::memory().unchecked_into();
+                    let buffer: js_sys::ArrayBuffer = memory.buffer().unchecked_into();
+                    respond(
+                        200,
+                        &json!({
+                            "now_ms": super::now_ms(),
+                            "wasm_memory_bytes": buffer.byte_length(),
+                            "database_bytes": sql.database_size(),
+                        }),
+                    )
+                }
+                _ => respond(404, &json!({ "error": "not found" })),
+            }
         }
     }
 }
