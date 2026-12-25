@@ -66,7 +66,7 @@ Every response of the API is JSON with `access-control-allow-origin: *` and `cac
 
 | Route | Returns |
 |---|---|
-| `GET /v1/aircraft?bbox=` | Aircraft whose served fix is at most 180 s old. Each row has `icao`, `callsign`, `reg`, `type`, `lat`, `lon`, `alt_ft`, `ground`, `gs_kt`, `track`, `fix_ms`, `src`, `kind`, `err_m`, `sources`, `agree`, `conflict`, `state`, and `since_ms` when the state is not `moving`. Then, each only when it applies, `class` and the [reported fields](#reported-fields-emergencies-and-class). |
+| `GET /v1/aircraft?bbox=` | Aircraft whose served fix is at most 180 s old. Each row has `icao`, `callsign`, `reg`, `type`, `lat`, `lon`, `alt_ft`, `ground`, `gs_kt`, `track`, `fix_ms`, `src`, `kind`, `err_m`, `sources`, `agree`, `conflict`, `state`, and `since_ms` when the state is not `moving`. Then, each only when it applies, `class`, the [reported fields](#reported-fields-emergencies-and-class), and `predicted`, where its leg is [expected to land](#predicted-destinations). |
 | `GET /v1/emergencies` | The aircraft of `/v1/aircraft`, anywhere in the world, that declare an emergency now. See [Reported fields, emergencies and class](#reported-fields-emergencies-and-class). |
 | `GET /v1/stationary?bbox=&vehicles=` | Open stays, including aircraft that went silent while parked, until they have been silent for 7 days: `icao`, `callsign`, `reg`, `type`, `category`, `lat`, `lon`, `ground`, `since_ms`, `last_seen_ms`, and `class` for a vehicle or obstacle, which is listed only with `vehicles=1`. See [Parked aircraft](#parked-aircraft). |
 | `GET /v1/aircraft/{icao}` | `live` (the row above, or `null` when the fix is older than 180 s), `last` (the last served row at any age), `motion`, each feed's latest fix with its `deviation_m` from the served fix and whether it was an `outlier`, and the last 10 `stays`, each as in [Parked aircraft](#parked-aircraft). `404` when the aircraft is unknown. |
@@ -76,7 +76,9 @@ Every response of the API is JSON with `access-control-allow-origin: *` and `cac
 | `GET /v1/aircraft/{icao}/flights?limit=` | The aircraft's flight legs, newest first. See [Flights](#flights) for this and the next four. |
 | `GET /v1/flights/{id}` | One leg with its whole track. |
 | `GET /v1/callsign/{callsign}/flights?limit=` | The legs flown under a callsign or flight number, across days. |
-| `GET /v1/airports/{code}/board?kind=&limit=` | The legs that landed at and left an airport in the last 12 hours, and the aircraft on the ground there. |
+| `GET /v1/airports/{code}/board?kind=&limit=` | The legs that landed at and left an airport in the last 12 hours, the legs in the air predicted to land there, and the aircraft on the ground there. |
+| `GET /v1/routes/{callsign}` | The routes a callsign or flight number was seen to fly in the last 30 days, and the route published for it. See [Predicted destinations](#predicted-destinations) for this and the next. |
+| `GET /v1/airports/{code}/routes?limit=` | The destinations seen from an airport in the last 30 days, with counts. |
 | `GET /v1/stats` | Counts of aircraft and of today's legs, each feed's health, and the busiest airports of the last hour. |
 | `GET /v1/views` | `active_views`, how many places were requested in the last 30 s, and `cells`, the 100 most viewed 2° cells with their centre `lat` and `lon`, their view `weight`, and whether they are `active`, viewed in the last 30 s. It lists cells only, never the points requested, since a point can be where someone stands. |
 | `GET /health` | Aircraft counts and the last tick's log line. |
@@ -244,7 +246,7 @@ Each aircraft keeps its callsign and registration in the form a search compares,
 
 ## Flights
 
-A flight here is one leg: from leaving the ground, or from the first fix in the air, to being on the ground again or lost. The backend has no schedule or route data. Everything in a leg comes from the fixes: its times, its airports, its highest altitude and its distance. So a destination is known once a leg has ended, never before.
+A flight here is one leg: from leaving the ground, or from the first fix in the air, to being on the ground again or lost. The backend has no schedule. Everything observed in a leg comes from the fixes: its times, its airports, its highest altitude and its distance. So `destination` is known once a leg has ended, never before. Where a leg in the air is expected to land is a prediction, kept apart in `predicted`. See [Predicted destinations](#predicted-destinations).
 
 `src/flight.rs` steps the legs with every served fix. The rules are those the Android app used on the phone in `FlightTrace.kt`, plus the airports:
 
@@ -270,7 +272,7 @@ An airport is the nearest one in the table within 7 km of a fix on the ground. W
 Every flight route lists legs in this shape:
 
 ```json
-{"id":"4ca6fb-1800000000000","icao":"4ca6fb","callsign":"RYR922","reg":"EI-DYX","type":"B738","status":"landed","first_seen_ms":1800000000000,"takeoff_ms":1800000060000,"takeoff_observed":true,"landed_ms":1800007500000,"landing_observed":true,"last_seen_ms":1800007500000,"origin":{"icao":"EGLL","iata":"LHR","lat":51.4707,"lon":-0.4599},"destination":{"icao":"LEBL","iata":"BCN","lat":41.2971,"lon":2.0785},"max_alt_ft":36000,"distance_km":1147.9,"touch_and_goes":0,"last":{"lat":41.2971,"lon":2.0785,"alt_ft":0}}
+{"id":"4ca6fb-1800000000000","icao":"4ca6fb","callsign":"RYR922","reg":"EI-DYX","type":"B738","status":"landed","first_seen_ms":1800000000000,"takeoff_ms":1800000060000,"takeoff_observed":true,"landed_ms":1800007500000,"landing_observed":true,"last_seen_ms":1800007500000,"origin":{"icao":"EGLL","iata":"LHR","lat":51.4707,"lon":-0.4599},"destination":{"icao":"LEBL","iata":"BCN","lat":41.2971,"lon":2.0785},"predicted":null,"max_alt_ft":36000,"distance_km":1147.9,"touch_and_goes":0,"last":{"lat":41.2971,"lon":2.0785,"alt_ft":0}}
 ```
 
 | Key | Type | Meaning |
@@ -286,6 +288,7 @@ Every flight route lists legs in this shape:
 | `landing_observed` | boolean | `landed_ms` is not null. A leg can be `landed` with this false: it is on the ground, and nobody heard when it got there. |
 | `last_seen_ms` | integer | the last fix of the leg: the landing when it was observed, or else the last fix in the air |
 | `origin`, `destination` | object or null | `{"icao", "iata", "lat", "lon"}`. `icao` is the ICAO code, or OurAirports' ident where the airport has none, and is the key of the apps' own airport table. `iata` is null when the airport has none. Null when no airport of the table was near, or the end was not heard low enough. |
+| `predicted` | object or null | where the leg is expected to land, only while it is `airborne` and something predicts it. Never an observation: see [Predicted destinations](#predicted-destinations). |
 | `max_alt_ft` | integer or null | the highest altitude heard in the air, barometric when the feed has it |
 | `distance_km` | number, one decimal | the distance along the fixes, in steps of 500 m or more. A silence counts as the straight line across it. |
 | `touch_and_goes` | integer | landings that were followed by a take-off within 2 minutes |
@@ -313,14 +316,15 @@ All times are Unix milliseconds. A leg in the air is read from memory, so it is 
 {"callsign":"BA117","tried":["BA117","BAW117","SHT117"],"now_ms":1800007740000,"count":2,"flights":[leg, ...]}
 ```
 
-`GET /v1/airports/{code}/board?kind=&limit=` is an airport's board. `code` is an ICAO or IATA code, in either case, and an airport that is not in the table gets a `404`. `kind` is `arrivals`, `departures` or `ground`, and picks one list. Without it the reply has all three. `limit` cuts each list: 50 by default, at most 200. `counts` says how long each list is before the cut, whatever `kind` is.
+`GET /v1/airports/{code}/board?kind=&limit=` is an airport's board. `code` is an ICAO or IATA code, in either case, and an airport that is not in the table gets a `404`. `kind` is `arrivals`, `departures` or `ground`, and picks one list, `arrivals` with `inbound` beside it. Without it the reply has all four. `limit` cuts each list: 50 by default, at most 200. `counts` says how long each list is before the cut, whatever `kind` is.
 
-- `arrivals`: the legs that landed here in the last 12 hours, newest landing first. A leg on its way here is not listed, because nothing says where it is going.
-- `departures`: the legs that left here, newest first, whose aircraft is still in the air or whose leg ended in the last 12 hours. Their `status` says which.
+- `arrivals`: the legs that landed here in the last 12 hours, newest landing first. These were observed.
+- `inbound`: the legs in the air whose `predicted.destination` is this airport, soonest `predicted.eta_ms` first, then those with no ETA, nearest first. These are predictions: each has a null `destination`, and its `predicted` says from what and how sure. A leg leaves this list when it lands, here or elsewhere, or when it flies away.
+- `departures`: the legs that left here, newest first, whose aircraft is still in the air or whose leg ended in the last 12 hours. Their `status` says which. One in the air has its `predicted` destination when there is one.
 - `ground`: the aircraft on the ground here now, the latest to arrive first. Here means within 7 km, with this airport the nearest. Vehicles and transmitters are left out.
 
 ```json
-{"now_ms":1800007740000,"airport":{"icao":"LEBL","iata":"BCN","lat":41.2971,"lon":2.0785},"window_ms":43200000,"counts":{"arrivals":1,"departures":0,"ground":2},"arrivals":[leg, ...],"departures":[],"ground":[
+{"now_ms":1800007740000,"airport":{"icao":"LEBL","iata":"BCN","lat":41.2971,"lon":2.0785},"window_ms":43200000,"counts":{"arrivals":1,"inbound":1,"departures":0,"ground":2},"arrivals":[leg, ...],"inbound":[leg, ...],"departures":[],"ground":[
   {"icao":"4ca6fb","callsign":"RYR922","reg":"EI-DYX","type":"B738","category":"A3","state":"active","lat":41.2971,"lon":2.0785,"last_seen_ms":1800007680000,"gs_kt":15.0,"flight":leg},
   {"icao":"40649f","callsign":"BAW5GU","reg":"G-EUYK","type":"A320","category":"A3","state":"parked","lat":41.2903,"lon":2.0704,"since_ms":1800000540000,"last_seen_ms":1800000600000}]}
 ```
@@ -330,10 +334,82 @@ A `ground` row's `state` is `parked`, in an open stay as in [Parked aircraft](#p
 `GET /v1/stats` takes no parameters:
 
 ```json
-{"now_ms":1800007740000,"tracked":30781,"live":7314,"airborne":6064,"on_ground":1250,"parked":17530,"flights":{"today":41250,"day_start_ms":1799971200000,"airborne":6040},"feeds":[{"src":"adsb.fi","ok":true,"last_ok_ms":1800007731000,"failures":0,"last_error":null,"last_error_ms":null,"next_due_ms":1800007740000,"live":6419,"hour":{"hour_ms":1800007200000,"polls":88,"errors":0,"fixes":13120}}],"busiest_window_ms":3600000,"busiest_airports":[{"icao":"EGLL","iata":"LHR","lat":51.4707,"lon":-0.4599,"departures":38,"arrivals":41,"movements":79}]}
+{"now_ms":1800007740000,"tracked":30781,"live":7314,"airborne":6064,"on_ground":1250,"parked":17530,"flights":{"today":41250,"day_start_ms":1799971200000,"airborne":6040},"predictions":{"routes":61200,"airborne":{"learned":2950,"standing":2100,"none":990},"since_start":{"learned":{"right":8120,"wrong":310,"dropped":95},"standing":{"right":5210,"wrong":940,"dropped":410}}},"feeds":[{"src":"adsb.fi","ok":true,"last_ok_ms":1800007731000,"failures":0,"last_error":null,"last_error_ms":null,"next_due_ms":1800007740000,"live":6419,"hour":{"hour_ms":1800007200000,"polls":88,"errors":0,"fixes":13120}}],"busiest_window_ms":3600000,"busiest_airports":[{"icao":"EGLL","iata":"LHR","lat":51.4707,"lon":-0.4599,"departures":38,"arrivals":41,"movements":79}]}
 ```
 
-The numbers in this example are made up. `tracked` counts every aircraft held, `live` those whose served fix is at most 180 s old, `airborne` and `on_ground` split the live ones, and `parked` counts aircraft in an open ground stay heard in the last 7 days. `flights.today` counts the legs that started since `day_start_ms`, 00:00 UTC, and `flights.airborne` the legs in the air. `feeds` has one entry per feed, in the order `opensky`, `adsb.fi`, `adsb.lol`, `flyitaly`: `ok` is true when its last poll succeeded, `live` counts the live aircraft whose served fix is its own, and `hour` holds this hour's counters. A feed that was never polled, such as FlyItalyADSB without a key, has `ok` false and a null `last_ok_ms`. `busiest_airports` are the 10 airports with the most take-offs and landings in the last hour, by the legs' origins and destinations.
+The numbers in this example are made up. `tracked` counts every aircraft held, `live` those whose served fix is at most 180 s old, `airborne` and `on_ground` split the live ones, and `parked` counts aircraft in an open ground stay heard in the last 7 days. `flights.today` counts the legs that started since `day_start_ms`, 00:00 UTC, and `flights.airborne` the legs in the air. `predictions` is described under [Predicted destinations](#predicted-destinations). `feeds` has one entry per feed, in the order `opensky`, `adsb.fi`, `adsb.lol`, `flyitaly`: `ok` is true when its last poll succeeded, `live` counts the live aircraft whose served fix is its own, and `hour` holds this hour's counters. A feed that was never polled, such as FlyItalyADSB without a key, has `ok` false and a null `last_ok_ms`. `busiest_airports` are the 10 airports with the most take-offs and landings in the last hour, by the legs' origins and destinations.
+
+### Predicted destinations
+
+These are predictions from past flights, not schedules. The backend knows no timetable, no delay and no cancellation. It knows what a callsign flew before, and what VRS standing data publishes for it. A prediction is never written into `destination`: it has its own object, `predicted`, on a leg and on the aircraft's row in `/v1/aircraft` and `/v1/aircraft/{icao}` (`live` and `last`), and a client must label it as expected, not as fact.
+
+```json
+"predicted":{"destination":{"icao":"KJFK","iata":"JFK","lat":40.6394,"lon":-73.7793},"source":"learned","confidence":1.0,"observations":2,"distance_remaining_km":3361.7,"eta_ms":1800201360000}
+```
+
+| Key | Type | Meaning |
+|---|---|---|
+| `destination` | object | `{"icao", "iata", "lat", "lon"}`, as a leg's `destination` |
+| `source` | `"learned"` or `"standing"` | `learned`: this backend saw the callsign fly there from the leg's origin. `standing`: VRS standing data publishes that route for the callsign. |
+| `confidence` | number from 0.5 to 1, two decimals, or null | for `learned`, the route's share of what the callsign flew from this origin, recent flights weighing more. Null for `standing`: nothing measures how often a published route is right for one flight. |
+| `observations` | integer | how many legs this backend saw fly this route under the callsign in the last 30 days. At least 2 for `learned`, 0 or 1 for `standing`. |
+| `distance_remaining_km` | number, one decimal | the great circle from the last fix to the airport |
+| `eta_ms` | integer or null | the expected landing, Unix milliseconds, to the minute. Null when the aircraft reports no ground speed or under 80 kt, and when the estimate is already past. |
+
+On a leg, `predicted` is null when there is none. On an aircraft's row the key is left out, as the other optional keys are.
+
+**What is learned.** When a leg ends as `landed` with an origin, a destination that differs from it, and an airline's callsign, its route gets one row in `routes`: the callsign, the two airports, how many legs flew it, when the last one left, and the typical duration, time of departure and days of the week. An airline's callsign is three letters, then 1 to 4 digits and letters that begin with a digit, such as `BAW117` or `EZY81RP`. Leading zeros are dropped, so `IBE0317` and `IBE317` are one. A registration flown as a callsign is not learned: an aircraft's own trips do not repeat as a flight number's do. A leg that goes on after a touch-and-go or a silence is taken back out. A route not flown for 30 days is forgotten, in memory at once and in storage at the daily purge.
+
+**When a learned route predicts.** For a leg in the air with a callsign and an origin, the route from that origin is predicted when all three hold:
+
+1. it was flown at least 2 times,
+2. it is where the callsign's latest leg from this origin went, and
+3. it holds at least half the weight of the callsign's routes from this origin, each leg counting half for every 7 days of its age.
+
+`confidence` is that share. So one diverted flight stops the prediction for the next flight only, and a flight number that moves to another route is predicted there once the new route outweighs the old: after 7 daily flights when the old one was flown daily for a month. The prediction is by callsign, not by aircraft, so another aircraft on the same flight number is predicted too.
+
+**The published route.** When no learned route predicts, the leg gets the next stop after its origin on the route VRS standing data lists for the callsign, as `standing`, unless the callsign's latest leg from this origin went somewhere else. A leg with no origin, first heard in the air, gets the far end of a published direct route when the aircraft is no farther from it than the route is long plus 80 km. The table is `apps/android/data/vrs-routes.txt.gz` from [vradarserver/standing-data](https://github.com/vradarserver/standing-data), CC0, which `build.rs` packs into 3,908,050 bytes: 647,282 steps of 1,489 airlines between airports of the backend's table, 6 bytes a step, searched in place. It is crowd-sourced and as old as the day it was fetched, which `standing_as_of` says.
+
+**Geometry.** The leg remembers how close it has been to the predicted airport. Once it is 80 km farther away than that, the prediction is dropped for the rest of the leg: a flight that turned back or diverted says nothing instead of something wrong. A leg that never gets closer is dropped after its first 80 km. 80 km allows a departure in the opposite direction and a hold.
+
+**The ETA** is the time of the last fix, plus the remaining great circle at the reported ground speed, plus 2 minutes, plus 1 minute for each 5,000 ft of altitude, rounded to the minute. The two allowances stand for the slower descent and approach and are guesses, not fitted to data. It knows nothing of winds ahead, of the runway in use or of holding.
+
+**After a restart** the routes come back from storage and each leg in the air is predicted again once it is heard. That it had flown away before the restart is not kept, so a dropped prediction can come back until the aircraft is 80 km farther again.
+
+`GET /v1/routes/{callsign}` lists what a flight number flew, newest first. The callsign is read as in `/v1/callsign/{callsign}/flights`, and `tried` lists what was looked up.
+
+```json
+{"callsign":"BA117","tried":["BA117","BAW117","SHT117"],"now_ms":1800184800000,"window_ms":2592000000,"count":1,"routes":[
+  {"callsign":"BAW117","origin":{"icao":"EGLL","iata":"LHR","lat":51.4707,"lon":-0.4599},"destination":{"icao":"KJFK","iata":"JFK","lat":40.6394,"lon":-73.7793},"observations":2,"last_seen_ms":1800086460000,"share":1.0,"predicts":true,"typical_duration_s":27540,"typical_departure_utc_min":481,"days_utc":[5,6],"distance_km":5539.8}],
+ "standing_as_of":"2026-10-24","standing":[
+  {"callsign":"BAW117","origin":{"icao":"EGLL","iata":"LHR","lat":51.4707,"lon":-0.4599},"destination":{"icao":"KJFK","iata":"JFK","lat":40.6394,"lon":-73.7793},"distance_km":5539.8}]}
+```
+
+| Key of a `routes` row | Type | Meaning |
+|---|---|---|
+| `callsign` | string | as learned, without leading zeros |
+| `origin`, `destination` | object | airports, as on a leg |
+| `observations` | integer | legs seen to fly it |
+| `last_seen_ms` | integer | when the latest of them left, to the minute |
+| `share` | number, two decimals | its share of the callsign's legs from this origin, weighted as above |
+| `predicts` | boolean | whether a leg of this callsign leaving this origin now would be predicted here |
+| `typical_duration_s` | integer or null | from take-off to landing, over the legs with both observed: a running mean that follows the last 10. Null when no leg had both. |
+| `typical_departure_utc_min` | integer, 0 to 1439 | the minute of the UTC day it usually leaves at, the same kind of mean, taken around the clock so 23:50 and 00:10 give 00:00 |
+| `days_utc` | array of integers | the UTC days of the week it left on, 1 for Monday to 7 for Sunday |
+| `distance_km` | number, one decimal | the great circle between the airports |
+
+`standing` holds each step VRS publishes for the callsigns tried, in the route's order, so `A-B-C` is two rows. `count` is the length of `routes`. An unknown callsign gets empty lists, not a `404`.
+
+`GET /v1/airports/{code}/routes?limit=` lists where the legs that left an airport landed, the most flown first: a map of what was seen, over the same 30 days, from airline callsigns only. `limit` is 200 by default and at most 1,000. `count` is the number of destinations before the cut, and `observations` the legs over all of them.
+
+```json
+{"now_ms":1800184800000,"airport":{"icao":"EGLL","iata":"LHR","lat":51.4707,"lon":-0.4599},"window_ms":2592000000,"count":1,"observations":2,"routes":[
+  {"destination":{"icao":"KJFK","iata":"JFK","lat":40.6394,"lon":-73.7793},"observations":2,"callsigns":1,"last_seen_ms":1800086460000,"distance_km":5539.8}]}
+```
+
+`callsigns` is how many flight numbers flew there. Both routes are answered from memory.
+
+In `/v1/stats`, `predictions.routes` is how many routes are held, `airborne` splits the legs in the air by what predicts them, and `since_start` counts, since the process started, the legs that landed at a listed airport with a prediction still standing as `right` or `wrong`, and those whose prediction the geometry took away as `dropped`. These are the only measure of how good the predictions are. Read them on the deployed backend before trusting either source.
 
 ### What the legs cost and where they are kept
 
@@ -536,9 +612,10 @@ All state lives in memory in `Hub`. SQLite keeps only what must outlive the proc
 | `stays` | `icao, started_ms` | `lat`, `lon`, `ground`, `last_seen_ms`, `ended_ms` (null while open), `callsign`, `reg`, `type_code`, `category`, `expired` (1 when closed for silence) | when a stay opens, at most every 30 minutes while it is seen, and when it closes or expires. Closed stays that ended over 30 days ago are deleted once per UTC day. Open stays are never deleted. |
 | `segments` | `icao, started_ms` | `ended_ms`, `points` (JSON), `simplifier` (0 or 1, see [Simplified or silent](#simplified-or-silent)) | when a segment closes. Segments that ended over 30 days ago are deleted once per UTC day. |
 | `flights` | `icao, started_ms` | `callsign`, `reg`, `type_code`, `takeoff_ms`, `landed_ms`, `status` (0 airborne, 1 landed, 2 lost), `origin`, `dest` (airport idents), `max_alt_ft`, `dist_km`, `last_ms`, `last_lat`, `last_lon`, `last_alt_ft`, `touch_and_goes` | when a leg opens and when it closes, and when it goes on after a silence or a touch-and-go or changes its callsign. Legs whose last fix is over 30 days old are deleted once per UTC day. |
+| `routes` | `callsign, origin, dest` | `seen`, `weight`, `last_ms`, `prev_ms`, `dur_s`, `dur_n`, `dep_min`, `days` | once when a leg lands with an airline's callsign and both airports, and once more if that leg then goes on. Routes not flown for 30 days are deleted once per UTC day. |
 | `source_hours` | `hour_ms, source` | `polls`, `errors`, `fixes`, `compared`, `outliers`, `dev_p50_m`, `dev_p90_m`, `age_p50_s` | each tick in which the feed's counters changed |
 
-`icao` is the 24-bit address as an integer. On start, `Hub` creates the tables, adds the columns an older `stays` or `segments` table lacks, puts every open stay back in memory, puts back the flight legs in the air and those of the last 12 hours, and reloads the current hour's counters.
+`icao` is the 24-bit address as an integer. On start, `Hub` creates the tables, adds the columns an older `stays` or `segments` table lacks, puts every open stay back in memory, puts back the learned routes of the last 30 days, then the flight legs in the air and those of the last 12 hours, and reloads the current hour's counters.
 
 `flights` has the one index of the database, `flights_callsign` on `(callsign, started_ms)` where the callsign is not null, because a flight number's history is asked by callsign and a scan would read every leg of 30 days. A leg's key is the aircraft and its first fix, so an aircraft's legs need no index. A leg writes its first change of callsign at once and later ones at most every 10 minutes, so two feeds that name one aircraft differently cost 6 writes an hour at most, not one a poll. A write that does not rename a leg leaves `callsign` out of its `SET` list, because SQLite rewrites an index entry whenever its column is set, changed or not. The boards would need two more indexes, on origin and on destination, so they are answered from memory instead.
 
@@ -580,7 +657,9 @@ These are estimates. They assume the Workers Paid plan, where Durable Object SQL
 | Flight legs opened and closed | 70 a minute × 2 | 6 million |
 | The callsign index entry of each leg | 70 a minute | 3 million |
 | Daily deletes of 30-day-old legs and their index entries | 140 a minute | 6 million |
-| Total | | about 56 million |
+| Learned routes: one row for each leg that lands with an airline's callsign and both airports | at most 70 a minute | at most 3 million |
+| Daily deletes of routes not flown for 30 days | under 1 a minute | under 0.05 million |
+| Total | | about 59 million |
 
 The rates are guesses for a busy hour, not measurements. A 10-minute local run against the real feeds wrote 867 rows, most of them the 566 stays that opened as the tracker first saw parked aircraft. That run was too short for any segment to reach 30 minutes.
 
@@ -601,6 +680,8 @@ The other meters are small at this size:
 - Rows read: each start also scans `flights` twice, about 3 million rows each time. 25 billion rows read a month are included.
 - Memory for the legs: every aircraft's latest and about 12 hours of earlier ones, perhaps 60,000. A leg is 216 bytes and its place in the table 9, as measured with 15,033 legs under [Memory](#memory), so about 14 MB. The count is an estimate.
 - The Worker's size: the release `.wasm` grew from 1,952,328 to 2,261,129 bytes, and from 521,397 to 630,278 gzipped, before `wasm-opt`. The airports table is 134,256 bytes of that, 69,869 gzipped. With names and cities it would have been 182,000 bytes more.
+- Learned routes: `routes` has no index and is read once, whole, at a start. A route is 32 bytes in memory. How many there are after 30 days was not measured: VRS lists 647,282 steps for the whole world, which would be 21 MB, and the backend learns only what it sees land, so fewer. In the end-to-end test, four legs that landed over three days wrote 4 route rows among the 125 rows of 81 ticks.
+- The standing routes add 3,908,050 bytes to the `.wasm` and to the Worker's memory. The load test of 25 December 2026 read 5.6 MB of wasm memory empty, 26.0 MB holding 20,000 aircraft and 56.2 MB after six ticks of whole replies, where the figures under [Memory](#memory), from before the table, are 1.9, 21.4 and 51.6 MB. On 25 December 2026 the release `.wasm` without the web app was 5,235,947 bytes in the replay build, and 7,474,508 with the web app's 2,232,202 bytes. The deploy host accepts 40 MiB.
 - Rows read: the daily purge scans `segments` and `stays` once each, and each start scans `stays` for open rows. 30 days of stays are about 3 million rows, so a start reads well under a cent's worth. An index on open stays would save that read but add two written rows to every stay, about 6 million a month, which costs more.
 
 Check Cloudflare's current Durable Objects pricing before you rely on these numbers.
@@ -616,7 +697,9 @@ Check Cloudflare's current Durable Objects pricing before you rely on these numb
 - A watched place gets its calls even when demand already keeps it fresh, as it did New York. Skipping a place while its served fixes are young would leave more calls to demand.
 - A tick takes about 50 s, mostly adsb.fi's 44 calls. If a round runs past a minute, the next cron tick gets a `409` and is skipped.
 - A parked aircraft that leaves where no feed sees it keeps an open stay, and `/v2/point` lists it as parked there, for up to 7 days. The stay closes at the first fix that arrives afterwards, which can be days later and far away, or expires. An aircraft that really stands silent for over 7 days drops off the parked list until it is heard again.
-- No schedule or route data is behind the flights. A leg has a destination only once it has ended, so a board lists the arrivals that landed and never those on their way, and nothing is ever "delayed" or "scheduled".
+- No schedule is behind the flights. A leg has a `destination` only once it has ended. Where it is expected is a prediction from past flights or from a crowd-sourced route table, so nothing is ever "delayed", "scheduled" or "on time", and a flight that has not taken off is not listed anywhere. The predictions were tested on scripted flights only. No run against several days of real traffic has measured how often they are right: `/v1/stats` counts it from the first day deployed.
+- A callsign that an airline uses for two destinations from one airport on different days is predicted by its latest flight, so wrongly on the day it changes. A flight with stops under one callsign is predicted leg by leg. A leg from or to an airport outside the table is neither learned nor predicted, and one first heard in the air with no origin gets only a published direct route.
+- The ETA assumes the present ground speed for the whole remaining great circle. It was checked against scripted flights, where it was 0 to 6 minutes late, not against real arrivals.
 - Only large and medium airports are in the table, so a leg from or to a small airfield has no origin or destination, or, within 7 km of a listed airport, gets that one. The table has no elevations, so an end that was not heard on the ground is matched only below 5,000 ft barometric, which leaves out airports above about 4,000 ft.
 - The air/ground bit decides everything. An aircraft that never reports itself on the ground lands only by silence, and one that reports itself on the ground in flight under 200 kt ends its leg there.
 - A leg in the air at a restart keeps its take-off and origin when the backend was down for at most 10 minutes. How long it was down is taken from the newest fix of the stored legs, because a leg opens or closes every few seconds. After a longer stop, a leg goes on only if the aircraft is far enough from where its row was last written, which is usually the take-off, so a hold, a circuit or an out-and-back flight becomes two legs, the first closed as landed with no landing time. An aircraft first heard on the ground within those 10 minutes landed at that fix. Its track has a hole, because the open segment is lost, its distance bridges the hole with a straight line, and its highest altitude may be too low. `flights.today` counts from the first start with this code.
