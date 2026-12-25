@@ -2,9 +2,9 @@
 
 use std::fmt;
 
-use serde_json::Value;
+use serde::de::{DeserializeSeed, Deserializer, Error, MapAccess, SeqAccess, Visitor};
 
-use crate::model::{Emergency, Fix, FixKind, Icao, MPS_PER_KT, SourceId, Squawk, Telemetry, epu_m};
+use crate::model::{Emergency, Fix, FixKind, Icao, MPS_PER_KT, Report, SourceId, Squawk, Telemetry, Text, epu_m};
 
 /// Sent with every request. FlyItalyADSB's Cloudflare blocks requests without a user agent.
 pub const USER_AGENT: &str = "skytrace-backend (github.com/zot24/skytrace)";
@@ -15,8 +15,8 @@ pub const OPENSKY_TOKEN_URL: &str =
 pub const TOKEN_EARLY_MS: i64 = 60_000;
 
 /// readsb rows whose position is older than this are dropped at the parser.
-const MAX_SEEN_POS_S: f64 = 60.0;
-const FT_PER_M: f64 = 3.280_84;
+pub(crate) const MAX_SEEN_POS_S: f64 = 60.0;
+pub(crate) const FT_PER_M: f64 = 3.280_84;
 
 /// Cron ticks drift by a second or two. Without this slack a source due every 120 s
 /// would slip to 180 s whenever a tick starts a little early.
@@ -56,7 +56,7 @@ pub struct SourceSpec {
     pub id: SourceId,
     /// The request URL for a centre and a radius in km. A world source ignores both.
     make_url: fn((f64, f64), f64) -> String,
-    pub parse: fn(&str) -> Result<Vec<Fix>, FeedError>,
+    pub parse: fn(&str) -> Result<Vec<Report>, FeedError>,
     /// Resolution of the feed's position timestamps.
     pub time_resolution_ms: i64,
     pub coverage: Coverage,
@@ -182,149 +182,603 @@ impl fmt::Display for FeedError {
 
 /// The unit of a readsb body's `now`, which differs between feeds.
 #[derive(Clone, Copy)]
-enum NowUnit {
+pub(crate) enum NowUnit {
     Millis,
     Seconds,
 }
 
-pub fn parse_adsbfi(body: &str) -> Result<Vec<Fix>, FeedError> {
+pub fn parse_adsbfi(body: &str) -> Result<Vec<Report>, FeedError> {
     parse_readsb(SourceId::AdsbFi, NowUnit::Millis, body)
 }
 
-pub fn parse_adsblol(body: &str) -> Result<Vec<Fix>, FeedError> {
+pub fn parse_adsblol(body: &str) -> Result<Vec<Report>, FeedError> {
     parse_readsb(SourceId::AdsbLol, NowUnit::Millis, body)
 }
 
-pub fn parse_flyitaly(body: &str) -> Result<Vec<Fix>, FeedError> {
+pub fn parse_flyitaly(body: &str) -> Result<Vec<Report>, FeedError> {
     parse_readsb(SourceId::FlyItaly, NowUnit::Seconds, body)
 }
 
-fn parse_readsb(source: SourceId, unit: NowUnit, body: &str) -> Result<Vec<Fix>, FeedError> {
-    let doc: Value = serde_json::from_str(body).map_err(|e| FeedError::Json(e.to_string()))?;
-    let now = num(&doc["now"]).ok_or(FeedError::Shape("no `now`"))?;
+// The parsers read a reply as a stream: each row becomes a `Report` as it is read, and
+// nothing else of the reply is kept. A reply of 20,000 aircraft is 7 MB of text, and read
+// into a `serde_json::Value` first it held about 77 MB more for the length of the parse.
+// What a reply means is unchanged, and `feeds_value` holds the first parsers to say what
+// that is: a field of the wrong type is a field left out, a row that is not an object is
+// skipped, and of two fields with one name the last counts.
+
+/// One JSON value as a parser reads it: a number of the kind `serde_json` found, a string
+/// turned into `T` where it stood, or anything else, read through and dropped.
+enum Scalar<T> {
+    Unsigned(u64),
+    Signed(i64),
+    Float(f64),
+    Bool(bool),
+    Text(T),
+    Other,
+}
+
+impl<T> Scalar<T> {
+    fn num(&self) -> Option<f64> {
+        match *self {
+            Scalar::Unsigned(n) => Some(n as f64),
+            Scalar::Signed(n) => Some(n as f64),
+            Scalar::Float(x) => Some(x),
+            _ => None,
+        }
+        .filter(|x| x.is_finite())
+    }
+
+    /// The number when it was written as a whole number that an `i64` holds.
+    fn int(&self) -> Option<i64> {
+        match *self {
+            Scalar::Unsigned(n) => i64::try_from(n).ok(),
+            Scalar::Signed(n) => Some(n),
+            _ => None,
+        }
+    }
+
+    fn text(self) -> Option<T> {
+        match self {
+            Scalar::Text(t) => Some(t),
+            _ => None,
+        }
+    }
+}
+
+// A value that is not kept is still read as closely as one that is, and not skipped with
+// `IgnoredAny`: skipping passes a number too large for an `f64` and a broken escape in a
+// string, which the first parsers refused with the whole reply.
+
+fn drain_seq<'de, A: SeqAccess<'de>>(mut seq: A) -> Result<(), A::Error> {
+    while seq.next_element_seed(Read(no_text))?.is_some() {}
+    Ok(())
+}
+
+fn drain_map<'de, A: MapAccess<'de>>(mut map: A) -> Result<(), A::Error> {
+    while map.next_key_seed(Key(&[]))?.is_some() {
+        map.next_value_seed(Read(no_text))?;
+    }
+    Ok(())
+}
+
+/// The `Visitor` methods for the JSON values a visitor has no use for. Each reads the value
+/// to its end and gives `$other`.
+macro_rules! other_values {
+    ($other:expr, scalars) => {
+        fn visit_bool<E: Error>(self, _: bool) -> Result<Self::Value, E> {
+            Ok($other)
+        }
+
+        fn visit_u64<E: Error>(self, _: u64) -> Result<Self::Value, E> {
+            Ok($other)
+        }
+
+        fn visit_i64<E: Error>(self, _: i64) -> Result<Self::Value, E> {
+            Ok($other)
+        }
+
+        fn visit_f64<E: Error>(self, _: f64) -> Result<Self::Value, E> {
+            Ok($other)
+        }
+
+        fn visit_str<E: Error>(self, _: &str) -> Result<Self::Value, E> {
+            Ok($other)
+        }
+    };
+    ($other:expr, null) => {
+        fn visit_unit<E: Error>(self) -> Result<Self::Value, E> {
+            Ok($other)
+        }
+    };
+    ($other:expr, seq) => {
+        fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+            drain_seq(seq).map(|()| $other)
+        }
+    };
+    ($other:expr, map) => {
+        fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+            drain_map(map).map(|()| $other)
+        }
+    };
+    ($other:expr, $($kind:ident),+) => {
+        $(other_values!($other, $kind);)+
+    };
+}
+
+/// Reads one value as a `Scalar`, giving a string to `F`.
+struct Read<F>(F);
+
+impl<'de, T, F: FnOnce(&str) -> T> DeserializeSeed<'de> for Read<F> {
+    type Value = Scalar<T>;
+
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Scalar<T>, D::Error> {
+        d.deserialize_any(self)
+    }
+}
+
+impl<'de, T, F: FnOnce(&str) -> T> Visitor<'de> for Read<F> {
+    type Value = Scalar<T>;
+
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("any value")
+    }
+
+    fn visit_bool<E: Error>(self, v: bool) -> Result<Scalar<T>, E> {
+        Ok(Scalar::Bool(v))
+    }
+
+    fn visit_u64<E: Error>(self, v: u64) -> Result<Scalar<T>, E> {
+        Ok(Scalar::Unsigned(v))
+    }
+
+    fn visit_i64<E: Error>(self, v: i64) -> Result<Scalar<T>, E> {
+        Ok(Scalar::Signed(v))
+    }
+
+    fn visit_f64<E: Error>(self, v: f64) -> Result<Scalar<T>, E> {
+        Ok(Scalar::Float(v))
+    }
+
+    fn visit_str<E: Error>(self, v: &str) -> Result<Scalar<T>, E> {
+        Ok(Scalar::Text((self.0)(v)))
+    }
+
+    other_values!(Scalar::Other, null, seq, map);
+}
+
+/// A string with something in it besides spaces, without the spaces round it.
+fn named(s: &str) -> Option<Text> {
+    let s = s.trim();
+    (!s.is_empty()).then(|| Text::new(s))
+}
+
+/// For a value whose text is not read.
+fn no_text(_: &str) {}
+
+/// The value of a map's entry, when it is a number.
+fn number<'de, A: MapAccess<'de>>(map: &mut A) -> Result<Option<f64>, A::Error> {
+    Ok(map.next_value_seed(Read(no_text))?.num())
+}
+
+/// A key of a JSON object, as one of `KEYS` or none of them. Reading it allocates nothing.
+struct Key<const N: usize>(&'static [&'static str; N]);
+
+impl<'de, const N: usize> DeserializeSeed<'de> for Key<N> {
+    type Value = Option<usize>;
+
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Option<usize>, D::Error> {
+        d.deserialize_str(self)
+    }
+}
+
+impl<'de, const N: usize> Visitor<'de> for Key<N> {
+    type Value = Option<usize>;
+
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("a key")
+    }
+
+    fn visit_str<E: Error>(self, v: &str) -> Result<Option<usize>, E> {
+        Ok(self.0.iter().position(|k| *k == v))
+    }
+}
+
+/// What a reply had under the name of its rows.
+#[derive(Default)]
+enum Rows<R> {
+    #[default]
+    Missing,
+    Null,
+    NotAnArray,
+    Array(Vec<R>),
+}
+
+/// Reads an array of rows, each through a copy of the seed `S`, which gives `None` for a
+/// row to leave out.
+struct ReadRows<S>(S);
+
+impl<'de, R, S: DeserializeSeed<'de, Value = Option<R>> + Copy> DeserializeSeed<'de> for ReadRows<S> {
+    type Value = Rows<R>;
+
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Rows<R>, D::Error> {
+        d.deserialize_any(self)
+    }
+}
+
+impl<'de, R, S: DeserializeSeed<'de, Value = Option<R>> + Copy> Visitor<'de> for ReadRows<S> {
+    type Value = Rows<R>;
+
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("any value")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Rows<R>, A::Error> {
+        let mut rows = Vec::new();
+        while let Some(row) = seq.next_element_seed(self.0)? {
+            rows.extend(row);
+        }
+        Ok(Rows::Array(rows))
+    }
+
+    other_values!(Rows::Null, null);
+    other_values!(Rows::NotAnArray, scalars, map);
+}
+
+fn parsed<'de, S: DeserializeSeed<'de>>(seed: S, body: &'de str) -> Result<S::Value, FeedError> {
+    let mut de = serde_json::Deserializer::from_str(body);
+    let doc = seed.deserialize(&mut de).map_err(|e| FeedError::Json(e.to_string()))?;
+    de.end().map_err(|e| FeedError::Json(e.to_string()))?;
+    Ok(doc)
+}
+
+/// A readsb row's fix, and how long before the reply's `now` its position was heard, in
+/// seconds. `now` may come after the rows in the reply, so the fix gets its time last.
+type ReadsbReport = (Report, f64);
+
+fn parse_readsb(source: SourceId, unit: NowUnit, body: &str) -> Result<Vec<Report>, FeedError> {
+    let doc = parsed(ReadsbDoc(source), body)?;
+    let now = doc.now.ok_or(FeedError::Shape("no `now`"))?;
     let now = match unit {
         NowUnit::Millis => now,
         NowUnit::Seconds => now * 1000.0,
     };
-    let rows = doc.get("ac").or_else(|| doc.get("aircraft")).ok_or(FeedError::Shape("no `ac` array"))?;
+    let rows = match (doc.ac, doc.aircraft) {
+        (Rows::Missing, Rows::Missing) => return Err(FeedError::Shape("no `ac` array")),
+        (Rows::Missing, rows) | (rows, _) => rows,
+    };
     let rows = match rows {
-        Value::Array(rows) => rows.as_slice(),
-        Value::Null => &[],
-        _ => return Err(FeedError::Shape("`ac` is not an array")),
+        Rows::Array(rows) => rows,
+        Rows::Null => Vec::new(),
+        Rows::NotAnArray | Rows::Missing => return Err(FeedError::Shape("`ac` is not an array")),
     };
-    Ok(rows.iter().filter_map(|row| readsb_fix(source, now, row)).collect())
+    Ok(rows
+        .into_iter()
+        .map(|(mut report, seen_pos)| {
+            report.fix.at_ms = (now - seen_pos * 1000.0).round() as i64;
+            report
+        })
+        .collect())
 }
 
-fn readsb_fix(source: SourceId, now_ms: f64, row: &Value) -> Option<Fix> {
-    let icao = Icao::parse(row["hex"].as_str()?)?;
-    let (lat, lon) = (num(&row["lat"])?, num(&row["lon"])?);
-    if !in_range(lat, lon) {
-        return None;
-    }
-    let seen_pos = num(&row["seen_pos"])?.max(0.0);
-    if seen_pos > MAX_SEEN_POS_S {
-        return None;
-    }
-    let kind = row["type"].as_str().map_or(FixKind::Other, FixKind::from_readsb);
-    let nac_p = row["nac_p"].as_u64().and_then(|n| u8::try_from(n).ok());
-    let ground = row["alt_baro"].as_str() == Some("ground");
-    let alt = num(&row["alt_baro"]).or_else(|| num(&row["alt_geom"]));
-    Some(Fix {
-        source,
-        icao,
-        at_ms: (now_ms - seen_pos * 1000.0).round() as i64,
-        lat,
-        lon,
-        alt_ft: alt.map(|a| a.round() as i32),
-        ground,
-        gs_kt: num(&row["gs"]).map(|v| v as f32),
-        track_deg: num(&row["track"]).or_else(|| num(&row["true_heading"])).map(|v| v as f32),
-        kind,
-        epu_m: epu_m(kind, nac_p),
-        callsign: text(&row["flight"]),
-        reg: text(&row["r"]),
-        type_code: text(&row["t"]),
-        category: text(&row["category"]),
-        tele: readsb_telemetry(row),
-    })
+/// The parts of a readsb reply that are read.
+#[derive(Default)]
+struct ReadsbReply {
+    now: Option<f64>,
+    ac: Rows<ReadsbReport>,
+    aircraft: Rows<ReadsbReport>,
 }
 
-pub fn parse_opensky(body: &str) -> Result<Vec<Fix>, FeedError> {
-    let doc: Value = serde_json::from_str(body).map_err(|e| FeedError::Json(e.to_string()))?;
-    let states = match &doc["states"] {
-        Value::Array(states) => states.as_slice(),
-        Value::Null if doc.get("time").is_some() => &[],
-        _ => return Err(FeedError::Shape("no `states` array")),
-    };
-    Ok(states.iter().filter_map(opensky_fix).collect())
+struct ReadsbDoc(SourceId);
+
+impl<'de> DeserializeSeed<'de> for ReadsbDoc {
+    type Value = ReadsbReply;
+
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<ReadsbReply, D::Error> {
+        d.deserialize_any(self)
+    }
 }
 
-fn opensky_fix(state: &Value) -> Option<Fix> {
-    let s = state.as_array()?;
-    let at = |i: usize| s.get(i).unwrap_or(&Value::Null);
-    let icao = Icao::parse(at(0).as_str()?)?;
-    let time_position = num(at(3))?;
-    let (lon, lat) = (num(at(5))?, num(at(6))?);
-    if !in_range(lat, lon) {
-        return None;
+impl<'de> Visitor<'de> for ReadsbDoc {
+    type Value = ReadsbReply;
+
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("any value")
     }
-    let kind = at(16).as_i64().map_or(FixKind::Other, FixKind::from_opensky);
-    let alt_m = num(at(7)).or_else(|| num(at(13)));
-    Some(Fix {
-        source: SourceId::OpenSky,
-        icao,
-        at_ms: (time_position * 1000.0).round() as i64,
-        lat,
-        lon,
-        alt_ft: alt_m.map(|m| (m * FT_PER_M).round() as i32),
-        ground: at(8).as_bool().unwrap_or(false),
-        gs_kt: num(at(9)).map(|mps| (mps / MPS_PER_KT) as f32),
-        track_deg: num(at(10)).map(|v| v as f32),
-        kind,
-        epu_m: epu_m(kind, None),
-        callsign: text(at(1)),
-        reg: None,
-        type_code: None,
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<ReadsbReply, A::Error> {
+        let mut doc = ReadsbReply::default();
+        while let Some(key) = map.next_key_seed(Key(&["now", "ac", "aircraft"]))? {
+            match key {
+                Some(0) => doc.now = number(&mut map)?,
+                Some(1) => doc.ac = map.next_value_seed(ReadRows(ReadsbRow(self.0)))?,
+                Some(2) => doc.aircraft = map.next_value_seed(ReadRows(ReadsbRow(self.0)))?,
+                _ => {
+                    map.next_value_seed(Read(no_text))?;
+                }
+            }
+        }
+        Ok(doc)
+    }
+
+    other_values!(ReadsbReply::default(), scalars, null, seq);
+}
+
+/// The fields of a readsb row that are numbers and nothing else, in the order of `Num`.
+const READSB_NUMBERS: [&str; 20] = [
+    "lat",
+    "lon",
+    "seen_pos",
+    "alt_geom",
+    "gs",
+    "track",
+    "true_heading",
+    "baro_rate",
+    "geom_rate",
+    "mag_heading",
+    "ias",
+    "tas",
+    "mach",
+    "nav_altitude_mcp",
+    "nav_altitude_fms",
+    "nav_heading",
+    "wd",
+    "ws",
+    "oat",
+    "tat",
+];
+
+/// The other fields of a readsb row that are read, after the numbers.
+const READSB_KEYS: [&str; 30] = {
+    let others = ["hex", "type", "nac_p", "alt_baro", "flight", "r", "t", "category", "squawk", "emergency"];
+    let mut keys = [""; 30];
+    let mut i = 0;
+    while i < 30 {
+        keys[i] = if i < 20 { READSB_NUMBERS[i] } else { others[i - 20] };
+        i += 1;
+    }
+    keys
+};
+
+#[derive(Clone, Copy)]
+struct ReadsbRow(SourceId);
+
+impl<'de> DeserializeSeed<'de> for ReadsbRow {
+    type Value = Option<ReadsbReport>;
+
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Option<ReadsbReport>, D::Error> {
+        d.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for ReadsbRow {
+    type Value = Option<ReadsbReport>;
+
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("any value")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Option<ReadsbReport>, A::Error> {
+        let mut n = [None; READSB_NUMBERS.len()];
+        let (mut icao, mut kind, mut nac_p) = (None, FixKind::Other, None);
+        let (mut ground, mut alt_baro) = (false, None);
+        let (mut callsign, mut reg, mut type_code, mut category) = (None, None, None, None);
+        let (mut squawk, mut emergency) = (None, None);
+        while let Some(key) = map.next_key_seed(Key(&READSB_KEYS))? {
+            match key {
+                Some(i) if i < n.len() => n[i] = number(&mut map)?,
+                Some(20) => icao = map.next_value_seed(Read(Icao::parse))?.text().flatten(),
+                Some(21) => {
+                    kind = map.next_value_seed(Read(FixKind::from_readsb))?.text().unwrap_or(FixKind::Other);
+                }
+                Some(22) => {
+                    nac_p = match map.next_value_seed(Read(no_text))? {
+                        Scalar::Unsigned(n) => u8::try_from(n).ok(),
+                        _ => None,
+                    };
+                }
+                Some(23) => {
+                    let v = map.next_value_seed(Read(|s: &str| s == "ground"))?;
+                    alt_baro = v.num();
+                    ground = v.text() == Some(true);
+                }
+                Some(24) => callsign = map.next_value_seed(Read(named))?.text().flatten(),
+                Some(25) => reg = map.next_value_seed(Read(named))?.text().flatten(),
+                Some(26) => type_code = map.next_value_seed(Read(named))?.text().flatten(),
+                Some(27) => category = map.next_value_seed(Read(named))?.text().flatten(),
+                Some(28) => squawk = map.next_value_seed(Read(Squawk::parse))?.text().flatten(),
+                Some(29) => emergency = map.next_value_seed(Read(Emergency::from_readsb))?.text().flatten(),
+                _ => {
+                    map.next_value_seed(Read(no_text))?;
+                }
+            }
+        }
+        let [
+            lat,
+            lon,
+            seen_pos,
+            alt_geom,
+            gs,
+            track,
+            true_heading,
+            baro_rate,
+            geom_rate,
+            mag_heading,
+            ias,
+            tas,
+            mach,
+            nav_mcp,
+            nav_fms,
+            nav_heading,
+            wd,
+            ws,
+            oat,
+            tat,
+        ] = n;
+        let (Some(icao), Some(lat), Some(lon)) = (icao, lat, lon) else { return Ok(None) };
+        if !in_range(lat, lon) {
+            return Ok(None);
+        }
+        let Some(seen_pos) = seen_pos.map(|s| s.max(0.0)).filter(|s| *s <= MAX_SEEN_POS_S) else { return Ok(None) };
+        let single = |v: Option<f64>| v.map(|v| v as f32);
+        let fix = Fix {
+            source: self.0,
+            icao,
+            // Set once the reply's `now` is known.
+            at_ms: 0,
+            lat,
+            lon,
+            alt_ft: alt_baro.or(alt_geom).map(|a| a.round() as i32),
+            ground,
+            gs_kt: single(gs),
+            track_deg: single(track.or(true_heading)),
+            kind,
+            epu_m: epu_m(kind, nac_p),
+            // readsb leaves a field out when the aircraft did not send it.
+            tele: Telemetry {
+                squawk,
+                emergency,
+                baro_rate_fpm: whole(baro_rate),
+                geom_rate_fpm: whole(geom_rate),
+                alt_geom_ft: whole(alt_geom),
+                mag_heading: single(mag_heading),
+                true_heading: single(true_heading),
+                ias_kt: whole(ias),
+                tas_kt: whole(tas),
+                mach: single(mach),
+                nav_alt_ft: whole(nav_mcp.or(nav_fms)),
+                nav_heading: single(nav_heading),
+                wind_dir: whole(wd),
+                wind_kt: whole(ws),
+                oat_c: whole(oat),
+                tat_c: whole(tat),
+            },
+        };
+        Ok(Some((Report { fix, callsign, reg, type_code, category }, seen_pos)))
+    }
+
+    other_values!(None, scalars, null, seq);
+}
+
+pub fn parse_opensky(body: &str) -> Result<Vec<Report>, FeedError> {
+    match parsed(OpenSkyDoc, body)? {
+        (Rows::Array(states), _) => Ok(states),
+        (Rows::Null | Rows::Missing, true) => Ok(Vec::new()),
+        _ => Err(FeedError::Shape("no `states` array")),
+    }
+}
+
+/// Reads an OpenSky reply as its states and whether it has a `time`.
+struct OpenSkyDoc;
+
+impl<'de> DeserializeSeed<'de> for OpenSkyDoc {
+    type Value = (Rows<Report>, bool);
+
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+        d.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for OpenSkyDoc {
+    type Value = (Rows<Report>, bool);
+
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("any value")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let (mut states, mut time) = (Rows::Missing, false);
+        while let Some(key) = map.next_key_seed(Key(&["states", "time"]))? {
+            match key {
+                Some(0) => states = map.next_value_seed(ReadRows(OpenSkyState))?,
+                _ => {
+                    time |= key.is_some();
+                    map.next_value_seed(Read(no_text))?;
+                }
+            }
+        }
+        Ok((states, time))
+    }
+
+    other_values!((Rows::Missing, false), scalars, null, seq);
+}
+
+#[derive(Clone, Copy)]
+struct OpenSkyState;
+
+impl<'de> DeserializeSeed<'de> for OpenSkyState {
+    type Value = Option<Report>;
+
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Option<Report>, D::Error> {
+        d.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for OpenSkyState {
+    type Value = Option<Report>;
+
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("any value")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Option<Report>, A::Error> {
+        // A state is an array, and a field is its place in it.
+        let mut n = [None; 14];
+        let (mut icao, mut callsign, mut ground, mut squawk, mut position_source) = (None, None, false, None, None);
+        for i in 0.. {
+            let more = match i {
+                0 => seq.next_element_seed(Read(Icao::parse))?.map(|v| icao = v.text().flatten()),
+                1 => seq.next_element_seed(Read(named))?.map(|v| callsign = v.text().flatten()),
+                8 => seq.next_element_seed(Read(no_text))?.map(|v| ground = matches!(v, Scalar::Bool(true))),
+                14 => seq.next_element_seed(Read(Squawk::parse))?.map(|v| squawk = v.text().flatten()),
+                16 => seq.next_element_seed(Read(no_text))?.map(|v| position_source = v.int()),
+                _ => seq.next_element_seed(Read(no_text))?.map(|v| {
+                    if let Some(slot) = n.get_mut(i) {
+                        *slot = v.num();
+                    }
+                }),
+            };
+            if more.is_none() {
+                break;
+            }
+        }
+        let (Some(icao), Some(time_position), Some(lon), Some(lat)) = (icao, n[3], n[5], n[6]) else {
+            return Ok(None);
+        };
+        if !in_range(lat, lon) {
+            return Ok(None);
+        }
+        let kind = position_source.map_or(FixKind::Other, FixKind::from_opensky);
+        let fix = Fix {
+            source: SourceId::OpenSky,
+            icao,
+            at_ms: (time_position * 1000.0).round() as i64,
+            lat,
+            lon,
+            alt_ft: n[7].or(n[13]).map(|m| (m * FT_PER_M).round() as i32),
+            ground,
+            gs_kt: n[9].map(|mps| (mps / MPS_PER_KT) as f32),
+            track_deg: n[10].map(|v| v as f32),
+            kind,
+            epu_m: epu_m(kind, None),
+            tele: Telemetry {
+                squawk,
+                // OpenSky does not say which vertical rate this is. It is kept as barometric.
+                baro_rate_fpm: whole(n[11].map(|mps| mps * FT_PER_M * 60.0)),
+                alt_geom_ft: whole(n[13].map(|m| m * FT_PER_M)),
+                ..Telemetry::default()
+            },
+        };
         // OpenSky sends a category only with `extended=1`. Over Frankfurt on 6 December 2026 it
         // was 0 or 1, no information, for all 30 aircraft, so the backend does not ask for it.
-        category: None,
-        tele: Telemetry {
-            squawk: at(14).as_str().and_then(Squawk::parse),
-            // OpenSky does not say which vertical rate this is. It is kept as barometric.
-            baro_rate_fpm: whole(num(at(11)).map(|mps| mps * FT_PER_M * 60.0)),
-            alt_geom_ft: whole(num(at(13)).map(|m| m * FT_PER_M)),
-            ..Telemetry::default()
-        },
-    })
-}
-
-/// The fields of a readsb row that are not part of its position. readsb leaves a field out
-/// when the aircraft did not send it.
-fn readsb_telemetry(row: &Value) -> Telemetry {
-    let heading = |key: &str| num(&row[key]).map(|v| v as f32);
-    Telemetry {
-        squawk: row["squawk"].as_str().and_then(Squawk::parse),
-        emergency: row["emergency"].as_str().and_then(Emergency::from_readsb),
-        baro_rate_fpm: whole(num(&row["baro_rate"])),
-        geom_rate_fpm: whole(num(&row["geom_rate"])),
-        alt_geom_ft: whole(num(&row["alt_geom"])),
-        mag_heading: heading("mag_heading"),
-        true_heading: heading("true_heading"),
-        ias_kt: whole(num(&row["ias"])),
-        tas_kt: whole(num(&row["tas"])),
-        mach: num(&row["mach"]).map(|v| v as f32),
-        nav_alt_ft: whole(num(&row["nav_altitude_mcp"]).or_else(|| num(&row["nav_altitude_fms"]))),
-        nav_heading: heading("nav_heading"),
-        wind_dir: whole(num(&row["wd"])),
-        wind_kt: whole(num(&row["ws"])),
-        oat_c: whole(num(&row["oat"])),
-        tat_c: whole(num(&row["tat"])),
+        Ok(Some(Report { callsign, ..Report::from(fix) }))
     }
+
+    other_values!(None, scalars, null, map);
 }
 
 /// Rounds to a whole number of the field's type. `None` when it does not fit, so a
 /// nonsense value is dropped and not clamped into a plausible one.
-fn whole<T: TryFrom<i64>>(v: Option<f64>) -> Option<T> {
+pub(crate) fn whole<T: TryFrom<i64>>(v: Option<f64>) -> Option<T> {
     let v = v?.round();
     if v.abs() > 1e15 {
         return None;
@@ -332,16 +786,7 @@ fn whole<T: TryFrom<i64>>(v: Option<f64>) -> Option<T> {
     T::try_from(v as i64).ok()
 }
 
-fn num(v: &Value) -> Option<f64> {
-    v.as_f64().filter(|x| x.is_finite())
-}
-
-fn text(v: &Value) -> Option<String> {
-    let s = v.as_str()?.trim();
-    (!s.is_empty()).then(|| s.to_string())
-}
-
-fn in_range(lat: f64, lon: f64) -> bool {
+pub(crate) fn in_range(lat: f64, lon: f64) -> bool {
     lat.abs() <= 90.0 && lon.abs() <= 180.0
 }
 
@@ -584,14 +1029,237 @@ pub fn retry_after_ms(opensky_header: Option<&str>, retry_after: Option<&str>) -
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::feeds_value;
 
     fn fixture(name: &str) -> String {
         std::fs::read_to_string(format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"))).unwrap()
     }
 
-    fn find(fixes: &[Fix], hex: &str) -> Fix {
+    fn find(fixes: &[Report], hex: &str) -> Report {
         let icao = Icao::parse(hex).unwrap();
         fixes.iter().find(|f| f.icao == icao).cloned().unwrap()
+    }
+
+    /// A source of the same numbers on every run.
+    struct Rng(u64);
+
+    impl Rng {
+        fn below(&mut self, n: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 % n as u64) as usize
+        }
+
+        fn pick<'a>(&mut self, from: &[&'a str]) -> &'a str {
+            from[self.below(from.len())]
+        }
+    }
+
+    /// Values a feed sends, and values it should not: every JSON type, in and out of range.
+    const VALUES: [&str; 40] = [
+        "0",
+        "1",
+        "-1",
+        "7",
+        "12",
+        "255",
+        "256",
+        "51.47",
+        "-0.45",
+        "-0",
+        "90.0001",
+        "181",
+        "59.9",
+        "60.1",
+        "36000",
+        "-1984",
+        "99999",
+        "1e3",
+        "1e300",
+        "18446744073709551615",
+        "18446744073709551616",
+        "-9223372036854775809",
+        "1795826660001",
+        "1795826660.5",
+        "null",
+        "true",
+        "false",
+        "\"ground\"",
+        "\"4ca6fb\"",
+        "\"~4CA6FB\"",
+        "\" BAW5GU \"",
+        "\"\"",
+        "\"  \"",
+        "\"7700\"",
+        "\"general\"",
+        "\"adsb_icao\"",
+        "\"mlat\"",
+        "\"a registration longer than any\"",
+        "[1, [2], {\"a\": 3}]",
+        "{\"lat\": 1, \"b\": [null]}",
+    ];
+
+    /// Values that make the whole reply bad JSON.
+    const BROKEN: [&str; 3] = ["1e999", "\"\\ud800\"", "nul"];
+
+    fn value(rng: &mut Rng) -> &'static str {
+        if rng.below(400) == 0 { rng.pick(&BROKEN) } else { rng.pick(&VALUES) }
+    }
+
+    /// An object of up to `fields` fields after `first`, with keys doubled and values of
+    /// any type.
+    fn object(rng: &mut Rng, first: &str, keys: &[&str], fields: usize) -> String {
+        let mut all = Vec::new();
+        if rng.below(4) > 0 {
+            all.push(first.to_string());
+        }
+        all.extend((0..rng.below(fields + 1)).map(|_| format!("\"{}\": {}", rng.pick(keys), value(rng))));
+        format!("{{{}}}", all.join(", "))
+    }
+
+    /// A reply with `first` and then rows under keys from `top`: fields missing, doubled
+    /// and of the wrong type, rows that are not rows, and now and then a reply cut short.
+    fn reply(rng: &mut Rng, first: &str, top: &[&str], row: impl Fn(&mut Rng) -> String) -> String {
+        let mut fields = Vec::new();
+        if rng.below(8) > 0 {
+            fields.push(first.to_string());
+        }
+        for _ in 0..rng.below(4) {
+            let key = rng.pick(top);
+            let content = match rng.below(10) {
+                0 => value(rng).to_string(),
+                _ => {
+                    let rows: Vec<String> = (0..rng.below(6))
+                        .map(|_| if rng.below(8) == 0 { value(rng).to_string() } else { row(rng) })
+                        .collect();
+                    format!("[{}]", rows.join(", "))
+                }
+            };
+            fields.push(format!("\"{key}\": {content}"));
+        }
+        let mut body = match rng.below(40) {
+            0 => value(rng).to_string(),
+            _ => format!("{{{}}}", fields.join(", ")),
+        };
+        match rng.below(40) {
+            0 => body.truncate(body.len() / 2),
+            1 => body.push_str(" x"),
+            _ => {}
+        }
+        body
+    }
+
+    #[test]
+    fn a_reply_read_as_a_stream_means_what_it_meant_read_as_a_tree() {
+        type Parse = fn(&str) -> Result<Vec<Report>, FeedError>;
+        let readsb: [(Parse, Parse); 3] = [
+            (parse_adsbfi, |b| feeds_value::parse_readsb(SourceId::AdsbFi, NowUnit::Millis, b)),
+            (parse_adsblol, |b| feeds_value::parse_readsb(SourceId::AdsbLol, NowUnit::Millis, b)),
+            (parse_flyitaly, |b| feeds_value::parse_readsb(SourceId::FlyItaly, NowUnit::Seconds, b)),
+        ];
+        // The recorded replies, each through every parser: a reply of the wrong feed is a
+        // reply of the wrong shape.
+        let recorded = [
+            "flyitaly.json",
+            "fra-adsbfi.json",
+            "fra-adsblol.json",
+            "fra-opensky.json",
+            "lon-adsbfi.json",
+            "lon-adsblol.json",
+            "world-opensky-300.json",
+        ];
+        let mut rows = 0;
+        for name in recorded {
+            let body = fixture(name);
+            for (stream, tree) in readsb {
+                let read = stream(&body);
+                assert_eq!(read, tree(&body), "{name}");
+                rows += read.map_or(0, |r| r.len());
+            }
+            let read = parse_opensky(&body);
+            assert_eq!(read, feeds_value::parse_opensky(&body), "{name}");
+            rows += read.map_or(0, |r| r.len());
+        }
+        // 8 + 25 from each of adsb.fi and adsb.lol, through three parsers; FlyItaly's 0 in
+        // seconds and its rows through the other two a long time old; 6 + 298 from OpenSky.
+        assert!(rows >= 3 * 66 + 304, "{rows}");
+
+        // Replies no feed sent.
+        let written = [
+            "",
+            "null",
+            "[]",
+            "{}",
+            r#"{"now": 1}"#,
+            r#"{"ac": []}"#,
+            r#"{"now": 1, "ac": null}"#,
+            r#"{"now": 1, "ac": 3, "aircraft": []}"#,
+            r#"{"now": 1, "aircraft": [], "ac": null}"#,
+            r#"{"ac": [{"hex": "4ca6fb", "lat": 1, "lon": 2, "seen_pos": 0.5}], "now": 5000}"#,
+            r#"{"now": 5000, "ac": [{"hex": "4ca6fb", "lat": 1, "lon": 2, "seen_pos": 0.5}], "ac": []}"#,
+            r#"{"now": "5000", "now": 5000, "ac": [{"hex": "4ca6fb", "hex": 1, "lat": 1, "lon": 2, "seen_pos": 0}]}"#,
+            r#"{"now": 5000, "ac": [{"hex": "4ca6fb", "lat": 1, "lat": 2, "lon": 2, "seen_pos": 0, "flight": "A\u0042C"}]}"#,
+            r#"{"now": 5000, "ac": [{"hex": "4ca6fb", "lat": 1, "lon": 2, "seen_pos": 0, "alt_baro": "ground", "alt_baro": 300}]}"#,
+            r#"{"now": 5000, "ac": [{"hex": "4ca6fb", "lat": 1, "lon": 2, "seen_pos": 0, "nac_p": 9.0, "type": 4}]}"#,
+            r#"{"now": 5000, "ac": [{"hex": "4ca6fb", "lat": 1, "lon": 2, "seen_pos": 1e400}]}"#,
+            // What is not kept is read as closely as what is.
+            r#"{"now": 5000, "total": 1e400, "ac": []}"#,
+            r#"{"now": 5000, "ac": [{"seen": 1e400}]}"#,
+            r#"{"now": 5000, "ac": [{"note": "\ud800"}]}"#,
+            r#"{"now": 5000, "ac": [], "\ud800": 1}"#,
+            r#"{"now": 5000, "ac": [[1e400]]}"#,
+            r#"{"now": 5000, "ac": [], "deep": {"a": [{"b": "\x"}]}}"#,
+            r#"{"time": 1, "states": [[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 1e400]]}"#,
+            r#"{"time": 1, "states": null}"#,
+            r#"{"states": null}"#,
+            r#"{"time": null}"#,
+            r#"{"states": [["4ca6fb", "RYR1 ", "IE", 1700000000, 1700000000, -6.2, 53.4, 300, true, 5, 90, 0, null, 310, "7000", false, 0]]}"#,
+            r#"{"states": [["4ca6fb", null, "IE", 1700000000.4], 4, ["4ca6fb", 1, 2, 3, 4, 5, 6, "7", 1, 9, 10, 11, 12, 13, 14, 15, -2, 17, 18]], "time": 2}"#,
+            r#"{"states": {"0": []}, "time": 2}"#,
+        ];
+        let mut errors = 0;
+        let mut same = |body: &str| {
+            for (stream, tree) in readsb {
+                assert_eq!(stream(body), tree(body), "{body}");
+            }
+            let read = parse_opensky(body);
+            assert_eq!(read, feeds_value::parse_opensky(body), "{body}");
+            errors += usize::from(read.is_err());
+            read.map_or(0, |r| r.len())
+        };
+        for body in written {
+            same(body);
+        }
+
+        // And 20,000 made of the fields the parsers read and of others, with every kind of
+        // value in every field.
+        let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+        let mut keys = READSB_KEYS.to_vec();
+        keys.extend(["hex", "lat", "lon", "seen_pos", "hex", "lat", "lon", "seen_pos", "seen", "messages"]);
+        let (mut readsb_rows, mut opensky_rows) = (0, 0);
+        for _ in 0..10_000 {
+            let body = reply(&mut rng, r#""now": 1795826660001"#, &["now", "ac", "ac", "aircraft", "total"], |rng| {
+                object(rng, r#""hex": "4ca6fb", "lat": 53.4, "lon": -6.2, "seen_pos": 1.5"#, &keys, 10)
+            });
+            readsb_rows += parse_adsbfi(&body).map_or(0, |r| r.len());
+            same(&body);
+            let body = reply(&mut rng, r#""time": 1795826660"#, &["states", "states", "time", "total"], |rng| {
+                // A state with a position, and then one field in six replaced.
+                let mut fields: Vec<&str> = r#""4ca6fb", "RYR1 ", "IE", 1795826650, 1795826655, -6.2, 53.4, 300, false, 150, 90, -3.2, null, 310, "7000", false, 0, 1"#.split(", ").collect();
+                fields.truncate(20 - rng.below(8));
+                for field in &mut fields {
+                    if rng.below(6) == 0 {
+                        *field = value(rng);
+                    }
+                }
+                format!("[{}]", fields.join(", "))
+            });
+            opensky_rows += same(&body);
+        }
+        // The made-up replies do reach every outcome: fixes, and errors of both kinds.
+        assert!(readsb_rows > 1_000 && opensky_rows > 1_000 && errors > 1_000, "{readsb_rows} {opensky_rows} {errors}");
+        println!("{readsb_rows} readsb fixes, {opensky_rows} OpenSky fixes, {errors} replies refused");
     }
 
     #[test]

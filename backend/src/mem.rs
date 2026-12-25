@@ -13,6 +13,7 @@ use serde::Serialize;
 
 static LIVE: AtomicUsize = AtomicUsize::new(0);
 static PEAK: AtomicUsize = AtomicUsize::new(0);
+static HIGH: AtomicUsize = AtomicUsize::new(0);
 static BLOCKS: AtomicUsize = AtomicUsize::new(0);
 
 /// The system allocator, counting the bytes asked of it. The allocator's own header on
@@ -22,6 +23,7 @@ pub struct Counting;
 fn grew(by: usize) {
     let live = LIVE.fetch_add(by, Relaxed) + by;
     PEAK.fetch_max(live, Relaxed);
+    HIGH.fetch_max(live, Relaxed);
 }
 
 // SAFETY: every call goes to `System` with the layout it was given, and the counters are
@@ -71,13 +73,20 @@ pub struct Heap {
     pub live_bytes: usize,
     /// The most `live_bytes` has been since `reset_peak`.
     pub peak_bytes: usize,
+    /// The most `live_bytes` has been since the start.
+    pub high_bytes: usize,
     /// Live blocks. Each costs the allocator a header besides, 4 to 8 bytes in dlmalloc on
     /// wasm32.
     pub blocks: usize,
 }
 
 pub fn heap() -> Heap {
-    Heap { live_bytes: LIVE.load(Relaxed), peak_bytes: PEAK.load(Relaxed), blocks: BLOCKS.load(Relaxed) }
+    Heap {
+        live_bytes: LIVE.load(Relaxed),
+        peak_bytes: PEAK.load(Relaxed),
+        high_bytes: HIGH.load(Relaxed),
+        blocks: BLOCKS.load(Relaxed),
+    }
 }
 
 /// Starts a new peak at what is held now.
@@ -121,10 +130,9 @@ pub struct Parts {
     pub source_fixes: usize,
     /// The served fix and what was decided about it.
     pub decisions: usize,
-    /// Callsign, registration, type and category, once per aircraft.
+    /// What a callsign, registration, type or category too long to sit in the aircraft
+    /// holds on the heap.
     pub names: usize,
-    /// The same four as each feed's fix and the served fix carry them.
-    pub fix_names: usize,
     /// The points of the open segments.
     pub track_points: usize,
     /// Room the open segments hold for points they do not have.
@@ -145,7 +153,6 @@ impl Parts {
             + self.source_fixes
             + self.decisions
             + self.names
-            + self.fix_names
             + self.track_points
             + self.track_slack
             + self.legs

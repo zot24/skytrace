@@ -61,6 +61,120 @@ impl SourceId {
     }
 }
 
+/// Some of the feeds, in tie-break order. One byte, where a list would be a block.
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub struct SourceSet(u8);
+
+impl SourceSet {
+    pub fn insert(&mut self, source: SourceId) {
+        self.0 |= 1 << source.index();
+    }
+
+    pub fn contains(self, source: SourceId) -> bool {
+        self.0 & (1 << source.index()) != 0
+    }
+
+    pub fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    pub fn len(self) -> usize {
+        self.0.count_ones() as usize
+    }
+
+    pub fn iter(self) -> impl Iterator<Item = SourceId> {
+        SourceId::ALL.into_iter().filter(move |s| self.contains(*s))
+    }
+}
+
+impl FromIterator<SourceId> for SourceSet {
+    fn from_iter<I: IntoIterator<Item = SourceId>>(sources: I) -> SourceSet {
+        let mut set = SourceSet::default();
+        sources.into_iter().for_each(|s| set.insert(s));
+        set
+    }
+}
+
+impl fmt::Debug for SourceSet {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_list().entries(self.iter()).finish()
+    }
+}
+
+/// At most one value for each feed, held in place and read in tie-break order.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct PerSource<T>([Option<T>; SourceId::COUNT]);
+
+impl<T: Copy> Default for PerSource<T> {
+    fn default() -> Self {
+        PerSource([None; SourceId::COUNT])
+    }
+}
+
+impl<T: Copy> PerSource<T> {
+    pub fn set(&mut self, source: SourceId, value: T) {
+        self.0[source.index()] = Some(value);
+    }
+
+    pub fn get(&self, source: SourceId) -> Option<T> {
+        self.0[source.index()]
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.iter().all(Option::is_none)
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (SourceId, T)> + '_ {
+        SourceId::ALL.into_iter().filter_map(|s| Some((s, self.get(s)?)))
+    }
+}
+
+impl<T: Copy> FromIterator<(SourceId, T)> for PerSource<T> {
+    fn from_iter<I: IntoIterator<Item = (SourceId, T)>>(values: I) -> Self {
+        let mut all = PerSource::default();
+        values.into_iter().for_each(|(s, v)| all.set(s, v));
+        all
+    }
+}
+
+/// The newest fix of each feed that has reported an aircraft, in tie-break order. Most
+/// aircraft are heard by one or two feeds of the four, so only those take room.
+#[derive(Clone, Debug, Default)]
+pub struct Latest(Vec<Fix>);
+
+impl Latest {
+    pub fn get(&self, source: SourceId) -> Option<&Fix> {
+        self.0.iter().find(|f| f.source == source)
+    }
+
+    /// Keeps `fix` as its feed's newest. False, and nothing kept, when the one held is as
+    /// new or newer.
+    pub fn put(&mut self, fix: Fix) -> bool {
+        match self.0.iter().position(|f| f.source >= fix.source) {
+            Some(i) if self.0[i].source == fix.source => {
+                if self.0[i].at_ms >= fix.at_ms {
+                    return false;
+                }
+                self.0[i] = fix;
+            }
+            place => {
+                self.0.reserve_exact(1);
+                self.0.insert(place.unwrap_or(self.0.len()), fix);
+            }
+        }
+        true
+    }
+
+    pub fn iter(&self) -> std::slice::Iter<'_, Fix> {
+        self.0.iter()
+    }
+
+    /// The bytes held on the heap.
+    pub fn heap_bytes(&self) -> usize {
+        self.0.capacity() * size_of::<Fix>()
+    }
+}
+
 impl serde::Serialize for SourceId {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         s.serialize_str(self.name())
@@ -113,8 +227,93 @@ impl FixKind {
     }
 }
 
-/// One position report from one feed.
-#[derive(Clone, PartialEq, Debug)]
+/// A short text an aircraft is named by: a callsign, a registration, a type code or a
+/// category. A tracker holds four for every aircraft and three for every leg, so up to
+/// `Text::INLINE` bytes live in the value itself, with no block on the heap. A callsign has
+/// at most 8 characters, and the longest registrations about 10. A longer text is kept
+/// whole, on the heap.
+#[derive(Clone)]
+pub struct Text(Repr);
+
+#[derive(Clone)]
+enum Repr {
+    Inline { len: u8, buf: [u8; Text::INLINE] },
+    Heap(Box<str>),
+}
+
+impl Text {
+    pub const INLINE: usize = 14;
+
+    pub fn new(s: &str) -> Text {
+        if s.len() <= Text::INLINE {
+            let mut buf = [0; Text::INLINE];
+            buf[..s.len()].copy_from_slice(s.as_bytes());
+            Text(Repr::Inline { len: s.len() as u8, buf })
+        } else {
+            Text(Repr::Heap(s.into()))
+        }
+    }
+
+    pub fn as_str(&self) -> &str {
+        match &self.0 {
+            // `new` copied these bytes from a `str` and cut nowhere.
+            Repr::Inline { len, buf } => std::str::from_utf8(&buf[..usize::from(*len)]).unwrap_or_default(),
+            Repr::Heap(s) => s,
+        }
+    }
+
+    /// The bytes held on the heap: none for a text that fits inline.
+    pub fn heap_bytes(&self) -> usize {
+        match &self.0 {
+            Repr::Inline { .. } => 0,
+            Repr::Heap(s) => s.len(),
+        }
+    }
+}
+
+impl std::ops::Deref for Text {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl From<&str> for Text {
+    fn from(s: &str) -> Text {
+        Text::new(s)
+    }
+}
+
+impl From<String> for Text {
+    fn from(s: String) -> Text {
+        Text::new(&s)
+    }
+}
+
+impl PartialEq for Text {
+    fn eq(&self, other: &Text) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+impl Eq for Text {}
+
+impl fmt::Debug for Text {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(self.as_str(), f)
+    }
+}
+
+impl serde::Serialize for Text {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(self.as_str())
+    }
+}
+
+/// One position report from one feed, without the names that came with it. A tracker holds
+/// one per feed and aircraft and the served one, so it is plain data: no pointer, no block.
+#[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Fix {
     pub source: SourceId,
     pub icao: Icao,
@@ -129,12 +328,40 @@ pub struct Fix {
     pub kind: FixKind,
     /// Estimated position uncertainty in metres.
     pub epu_m: f32,
-    pub callsign: Option<String>,
-    pub reg: Option<String>,
-    pub type_code: Option<String>,
-    /// The ADS-B emitter category, such as `A3` or `A7` for a rotorcraft.
-    pub category: Option<String>,
     pub tele: Telemetry,
+}
+
+/// A row of a feed's reply: a fix, and what the feed calls the aircraft. The tracker keeps
+/// the names once per aircraft, not with each feed's fix.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Report {
+    pub fix: Fix,
+    pub callsign: Option<Text>,
+    pub reg: Option<Text>,
+    pub type_code: Option<Text>,
+    /// The ADS-B emitter category, such as `A3` or `A7` for a rotorcraft.
+    pub category: Option<Text>,
+}
+
+impl From<Fix> for Report {
+    /// A fix that came with no name.
+    fn from(fix: Fix) -> Report {
+        Report { fix, callsign: None, reg: None, type_code: None, category: None }
+    }
+}
+
+impl std::ops::Deref for Report {
+    type Target = Fix;
+
+    fn deref(&self) -> &Fix {
+        &self.fix
+    }
+}
+
+impl std::ops::DerefMut for Report {
+    fn deref_mut(&mut self) -> &mut Fix {
+        &mut self.fix
+    }
 }
 
 /// A transponder code: four octal digits, held as the number they read as, so `7700` is
@@ -379,6 +606,76 @@ mod tests {
         assert_eq!(icao, Icao(0x45cf24));
         assert_eq!(icao.to_string(), "45cf24");
         assert_eq!(Icao(0xab).to_string(), "0000ab");
+    }
+
+    #[test]
+    fn a_text_is_the_same_text_inline_or_on_the_heap() {
+        for s in [
+            "",
+            "A3",
+            "RYR922",
+            "EI-DYX",
+            "Ñ-ÉÀ",
+            "12345678901234",
+            "123456789012345",
+            "a registration longer than any",
+        ] {
+            let t = Text::new(s);
+            assert_eq!((t.as_str(), &*t, t.len()), (s, s, s.len()));
+            assert_eq!(t.heap_bytes(), if s.len() <= Text::INLINE { 0 } else { s.len() });
+            assert_eq!(t, Text::from(s.to_string()));
+            assert_eq!(format!("{t:?}"), format!("{s:?}"));
+            assert_eq!(serde_json::to_string(&t).unwrap(), serde_json::to_string(s).unwrap());
+        }
+        assert_ne!(Text::new("A3"), Text::new("A30"));
+        assert_eq!(Some(Text::new("B738")).as_deref(), Some("B738"));
+        // Four of them and a fix are what a feed's row is, and none of it needs a block.
+        assert!(size_of::<Option<Text>>() <= 24);
+    }
+
+    #[test]
+    fn the_newest_fix_of_each_feed_is_kept_in_tie_break_order_with_no_room_to_spare() {
+        let fix = |source: SourceId, at_ms: i64| Fix {
+            source,
+            icao: Icao(1),
+            at_ms,
+            lat: 0.0,
+            lon: 0.0,
+            alt_ft: None,
+            ground: false,
+            gs_kt: None,
+            track_deg: None,
+            kind: FixKind::Adsb,
+            epu_m: 10.0,
+            tele: Telemetry::default(),
+        };
+        let mut latest = Latest::default();
+        assert_eq!((latest.iter().count(), latest.heap_bytes()), (0, 0));
+        assert!(latest.put(fix(SourceId::AdsbLol, 10)));
+        assert!(latest.put(fix(SourceId::OpenSky, 5)));
+        assert!(latest.put(fix(SourceId::FlyItaly, 7)));
+        // As new or older: the one held stays.
+        assert!(!latest.put(fix(SourceId::AdsbLol, 10)));
+        assert!(!latest.put(fix(SourceId::AdsbLol, 9)));
+        assert!(latest.put(fix(SourceId::AdsbLol, 11)));
+        let held: Vec<(SourceId, i64)> = latest.iter().map(|f| (f.source, f.at_ms)).collect();
+        assert_eq!(held, [(SourceId::OpenSky, 5), (SourceId::AdsbLol, 11), (SourceId::FlyItaly, 7)]);
+        assert_eq!(latest.get(SourceId::AdsbLol).map(|f| f.at_ms), Some(11));
+        assert_eq!(latest.get(SourceId::AdsbFi), None);
+        assert_eq!(latest.heap_bytes(), 3 * size_of::<Fix>());
+    }
+
+    #[test]
+    fn a_set_of_feeds_and_a_value_per_feed_read_in_tie_break_order() {
+        let set: SourceSet = [SourceId::FlyItaly, SourceId::OpenSky, SourceId::FlyItaly].into_iter().collect();
+        assert_eq!(set.iter().collect::<Vec<_>>(), [SourceId::OpenSky, SourceId::FlyItaly]);
+        assert_eq!((set.len(), set.is_empty(), set.contains(SourceId::AdsbFi)), (2, false, false));
+        assert_eq!(format!("{set:?}"), "[OpenSky, FlyItaly]");
+        assert!(SourceSet::default().is_empty());
+        let each: PerSource<f32> = [(SourceId::AdsbLol, 2.5), (SourceId::OpenSky, 1.0)].into_iter().collect();
+        assert_eq!(each.iter().collect::<Vec<_>>(), [(SourceId::OpenSky, 1.0), (SourceId::AdsbLol, 2.5)]);
+        assert_eq!((each.get(SourceId::AdsbLol), each.get(SourceId::AdsbFi)), (Some(2.5), None));
+        assert!(PerSource::<f32>::default().is_empty() && !each.is_empty());
     }
 
     #[test]

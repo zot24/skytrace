@@ -464,7 +464,16 @@ fn is_live(c: &Craft, now_ms: i64) -> bool {
     c.served().is_some_and(|f| f.at_ms >= now_ms - LIVE_MAX_AGE_MS)
 }
 
-pub fn aircraft(t: &Tracker, boxes: &[Bbox], now_ms: i64) -> Value {
+/// The reply of `/v1/aircraft`, written out row by row. With no bbox it is every live
+/// aircraft, 6.5 MB for 20,000, and as a `Value` it took about 50 MB to build.
+#[derive(Serialize)]
+pub struct AircraftList<'a> {
+    now_ms: i64,
+    count: usize,
+    aircraft: Vec<LiveRow<'a>>,
+}
+
+pub fn aircraft_list<'a>(t: &'a Tracker, boxes: &[Bbox], now_ms: i64) -> AircraftList<'a> {
     let mut rows: Vec<LiveRow> = t
         .crafts()
         .filter(|c| is_live(c, now_ms))
@@ -472,7 +481,12 @@ pub fn aircraft(t: &Tracker, boxes: &[Bbox], now_ms: i64) -> Value {
         .filter(|r| inside(boxes, r.lat, r.lon))
         .collect();
     rows.sort_unstable_by_key(|r| r.icao);
-    json!({ "now_ms": now_ms, "count": rows.len(), "aircraft": rows })
+    AircraftList { now_ms, count: rows.len(), aircraft: rows }
+}
+
+/// `aircraft_list` as a `Value`, for what reads the reply and does not send it.
+pub fn aircraft(t: &Tracker, boxes: &[Bbox], now_ms: i64) -> Value {
+    json!(aircraft_list(t, boxes, now_ms))
 }
 
 /// Every live aircraft, anywhere, that declares an emergency: squawk 7500, 7600 or 7700,
@@ -595,14 +609,11 @@ pub fn one(t: &Tracker, icao: Icao, stays: &[StayRow], now_ms: i64) -> Option<Va
             let d = c.decision.as_ref();
             c.latest
                 .iter()
-                .flatten()
                 .map(|f| {
                     let mut v = fix_json(f, now_ms);
                     v["src"] = json!(f.source);
-                    v["deviation_m"] = json!(
-                        d.and_then(|d| d.deviations.iter().find(|(s, _)| *s == f.source)).map(|(_, m)| round1(*m))
-                    );
-                    v["outlier"] = json!(d.is_some_and(|d| d.outliers.contains(&f.source)));
+                    v["deviation_m"] = json!(d.and_then(|d| d.deviations.get(f.source)).map(round1));
+                    v["outlier"] = json!(d.is_some_and(|d| d.outliers.contains(f.source)));
                     v
                 })
                 .collect()
@@ -1374,6 +1385,7 @@ pub fn stats(t: &Tracker, now_ms: i64) -> Value {
 mod tests {
     use super::*;
     use crate::feeds::parse_adsbfi;
+    use crate::model::Report;
 
     fn q(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
         pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
@@ -1444,6 +1456,8 @@ mod tests {
         t.ingest(parse_adsbfi(&body).unwrap(), now);
         t.settle(now);
         let all = aircraft(&t, &[WORLD], now);
+        // The reply as it is sent, written without the tree, is the tree's text.
+        assert_eq!(serde_json::to_string(&aircraft_list(&t, &[WORLD], now)).unwrap(), all.to_string());
         assert_eq!(all["count"], 25);
         let heathrow = aircraft(&t, &parse_bbox(Some("-0.5,51.45,-0.4,51.5")).unwrap(), now);
         let row = heathrow["aircraft"].as_array().unwrap().iter().find(|r| r["icao"] == "40649f").unwrap();
@@ -1909,23 +1923,25 @@ mod tests {
         assert_eq!((r.lat, r.lon, r.alt_ft, r.callsign.as_str()), (51.4745, -0.4803, 0.0, "BAW5GU"));
         assert_eq!((r.seen_pos, r.parked_since), (((now - t0 - MIN) / 1000) as f64, t0));
 
-        let fix = |at_ms: i64, gs: f32| Fix {
-            source: SourceId::AdsbFi,
-            icao: Icao(0x40649f),
-            at_ms,
-            lat: 51.4745,
-            lon: -0.4803,
-            alt_ft: None,
-            ground: true,
-            gs_kt: Some(gs),
-            track_deg: Some(270.0),
-            kind: crate::model::FixKind::Adsb,
-            epu_m: 10.0,
+        let fix = |at_ms: i64, gs: f32| Report {
+            fix: Fix {
+                source: SourceId::AdsbFi,
+                icao: Icao(0x40649f),
+                at_ms,
+                lat: 51.4745,
+                lon: -0.4803,
+                alt_ft: None,
+                ground: true,
+                gs_kt: Some(gs),
+                track_deg: Some(270.0),
+                kind: crate::model::FixKind::Adsb,
+                epu_m: 10.0,
+                tele: crate::model::Telemetry::default(),
+            },
             callsign: Some("BAW5GU".into()),
             reg: Some("G-EUYK".into()),
             type_code: Some("A320".into()),
             category: Some("A3".into()),
-            tele: crate::model::Telemetry::default(),
         };
         // The transponder comes on at the stand: one live row, without `parked_since`.
         t.ingest(vec![fix(now, 0.0)], now);
@@ -2123,23 +2139,22 @@ mod tests {
         assert_eq!((&row["state"], &row["alt_ft"], row["age_s"].as_f64()), (&json!("quiet"), &json!(250), Some(240.5)));
         assert!(!row.as_object().unwrap().contains_key("parked_since_ms"));
         // A live aircraft comes before a parked one with the same match.
-        let fix = Fix {
-            source: SourceId::AdsbFi,
-            icao: Icao(0x4ca000),
-            at_ms: later,
-            lat: 53.0,
-            lon: -6.0,
-            alt_ft: Some(30_000),
-            ground: false,
-            gs_kt: Some(450.0),
-            track_deg: Some(90.0),
-            kind: crate::model::FixKind::Adsb,
-            epu_m: 10.0,
+        let fix = Report {
             callsign: Some("BAW5GU".into()),
-            reg: None,
-            type_code: None,
-            category: None,
-            tele: crate::model::Telemetry::default(),
+            ..Report::from(Fix {
+                source: SourceId::AdsbFi,
+                icao: Icao(0x4ca000),
+                at_ms: later,
+                lat: 53.0,
+                lon: -6.0,
+                alt_ft: Some(30_000),
+                ground: false,
+                gs_kt: Some(450.0),
+                track_deg: Some(90.0),
+                kind: crate::model::FixKind::Adsb,
+                epu_m: 10.0,
+                tele: crate::model::Telemetry::default(),
+            })
         };
         t.ingest(vec![fix], later);
         t.settle(later);
@@ -2187,24 +2202,26 @@ mod tests {
         let t0 = 1_800_000_000_000;
         let mut t = Tracker::new();
         let codes = ["RYR", "EZY", "BAW", "IBE", "DAL", "AAL", "UAL", "SWA", "DLH", "AFR"];
-        let fixes: Vec<Fix> = (0..13_000u32)
-            .map(|i| Fix {
-                source: SourceId::AdsbFi,
-                icao: Icao(0x100000 + i),
-                at_ms: t0,
-                lat: f64::from(i % 160) - 80.0,
-                lon: f64::from(i % 360) - 180.0,
-                alt_ft: Some(30_000),
-                ground: false,
-                gs_kt: Some(450.0),
-                track_deg: Some(90.0),
-                kind: crate::model::FixKind::Adsb,
-                epu_m: 10.0,
-                callsign: Some(format!("{}{}", codes[i as usize % codes.len()], i % 9_000)),
-                reg: Some(format!("N{}AB", i)),
+        let fixes: Vec<Report> = (0..13_000u32)
+            .map(|i| Report {
+                fix: Fix {
+                    source: SourceId::AdsbFi,
+                    icao: Icao(0x100000 + i),
+                    at_ms: t0,
+                    lat: f64::from(i % 160) - 80.0,
+                    lon: f64::from(i % 360) - 180.0,
+                    alt_ft: Some(30_000),
+                    ground: false,
+                    gs_kt: Some(450.0),
+                    track_deg: Some(90.0),
+                    kind: crate::model::FixKind::Adsb,
+                    epu_m: 10.0,
+                    tele: crate::model::Telemetry::default(),
+                },
+                callsign: Some(format!("{}{}", codes[i as usize % codes.len()], i % 9_000).into()),
+                reg: Some(format!("N{}AB", i).into()),
                 type_code: Some("B738".into()),
                 category: Some("A3".into()),
-                tele: crate::model::Telemetry::default(),
             })
             .collect();
         t.ingest(fixes, t0);

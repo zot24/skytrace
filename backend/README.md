@@ -371,12 +371,47 @@ What it measured on 25 December 2026, with workerd 1.20261127.1 on one machine, 
 
 - The scripted hour: 57 ticks with 4 aircraft wrote 95 rows, 1.67 a tick and at most 4, 8 of them leg writes. One row every tick is adsb.fi's `source_hours`, and one more every third tick is adsb.lol's.
 - 20,000 aircraft seen for the first time, 15,033 of them in the air, wrote 30,074 rows: a leg and its callsign index entry each. The next ticks wrote 1 row each, until the 2,470 standing aircraft opened their stays in one tick after 5 minutes.
-- A tick that parses one 7.3 MB reply with all 20,000 took 165 to 190 ms in the Worker.
-- With 20,000 aircraft live, the median of 25 requests: `/v1/aircraft` for the whole world 104 ms for 6.6 MB, for Europe 10 ms, for a 2° box 7 ms, `/v2/point` at 250 nm 4 ms, `/v1/stationary` for the world 8 ms, `/v1/emergencies` 4 ms, `/v1/airports/LHR/board` 3 ms, `/v1/search` 1 to 2 ms, `/v1/stats` 1 ms, and the routes of one aircraft under 1 ms.
-- Memory: the Worker's wasm memory was 1.9 MB empty and 89 MB once it held the 20,000 aircraft, taken in 2,500 at a time. That is about 4.4 KB an aircraft, all of its state together. It is the first measurement in the Worker: the figures under [Cost](#cost) and [Known limits](#known-limits) are estimates of parts of it. Parsing a whole 7.3 MB reply took it to 157 MB, and wasm memory never shrinks. The workerd process was 77 MB, 192 MB and 425 MB resident at those three points. Cloudflare allows a Durable Object 128 MB. The self-hosted workerd sets no limit.
-- A restart with 15,033 legs in the air had them back 170 ms after the process started.
+- A tick that parses one 7.3 MB reply with all 20,000 took 74 to 92 ms in the Worker. It took 165 to 190 ms when the reply was read into a tree first.
+- With 20,000 aircraft live, the median of 25 requests: `/v1/aircraft` for the whole world 64 ms for 6.6 MB, for Europe 11 ms, for a 2° box 10 ms, `/v2/point` at 250 nm 8 ms, `/v1/stationary` for the world 13 ms, `/v1/emergencies` 7 ms, `/v1/airports/LHR/board` 6 ms, `/v1/search` 4 to 5 ms, `/v1/stats` 3 ms, and the routes of one aircraft under 2 ms. The machine was busier than on the first run, so only the world list, which is now written out without a tree, can be compared: it took 104 ms then, and 233 ms in a run on the same day as this one.
+- Memory: see [Memory](#memory). The Worker's wasm memory was 1.9 MB empty, 21.4 MB once it held the 20,000 aircraft, and 51.6 MB after six ticks of whole replies and every route. Before the cuts described there it was 89 MB and 157 MB. The workerd process was 80 MB, 136 MB and 360 MB resident at those three points. Cloudflare allows a Durable Object 128 MB. The self-hosted workerd sets no limit.
+- A restart with 15,033 legs in the air had them back 215 ms after the process started.
 - The 15 minutes down showed a bug, since fixed: a leg found on the ground after a silence counted the unheard stretch twice, 168.3 km for the 86.7 km from Gatwick to Stansted.
 - The flight that was in the air across the restart kept its leg, take-off and origin. Its track began at the first fix after the restart, 13 minutes into the flight, and its highest altitude read 10,500 ft where it had cruised at 14,000. Both are the limits described under [Known limits](#known-limits).
+
+### Memory
+
+The replay build counts every byte its allocator holds and the most it held, and walks the tracker to say which part of an aircraft the bytes are. `GET /replay/stats` returns both and the load test prints them, so the figures below can be taken again with `node e2e/run.mjs`. The parts add up to what the allocator counts to within 2%.
+
+With 20,000 aircraft, each heard by one feed, 15,033 of them in the air:
+
+| | before | after |
+|---|---|---|
+| Held by the allocator, an aircraft, seen once | 2,520 bytes | 861 bytes |
+| The same after 6 ticks, with 6 track points each | 2,785 bytes | 1,127 bytes |
+| wasm memory holding them | 89.1 MB | 21.4 MB |
+| The most a tick held above what it began with, parsing a 7.3 MB reply | 76.7 MB | 6.8 MB |
+| The most held in that tick, the reply's text included | 136.7 MB | 35.1 MB |
+| wasm memory after six such ticks and every route | 157.0 MB | 51.6 MB |
+| Blocks on the heap | 302,714 | 72,648 |
+
+Where the 2,520 bytes were, and what was done:
+
+| Part | before | after | What changed |
+|---|---|---|---|
+| Room in the table of aircraft for aircraft it does not hold | 798 | 7 | The table held each aircraft in place, 1,240 bytes, and a hash table keeps up to half its room free and doubles. It now holds a pointer to each. |
+| The newest fix of each feed | 768 | 144 | Four places of 192 bytes for the four feeds, used or not. Now a list of the feeds that reported the aircraft: 144 bytes for each. |
+| The aircraft itself | 256 | 280 | Callsign, registration, type and category were four blocks on the heap, and are held in place up to 14 bytes each. |
+| The served fix and its decision | 224 | 192 | The outliers and the deviations were two lists on the heap when two feeds reported, and are a byte and four numbers in place. |
+| The same names again in every fix | 38 | 0 | A fix no longer carries names. A row of a reply does, and the tracker keeps them once. |
+| Legs | 169 | 168 | Three names a leg, held in place. |
+| Room in the table of legs | 186 | 9 | A pointer to each leg, as for the aircraft. |
+| Track points of the open segment, 40 bytes each | 35 | 35 | Not changed. After 6 ticks it is 210, and 70 of room. |
+
+Nothing the routes return changed: no field was dropped, and no number is held in fewer bits. An aircraft heard by more feeds takes 144 bytes for each further feed, so the live figure will be above 861. It has not been measured with several feeds.
+
+A reply used to be read into a `serde_json::Value` tree and the fields looked up in it, which held about 10 times the reply's size until the parse ended. The parsers now read the reply as a stream and make each row's fix as they pass it. `feeds_value.rs` keeps the first parsers, for the tests only, and a test holds the two to the same result on the 7 recorded replies and on 20,000 made-up ones with fields missing, doubled, out of range and of the wrong type, the refused replies and their error text included. `/v1/aircraft` built its reply as a tree too, about 50 MB for the whole world, and writes it out row by row now, byte for byte the same.
+
+The 51.6 MB is more than a deployed Worker would reach: the replay route holds the request's text and the reply inside it, about 15 MB together, and a deployed tick holds the reply once. At the 32,000 aircraft the live backend tracks, the same arithmetic gives about 36 MB held and 11 MB more in a tick that parsed them all in one reply. That is inferred from these figures and not measured.
 
 ### Upgrade and rollback
 
@@ -388,7 +423,7 @@ What it measured on 25 December 2026, with workerd 1.20261127.1 on one machine, 
 
 What a rollback loses: the legs and the `reg`, `type` and `category` of the stays opened while the older code runs, and `flights` rows are not purged meanwhile. What the test cannot show: the live database's size. `ALTER TABLE … ADD COLUMN` with a default changes the schema and rewrites no row, so it does not depend on the row count, but it was run here on a table of 2 rows.
 
-The first tick after the first deployment opens a leg for every aircraft in the air. With 8,000 in the air, all in one reply, that tick wrote 16,001 rows and took 320 to 450 ms in the Worker, where the next ticks with the same reply took 120 to 160 ms. So the legs are not spread over several ticks: it would save about 0.3 s once, and until its turn came a leg would be missing from `/v1/callsign/{callsign}/flights`, which reads the rows, and from memory after a restart. In production the fixes arrive over 45 calls, so the writes are already spread over the tick.
+The first tick after the first deployment opens a leg for every aircraft in the air. With 8,000 in the air, all in one reply, that tick wrote 16,001 rows and took 100 to 120 ms in the Worker, where the next ticks with the same reply took 22 to 31 ms. So the legs are not spread over several ticks: it would save about 0.1 s once, and until its turn came a leg would be missing from `/v1/callsign/{callsign}/flights`, which reads the rows, and from memory after a restart. In production the fixes arrive over 45 calls, so the writes are already spread over the tick.
 
 ## How one fix is chosen
 
@@ -564,7 +599,7 @@ The other meters are small at this size:
 - Duration: the object stays in memory all month. At 128 MB that is about 332,000 GB-s.
 - Storage: about 16 million segment rows and 13 GB for the 30 days kept. On 1,581 adsb.lol traces of 2026-11-27, fed one fix a minute, an airborne hour took 2.87 rows, 29 points, 1,475 bytes of JSON, and 2.3 KB of SQLite after `VACUUM`. SQLite takes more than the JSON because the 6% of rows over about 1 KB spill into overflow pages. 8,000 aircraft in the air for 30 days are 5.8 million airborne hours. 13 GB is more than the 10 GB that one Durable Object may store. `stays` keeps closed stays for 30 days, so at about 3 million stays a month it levels off near 3 million small rows.
 - Rows read: each start also scans `flights` twice, about 3 million rows each time. 25 billion rows read a month are included.
-- Memory for the legs: every aircraft's latest and about 12 hours of earlier ones, perhaps 60,000 at about 250 bytes, so about 15 MB. That is an estimate from the field sizes and has not been measured in the Worker.
+- Memory for the legs: every aircraft's latest and about 12 hours of earlier ones, perhaps 60,000. A leg is 216 bytes and its place in the table 9, as measured with 15,033 legs under [Memory](#memory), so about 14 MB. The count is an estimate.
 - The Worker's size: the release `.wasm` grew from 1,952,328 to 2,261,129 bytes, and from 521,397 to 630,278 gzipped, before `wasm-opt`. The airports table is 134,256 bytes of that, 69,869 gzipped. With names and cities it would have been 182,000 bytes more.
 - Rows read: the daily purge scans `segments` and `stays` once each, and each start scans `stays` for open rows. 30 days of stays are about 3 million rows, so a start reads well under a cent's worth. An index on open stays would save that read but add two written rows to every stay, about 6 million a month, which costs more.
 
@@ -586,7 +621,7 @@ Check Cloudflare's current Durable Objects pricing before you rely on these numb
 - The air/ground bit decides everything. An aircraft that never reports itself on the ground lands only by silence, and one that reports itself on the ground in flight under 200 kt ends its leg there.
 - A leg in the air at a restart keeps its take-off and origin when the backend was down for at most 10 minutes. How long it was down is taken from the newest fix of the stored legs, because a leg opens or closes every few seconds. After a longer stop, a leg goes on only if the aircraft is far enough from where its row was last written, which is usually the take-off, so a hold, a circuit or an out-and-back flight becomes two legs, the first closed as landed with no landing time. An aircraft first heard on the ground within those 10 minutes landed at that fix. Its track has a hole, because the open segment is lost, its distance bridges the hole with a straight line, and its highest altitude may be too low. `flights.today` counts from the first start with this code.
 - Legs closed for silence are taken up again only within 12 hours and only while the backend keeps running or restarts with the row marked `lost`. A leg closed as landed by an airport that then flies on after a restart becomes two legs.
-- The reported fields of each fix are held in memory, about 84 bytes a fix and up to five fixes an aircraft. That is an estimate from the field sizes, about 8 MB for 23,000 aircraft, and it has not been measured in the Worker.
+- The reported fields of each fix are held in memory, 84 bytes of the 144 a fix takes, for each feed that reported the aircraft and for the served fix. [Memory](#memory) has the measurement.
 - `/v1/emergencies` trusts the squawk and status the feeds relay. It does not filter test codes on the ground or a code received garbled.
 - The error model's age terms are guesses. Two old fixes that dead-reckon the same old track can agree with each other and outvote a fresh one. Polling the followers' circles right after adsb.fi's avoids the case where it was common.
 - `segments.points` is a few hundred bytes of JSON. SQLite suggests rowid tables for rows that large, but a `WITHOUT ROWID` table writes one row per upsert instead of two.

@@ -496,10 +496,6 @@ mod tests {
                 track_deg: None,
                 kind: FixKind::Adsb,
                 epu_m: 10.0,
-                callsign: None,
-                reg: None,
-                type_code: None,
-                category: None,
                 tele: crate::model::Telemetry::default(),
             }
         }
@@ -1101,7 +1097,7 @@ mod tests {
             cluster(&mut planes, 1, (unit() * 160.0 - 80.0, unit() * 360.0 - 180.0), EVERY_FEED);
         }
         let mut t = Tracker::new();
-        t.ingest(planes.iter().map(|p| p.fix(SourceId::OpenSky, T0 - 30_000)).collect(), T0);
+        t.ingest(planes.iter().map(|p| p.fix(SourceId::OpenSky, T0 - 30_000)), T0);
         t.settle(T0);
         // The most views kept, each as wide as counts.
         for _ in 0..2_000 {

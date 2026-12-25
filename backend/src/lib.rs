@@ -7,6 +7,8 @@ pub mod aim;
 pub mod airports;
 pub mod api;
 pub mod feeds;
+#[cfg(test)]
+mod feeds_value;
 pub mod flight;
 pub mod fuse;
 #[cfg(any(test, feature = "replay"))]

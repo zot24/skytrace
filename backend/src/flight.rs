@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 
 use crate::airports::{self, AirportId};
-use crate::model::{Fix, Icao, distance_m};
+use crate::model::{Fix, Icao, Text, distance_m};
 use crate::tracker::Write;
 
 const HOUR_MS: i64 = 3_600_000;
@@ -144,9 +144,9 @@ pub struct Flight {
     /// The first fix of the leg: the last one on the ground when the take-off was
     /// observed, or else the first one in the air.
     pub started_ms: i64,
-    pub callsign: Option<String>,
-    pub reg: Option<String>,
-    pub type_code: Option<String>,
+    pub callsign: Option<Text>,
+    pub reg: Option<Text>,
+    pub type_code: Option<Text>,
     /// The first fix in the air, set only when the take-off was observed: the aircraft was
     /// heard on the ground at most `GAP_MS` before.
     pub takeoff_ms: Option<i64>,
@@ -203,9 +203,9 @@ impl Flight {
         FlightRow {
             icao: i64::from(self.icao.0),
             started_ms: self.started_ms,
-            callsign: self.callsign.clone(),
-            reg: self.reg.clone(),
-            type_code: self.type_code.clone(),
+            callsign: self.callsign.as_deref().map(str::to_string),
+            reg: self.reg.as_deref().map(str::to_string),
+            type_code: self.type_code.as_deref().map(str::to_string),
             takeoff_ms: self.takeoff_ms,
             landed_ms: self.landed_ms,
             status: self.status.code(),
@@ -229,9 +229,9 @@ impl Flight {
         Some(Flight {
             icao: Icao(u32::try_from(r.icao).ok()?),
             started_ms: r.started_ms,
-            callsign: r.callsign,
-            reg: r.reg,
-            type_code: r.type_code,
+            callsign: r.callsign.map(Text::from),
+            reg: r.reg.map(Text::from),
+            type_code: r.type_code.map(Text::from),
             takeoff_ms: r.takeoff_ms,
             landed_ms: r.landed_ms,
             status,
@@ -276,9 +276,9 @@ impl Flight {
         let mut flight = Flight {
             icao: fix.icao,
             started_ms: at_ms,
-            callsign: who.callsign.map(str::to_string),
-            reg: who.reg.map(str::to_string),
-            type_code: who.type_code.map(str::to_string),
+            callsign: who.callsign.map(Text::new),
+            reg: who.reg.map(Text::new),
+            type_code: who.type_code.map(Text::new),
             takeoff_ms: seen.map(|_| fix.at_ms),
             landed_ms: None,
             status: Status::Airborne,
@@ -347,13 +347,13 @@ impl Flight {
     /// Takes the aircraft's names.
     fn name(&mut self, who: &Who) {
         if self.reg.is_none() {
-            self.reg = who.reg.map(str::to_string);
+            self.reg = who.reg.map(Text::new);
         }
         if self.type_code.is_none() {
-            self.type_code = who.type_code.map(str::to_string);
+            self.type_code = who.type_code.map(Text::new);
         }
         if who.callsign.is_some() && who.callsign != self.callsign.as_deref() {
-            self.callsign = who.callsign.map(str::to_string);
+            self.callsign = who.callsign.map(Text::new);
             self.renamed = true;
         }
     }
@@ -411,7 +411,9 @@ fn low_airport(lat: f64, lon: f64, alt_ft: Option<i32>) -> Option<(AirportId, f6
 /// last `RECENT_MS` and have an airport, for the boards.
 #[derive(Clone, Debug, Default)]
 pub struct Flights {
-    current: HashMap<Icao, Flight>,
+    /// Each leg in a block of its own, so the room the table keeps spare is room for
+    /// pointers.
+    current: HashMap<Icao, Box<Flight>>,
     past: Vec<Flight>,
     /// The UTC day `opened` counts.
     day: i64,
@@ -424,12 +426,12 @@ pub struct Flights {
 impl Flights {
     /// The latest leg of an aircraft, if it is airborne or ended in the last `RECENT_MS`.
     pub fn latest(&self, icao: Icao) -> Option<&Flight> {
-        self.current.get(&icao)
+        self.current.get(&icao).map(|f| &**f)
     }
 
     /// Every leg held, in no order.
     pub fn all(&self) -> impl Iterator<Item = &Flight> {
-        self.current.values().chain(&self.past)
+        self.current.values().map(|f| &**f).chain(&self.past)
     }
 
     /// Legs that started in the UTC day of `now_ms`.
@@ -534,10 +536,10 @@ impl Flights {
                 let mut flight = Flight::open(who, ground, fix);
                 out.push(flight.write());
                 self.count_opened(flight.started_ms);
-                if let Some(old) = self.current.insert(fix.icao, flight)
+                if let Some(old) = self.current.insert(fix.icao, Box::new(flight))
                     && (old.origin.is_some() || old.dest.is_some())
                 {
-                    self.past.push(old);
+                    self.past.push(*old);
                 }
             }
             Act::GoOn { .. } | Act::New => {}
@@ -565,12 +567,12 @@ impl Flights {
     #[cfg(any(test, feature = "replay"))]
     pub(crate) fn memory(&self) -> (usize, usize, usize) {
         let names = |f: &Flight| {
-            [&f.callsign, &f.reg, &f.type_code].iter().map(|s| s.as_ref().map_or(0, String::capacity)).sum::<usize>()
+            [&f.callsign, &f.reg, &f.type_code].iter().map(|s| s.as_ref().map_or(0, Text::heap_bytes)).sum::<usize>()
         };
-        let entry = size_of::<(Icao, Flight)>();
+        let entry = size_of::<(Icao, Box<Flight>)>();
         let table = crate::mem::table_bytes(self.current.capacity(), entry);
-        let held = self.current.len() * entry + self.past.len() * size_of::<Flight>();
-        let room = table + self.past.capacity() * size_of::<Flight>();
+        let held = self.current.len() * (entry + size_of::<Flight>()) + self.past.len() * size_of::<Flight>();
+        let room = table + (self.current.len() + self.past.capacity()) * size_of::<Flight>();
         (self.current.len() + self.past.len(), held + self.all().map(names).sum::<usize>(), room - held)
     }
 
@@ -578,7 +580,7 @@ impl Flights {
     /// `RECENT_MS` ago. Call once per tick.
     pub fn sweep(&mut self, now_ms: i64, out: &mut Vec<Write>) {
         let silent = |f: &&mut Flight| f.status == Status::Airborne && now_ms - f.heard_ms >= LOST_MS;
-        let mut lost: Vec<&mut Flight> = self.current.values_mut().filter(silent).collect();
+        let mut lost: Vec<&mut Flight> = self.current.values_mut().map(|f| &mut **f).filter(silent).collect();
         lost.sort_unstable_by_key(|f| f.icao);
         for f in lost {
             f.dest = f.low_destination();
@@ -602,13 +604,13 @@ impl Flights {
             if f.status != Status::Airborne && now_ms - f.last_ms > RECENT_MS {
                 continue;
             }
-            if let Some(mut old) = self.current.insert(f.icao, f) {
+            if let Some(mut old) = self.current.insert(f.icao, Box::new(f)) {
                 // Only an aircraft's latest leg can still be in the air.
                 if old.status == Status::Airborne {
                     old.status = Status::Lost;
                 }
                 if old.origin.is_some() || old.dest.is_some() {
-                    self.past.push(old);
+                    self.past.push(*old);
                 }
             }
         }
@@ -618,7 +620,7 @@ impl Flights {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::model::{FixKind, SourceId, Telemetry};
+    use crate::model::{FixKind, Report, SourceId, Telemetry, Text};
     use crate::store::{self, testing};
     use crate::tracker::{StayRow, Tracker};
 
@@ -631,24 +633,26 @@ pub(crate) mod tests {
     pub(crate) const TRIP_MIN: i64 = 125;
 
     /// A fix in the air at `alt_ft`, or on the ground when it is `None`.
-    pub(crate) fn fix(at_ms: i64, at: (f64, f64), alt_ft: Option<i32>, gs_kt: f32) -> Fix {
-        Fix {
-            source: SourceId::AdsbFi,
-            icao: ICAO,
-            at_ms,
-            lat: at.0,
-            lon: at.1,
-            alt_ft,
-            ground: alt_ft.is_none(),
-            gs_kt: Some(gs_kt),
-            track_deg: Some(160.0),
-            kind: FixKind::Adsb,
-            epu_m: 10.0,
+    pub(crate) fn fix(at_ms: i64, at: (f64, f64), alt_ft: Option<i32>, gs_kt: f32) -> Report {
+        Report {
+            fix: Fix {
+                source: SourceId::AdsbFi,
+                icao: ICAO,
+                at_ms,
+                lat: at.0,
+                lon: at.1,
+                alt_ft,
+                ground: alt_ft.is_none(),
+                gs_kt: Some(gs_kt),
+                track_deg: Some(160.0),
+                kind: FixKind::Adsb,
+                epu_m: 10.0,
+                tele: Telemetry::default(),
+            },
             callsign: Some("RYR922".into()),
             reg: Some("EI-DYX".into()),
             type_code: Some("B738".into()),
             category: Some("A3".into()),
-            tele: Telemetry::default(),
         }
     }
 
@@ -666,7 +670,7 @@ pub(crate) mod tests {
             Sim { t: Tracker::new(), writes: Vec::new() }
         }
 
-        pub(crate) fn feed(&mut self, f: Fix) {
+        pub(crate) fn feed(&mut self, f: Report) {
             let now = f.at_ms + 1_000;
             self.t.ingest(vec![f], now);
             self.writes.extend(self.t.settle(now));
@@ -740,6 +744,10 @@ pub(crate) mod tests {
 
     fn name(s: &str) -> Option<String> {
         Some(s.to_string())
+    }
+
+    fn text(s: &str) -> Option<Text> {
+        Some(Text::new(s))
     }
 
     #[test]
@@ -848,7 +856,9 @@ pub(crate) mod tests {
         let first = |at: (f64, f64), alt_ft: i32, rate_fpm: Option<i16>| {
             let mut sim = Sim::new();
             let tele = Telemetry { baro_rate_fpm: rate_fpm, ..Telemetry::default() };
-            sim.feed(Fix { tele, ..fix(T0, at, Some(alt_ft), 180.0) });
+            let mut f = fix(T0, at, Some(alt_ft), 180.0);
+            f.tele = tele;
+            sim.feed(f);
             sim.rows()
         };
         // Climbing through 2,500 ft, 4 km from Heathrow: first seen there, take-off not observed.
@@ -959,7 +969,7 @@ pub(crate) mod tests {
     }
 
     /// A fix of a hold 35 km north of Heathrow, flown at 250 kt round a circle 5 km across.
-    fn holding(at_ms: i64) -> Fix {
+    fn holding(at_ms: i64) -> Report {
         let turn = (at_ms - T0) as f64 / 120_000.0 * std::f64::consts::TAU;
         let at = (HEATHROW.0 + 0.315 + 0.0225 * turn.sin(), HEATHROW.1 + 0.036 * turn.cos());
         fix(at_ms, at, Some(7_000), 250.0)
@@ -1060,9 +1070,9 @@ pub(crate) mod tests {
     fn feeds_that_disagree_about_a_callsign_rename_the_leg_at_most_every_10_minutes() {
         let mut sim = Sim::new();
         for step in 0..120 {
-            let callsign = name(if step % 2 == 0 { "RYR922" } else { "RYR92X" });
+            let callsign = text(if step % 2 == 0 { "RYR922" } else { "RYR92X" });
             let at = (50.0 - step as f64 * 0.01, 0.0);
-            sim.feed(Fix { callsign, ..fix(T0 + step * 10_000, at, Some(30_000), 430.0) });
+            sim.feed(Report { callsign, ..fix(T0 + step * 10_000, at, Some(30_000), 430.0) });
         }
         let renames = sim.writes.iter().filter(|w| matches!(w, Write::UpsertFlight { renamed: true, .. })).count();
         // 20 minutes: the first change at once, and one each 10 minutes after.
@@ -1070,8 +1080,8 @@ pub(crate) mod tests {
 
         // A correction soon after a first rename is still written, when its turn comes.
         let mut sim = Sim::new();
-        let named = |s: i64, callsign: &str| Fix {
-            callsign: name(callsign),
+        let named = |s: i64, callsign: &str| Report {
+            callsign: text(callsign),
             ..fix(T0 + s * 1000, (50.0 - s as f64 * 0.001, 0.0), Some(30_000), 430.0)
         };
         sim.feed(named(0, "RYR922"));
@@ -1184,8 +1194,8 @@ pub(crate) mod tests {
         let mut sim = Sim::new();
         sim.fly(HEATHROW, BARCELONA, T0, TRIP_MIN, 10..12);
         let mid = T0 + 12 * MIN;
-        sim.feed(Fix { callsign: name("RYR9ZZ"), ..fix(mid, (50.5, -0.2), Some(24_000), 430.0) });
-        sim.feed(Fix { callsign: None, ..fix(mid + 10_000, (50.49, -0.2), Some(24_300), 430.0) });
+        sim.feed(Report { callsign: text("RYR9ZZ"), ..fix(mid, (50.5, -0.2), Some(24_000), 430.0) });
+        sim.feed(Report { callsign: None, ..fix(mid + 10_000, (50.49, -0.2), Some(24_300), 430.0) });
         let renames: Vec<(Option<&str>, bool)> = sim
             .writes
             .iter()
@@ -1197,11 +1207,13 @@ pub(crate) mod tests {
         assert_eq!(renames, [(Some("RYR922"), false), (Some("RYR9ZZ"), true)]);
 
         let mut sim = Sim::new();
-        let van = |at_ms: i64, alt_ft| Fix { type_code: name("GND"), ..fix(at_ms, HEATHROW, alt_ft, 40.0) };
+        let van = |at_ms: i64, alt_ft| Report { type_code: text("GND"), ..fix(at_ms, HEATHROW, alt_ft, 40.0) };
         sim.feed(van(T0, None));
         sim.feed(van(T0 + 10_000, Some(100)));
         // An aircraft that reports itself airborne while it taxis opens no leg either.
-        sim.feed(Fix { icao: Icao(0x400002), ..fix(T0 + 20_000, HEATHROW, Some(100), 12.0) });
+        let mut taxiing = fix(T0 + 20_000, HEATHROW, Some(100), 12.0);
+        taxiing.icao = Icao(0x400002);
+        sim.feed(taxiing);
         assert_eq!(sim.rows(), []);
     }
 

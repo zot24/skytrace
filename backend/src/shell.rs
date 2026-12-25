@@ -19,7 +19,7 @@ use crate::feeds::{
     self, Call, Config, Coverage, FETCH_TIMEOUT_MS, OPENSKY_TOKEN_URL, PollOutcome, TOKEN_EARLY_MS, USER_AGENT,
 };
 use crate::flight::{self, FlightRow};
-use crate::model::{Fix, Icao, SourceId};
+use crate::model::{Icao, Report, SourceId};
 use crate::store::{self, FLIGHT_RETAIN_MS, HOUR_COLUMNS, SEGMENT_RETAIN_MS, STAY_COLUMNS, STAY_RETAIN_MS};
 use crate::tracker::{SourceHourRow, StayRow, Tracker, Write};
 use crate::web;
@@ -145,7 +145,7 @@ async fn scheduled(_event: ScheduledEvent, env: Env, _ctx: ScheduleContext) {
     }
 }
 
-fn respond(status: u16, body: &Value) -> Result<Response> {
+fn respond(status: u16, body: &impl serde::Serialize) -> Result<Response> {
     let mut resp = Response::from_json(body)?.with_status(status);
     let headers = resp.headers_mut();
     headers.set("access-control-allow-origin", "*")?;
@@ -265,7 +265,7 @@ impl DurableObject for Hub {
                     }),
                 )
             }
-            Route::Aircraft { boxes } => respond(200, &api::aircraft(&self.tracker.borrow(), &boxes, now)),
+            Route::Aircraft { boxes } => respond(200, &api::aircraft_list(&self.tracker.borrow(), &boxes, now)),
             Route::Stationary { boxes, vehicles } => {
                 respond(200, &api::stationary(&self.tracker.borrow(), &boxes, vehicles, now))
             }
@@ -518,7 +518,7 @@ impl Hub {
     }
 
     /// Makes one call. Also returns the monthly use and quota when the reply reports them.
-    async fn poll(&self, call: &Call) -> (PollOutcome, Vec<Fix>, Option<(u64, u64)>) {
+    async fn poll(&self, call: &Call) -> (PollOutcome, Vec<Report>, Option<(u64, u64)>) {
         #[cfg(feature = "replay")]
         {
             let body = self.replay.borrow_mut()[call.source.index()].take();
@@ -531,7 +531,7 @@ impl Hub {
     }
 
     /// Fetches one call from its feed.
-    async fn poll_network(&self, call: &Call) -> (PollOutcome, Vec<Fix>, Option<(u64, u64)>) {
+    async fn poll_network(&self, call: &Call) -> (PollOutcome, Vec<Report>, Option<(u64, u64)>) {
         let source = call.source;
         let failed = |error: String, retry_after_ms: Option<i64>| {
             (PollOutcome::Failed { error, retry_after_ms }, Vec::new(), None)
@@ -763,7 +763,7 @@ mod replay {
 
     use super::{Hub, respond};
     use crate::feeds::{self, PollOutcome};
-    use crate::model::{Fix, SourceId};
+    use crate::model::{Report, SourceId};
 
     thread_local! {
         /// What the allocator held before the last tick, the most during it, and after it.
@@ -813,7 +813,7 @@ mod replay {
     }
 
     /// What a call of `source` gets from the body replayed for it: the feed's own parser reads it.
-    pub fn poll(source: SourceId, body: Option<String>) -> (PollOutcome, Vec<Fix>, Option<(u64, u64)>) {
+    pub fn poll(source: SourceId, body: Option<String>) -> (PollOutcome, Vec<Report>, Option<(u64, u64)>) {
         let Some(body) = body else {
             return (PollOutcome::Failed { error: "no replayed body".into(), retry_after_ms: None }, Vec::new(), None);
         };

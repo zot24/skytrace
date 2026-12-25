@@ -39,7 +39,7 @@ A cargo feature, not a runtime switch, so the deployed binary does not contain t
 - The 1.1 s wait between a source's calls is skipped.
 - The clock is the real one plus an offset. It is stored in a `replay_clock` table, so a restart goes on at the replayed time, and `SKYTRACE_REPLAY_START_MS` sets it for a database no tick has run on.
 
-`GET /replay/stats` reports the size of the Worker's memory and of its database, which no public route does.
+`GET /replay/stats` reports the size of the Worker's memory and of its database, which no public route does. It also reports what the allocator holds, the most it held during the last tick and since the start, and the tracker's memory part by part: the replay build counts every allocation, and `backend/src/mem.rs` says how.
 
 ## The deployed build on scripted traffic
 
@@ -58,7 +58,7 @@ This works because workerd runs a Worker and its Durable Objects in one isolate,
 - `test/downtime.test.mjs`: the Worker is down for 15 minutes while one aircraft flies on, one lands, one stays parked and one takes off.
 - `test/site.test.mjs`: `GET /` is the page `vite build` wrote, every file is served byte for byte with its cache header, the API answers JSON, and an unknown `/v1/x` is a JSON `404`.
 - `test/upgrade.test.mjs`: the first deployment of this code and the way back, on one storage folder. The deployed build runs 45 minutes of four aircraft and makes a database of the first schema. This build starts on it and runs 35 minutes. The deployed build starts on what this build left, must answer `/health`, `/v1/stationary`, `/v2/point` and `/v1/aircraft/{icao}/history` from it, and runs 33 minutes: it closes a stay, opens one and stores a segment. Then this build starts again. The test reads the SQLite file between the builds: the tables and columns each left, and which simplifier each segment names. A second test has the deployed build hold 8,000 aircraft in the air, and measures the first tick of this build, which opens a leg for each.
-- `test/load.test.mjs`: 20,000 synthetic aircraft, then the latency of every route and the memory held. It prints its numbers.
+- `test/load.test.mjs`: 20,000 synthetic aircraft, then the latency of every route and the memory held: bytes an aircraft by part, and the most a tick held while it parsed a whole reply. It prints its numbers.
 
 ## The web app against the backend
 

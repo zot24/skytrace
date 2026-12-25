@@ -4,7 +4,7 @@
 //! happens after dead-reckoning each fix to the same instant.
 
 use crate::feeds;
-use crate::model::{EARTH_RADIUS_M, Fix, MPS_PER_KT, SourceId, distance_m};
+use crate::model::{EARTH_RADIUS_M, Fix, MPS_PER_KT, PerSource, SourceSet, distance_m};
 
 /// Older fixes are not candidates.
 pub const MAX_AGE_MS: i64 = 60_000;
@@ -67,9 +67,10 @@ pub struct Decision {
     pub sources: u8,
     /// Candidates that agree with the best one, the best one included.
     pub agree: u8,
-    pub outliers: Vec<SourceId>,
+    /// The feeds whose candidate does not agree with the best one.
+    pub outliers: SourceSet,
     /// Each candidate's distance from the served fix at `now`, when there are two or more.
-    pub deviations: Vec<(SourceId, f32)>,
+    pub deviations: PerSource<f32>,
     /// True when the previously served fix was kept by the consistency rule.
     pub kept_served: bool,
     /// Whether the previously served fix agrees with the best candidate, when there was one.
@@ -128,14 +129,14 @@ pub fn fuse(candidates: &[&Fix], served: Option<&Fix>, now_ms: i64) -> Option<De
     let kept_served = served_agrees == Some(true) && witness.as_ref().is_some_and(|w| w.fix.at_ms > best.fix.at_ms);
     let chosen = if kept_served { witness.as_ref().expect("witness") } else { best };
 
-    let outliers: Vec<SourceId> = cands.iter().filter(|c| !c.agrees(best)).map(|c| c.fix.source).collect();
+    let outliers: SourceSet = cands.iter().filter(|c| !c.agrees(best)).map(|c| c.fix.source).collect();
     let deviations = if cands.len() >= 2 {
         cands.iter().map(|c| (c.fix.source, distance_m(c.at.0, c.at.1, chosen.at.0, chosen.at.1) as f32)).collect()
     } else {
-        Vec::new()
+        PerSource::default()
     };
     Some(Decision {
-        fix: chosen.fix.clone(),
+        fix: *chosen.fix,
         err_m: chosen.err as f32,
         sources: cands.len() as u8,
         agree: (cands.len() - outliers.len()) as u8,
@@ -150,7 +151,7 @@ pub fn fuse(candidates: &[&Fix], served: Option<&Fix>, now_ms: i64) -> Option<De
 mod tests {
     use super::*;
     use crate::feeds::{parse_adsbfi, parse_adsblol, parse_opensky};
-    use crate::model::{FixKind, Icao};
+    use crate::model::{FixKind, Icao, SourceId};
 
     fn fixture(name: &str) -> String {
         std::fs::read_to_string(format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"))).unwrap()
@@ -163,7 +164,7 @@ mod tests {
         let mut all = parse_adsbfi(&fixture("fra-adsbfi.json")).unwrap();
         all.extend(parse_adsblol(&fixture("fra-adsblol.json")).unwrap());
         all.extend(parse_opensky(&fixture("fra-opensky.json")).unwrap());
-        all
+        all.into_iter().map(|r| r.fix).collect()
     }
 
     fn for_aircraft(all: &[Fix], hex: &str) -> Vec<Fix> {
@@ -176,7 +177,7 @@ mod tests {
     }
 
     fn deviation(d: &Decision, source: SourceId) -> f32 {
-        d.deviations.iter().find(|(s, _)| *s == source).unwrap().1
+        d.deviations.get(source).unwrap()
     }
 
     /// Moves a fix `m` metres north.
@@ -212,7 +213,7 @@ mod tests {
                     .map(|f| if f.source == bad { shifted(f, 5_000.0) } else { f })
                     .collect();
                 let d = fuse(&refs(&fixes), None, FRA_NOW).unwrap();
-                assert_eq!(d.outliers, [bad], "{hex} with {bad:?} shifted");
+                assert_eq!(d.outliers, SourceSet::from_iter([bad]), "{hex} with {bad:?} shifted");
                 assert_ne!(d.fix.source, bad);
                 assert_eq!(d.agree, 2);
                 assert!(deviation(&d, bad) > 4_500.0);
@@ -233,10 +234,6 @@ mod tests {
             track_deg: Some(90.0),
             kind: FixKind::Adsb,
             epu_m: crate::model::epu_m(FixKind::Adsb, Some(nac_p)),
-            callsign: None,
-            reg: None,
-            type_code: None,
-            category: None,
             tele: crate::model::Telemetry::default(),
         };
         // Put the fix where the aircraft is at `at_ms`.
@@ -270,7 +267,7 @@ mod tests {
         assert_eq!(d.served_agrees, Some(false));
         assert!(d.fix.at_ms < fi.at_ms);
         assert_eq!(d.fix, lol);
-        assert_eq!(d.outliers, [SourceId::AdsbFi]);
+        assert_eq!(d.outliers, SourceSet::from_iter([SourceId::AdsbFi]));
     }
 
     #[test]
@@ -280,7 +277,7 @@ mod tests {
         assert_eq!(fuse(&[&fi, &lol], None, FRA_NOW).unwrap().fix, fi);
         let d = fuse(&[&fi, &lol], Some(&lol), FRA_NOW).unwrap();
         assert_eq!(d.fix, lol);
-        assert_eq!(d.outliers, [SourceId::AdsbFi]);
+        assert_eq!(d.outliers, SourceSet::from_iter([SourceId::AdsbFi]));
     }
 
     #[test]
@@ -300,7 +297,7 @@ mod tests {
         let moved = distance_m(f.lat, f.lon, lat, lon);
         assert!((moved - 400.0 * MPS_PER_KT * 10.0).abs() < 1.0, "{moved}");
         assert!(lon > f.lon && (lat - f.lat).abs() < 1e-6);
-        let parked = Fix { ground: true, ..f.clone() };
+        let parked = Fix { ground: true, ..f };
         assert_eq!(project(&parked, FRA_NOW + 10_000), (f.lat, f.lon));
     }
 

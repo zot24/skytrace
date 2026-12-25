@@ -97,6 +97,7 @@ describe(`${COUNT} aircraft at once`, () => {
       assert.equal(log.polls['adsb.fi'].fixes, COUNT, `tick ${minute} parsed every row`);
       assert.equal(log.tracked, COUNT);
     }
+    const ticked = await backend.get('/replay/stats');
     console.log(`load: ${COUNT} aircraft, one adsb.fi reply of ${mb(bodyBytes)} a tick`);
     console.log(`load first sight of ${COUNT} aircraft: ${first.rows} rows written, ${first.legs} of them legs opened (each also writes its callsign index entry)`);
     console.log(`load ticks: rows written ${logs.map((l) => l.rows).join(' ')}; leg writes ${logs.map((l) => l.legs).join(' ')};`
@@ -149,9 +150,12 @@ describe(`${COUNT} aircraft at once`, () => {
     console.log(`load memory after ${TICKS} ticks a minute apart:\n${breakdown(after)}`);
     console.log(`load memory in a tick that parses one ${mb(bodyBytes)} reply: ${mb(tick.before_bytes)} held before with the reply, ${mb(tick.peak_bytes)} at the most, ${mb(tick.after_bytes)} after;`
       + ` the tick took ${mb(tick.peak_bytes - tick.before_bytes)} above what it began with`);
+    // The replay route holds the request's text and the reply it carries besides, about
+    // twice the reply, which a deployed tick does not. The allocator's most is with those.
     console.log(`load memory: wasm ${mb(wasmEmpty)} empty, ${mb(held)} with ${COUNT} aircraft taken in 2,500 at a time,`
-      + ` ${mb(after.wasm_memory_bytes)} after parsing whole ${mb(bodyBytes)} replies; workerd RSS ${mb(rssEmpty)}, ${mb(rssHeld)}, ${mb(backend.rssBytes())};`
-      + ` database ${mb(after.database_bytes)}`);
+      + ` ${mb(ticked.wasm_memory_bytes)} after ${TICKS} ticks of whole ${mb(bodyBytes)} replies (the allocator held ${mb(ticked.heap.high_bytes)} at the most),`
+      + ` ${mb(after.wasm_memory_bytes)} after the routes (${mb(after.heap.high_bytes)} at the most);`
+      + ` workerd RSS ${mb(rssEmpty)}, ${mb(rssHeld)}, ${mb(backend.rssBytes())}; database ${mb(after.database_bytes)}`);
   });
 
   it('comes back after a restart with every leg', async () => {
