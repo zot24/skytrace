@@ -715,6 +715,63 @@ impl Tracker {
         }
     }
 
+    /// What the tracker holds, part by part. See `mem`.
+    #[cfg(any(test, feature = "replay"))]
+    pub fn memory(&self) -> crate::mem::Memory {
+        use crate::mem::{Memory, Parts, Sizes, table_bytes};
+        let text = |s: &Option<String>| s.as_ref().map_or(0, String::capacity);
+        let fix_names = |f: &Fix| text(&f.callsign) + text(&f.reg) + text(&f.type_code) + text(&f.category);
+        let entry = size_of::<(Icao, Craft)>();
+        let fixes = size_of::<[Option<Fix>; SourceId::COUNT]>();
+        let decision = size_of::<Option<Decision>>();
+        let n = self.crafts.len();
+        let mut bytes = Parts {
+            crafts: n * (entry - fixes - decision),
+            craft_table_slack: table_bytes(self.crafts.capacity(), entry) - n * entry,
+            source_fixes: n * fixes,
+            decisions: n * decision,
+            aim: self.aim.memory(),
+            ..Parts::default()
+        };
+        let (mut tracks, mut points) = (0, 0);
+        for c in self.crafts.values() {
+            bytes.names += text(&c.callsign) + text(&c.reg) + text(&c.type_code) + text(&c.category);
+            bytes.fix_names += c.latest.iter().flatten().map(fix_names).sum::<usize>();
+            if let Some(d) = &c.decision {
+                bytes.fix_names += fix_names(&d.fix);
+                bytes.decisions += d.outliers.capacity() * size_of::<SourceId>();
+                bytes.decisions += d.deviations.capacity() * size_of::<(SourceId, f32)>();
+            }
+            if let Some(seg) = &c.segment {
+                let (room, held) = seg.memory();
+                tracks += 1;
+                points += held;
+                bytes.track_points += held * size_of::<Point>();
+                bytes.track_slack += room - held * size_of::<Point>();
+            }
+        }
+        let (legs, held, slack) = self.flights.memory();
+        (bytes.legs, bytes.leg_slack) = (held, slack);
+        Memory {
+            aircraft: n,
+            tracks,
+            track_points: points,
+            legs,
+            sizes: Sizes {
+                craft: size_of::<Craft>(),
+                fix: size_of::<Fix>(),
+                decision: size_of::<Decision>(),
+                telemetry: size_of::<Telemetry>(),
+                motion: size_of::<Motion>(),
+                segment: size_of::<Segment>(),
+                point: size_of::<Point>(),
+                names: size_of::<Names>(),
+                flight: size_of::<flight::Flight>(),
+            },
+            bytes: bytes.sum(),
+        }
+    }
+
     pub fn craft(&self, icao: Icao) -> Option<&Craft> {
         self.crafts.get(&icao)
     }

@@ -24,6 +24,11 @@ use crate::store::{self, FLIGHT_RETAIN_MS, HOUR_COLUMNS, SEGMENT_RETAIN_MS, STAY
 use crate::tracker::{SourceHourRow, StayRow, Tracker, Write};
 use crate::web;
 
+/// Counts what the Worker holds, for `/replay/stats`. See `mem`.
+#[cfg(feature = "replay")]
+#[global_allocator]
+static ALLOCATOR: crate::mem::Counting = crate::mem::Counting;
+
 const DAY_MS: i64 = 24 * 3_600_000;
 /// No call starts later than this into a tick. A call may take `FETCH_TIMEOUT_MS` more.
 const TICK_BUDGET_MS: i64 = 53_000;
@@ -760,6 +765,11 @@ mod replay {
     use crate::feeds::{self, PollOutcome};
     use crate::model::{Fix, SourceId};
 
+    thread_local! {
+        /// What the allocator held before the last tick, the most during it, and after it.
+        static LAST_TICK_HEAP: Cell<[usize; 3]> = const { Cell::new([0; 3]) };
+    }
+
     /// The body each source's next call returns, by `SourceId::index()`.
     pub type Feeds = [Option<String>; SourceId::COUNT];
 
@@ -839,18 +849,29 @@ mod replay {
                     sql.exec(CLOCK_TABLE, None)?;
                     sql.exec("INSERT OR REPLACE INTO replay_clock (id, offset_ms) VALUES (0, ?)", vec![offset.into()])?;
                     *self.replay.borrow_mut() = bodies;
-                    self.tick().await
+                    // The request's own text is gone by now, and the bodies are held: what a
+                    // deployed tick holds once a fetch has returned.
+                    let before = crate::mem::heap().live_bytes;
+                    crate::mem::reset_peak();
+                    let reply = self.tick().await;
+                    let after = crate::mem::heap();
+                    LAST_TICK_HEAP.with(|c| c.set([before, after.peak_bytes, after.live_bytes]));
+                    reply
                 }
                 // What no public route reports: the size of the Worker's memory and database.
                 (Method::Get, "/replay/stats") => {
                     let memory: js_sys::WebAssembly::Memory = wasm_bindgen::memory().unchecked_into();
                     let buffer: js_sys::ArrayBuffer = memory.buffer().unchecked_into();
+                    let [before, peak, after] = LAST_TICK_HEAP.with(Cell::get);
                     respond(
                         200,
                         &json!({
                             "now_ms": super::now_ms(),
                             "wasm_memory_bytes": buffer.byte_length(),
                             "database_bytes": sql.database_size(),
+                            "heap": crate::mem::heap(),
+                            "last_tick_heap": { "before_bytes": before, "peak_bytes": peak, "after_bytes": after },
+                            "tracker": self.tracker.borrow().memory(),
                         }),
                     )
                 }

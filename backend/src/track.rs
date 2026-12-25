@@ -277,6 +277,12 @@ impl Segment {
         None
     }
 
+    /// The bytes the kept points have room for, and how many points there are.
+    #[cfg(any(test, feature = "replay"))]
+    pub(crate) fn memory(&self) -> (usize, usize) {
+        (self.kept.capacity() * size_of::<Point>(), self.kept.len())
+    }
+
     /// The points as stored so far, the tail included.
     pub fn points(&self) -> Vec<Point> {
         let mut pts = self.kept.clone();

@@ -561,6 +561,19 @@ impl Flights {
         out.push(f.write());
     }
 
+    /// `(legs, bytes of the legs with their names, bytes of room for legs not held)`.
+    #[cfg(any(test, feature = "replay"))]
+    pub(crate) fn memory(&self) -> (usize, usize, usize) {
+        let names = |f: &Flight| {
+            [&f.callsign, &f.reg, &f.type_code].iter().map(|s| s.as_ref().map_or(0, String::capacity)).sum::<usize>()
+        };
+        let entry = size_of::<(Icao, Flight)>();
+        let table = crate::mem::table_bytes(self.current.capacity(), entry);
+        let held = self.current.len() * entry + self.past.len() * size_of::<Flight>();
+        let room = table + self.past.capacity() * size_of::<Flight>();
+        (self.current.len() + self.past.len(), held + self.all().map(names).sum::<usize>(), room - held)
+    }
+
     /// Closes the legs not heard for `LOST_MS`, and forgets those that ended over
     /// `RECENT_MS` ago. Call once per tick.
     pub fn sweep(&mut self, now_ms: i64, out: &mut Vec<Write>) {

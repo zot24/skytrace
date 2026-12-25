@@ -156,6 +156,13 @@ impl Default for Aim {
 }
 
 impl Aim {
+    #[cfg(any(test, feature = "replay"))]
+    pub(crate) fn memory(&self) -> usize {
+        self.polled.iter().map(|p| p.capacity() * size_of::<i64>()).sum::<usize>()
+            + self.views.capacity() * size_of::<(i64, Bbox)>()
+            + self.active.capacity() * size_of::<ActiveView>()
+    }
+
     /// Forgets the centres of the last tick.
     pub fn start_tick(&mut self) {
         self.tick.iter_mut().for_each(Vec::clear);

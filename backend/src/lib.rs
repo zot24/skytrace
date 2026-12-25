@@ -9,6 +9,8 @@ pub mod api;
 pub mod feeds;
 pub mod flight;
 pub mod fuse;
+#[cfg(any(test, feature = "replay"))]
+pub mod mem;
 pub mod model;
 pub mod motion;
 pub mod search;
