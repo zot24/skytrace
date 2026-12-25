@@ -513,7 +513,7 @@ ul {
 
 .panel-top {
   position: absolute;
-  z-index: 1;
+  z-index: 2;
   top: 0;
   right: 0;
   left: 0;
@@ -552,11 +552,14 @@ ul {
 
 .strip {
   --edge: var(--gold);
-  position: relative;
+  /* The strip stays while the panel scrolls: the close button lies over its right end, and a row scrolled up there ran into the cross. */
+  position: sticky;
+  top: 0;
+  z-index: 1;
   padding: 16px 52px 14px 22px;
   border-bottom: 1px solid var(--line);
   /* Perforations along the top edge, as on a paper flight progress strip. */
-  background: radial-gradient(circle at 5px 0, rgba(232, 238, 246, 0.2) 1.5px, transparent 2px) 16px 0 / 10px 4px repeat-x;
+  background: radial-gradient(circle at 5px 0, rgba(232, 238, 246, 0.2) 1.5px, transparent 2px) 16px 0 / 10px 4px repeat-x var(--ink-1);
 }
 
 .strip::before {
@@ -1364,11 +1367,16 @@ dialog form {
 
   .strip {
     padding-top: 22px;
-    background: none;
+    background: var(--ink-1);
   }
 
   .strip h2 {
     font-size: 26px;
+  }
+
+  /* A narrow row cut "General emergency · A320 · 12,000 ft" at the type: on a phone a row may take two lines. */
+  .rows button > span {
+    white-space: normal;
   }
 
   #alert {
