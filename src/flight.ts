@@ -6,7 +6,7 @@ export const TRACE_GAP_MS = 10 * 60_000;
 const STOP_SPEED_SHARE = 0.5;
 
 /** One point of a flown track. The backend stores 0 ft for a fix on the ground. */
-export type TimedPoint = { t: number; lat: number; lon: number; alt: number; gs: number };
+export type TimedPoint = { t: number; lat: number; lon: number; alt: number; gs: number; track?: number };
 export type Stay = { started: number; ended: number | null; ground: boolean };
 export type History = { stays: Stay[]; points: TimedPoint[] };
 
@@ -153,6 +153,9 @@ export type Clock = (ms: number, withDay?: boolean) => string;
 
 export const localClock: Clock = (ms, withDay) =>
   new Intl.DateTimeFormat(undefined, withDay ? { weekday: 'short', hour: '2-digit', minute: '2-digit', hour12: false } : { hour: '2-digit', minute: '2-digit', hour12: false }).format(ms);
+
+/** "Fri 25 Dec", in the reader's own language and time zone. */
+export const localDay = (ms: number): string => new Intl.DateTimeFormat(undefined, { weekday: 'short', day: 'numeric', month: 'short' }).format(ms);
 
 /** The two facts under the flight strip: when it started, and how long it has flown or when it landed. */
 export function flightFacts(times: FlightTimes, now: number, clock: Clock = localClock): { label: string; value: string }[] {

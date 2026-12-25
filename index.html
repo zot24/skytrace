@@ -46,6 +46,10 @@
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 6h11M9 12h11M9 18h11" /><path d="M4.5 6h.01M4.5 12h.01M4.5 18h.01" stroke-width="2.6" /></svg>
         <span class="sr">Aircraft in view</span>
       </button>
+      <button id="b-stats" type="button" title="Statistics" hidden>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 20V11M12 20V4M19 20v-6" stroke-width="2.4" /></svg>
+        <span class="sr">Statistics</span>
+      </button>
       <button id="b-locate" type="button" title="Go to my location">
         <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="5.5" /><path d="M12 2.5v4M12 17.5v4M2.5 12h4M17.5 12h4" /></svg>
         <span class="sr">Go to my location</span>
@@ -102,12 +106,14 @@
             <p class="eyebrow"><span id="p-badge" class="badge"></span><span id="p-seen"></span></p>
             <h2 id="p-title" tabindex="-1"></h2>
             <p id="p-sub" class="sub"></p>
+            <p id="p-alert" class="alertline" hidden></p>
           </div>
-          <dl class="cells">
+          <dl class="cells" id="p-cells">
             <div><dt>Altitude</dt><dd id="p-alt"></dd></div>
             <div><dt>Ground speed</dt><dd id="p-gs"></dd></div>
             <div><dt>Heading</dt><dd id="p-hdg"></dd></div>
             <div id="p-rate-cell"><dt id="p-rate-l">Vertical rate</dt><dd id="p-rate"></dd></div>
+            <div id="p-squawk-cell" hidden><dt>Squawk</dt><dd id="p-squawk"></dd></div>
             <div><dt>Registration</dt><dd id="p-reg"></dd></div>
             <div><dt>Type</dt><dd id="p-type"></dd></div>
             <div><dt>ICAO address</dt><dd id="p-hex"></dd></div>
@@ -117,10 +123,80 @@
           <div class="actions">
             <button id="a-follow" type="button" aria-pressed="false">Follow</button>
             <button id="a-centre" type="button">Centre</button>
+            <button id="a-history" type="button" hidden>Flight history</button>
             <button id="a-share" type="button">Copy link</button>
           </div>
           <h3 id="p-profile-h">Flight profile</h3>
           <div id="p-profile" class="profile"></div>
+          <div id="p-legs-box" hidden>
+            <h3>Recent flights</h3>
+            <div id="p-legs"></div>
+          </div>
+        </section>
+
+        <section id="v-leg" hidden>
+          <div class="strip" id="g-strip">
+            <p class="eyebrow"><span id="g-badge" class="badge">Flight</span><span id="g-day"></span></p>
+            <h2 id="g-title" tabindex="-1"></h2>
+            <p id="g-sub" class="sub"></p>
+          </div>
+          <div id="g-route" class="route" hidden></div>
+          <dl class="facts" id="g-facts"></dl>
+          <div class="actions">
+            <button id="g-aircraft" type="button" title="Open the aircraft as it is now">Aircraft</button>
+            <button id="g-history" type="button" title="The flights under this callsign, day by day" hidden>History</button>
+            <button id="g-fit" type="button" title="Move the map to show the whole track">Fit track</button>
+            <button id="g-share" type="button">Copy link</button>
+          </div>
+          <div id="g-body">
+            <h3 id="g-replay-h">Replay</h3>
+            <div class="replay" role="group" aria-labelledby="g-replay-h">
+              <div class="replay-bar">
+                <button id="r-play" type="button">Play</button>
+                <input id="r-scrub" type="range" min="0" max="1000" step="1" value="0" aria-label="Moment of the flight" />
+              </div>
+              <p id="r-read" class="readout" aria-live="off"></p>
+              <fieldset class="seg" id="r-speeds"><legend class="sr">Replay speed</legend></fieldset>
+              <p class="note" id="r-note">One second shows one minute of the flight.</p>
+            </div>
+            <h3>Flight profile</h3>
+            <div id="g-profile" class="profile"></div>
+          </div>
+          <p id="g-wait" class="empty" hidden></p>
+        </section>
+
+        <section id="v-callsign" hidden>
+          <div class="strip plain-strip">
+            <p class="eyebrow"><span class="badge">Flight number</span><span id="c-count"></span></p>
+            <h2 id="c-title" tabindex="-1"></h2>
+            <p id="c-sub" class="sub"></p>
+          </div>
+          <div class="actions">
+            <button id="c-live" type="button" hidden>Open the aircraft flying it now</button>
+            <button id="c-share" type="button">Copy link</button>
+          </div>
+          <div id="c-rows"></div>
+          <p class="note">Flights are those the backend heard under this callsign in the last 30 days. Times are your local time. Skytrace has no schedule data.</p>
+        </section>
+
+        <section id="v-stats" hidden>
+          <div class="strip plain-strip">
+            <p class="eyebrow"><span class="badge">Now</span><span id="s-age"></span></p>
+            <h2 id="s-title" tabindex="-1">Statistics</h2>
+          </div>
+          <div id="s-body"></div>
+        </section>
+
+        <section id="v-alerts" hidden>
+          <div class="strip alert-strip">
+            <p class="eyebrow"><span class="badge">Worldwide</span><span id="e-count"></span></p>
+            <h2 id="e-title" tabindex="-1">Emergencies</h2>
+          </div>
+          <div class="actions">
+            <button id="e-share" type="button">Copy link</button>
+          </div>
+          <div id="e-rows"></div>
+          <p class="note">An aircraft is listed while it squawks 7500, 7600 or 7700 or sends an emergency status. A code set by mistake or during a test on the ground is listed too.</p>
         </section>
 
         <section id="v-airport" hidden>
@@ -134,6 +210,12 @@
             <button id="ap-share" type="button">Copy link</button>
             <a id="ap-metar" target="_blank" rel="noopener noreferrer">Weather report (METAR)</a>
           </div>
+          <fieldset class="seg" id="ap-tabs" hidden>
+            <legend class="sr">Which list to show</legend>
+            <label><input type="radio" name="ap-tab" value="arrivals" checked /><span>Arrivals <b id="ap-n-arrivals"></b></span></label>
+            <label><input type="radio" name="ap-tab" value="departures" /><span>Departures <b id="ap-n-departures"></b></span></label>
+            <label><input type="radio" name="ap-tab" value="ground" /><span>Ground <b id="ap-n-ground"></b></span></label>
+          </fieldset>
           <p id="ap-note" class="note"></p>
           <div id="ap-board"></div>
         </section>
@@ -149,6 +231,7 @@
     </aside>
 
     <div id="tip" hidden aria-hidden="true"></div>
+    <button id="alert" type="button" hidden></button>
     <p id="status" aria-live="off"><i id="pulse"></i><span id="stat">Loading map</span></p>
     <p id="announce" class="sr" role="status"></p>
     <div id="toast" role="status" hidden></div>
@@ -184,7 +267,7 @@
         <dt>Aircraft symbols and design</dt>
         <dd>Drawn for Skytrace. The code is MIT licensed.</dd>
       </dl>
-      <p class="note">Arrivals and departures on an airport's panel are read from each aircraft's position, height and heading. Skytrace has no schedule data.</p>
+      <p class="note">Flights, their airports and their times are worked out by the Skytrace backend from the positions it heard: a take-off or landing nobody heard is shown as not heard. Lists marked "likely" are read from each aircraft's position, height and heading. Skytrace has no schedule data.</p>
       <p class="note" id="cr-api"></p>
       <form method="dialog"><button type="submit">Close</button></form>
     </dialog>

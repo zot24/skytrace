@@ -11,6 +11,8 @@ type Plot = { svg: SVGElement; cursor: SVGElement; dot: SVGElement; y: (p: Timed
 
 /** What a host shows now: the track drawn, and the time under the cursor while it is out. */
 const drawn = new WeakMap<HTMLElement, { key: string; cursorT: number | null }>();
+/** Each altitude chart has its own gradient: two charts in the page with one id would share the first, even when it is hidden. */
+let ramps = 0;
 
 /**
  * Altitude and ground speed over the flight, as two small charts on one time axis: two measures on
@@ -140,7 +142,7 @@ function plot(
   const gaps = gapPath(points, x, y);
   if (ramp) {
     // Userspace gradient over the plot's own height, so a colour means the same altitude as on the map.
-    const id = 'alt-ramp';
+    const id = `alt-ramp-${++ramps}`;
     const grad = s('linearGradient', { id, gradientUnits: 'userSpaceOnUse', x1: 0, x2: 0, y1: bottom, y2: top });
     for (const stop of altitudeStops(axis.top)) grad.append(s('stop', { offset: stop.offset, 'stop-color': `rgb(${stop.rgb.join(' ')})` }));
     svg.append(s('defs', null, grad));
