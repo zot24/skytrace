@@ -159,6 +159,8 @@ function begin(aircraft: string | undefined, airport: string | undefined) {
     }, 30_000);
   } else {
     void poll();
+    // Again now that the map's own files have loaded.
+    if (import.meta.env.PROD && 'serviceWorker' in navigator) void handShell().catch(() => undefined);
   }
   if (aircraft) void openLinkedAircraft(aircraft);
   else if (airport) {
@@ -197,17 +199,22 @@ async function loadAirports() {
 
 async function registerWorker() {
   try {
-    const reg = await navigator.serviceWorker.register(`${import.meta.env.BASE_URL}sw.js`);
-    await navigator.serviceWorker.ready;
-    // The first visit loaded its files before the worker could see them: hand it the list.
-    const shell = performance
-      .getEntriesByType('resource')
-      .map((entry) => entry.name)
-      .filter((url) => url.startsWith(location.origin) && /\/assets\//.test(url));
-    reg.active?.postMessage({ type: 'shell', urls: shell });
+    // The build's id is in the URL, so each build gets a new worker with its own cache.
+    await navigator.serviceWorker.register(`${import.meta.env.BASE_URL}sw.js?v=${__BUILD_ID__}`);
+    await handShell();
   } catch {
     // Without a worker the app is the same, only not installable offline.
   }
+}
+
+/** The first visit to a build loaded its files before the worker could see them: hand it the list. */
+async function handShell() {
+  const reg = await navigator.serviceWorker.ready;
+  const shell = performance
+    .getEntriesByType('resource')
+    .map((entry) => entry.name)
+    .filter((url) => url.startsWith(location.origin) && /\/assets\//.test(url));
+  reg.active?.postMessage({ type: 'shell', urls: shell });
 }
 
 // ---------- polling

@@ -26,7 +26,7 @@ It reads `https://skytrace.skylog.lat` unless told otherwise:
 - **Airports.** Click one for the aircraft on the ground there and those likely arriving and departing. The backend has no schedules, so this is read from position, height and heading, and the panel says so.
 - **Controls.** Dark, light and satellite maps, my location, filters by kind and altitude band, a legend, and a list of the aircraft in view for people who do not use a pointer.
 - **Links.** The address holds the map position and what is open, such as `#11.00/41.3000/2.0800/ac/3420cc` or `.../apt/LEBL`, so a link reopens the same view.
-- **Install.** A manifest and a service worker make it installable. The worker keeps the page, its scripts, the icons and the airport list. It never stores aircraft data or map tiles.
+- **Install.** A manifest and a service worker make it installable. The worker keeps the page, its scripts, the icons and the airport list, and nothing else served from the same origin. It never stores aircraft data or map tiles. Each build has its own cache, and the one before is deleted when the new worker takes over.
 
 ### How it asks the backend
 

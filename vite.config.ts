@@ -1,6 +1,8 @@
 import { defineConfig } from 'vite';
 
 export default defineConfig({
+  // Names the service worker's cache, so a new build drops the files of the one before.
+  define: { __BUILD_ID__: JSON.stringify(Date.now().toString(36)) },
   // Relative URLs, so the built app can be served from any path.
   base: './',
   server: { host: '127.0.0.1', port: 5173 },
