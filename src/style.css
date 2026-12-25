@@ -1118,7 +1118,7 @@ button.expect-to:hover {
   /* Three tabs, or four once the airport's routes are read: one row either way. */
   grid-template-columns: none;
   grid-auto-flow: column;
-  grid-auto-columns: 1fr;
+  grid-auto-columns: auto; /* each as wide as its words, the spare room shared out */
 }
 
 #ap-tabs span {
