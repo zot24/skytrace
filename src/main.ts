@@ -405,6 +405,8 @@ function show(next: Open) {
   open = next;
   const kind = next?.kind ?? null;
   for (const [name, view] of Object.entries(el.views)) view.hidden = name !== kind;
+  // The panel is named by the heading of the view it shows.
+  if (kind) el.panel.setAttribute('aria-labelledby', el.views[kind].querySelector('h2')!.id);
   el.panel.hidden = !next;
   document.body.classList.toggle('panel-open', !!next);
   if (!next) el.panel.classList.remove('tall');
@@ -1001,6 +1003,7 @@ function paintAlerts() {
 }
 
 async function openAlerts() {
+  if (syntheticCount) return toast('Simulated aircraft declare no emergencies.');
   if (gone.emergencies) return toast('This server does not list emergencies yet.');
   show(null);
   show({ kind: 'alerts' });
@@ -1035,6 +1038,7 @@ async function loadStats() {
 }
 
 async function openStats() {
+  if (syntheticCount) return toast('There are no statistics for simulated aircraft.');
   if (gone.stats) return toast('This server has no statistics yet.');
   closePops();
   show(null);
