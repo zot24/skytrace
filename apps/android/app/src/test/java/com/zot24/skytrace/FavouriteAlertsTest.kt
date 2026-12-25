@@ -181,6 +181,14 @@ class FavouriteAlertsTest {
     }
 
     @Test
+    fun aRunThatCouldShowNothingAsksNothingButStaysScheduled() {
+        assertEquals(AlertRun.CHECK, alertRun(wanted = true, canNotify = true))
+        assertEquals(AlertRun.WAIT, alertRun(wanted = true, canNotify = false))
+        assertEquals(AlertRun.STOP, alertRun(wanted = false, canNotify = true))
+        assertEquals(AlertRun.STOP, alertRun(wanted = false, canNotify = false))
+    }
+
+    @Test
     fun aTakeOffReadsWithItsAirportAndTime() {
         val text = alertText(AlertEvent.TookOff(flying), utc) { "London (${it.code})" }
         assertEquals(AlertText("RYR922 (EI-DYX) took off", "From London (LHR) at 08:01"), text)

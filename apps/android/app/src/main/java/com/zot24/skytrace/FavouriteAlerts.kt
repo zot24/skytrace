@@ -30,6 +30,27 @@ sealed interface AlertEvent {
 fun alertsWanted(enabled: Boolean, favourites: Set<String>, base: String): Boolean =
     enabled && favourites.isNotEmpty() && feedName(base) == "skytrace"
 
+/** What a background run does. */
+enum class AlertRun {
+    /** Alerts are not wanted: stop scheduling the work. */
+    STOP,
+
+    /** Wanted, but Android would show nothing: ask the backend nothing and keep what was remembered. */
+    WAIT,
+    CHECK,
+}
+
+/**
+ * A run that could not show a notification makes no requests. It would also use up the events: a take-off seen
+ * while notifications are blocked would be remembered and never announced. The work stays scheduled, so alerts
+ * come back when notifications are allowed again without the app being opened.
+ */
+fun alertRun(wanted: Boolean, canNotify: Boolean): AlertRun = when {
+    !wanted -> AlertRun.STOP
+    !canNotify -> AlertRun.WAIT
+    else -> AlertRun.CHECK
+}
+
 /**
  * What happened to one aircraft between two checks. [legs] are its flights now, newest first, and [before] is
  * what the last check remembered.

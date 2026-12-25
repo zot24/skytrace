@@ -35,7 +35,7 @@ import java.util.concurrent.TimeUnit
  * the app's background work, so an alert is late by up to the gap between two runs. Each run asks the Skytrace
  * backend for each starred aircraft's flights, one small request each, and compares them with what the run
  * before saw; see [alertEvents]. No work is scheduled while the setting is off, nothing is starred, or the feed
- * is not a Skytrace backend.
+ * is not a Skytrace backend. While Android blocks the app's notifications a run asks nothing; see [alertRun].
  */
 object FavouriteAlerts {
     private const val WORK = "skytrace-alerts"
@@ -69,7 +69,11 @@ object FavouriteAlerts {
         val prefs = context.skyStore.data.first()
         val favourites = prefs[keyAircraft].orEmpty()
         val base = prefs[keyUrl]?.ifBlank { null } ?: DEFAULT_BASE
-        if (!alertsWanted(prefs[keyAlerts] ?: false, favourites, base)) return@withContext false
+        when (alertRun(alertsWanted(prefs[keyAlerts] ?: false, favourites, base), canNotify(context))) {
+            AlertRun.STOP -> return@withContext false
+            AlertRun.WAIT -> return@withContext true
+            AlertRun.CHECK -> Unit
+        }
         val client = OkHttpClient.Builder().callTimeout(20, TimeUnit.SECONDS).build()
         val replies = HashMap<String, List<FlightLeg>?>()
         for (hex in favourites.sorted().take(ALERT_FAVOURITES)) {
