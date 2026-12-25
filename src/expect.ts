@@ -43,15 +43,27 @@ export function confidenceText(p: Predicted): string {
 /** Why the backend expects it: what the callsign usually flew, or what is published for it. */
 export function basisText(p: Predicted): string {
   const to = code(p.destination);
-  if (p.source === 'learned') return `Usually flies to ${to}: heard ${p.observations} ${p.observations === 1 ? 'time' : 'times'} in 30 days`;
-  return `Route published for this flight number (VRS standing data), ${p.observations ? 'heard here once' : 'not heard here before'}`;
+  const heard = `heard ${int(p.observations)} ${p.observations === 1 ? 'time' : 'times'}`;
+  // The count is of every flight since the route was first heard, not of the last 30 days.
+  if (p.source === 'learned') return `Usually flies to ${to}: ${heard}`;
+  return `Route published for this flight number (VRS standing data), ${p.observations ? `${heard} here` : 'not heard here before'}`;
+}
+
+/**
+ * "about 14:32", for a row. An estimate whose time has passed is not a time to wait for: the
+ * flight is still in the air, so it is "due now". Null when the backend gave no estimate.
+ */
+export function etaClock(p: Predicted, now: number, clock: Clock = localClock): string | null {
+  if (p.eta === null) return null;
+  return p.eta < now ? 'due now' : `about ${clock(p.eta)}`;
 }
 
 /** "about 14:32 · in 1 h 12 min". Null when the backend gave no estimate. */
 export function etaText(p: Predicted, now: number, clock: Clock = localClock): string | null {
-  if (p.eta === null) return null;
+  const at = etaClock(p, now, clock);
+  if (at === null || p.eta === null) return null;
   const left = p.eta - now;
-  return left >= 60_000 ? `about ${clock(p.eta)} · in ${span(left)}` : `about ${clock(p.eta)}`;
+  return left >= 60_000 ? `${at} · in ${span(left)}` : at;
 }
 
 export const distanceText = (km: number) => `${int(km)} km · ${int(km / KM_PER_NM)} nm`;

@@ -138,7 +138,7 @@ test('contract: a leg in the air carries where it is expected, apart from where 
     { label: 'Expected to', value: 'KJFK' },
     { label: 'Expected landing', value: 'about @276 · in 4 h 36 min' },
     { label: 'Still to fly', value: '3,362 km · 1,815 nm' },
-    { label: 'Based on', value: 'Usually flies to JFK: heard 2 times in 30 days · 100% confidence' },
+    { label: 'Based on', value: 'Usually flies to JFK: heard 2 times · 100% confidence' },
   ]);
   assert.ok(Math.abs(progress(leg!, JFK, leg!.predicted!.remainingKm)! - 0.393) < 0.005);
   // The legs from before the backend predicted have the key as null, and read as before.

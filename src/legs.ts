@@ -46,7 +46,7 @@ export type Predicted = {
   source: 'learned' | 'standing';
   /** 0.5 to 1 for a learned route. Null for a published one: nothing measures it. */
   confidence: number | null;
-  /** How many legs the backend heard fly this route under the callsign in 30 days. */
+  /** How many legs the backend heard fly this route under the callsign since it first heard one. A route unflown for 30 days is forgotten. */
   observations: number;
   /** The great circle from the leg's last fix to the airport. */
   remainingKm: number;

@@ -7,7 +7,7 @@ import { renderProfile } from './chart.ts';
 import { apiBase } from './config.ts';
 import { $, h, s } from './dom.ts';
 import { emergencyLabel, isDistress } from './emergency.ts';
-import { airportRouteMap, callsignRouteMap, distanceText, expectFacts, expectShort, inboundBasis, kmBetween, NO_ROUTES, progress, publishedOnly, routeBounds, routeDetail, tallyText, type RouteMap } from './expect.ts';
+import { airportRouteMap, callsignRouteMap, distanceText, etaClock, expectFacts, expectShort, inboundBasis, kmBetween, NO_ROUTES, progress, publishedOnly, routeBounds, routeDetail, tallyText, type RouteMap } from './expect.ts';
 import { climbRate, flightFacts, latestFlight, localClock, localDay, parkedFact, parseHistory, span, type Flight, type TimedPoint } from './flight.ts';
 import { ageText, altText, headingText, rateText, speedText, title } from './format.ts';
 import {
@@ -743,10 +743,13 @@ async function loadLegs(hex: string) {
   paintAircraft();
 }
 
-/** `expected` rows are predictions: their mark is a ring, not the solid dot of something heard. */
+/**
+ * `expected` rows are predictions: their mark is a ring, not the solid dot of something heard.
+ * A row that says a prediction, expected or not, may take two lines, so how sure it is is never cut off.
+ */
 function legRow(leg: Leg, name: string, detail: string, time: string, expected = false): HTMLElement {
   return h('li', null,
-    h('button', { type: 'button', class: expected ? 'wrap' : null, 'data-key': leg.id, 'data-leg': leg.id, onclick: () => void openLeg(leg.id, true) },
+    h('button', { type: 'button', class: expected || (leg.status === 'airborne' && leg.predicted) ? 'wrap' : null, 'data-key': leg.id, 'data-leg': leg.id, onclick: () => void openLeg(leg.id, true) },
       h('i', { class: expected ? 'swatch ring' : 'swatch', style: expected ? `color:${GREEN}` : `background:${legColour(leg)}` }),
       h('b', { text: name }),
       h('span', { text: detail }),
@@ -789,6 +792,8 @@ async function openLeg(id: string, fit: boolean) {
   $('#g-badge').textContent = 'Flight';
   $('#g-route').hidden = true;
   $('#g-facts').replaceChildren();
+  // The last leg's prediction is not this one's.
+  paintExpect($('#g-expect'), null, 0, 0);
   $('#g-body').hidden = true;
   $('#g-wait').hidden = false;
   $('#g-wait').textContent = 'Loading the flight…';
@@ -968,6 +973,8 @@ async function openCallsign(callsign: string) {
   $('#c-sub').textContent = '';
   $('#c-count').textContent = '';
   $('#c-live').hidden = true;
+  // The last flight number's usual routes are not this one's, and these may never load.
+  paintCallsignRoutes();
   $('#c-rows').replaceChildren(h('p', { class: 'empty', text: 'Loading the flights…' }));
   $('#c-title').focus({ preventScroll: true });
   let found: CallsignLegs | null;
@@ -1371,7 +1378,7 @@ function paintBoard(b: AirportBoard, likely: BoardRow[]) {
     const int = (n: number) => n.toLocaleString('en-US');
     const days = Math.round(found.windowMs / 86_400_000);
     const top = Math.max(1, ...found.routes.map((r) => r.observations));
-    note.textContent = `Where flights that left here were heard to land in the last ${days} days: ${int(found.observations)} ${found.observations === 1 ? 'flight' : 'flights'} to ${int(found.count)} ${found.count === 1 ? 'airport' : 'airports'}, airline flight numbers only. A line on the map is thicker the more flights were heard. This is what was heard, not a timetable.`;
+    note.textContent = `Where flights that left here were heard to land, on routes flown in the last ${days} days: ${int(found.observations)} ${found.observations === 1 ? 'flight' : 'flights'} to ${int(found.count)} ${found.count === 1 ? 'airport' : 'airports'}, airline flight numbers only. A line on the map is thicker the more flights were heard. This is what was heard, not a timetable.`;
     fillRows($('#ap-board'), [{
       heading: 'Destinations heard',
       count: found.count,
@@ -1396,7 +1403,7 @@ function paintBoard(b: AirportBoard, likely: BoardRow[]) {
     const expected = new Set(b.inbound.map((leg) => leg.hex));
     const approach = likely.filter((r) => !expected.has(r.craft.hex));
     note.textContent = b.predicts
-      ? `Flights heard landing here in the last ${hours} hours. "Expected" is a prediction, not a schedule: where each flight number usually landed before, or its published route, with a time worked out from its distance and speed. "On approach" is read from position, height and heading.`
+      ? `Flights heard landing here in the last ${hours} hours. "Expected" is a prediction, not a schedule: where each flight number usually landed before, or its published route, with a time worked out from its distance and its speed, or how long the route usually takes when that is sooner. "On approach" is read from position, height and heading.`
       : `Flights heard landing here in the last ${hours} hours. Nothing says where a flight in the air is going, so "on approach" is read from position, height and heading.`;
     fillRows($('#ap-board'), [
       ...(b.predicts ? [{
@@ -1404,7 +1411,7 @@ function paintBoard(b: AirportBoard, likely: BoardRow[]) {
         count: b.counts.inbound,
         rows: b.inbound.map((leg) => {
           const p = leg.predicted!;
-          return legRow(leg, legTitle(leg), [inboundBasis(p), leg.origin ? `from ${placeName(leg.origin)}` : 'origin not heard', leg.type].filter(Boolean).join(' · '), p.eta !== null ? `about ${localClock(p.eta)}` : `${Math.round(p.remainingKm).toLocaleString('en-US')} km out`, true);
+          return legRow(leg, legTitle(leg), [inboundBasis(p), leg.origin ? `from ${placeName(leg.origin)}` : 'origin not heard', leg.type].filter(Boolean).join(' · '), etaClock(p, now) ?? `${Math.round(p.remainingKm).toLocaleString('en-US')} km out`, true);
         }),
         more: Math.max(0, b.counts.inbound - b.inbound.length),
         empty: 'No flight in the air is expected here right now.',

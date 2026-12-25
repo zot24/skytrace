@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { airportRouteMap, arc, basisText, callsignRouteMap, confidenceText, etaText, expectFacts, expectShort, inboundBasis, kmBetween, progress, publishedOnly, routeBounds, routeDetail, tallyText } from '../src/expect.ts';
+import { airportRouteMap, arc, basisText, callsignRouteMap, confidenceText, etaClock, etaText, expectFacts, expectShort, inboundBasis, kmBetween, progress, publishedOnly, routeBounds, routeDetail, tallyText } from '../src/expect.ts';
 import { parseBoard, parseLeg, parsePredicted, parseStats, type CallsignRoutes, type Place, type Predicted } from '../src/legs.ts';
 
 const LHR: Place = { icao: 'EGLL', iata: 'LHR', lat: 51.4707, lon: -0.4599 };
@@ -12,10 +12,12 @@ const standing: Predicted = { destination: JFK, source: 'standing', confidence: 
 const clock = (ms: number) => `@${new Date(ms).toISOString().slice(11, 16)}`;
 
 test('a prediction is worded as expected, with how sure it is, never as fact', () => {
-  assert.equal(basisText(learned), 'Usually flies to JFK: heard 12 times in 30 days');
+  // The count is of every flight since the route was first heard, so no window is named.
+  assert.equal(basisText(learned), 'Usually flies to JFK: heard 12 times');
   assert.equal(confidenceText(learned), '86% confidence');
   assert.equal(basisText(standing), 'Route published for this flight number (VRS standing data), not heard here before');
-  assert.equal(basisText({ ...standing, observations: 1 }), 'Route published for this flight number (VRS standing data), heard here once');
+  assert.equal(basisText({ ...standing, observations: 1 }), 'Route published for this flight number (VRS standing data), heard 1 time here');
+  assert.equal(basisText({ ...standing, observations: 7 }), 'Route published for this flight number (VRS standing data), heard 7 times here');
   // Nothing measures a published route, and the app does not invent a number for it.
   assert.equal(confidenceText(standing), 'confidence not measured');
   assert.equal(confidenceText({ ...learned, confidence: null }), 'confidence not given');
@@ -29,7 +31,7 @@ test('a prediction is worded as expected, with how sure it is, never as fact', (
     { label: 'Expected to', value: 'JFK' },
     { label: 'Expected landing', value: 'about @15:56 · in 4 h 36 min' },
     { label: 'Still to fly', value: '3,362 km · 1,815 nm' },
-    { label: 'Based on', value: 'Usually flies to JFK: heard 12 times in 30 days · 86% confidence' },
+    { label: 'Based on', value: 'Usually flies to JFK: heard 12 times · 86% confidence' },
   ]);
   // Every line of the box says expected, usually or published, or is the distance left.
   for (const f of [...facts, ...expectFacts(standing, 10, now, (p) => p.iata, clock)]) assert.match(f.label + f.value, /Expected|Usually|published|Still to fly/);
@@ -38,7 +40,11 @@ test('a prediction is worded as expected, with how sure it is, never as fact', (
 
 test('the expected landing drops "in" once it is under a minute away or past', () => {
   assert.equal(etaText(learned, learned.eta! - 30_000, clock), 'about @15:56');
-  assert.equal(etaText(learned, learned.eta! + 300_000, clock), 'about @15:56');
+  // An estimate whose time has passed is not shown as a time still to come.
+  assert.equal(etaText(learned, learned.eta! + 300_000, clock), 'due now');
+  assert.equal(etaClock(learned, learned.eta! + 1, clock), 'due now');
+  assert.equal(etaClock(learned, learned.eta!, clock), 'about @15:56');
+  assert.equal(etaClock(standing, 0, clock), null);
   assert.equal(etaText(learned, learned.eta! - 61 * 60_000, clock), 'about @15:56 · in 1 h 1 min');
   assert.equal(etaText(standing, 0, clock), null);
 });

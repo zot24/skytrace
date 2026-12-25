@@ -239,6 +239,8 @@ function answer(url) {
     const ac = LIVE.filter((row) => String(row[key] || '').trim().toUpperCase() === want).map((row) => ({ seen_pos: 2.5, ...row }));
     return json(200, { now, msg: 'No error', total: ac.length, ac });
   }
+  // One flight number's usual routes never load.
+  if (url.origin === NEW_API && path === '/v1/routes/RYR922') return json(500, { error: 'failed' });
   if (url.origin === NEW_API) {
     const body = flightRoutes(url);
     if (body) return json(200, body);
@@ -252,6 +254,7 @@ function answer(url) {
 
 const blankStyle = (background) => JSON.stringify({ version: 8, glyphs: 'https://tiles.openfreemap.org/fonts/{fontstack}/{range}.pbf', sources: {}, layers: [{ id: 'bg', type: 'background', paint: { 'background-color': background } }] });
 
+let slowLeg = null;
 const steps = [];
 function ok(name, detail = '') {
   steps.push(name);
@@ -271,6 +274,8 @@ try {
     if (url.origin === base) return route.continue();
     if (url.origin === OLD_API || url.origin === NEW_API || url.origin === MID_API) {
       calls.push({ at: Date.now(), origin: url.origin, path: url.pathname + url.search });
+      // One leg loads slowly, so what its panel shows meanwhile can be read.
+      if (slowLeg && url.pathname === `/v1/flights/${slowLeg}`) return void setTimeout(() => void route.fulfill(answer(url)).catch(() => {}), 2500);
       return route.fulfill(answer(url));
     }
     if (url.href === 'https://tiles.openfreemap.org/styles/dark') return route.fulfill({ contentType: 'application/json', headers: { 'access-control-allow-origin': '*' }, body: blankStyle('#0b1016') });
@@ -674,12 +679,14 @@ try {
   await desk.waitForSelector('#p-profile svg.plot', { timeout: 10_000 });
   // Where it is expected to land is in a box of its own, worded as a prediction, with how sure and how far along.
   await desk.waitForSelector('#p-expect:not([hidden])', { timeout: 5000 });
-  has((await desk.textContent('#p-expect')) || '', ['Expected', 'a prediction, not a schedule', 'MAD', 'BCN', '% of the way, if it lands at BCN', 'Expected to', 'BCN · Barcelona', 'Expected landing', 'about ', 'Still to fly', ' km · ', 'Usually flies to BCN: heard 12 times in 30 days · 86% confidence'], 'expected box');
+  has((await desk.textContent('#p-expect')) || '', ['Expected', 'a prediction, not a schedule', 'MAD', 'BCN', '% of the way, if it lands at BCN', 'Expected to', 'BCN · Barcelona', 'Expected landing', 'about ', 'Still to fly', ' km · ', 'Usually flies to BCN: heard 12 times · 86% confidence'], 'expected box');
   const meter = Number(await desk.getAttribute('#p-expect [role="progressbar"]', 'aria-valuenow'));
   must(meter >= 95 && meter <= 100, `an aircraft 9 km from its expected airport is ${meter}% of the way`);
   // The observed facts name no destination: the flight has not landed.
   must(!((await desk.textContent('#p-facts')) || '').includes('BCN'), 'the expected airport is among the observed facts');
   has((await desk.textContent('#p-legs')) || '', ['MAD → —', 'in the air, expected BCN, 86%'], 'recent flights');
+  // The row that says a prediction wraps, so its confidence is not cut off; the others stay one line.
+  must((await desk.locator('#p-legs button.wrap').count()) === 1 && (await desk.locator('#p-legs button.wrap').textContent()).includes('86%'), 'the row with a prediction does not wrap');
   await shot(desk, 'aircraft-flights');
   const legId = LEGS[2].id;
   await desk.click(`#p-legs button[data-leg="${legId}"]`);
@@ -765,6 +772,13 @@ try {
   await desk.keyboard.press('Enter');
   await desk.waitForFunction(() => document.querySelector('#c-title')?.textContent === 'VY1075' && document.querySelectorAll('#c-rows button').length === 3, null, { timeout: 10_000 });
   has(await panelText(desk), ['Also looked up as VLG1075'], 'flight number from search');
+  // Another flight number, whose usual routes fail to load: the last one's are not left under it.
+  must(await desk.isVisible('#c-routes'), 'the usual routes of VY1075 are not shown');
+  await desk.evaluate(() => (location.hash = '#/cs/RYR922'));
+  await desk.waitForFunction(() => document.querySelector('#c-title')?.textContent === 'RYR922' && (document.querySelector('#c-rows')?.textContent || '').includes('No flight was heard as RYR922'), null, { timeout: 10_000 });
+  await desk.waitForTimeout(600);
+  must(calls.some((c) => c.path === '/v1/routes/RYR922'), 'the usual routes of RYR922 were not asked for');
+  must(!(await desk.isVisible('#c-routes')), `the usual routes of the last flight number are shown under RYR922: ${((await desk.textContent('#c-routes')) || '').slice(0, 80)}`);
   await desk.close();
   ok('a flight number lists its flights by day and its usual and published routes, from a leg, an aircraft and the search box');
 
@@ -811,6 +825,14 @@ try {
   must(!((await byBoard.textContent('#g-expect')) || '').includes('%  confidence') && !/\d+% confidence/.test((await byBoard.textContent('#g-expect')) || ''), 'a published route is given a confidence');
   await byBoard.waitForTimeout(1200);
   await shot(byBoard, 'expected-published');
+  // Another leg, slow to load: the expected box of the last one is not left above "Loading".
+  slowLeg = RYR.id;
+  await byBoard.evaluate((id) => (location.hash = `#/flight/${id}`), RYR.id);
+  await byBoard.waitForFunction(() => !document.querySelector('#g-wait').hidden && document.querySelector('#g-title')?.textContent === '4CA6FB', null, { timeout: 10_000 });
+  must(!(await byBoard.isVisible('#g-expect')), 'the expected box of the last leg is shown while another loads');
+  await byBoard.waitForSelector('#g-body:not([hidden])', { timeout: 10_000 });
+  must(!(await byBoard.isVisible('#g-expect')), 'a landed leg has an expected box');
+  slowLeg = null;
   await byBoard.close();
 
   const gapLines = (p) => p.evaluate(async () => (await window.__map.getSource('trail').getData()).features.filter((f) => f.properties.gap === 1).length);
