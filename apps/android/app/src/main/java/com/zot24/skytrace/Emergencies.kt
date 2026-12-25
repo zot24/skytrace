@@ -39,7 +39,7 @@ fun parseEmergencies(json: String, receivedAt: Long = System.currentTimeMillis()
         rows.add(
             PlaneRow(
                 hex = hex,
-                callsign = text(o, "callsign"),
+                callsign = cleanCallsign(text(o, "callsign")),
                 lat = lat,
                 lon = lon,
                 altFt = if (ground || o.isNull("alt_ft")) 0.0 else o.optDouble("alt_ft", 0.0),

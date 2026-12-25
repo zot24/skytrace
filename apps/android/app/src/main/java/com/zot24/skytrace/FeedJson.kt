@@ -7,7 +7,47 @@ data class FeedBody(
     val stale: Boolean,
     val retryAfterMs: Long,
     val rows: List<PlaneRow>,
+    /** Each airport's ground as the backend counts it, or null when the reply does not say: see [parseGroundAirports]. */
+    val ground: List<GroundAirport>? = null,
 )
+
+/**
+ * A callsign as a reply gave it, or blank when it names nothing. A transponder with no callsign set sends filler,
+ * and adsb.lol and an older backend pass it on: `00000000`, spaces, `@@@@@@@@`, dashes. So a callsign counts only
+ * when it has a letter, or a digit other than 0. The backend applies the same rule to its feeds.
+ */
+fun cleanCallsign(raw: String): String {
+    val callsign = raw.trim()
+    return if (callsign.any { (it in 'A'..'Z' || it in 'a'..'z' || it in '1'..'9') }) callsign else ""
+}
+
+/** One airport's ground, counted by a Skytrace backend over every aircraft it holds. */
+data class GroundAirport(val icao: String, val lat: Double, val lon: Double, val parked: Int, val moving: Int) {
+    /** Everyone on its ground: standing in an open stay, and taxiing or stopped a moment. */
+    val total: Int get() = parked + moving
+}
+
+/**
+ * The `airports` of an area reply. Null when the reply has none: an older backend, or adsb.lol. Then the app counts
+ * the rows it was sent, as it always did, though a point query lists only the 200 nearest parked aircraft. An empty
+ * list is an answer: nobody is on any ground in the area. A row without an ident, a position or both counts is
+ * left out.
+ */
+fun parseGroundAirports(body: JSONObject): List<GroundAirport>? {
+    val rows = body.optJSONArray("airports") ?: return null
+    val out = ArrayList<GroundAirport>(rows.length())
+    for (i in 0 until rows.length()) {
+        val row = rows.optJSONObject(i) ?: continue
+        val icao = if (row.isNull("icao")) "" else row.optString("icao").trim()
+        val lat = row.optDouble("lat")
+        val lon = row.optDouble("lon")
+        val parked = row.optInt("parked", -1)
+        val moving = row.optInt("moving", -1)
+        if (icao.isEmpty() || !lat.isFinite() || !lon.isFinite() || parked < 0 || moving < 0) continue
+        out.add(GroundAirport(icao, lat, lon, parked, moving))
+    }
+    return out
+}
 
 /**
  * An adsb.lol v2 response. A plane's age is its `seen_pos` plus however long the response sat in caches
@@ -16,6 +56,7 @@ data class FeedBody(
  * read as a time before `now`, so it lines up with the fix times on a phone whose clock is off.
  * `baro_rate` (ft/min), `squawk` and `emergency` are read when a row has them; adsb.lol sends them, and a row without them
  * simply shows no vertical rate or squawk.
+ * A Skytrace backend also counts each airport's ground, in `airports`: see [parseGroundAirports].
  */
 fun parseFeed(json: String, receivedAt: Long = System.currentTimeMillis()): FeedBody? {
     val body = try {
@@ -42,7 +83,7 @@ fun parseFeed(json: String, receivedAt: Long = System.currentTimeMillis()): Feed
         rows.add(
             PlaneRow(
                 hex = hex,
-                callsign = ac.optString("flight").trim(),
+                callsign = cleanCallsign(ac.optString("flight")),
                 lat = lat,
                 lon = lon,
                 altFt = if (baro == "ground") 0.0 else (baro as? Number)?.toDouble() ?: ac.optDouble("alt_geom", 0.0),
@@ -64,7 +105,7 @@ fun parseFeed(json: String, receivedAt: Long = System.currentTimeMillis()): Feed
             ),
         )
     }
-    return FeedBody(src = "adsb.lol", stale = false, retryAfterMs = 0L, rows = rows)
+    return FeedBody(src = "adsb.lol", stale = false, retryAfterMs = 0L, rows = rows, ground = parseGroundAirports(body))
 }
 
 internal const val MAX_TRANSIT_MS = 10_000L

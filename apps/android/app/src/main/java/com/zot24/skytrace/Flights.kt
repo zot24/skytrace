@@ -125,7 +125,7 @@ fun parseLeg(o: JSONObject?): FlightLeg? {
     return FlightLeg(
         id = id,
         hex = hex,
-        callsign = text(o, "callsign"),
+        callsign = cleanCallsign(text(o, "callsign")),
         reg = text(o, "reg"),
         type = text(o, "type"),
         status = status,

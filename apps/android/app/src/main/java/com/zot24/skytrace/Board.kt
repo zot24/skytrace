@@ -67,7 +67,7 @@ fun parseBoard(json: String, icao: String): AirportBoard? {
             if (hex.isEmpty()) return@mapNotNull null
             GroundCraft(
                 hex = hex,
-                callsign = text(o, "callsign"),
+                callsign = cleanCallsign(text(o, "callsign")),
                 reg = text(o, "reg"),
                 type = text(o, "type"),
                 parked = text(o, "state") == "parked",
