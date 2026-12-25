@@ -184,13 +184,39 @@ impl DurableObject for Hub {
         replay::load_clock(&sql, &env);
         let restored = (|| -> Result<(usize, usize, [usize; 2], usize, usize, usize)> {
             let added = migrate(&sql)?;
+            let now = now_ms();
+            // Each table's rows are dropped before the next is read, so a start never holds two.
             let stays: Vec<StayRow> =
                 sql.exec(&format!("SELECT {STAY_COLUMNS} FROM stays WHERE ended_ms IS NULL"), None)?.to_array()?;
-            let now = now_ms();
+            let stay_count = stays.len();
+            tracker.restore_open_stays(stays);
             let hour = now - now.rem_euclid(3_600_000);
             let hours: Vec<SourceHourRow> = sql
                 .exec(&format!("SELECT {HOUR_COLUMNS} FROM source_hours WHERE hour_ms = ?"), vec![hour.into()])?
                 .to_array()?;
+            let hour_count = hours.len();
+            tracker.restore_source_hours(hours, now);
+            // The learned routes, before the legs, which are predicted from them: a page at a
+            // time, since the table can hold hundreds of thousands of rows.
+            let mut after = (String::new(), String::new(), String::new());
+            loop {
+                let binds = vec![
+                    after.0.as_str().into(),
+                    after.1.as_str().into(),
+                    after.2.as_str().into(),
+                    (now - routes::EXPIRE_MS).into(),
+                    (store::ROUTES_PAGE as i64).into(),
+                ];
+                let page: Vec<RouteRow> = sql.exec(store::RESTORE_ROUTES_PAGE, binds)?.to_array()?;
+                let room = tracker.flights.routes.restore_page(&page, now);
+                match page.last() {
+                    Some(last) if room && page.len() == store::ROUTES_PAGE => {
+                        after = (last.callsign.clone(), last.origin.clone(), last.dest.clone());
+                    }
+                    _ => break,
+                }
+            }
+            tracker.flights.routes.restored();
             // Both read the whole `flights` table once: the legs in the air or ended in the
             // last 12 hours go back in memory, and today's legs are counted.
             let flights: Vec<FlightRow> =
@@ -198,14 +224,7 @@ impl DurableObject for Hub {
             let today: Vec<Count> =
                 sql.exec(store::COUNT_FLIGHTS_SINCE, vec![(now - now.rem_euclid(DAY_MS)).into()])?.to_array()?;
             let today = today.first().map_or(0, |c| u32::try_from(c.n).unwrap_or(0));
-            // The whole `routes` table, before the legs, which are predicted from it.
-            let learned: Vec<RouteRow> =
-                sql.exec(store::RESTORE_ROUTES, vec![(now - routes::EXPIRE_MS).into()])?.to_array()?;
-            let counts = (stays.len(), hours.len(), added, flights.len());
-            tracker.restore_open_stays(stays);
-            tracker.restore_source_hours(hours, now);
-            tracker.flights.routes.restore(&learned, now);
-            drop(learned);
+            let counts = (stay_count, hour_count, added, flights.len());
             tracker.flights.restore(flights, today, now);
             // A leg in the air whose aircraft has parked since, under code that keeps no legs.
             let stands: Vec<StandRow> =
@@ -224,6 +243,7 @@ impl DurableObject for Hub {
                     "restored_flights": flights,
                     "flights_landed_parked": landed,
                     "restored_routes": routes,
+                    "routes_full": routes >= routes::MAX_ROUTES,
                 });
                 console_log!("{}", log)
             }

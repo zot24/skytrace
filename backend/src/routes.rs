@@ -24,6 +24,10 @@ pub const MIN_SHARE: f32 = 0.5;
 pub const HALF_LIFE_MS: i64 = 7 * DAY_MS;
 /// A route not flown for this long is forgotten: as long as the legs themselves are kept.
 pub const EXPIRE_MS: i64 = 30 * DAY_MS;
+/// The most routes held: 12.8 MB. VRS lists 647,282 steps for the whole world, and this
+/// backend learns only what it sees land. At the limit a route that is not yet held is not
+/// learned, until the daily purge has made room.
+pub const MAX_ROUTES: usize = 400_000;
 /// The typical duration and time of departure follow the last this many flights.
 const TYPICAL_OVER: f32 = 10.0;
 /// A time of day is held in a `u16` as this many steps a minute.
@@ -388,11 +392,38 @@ impl Routes {
         before - self.rows.len()
     }
 
+    /// True when no route that is not yet held can be learned.
+    pub fn full(&self) -> bool {
+        self.rows.len() >= MAX_ROUTES
+    }
+
+    /// True when the leg's route is held, so learning it adds none.
+    pub fn knows(&self, o: &Observation) -> bool {
+        self.find(key(o.callsign, o.origin), o.dest).is_ok()
+    }
+
     /// Puts the stored routes back after a restart.
     pub fn restore(&mut self, rows: &[RouteRow], now_ms: i64) {
-        self.rows = rows.iter().filter_map(Route::from_row).filter(|r| !r.expired(now_ms)).collect();
+        self.rows.clear();
+        self.restore_page(rows, now_ms);
+        self.restored();
+    }
+
+    /// Takes one page of stored routes, so a start never holds the whole table as rows.
+    /// Returns false once `MAX_ROUTES` are held: the pages after it are not wanted. Call
+    /// `restored` after the last page.
+    pub fn restore_page(&mut self, rows: &[RouteRow], now_ms: i64) -> bool {
+        let room = MAX_ROUTES.saturating_sub(self.rows.len());
+        self.rows.extend(rows.iter().filter_map(Route::from_row).filter(|r| !r.expired(now_ms)).take(room));
+        !self.full()
+    }
+
+    /// Orders what the pages gave. They come in the order of the callsigns' text, and the
+    /// table is searched in the order of their packed form.
+    pub fn restored(&mut self) {
         self.rows.sort_unstable_by_key(|r| (r.key, r.dest));
         self.rows.dedup_by_key(|r| (r.key, r.dest));
+        self.rows.shrink_to(self.rows.len() + self.rows.len() / 8);
     }
 
     /// `(routes, bytes held, bytes of room for routes not held)`.
@@ -564,6 +595,50 @@ mod tests {
         // A leg whose take-off or landing was not observed gives no duration.
         let unobserved = Observation { duration_s: None, ..leg("EZY81", "EGKK", "EGSS", monday) };
         assert_eq!(routes.learn(&unobserved).dur_s, None);
+    }
+
+    #[test]
+    fn pages_put_the_table_back_as_one_read_does_and_stop_at_the_most_it_holds() {
+        let row = |n: usize| RouteRow {
+            callsign: format!(
+                "Z{}{}{}",
+                (b'A' + (n / 234_000) as u8) as char,
+                (b'A' + (n / 9_000 % 26) as u8) as char,
+                1 + n % 9_000
+            ),
+            origin: "EGLL".into(),
+            dest: "LEBL".into(),
+            seen: 2,
+            weight: 2.0,
+            last_ms: T0,
+            prev_ms: None,
+            dur_s: None,
+            dur_n: 0,
+            dep_min: 0.0,
+            days: 1,
+        };
+        let rows: Vec<RouteRow> = (0..12).map(row).collect();
+        let mut whole = Routes::default();
+        whole.restore(&rows, T0);
+        let mut paged = Routes::default();
+        // The pages come in the order of the text, which is not the order the table is searched in.
+        for page in rows.rchunks(5) {
+            assert!(paged.restore_page(page, T0));
+        }
+        paged.restored();
+        assert_eq!((paged.len(), paged.all()), (12, whole.all()));
+
+        let mut routes = Routes::default();
+        let many: Vec<RouteRow> = (0..MAX_ROUTES - 1).map(row).collect();
+        assert!(routes.restore_page(&many, T0));
+        let more: Vec<RouteRow> = (MAX_ROUTES - 1..MAX_ROUTES + 10).map(row).collect();
+        assert!(!routes.restore_page(&more, T0), "no room for another page");
+        routes.restored();
+        assert_eq!((routes.len(), routes.full()), (MAX_ROUTES, true));
+        // At the limit a route it holds is still learned from, and no other is.
+        assert!(routes.knows(&leg("ZAA1", "EGLL", "LEBL", T0)));
+        assert!(!routes.knows(&leg("RYR922", "EGLL", "LEBL", T0)));
+        assert_eq!(routes.memory().1, MAX_ROUTES * 32);
     }
 
     #[test]

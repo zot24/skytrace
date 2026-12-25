@@ -684,7 +684,7 @@ impl Flights {
             let score = &mut scores[p.basis as usize];
             if p.dest == dest { score.right += 1 } else { score.wrong += 1 }
         }
-        if let Some(o) = f.observation() {
+        if let Some(o) = f.observation().filter(|o| !routes.full() || routes.knows(o)) {
             out.push(Write::UpsertRoute { row: Box::new(routes.learn(&o)) });
         }
     }

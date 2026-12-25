@@ -184,10 +184,16 @@ pub const UPSERT_ROUTE: &str = "INSERT INTO routes \
 /// Binds the callsign, the origin and the destination.
 pub const DELETE_ROUTE: &str = "DELETE FROM routes WHERE callsign = ? AND origin = ? AND dest = ?";
 
-/// The routes to put back in memory at a start: those flown since the time bound, now less
-/// `routes::EXPIRE_MS`. It reads the whole table.
-pub const RESTORE_ROUTES: &str = "SELECT callsign, origin, dest, seen, weight, last_ms, prev_ms, dur_s, dur_n, \
-    dep_min, days FROM routes WHERE last_ms >= ?";
+/// How many routes a start reads at a time. A page is some 2 MB while it is held: a row is
+/// three strings and a JavaScript object before it becomes the 32 bytes memory keeps.
+pub const ROUTES_PAGE: usize = 5_000;
+
+/// One page of the routes to put back in memory at a start, in key order. Binds the key of
+/// the last row of the page before, or three empty strings, then the time bound, now less
+/// `routes::EXPIRE_MS`, then `ROUTES_PAGE`. The pages together read the whole table once.
+pub const RESTORE_ROUTES_PAGE: &str = "SELECT callsign, origin, dest, seen, weight, last_ms, prev_ms, dur_s, dur_n, \
+    dep_min, days FROM routes WHERE (callsign, origin, dest) > (?, ?, ?) AND last_ms >= ? \
+    ORDER BY callsign, origin, dest LIMIT ?";
 
 /// Binds the time before which a route's last leg makes it old: now less `routes::EXPIRE_MS`.
 pub const PURGE_ROUTES: &str = "DELETE FROM routes WHERE last_ms < ?";
@@ -299,9 +305,14 @@ pub mod testing {
         }
     }
 
-    /// The stored routes flown since `since_ms`, as a start reads them.
+    /// The stored routes flown since `since_ms`, as a start reads them: page by page.
     pub fn routes(db: &Connection, since_ms: i64) -> Vec<RouteRow> {
-        let mut q = db.prepare(RESTORE_ROUTES).unwrap();
+        route_pages(db, since_ms, ROUTES_PAGE).into_iter().flatten().collect()
+    }
+
+    /// The pages a start reads, each of at most `page` routes.
+    pub fn route_pages(db: &Connection, since_ms: i64, page: usize) -> Vec<Vec<RouteRow>> {
+        let mut q = db.prepare(RESTORE_ROUTES_PAGE).unwrap();
         let row = |r: &Row| {
             Ok(RouteRow {
                 callsign: r.get("callsign")?,
@@ -317,7 +328,24 @@ pub mod testing {
                 days: r.get("days")?,
             })
         };
-        q.query_map([since_ms], row).unwrap().map(Result::unwrap).collect()
+        let mut pages: Vec<Vec<RouteRow>> = Vec::new();
+        loop {
+            let after =
+                pages.last().and_then(|p| p.last()).map(|r| (r.callsign.clone(), r.origin.clone(), r.dest.clone()));
+            let (callsign, origin, dest) = after.unwrap_or_default();
+            let rows: Vec<RouteRow> = q
+                .query_map(params![callsign, origin, dest, since_ms, page as i64], row)
+                .unwrap()
+                .map(Result::unwrap)
+                .collect();
+            let last = rows.len() < page;
+            if !rows.is_empty() {
+                pages.push(rows);
+            }
+            if last {
+                return pages;
+            }
+        }
     }
 
     fn flight(r: &Row) -> rusqlite::Result<FlightRow> {
@@ -649,6 +677,38 @@ mod tests {
         db.execute_batch("COMMIT; VACUUM").unwrap();
         let bytes = (pages(&db) - empty) * page;
         println!("{legs} legs: {bytes} bytes, {} a leg", bytes / legs);
+    }
+
+    #[test]
+    fn a_start_reads_the_routes_a_page_at_a_time_each_once_and_in_key_order() {
+        let db = testing::open();
+        let route = |callsign: &str, dest: &str, last_ms: i64| {
+            db.execute(
+                UPSERT_ROUTE,
+                params![callsign, "EGLL", dest, 1, 1.0, last_ms, None::<i64>, None::<f64>, 0, 0.0, 1],
+            )
+            .unwrap();
+        };
+        // 23 routes flown since the bound and 4 from before it, among them.
+        for n in 0..27 {
+            let dest = ["LEBL", "KJFK", "LEGE"][n % 3];
+            route(&format!("RYR{}", 900 + n / 3), dest, if n % 7 == 3 { 999 } else { 1_000 + n as i64 });
+        }
+        let pages = testing::route_pages(&db, 1_000, 5);
+        assert_eq!(pages.iter().map(Vec::len).collect::<Vec<_>>(), [5, 5, 5, 5, 3]);
+        let keys: Vec<(String, String)> =
+            pages.iter().flatten().map(|r| (r.callsign.clone(), r.dest.clone())).collect();
+        let mut sorted = keys.clone();
+        sorted.sort();
+        sorted.dedup();
+        assert_eq!((keys.len(), &keys), (23, &sorted), "each route once, in the order of the key");
+        assert!(pages.iter().flatten().all(|r| r.last_ms >= 1_000));
+        // A page of exactly the rows left is followed by an empty one, not by a second reading.
+        assert_eq!(testing::route_pages(&db, 1_000, 23).len(), 1);
+        assert_eq!(testing::routes(&db, 1_000).len(), 23);
+        // Each page starts where the last ended, by the key, and sorts nothing.
+        let plan = testing::plan(&db, RESTORE_ROUTES_PAGE, &[&"RYR903", &"EGLL", &"KJFK", &1_000, &5]);
+        assert!(plan.contains("SEARCH routes USING PRIMARY KEY") && !plan.contains("B-TREE"), "{plan}");
     }
 
     #[test]
