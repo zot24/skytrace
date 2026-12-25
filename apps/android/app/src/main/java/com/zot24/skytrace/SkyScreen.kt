@@ -102,7 +102,6 @@ fun SkyScreen(
     val hits = if (query.isBlank()) emptyList() else searchAirports(vm.airports, query)
     val showFavs = focused && query.isBlank()
     val searchOpen = focused || query.isNotBlank()
-    val countText = NumberFormat.getIntegerInstance(Locale.US).format(vm.count)
     val focusManager = LocalFocusManager.current
     val keyboard = LocalSoftwareKeyboardController.current
     val hideResults = {
@@ -196,7 +195,7 @@ fun SkyScreen(
                     letterSpacing = 1.6.sp,
                 )
                 Text(
-                    "$countText aircraft · ${vm.source}",
+                    headerLine(vm.shown, vm.source, vm.updating),
                     color = Muted,
                     fontSize = 12.sp,
                 )

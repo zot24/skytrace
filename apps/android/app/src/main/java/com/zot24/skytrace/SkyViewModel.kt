@@ -90,6 +90,8 @@ data class FramePicture(
     val gaps: List<List<Pair<Double, Double>>> = emptyList(),
     /** Changes when a history refetch brings new points, so the map redraws the trail. */
     val trackStamp: Int = 0,
+    /** Parked aircraft drawn as markers and not as icons; see [collapseParked]. */
+    val parked: List<ParkedMarker> = emptyList(),
 )
 
 /** A past flight ready to draw: its solid runs, the lines over its silences, and the aircraft to move along it. */
@@ -115,6 +117,13 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
     val fleet = Fleet()
     var source by mutableStateOf("connecting")
     var count by mutableIntStateOf(0)
+
+    /** The aircraft in the view, for the header. */
+    var shown by mutableStateOf(ShownCount(0, 0))
+
+    /** No reply for a while: the header says "updating…" and keeps its counts. */
+    var updating by mutableStateOf(false)
+    private var lastAnswerMs = 0L
     var selected by mutableStateOf<String?>(null)
     var detail by mutableStateOf<PlaneDetail?>(null)
     /** Null while looking up; [routeLookedUp] tells "unknown" apart from "not asked yet". */
@@ -385,6 +394,11 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
         loadMetar(airport.icao)
     }
 
+    /** A tap on a parked marker: its airport's sheet, with the aircraft on its ground, or else a closer look. */
+    fun openParked(lat: Double, lon: Double, icao: String) {
+        if (airports.any { it.icao == icao }) openAirport(icao) else jump(CameraJump(lat, lon, PARKED_EXPAND_ZOOM))
+    }
+
     fun closeAirport() {
         airportSheet = null
     }
@@ -637,7 +651,7 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun maintainSelection(now: Long) {
-        count = fleet.freshCount(now)
+        recount(now)
         val hex = selected ?: return
         val plane = fleet.one(hex, now)
         if (plane == null) {
@@ -675,8 +689,12 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
         val inView = fleet.visible(now, padded.south, padded.north, padded.west, padded.east, hex ?: followHex)
         val chips = typeChips.value
         val kept = planesForFrame(inView, chips, typeFocus, held, favourites)
+        shown = countShown(kept, view)
+        updating = replyIsLate(lastAnswerMs, now)
         val showGround = typeFocus == null && TypeChip.GROUND in chips
-        val live = spreadGround(declutter(kept, padded, zoom, pins, airportGrid, showGround), zoom)
+        // Parked aircraft are gathered before the crowd is thinned, so a marker's count is every aircraft it stands for.
+        val ground = collapseParked(hideStrayGround(kept, zoom, pins, airportGrid, showGround), zoom, pins, airportGrid)
+        val live = spreadGround(thinCrowd(ground.planes, padded, zoom, pins), zoom)
         // A replay draws its own track in place of the live trail, and one more aircraft moving along it.
         val past = replay
         val ghost = past?.let { replayFrame() }
@@ -708,6 +726,7 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
             route = if (past != null) emptyList() else selectedRoute(),
             gaps = if (past != null) past.gaps else track?.gaps.orEmpty(),
             trackStamp = past?.stamp ?: track?.stamp ?: 0,
+            parked = ground.markers,
         )
     }
 
@@ -826,7 +845,8 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
             acceptFresh(rows, now)
             applyPendingLink()
             source = "synthetic"
-            count = fleet.freshCount(now)
+            lastAnswerMs = now
+            recount(now)
             refreshDetail(now)
             logCount(rows.size, false)
             return AreaResult.Answered(0L)
@@ -858,11 +878,12 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
             return AreaResult.Failed(retryAfter)
         }
         val answered = code in 200..299 && !body.stale
+        if (answered) lastAnswerMs = now
         if (answered && body.src != "none" && body.rows.isNotEmpty()) {
             acceptFresh(body.rows, now)
             applyPendingLink()
             source = body.src.ifBlank { "adsb.lol" }
-            count = fleet.freshCount(now)
+            recount(now)
             refreshDetail(now)
             recordFavourites(now)
             logCount(body.rows.size, false)
@@ -1120,6 +1141,19 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
         Log.i("skytrace-perf", "accept rows=${rows.size} mainMs=${(t1 - t0) + (t3 - t2)} bgMs=${t2 - t1}")
     }
 
+    /**
+     * The header's counts between frames, and where no map draws any: the aircraft in the last view, or all of them
+     * before there is one.
+     */
+    private fun recount(now: Long) {
+        count = fleet.freshCount(now)
+        val view = box
+        val held = setOfNotNull(selected, followHex)
+        val all = if (view == null) fleet.visible(now) else fleet.visible(now, view.south, view.north, view.west, view.east, selected ?: followHex)
+        shown = countShown(planesForFrame(all, typeChips.value, typeFocus, held, favouriteAircraft.value), view)
+        updating = replyIsLate(lastAnswerMs, now)
+    }
+
     private fun logCount(rows: Int, stale: Boolean) {
         Log.i(COUNT_TAG, "total=$count rows=$rows stale=$stale")
     }
@@ -1138,7 +1172,7 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
         } else {
             "feed unavailable"
         }
-        count = fleet.freshCount(now)
+        recount(now)
         refreshDetail(now)
     }
 
@@ -1490,14 +1524,20 @@ internal fun wrapLon(lon: Double): Double {
  * and a resting fix is the place the flight shut down.
  * Below [PLANE_CULL_ZOOM], a crowded view keeps one plane per grid cell. Pinned planes and helicopters always stay.
  */
-fun declutter(planes: List<VisiblePlane>, view: ViewBox, zoom: Double, pins: Set<String>, airports: AirportGrid, showGround: Boolean = false): List<VisiblePlane> {
-    val shown = if (zoom < GROUND_ZOOM && !showGround) {
+fun declutter(planes: List<VisiblePlane>, view: ViewBox, zoom: Double, pins: Set<String>, airports: AirportGrid, showGround: Boolean = false): List<VisiblePlane> =
+    thinCrowd(hideStrayGround(planes, zoom, pins, airports, showGround), view, zoom, pins)
+
+/** The first half of [declutter]: ground traffic away from any airport goes, below [GROUND_ZOOM]. */
+fun hideStrayGround(planes: List<VisiblePlane>, zoom: Double, pins: Set<String>, airports: AirportGrid, showGround: Boolean = false): List<VisiblePlane> =
+    if (zoom < GROUND_ZOOM && !showGround) {
         planes.filter { it.hex in pins || it.resting || isHelicopter(it.silhouette) || !isGrounded(it) || airports.near(it.lat, it.lon, AIRPORT_TRAFFIC_NM) }
     } else {
         planes
     }
-    return if (zoom < PLANE_CULL_ZOOM && shown.size >= THIN_FROM_PLANES) thin(shown, view, pins) else shown
-}
+
+/** The second half of [declutter]: one plane per grid cell in a crowded view below [PLANE_CULL_ZOOM]. */
+fun thinCrowd(planes: List<VisiblePlane>, view: ViewBox, zoom: Double, pins: Set<String>): List<VisiblePlane> =
+    if (zoom < PLANE_CULL_ZOOM && planes.size >= THIN_FROM_PLANES) thin(planes, view, pins) else planes
 
 internal fun isHelicopter(kind: Silhouette): Boolean =
     kind == Silhouette.HELI_LIGHT || kind == Silhouette.HELI_MEDIUM || kind == Silhouette.HELI_HEAVY
@@ -1540,14 +1580,15 @@ private fun thin(planes: List<VisiblePlane>, view: ViewBox, pins: Set<String>): 
 
 /**
  * Parked planes closer than [GROUND_SPREAD_DP] on screen are fanned out on a small ring around their centre,
- * so a busy apron shows separate icons instead of one blob. Zoomed out, they stay on the real position.
+ * so aircraft on one stand show as separate icons. Further out than [PARKED_EXPAND_ZOOM] they stay on the real
+ * position, where [collapseParked] thins them or gathers them into a marker.
  * No icon is drawn further from where the aircraft stands than [GROUND_SPREAD_DP] on screen or
  * [GROUND_SPREAD_MAX_M] on the ground, whichever is less: a ring for a whole terminal would be wide enough to put
  * aircraft on the far side of a runway, or in the bay beside it. Where that bound is small against the icons, as
  * it is until the map is zoomed well into the airport, the icons overlap and a tap lists them.
  */
 fun spreadGround(planes: List<VisiblePlane>, zoom: Double): List<VisiblePlane> {
-    if (zoom < GROUND_ZOOM) return planes
+    if (zoom < PARKED_EXPAND_ZOOM) return planes
     val parked = planes.filter { isParked(it) }.sortedBy { it.hex }
     if (parked.size < 2) return planes
     val gapM = GROUND_SPREAD_DP * 40_075_016.686 * cos(Math.toRadians(parked[0].lat)) / (512.0 * 2.0.pow(zoom))

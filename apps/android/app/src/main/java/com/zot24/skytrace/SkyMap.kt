@@ -229,6 +229,7 @@ fun SkyMap(
                 val trailJson = StringBuilder(4 * 1024)
                 val routeJson = StringBuilder(4 * 1024)
                 val gapJson = StringBuilder(1024)
+                val parkedJson = StringBuilder(1024)
                 val labelMetrics = LabelMetrics.forDensity(mapView.resources.displayMetrics.density)
                 holder.onStyleReady = {
                     if (holder.loadedStyle == MapStyle.SATELLITE) SatellitePrefetch.maybePrefetch(mapView.context, map)
@@ -288,7 +289,8 @@ fun SkyMap(
                                 picture.trackStamp +
                                 pins.hashCode() +
                                 vm.typeChips.value.hashCode() +
-                                (vm.typeFocusLabel?.hashCode() ?: 0)
+                                (vm.typeFocusLabel?.hashCode() ?: 0) +
+                                picture.parked.hashCode() * 13
                             projectPlanes(map, picture.planes, holder)
                             val labels = if (zoom >= LABEL_ZOOM && vm.labelsOn.value) {
                                 placeLabels(labelSpots(picture.planes, holder.sx, holder.sy, selected, pins), labelMetrics)
@@ -317,7 +319,13 @@ fun SkyMap(
                                         appendTrailJson(trailJson, picture.trails)
                                         appendRouteJson(routeJson, picture.route)
                                         appendRouteJson(gapJson, picture.gaps)
-                                        FrameJson(planeBody, trailJson.toString(), routeJson.toString(), gapJson.toString())
+                                        val parkedBody = if (picture.parked == holder.parkedSent) {
+                                            null
+                                        } else {
+                                            appendParkedJson(parkedJson, picture.parked)
+                                            parkedJson.toString()
+                                        }
+                                        FrameJson(planeBody, trailJson.toString(), routeJson.toString(), gapJson.toString(), parkedBody)
                                     } catch (error: Exception) {
                                         Log.e("skytrace-geo", "plane frame failed", error)
                                         null
@@ -327,6 +335,10 @@ fun SkyMap(
                                             if (holder.alive && built != null) {
                                                 // GeoJsonSource.setGeoJson requires the UI thread. The string was built on skytrace-geo.
                                                 holder.planesSource?.setGeoJson(built.planes)
+                                                if (built.parked != null) {
+                                                    holder.parkedSource?.setGeoJson(built.parked)
+                                                    holder.parkedSent = picture.parked
+                                                }
                                                 if (picture.trails.isNotEmpty() || !holder.trailClear) {
                                                     holder.trailSource?.setGeoJson(built.trail)
                                                     holder.trailClear = picture.trails.isEmpty()
@@ -406,7 +418,14 @@ fun SkyMap(
                     } else {
                         val airport = map.queryRenderedFeatures(box, "airports-large", "airports-medium")
                             .firstNotNullOfOrNull { it.getStringProperty("icao")?.takeIf { icao -> icao.isNotEmpty() } }
-                        if (airport != null) vm.openAirport(airport)
+                        if (airport != null) {
+                            vm.openAirport(airport)
+                        } else {
+                            // Nothing nearer the finger than a parked marker: open what it stands for.
+                            val marker = map.queryRenderedFeatures(box, PARKED_GROUPS_ID, PARKED_SINGLES_ID).firstOrNull()
+                            val at = marker?.geometry() as? Point
+                            if (at != null) vm.openParked(at.latitude(), at.longitude(), marker.getStringProperty("icao").orEmpty())
+                        }
                     }
                     onUserGestureState.value.invoke()
                     true
@@ -441,7 +460,7 @@ private fun fitPlaneAndTrail(map: MapLibreMap, vm: SkyViewModel, hex: String, ma
 }
 
 /** GeoJSON bodies built on skytrace-geo for one frame. */
-private class FrameJson(val planes: String, val trail: String, val route: String, val gaps: String)
+private class FrameJson(val planes: String, val trail: String, val route: String, val gaps: String, val parked: String?)
 
 private class MapHolder {
     var map: MapLibreMap? = null
@@ -450,6 +469,9 @@ private class MapHolder {
     var trailSource: GeoJsonSource? = null
     var routeSource: GeoJsonSource? = null
     var gapSource: GeoJsonSource? = null
+    var parkedSource: GeoJsonSource? = null
+    /** The markers last sent to [parkedSource], so an unchanged apron is not sent again. */
+    var parkedSent: List<ParkedMarker>? = null
     /** The radar source and layer on the loaded style, named after their frame. Null when none is drawn. */
     var radarId: String? = null
     var loadedStyle: MapStyle? = null
@@ -539,6 +561,8 @@ private fun applyStyle(map: MapLibreMap, holder: MapHolder, vm: SkyViewModel, ma
         holder.trailSource = style.getSourceAs("trail")
         holder.routeSource = style.getSourceAs("route")
         holder.gapSource = style.getSourceAs("trail-gap")
+        holder.parkedSource = style.getSourceAs("parked")
+        holder.parkedSent = null
         holder.trailClear = false
         holder.routeClear = false
         holder.gapClear = false
@@ -626,6 +650,7 @@ private fun install(style: Style, airports: List<Airport>, context: Context): Pl
     style.addSource(GeoJsonSource("trail", EMPTY))
     style.addSource(GeoJsonSource("me", EMPTY))
     style.addSource(GeoJsonSource("planes", EMPTY))
+    style.addSource(GeoJsonSource("parked", EMPTY))
 
     val large = CircleLayer("airports-large", "airports").withFilter(
         Expression.eq(Expression.get("k"), Expression.literal("L")),
@@ -708,6 +733,9 @@ private fun install(style: Style, airports: List<Airport>, context: Context): Pl
             Expression.switchCase(
                 Expression.eq(Expression.get("sel"), true),
                 Expression.color(SELECTED_AMBER),
+                // A parked aircraft is part of the airport, not of the traffic: muted, and smaller below.
+                Expression.eq(Expression.get("pk"), true),
+                Expression.color(PARKED_GREY),
                 altitudeColor(),
             ),
         ),
@@ -813,6 +841,7 @@ private fun install(style: Style, airports: List<Airport>, context: Context): Pl
             PropertyFactory.circleStrokeWidth(2f),
         ),
     )
+    addParkedLayers(style)
     style.addLayer(planes)
     style.addLayer(groundLabels)
     style.addLayer(airLabels)
@@ -896,6 +925,61 @@ private fun altitudeColor(): Expression = Expression.interpolate(
 )
 
 private const val SELECTED_AMBER = 0xFFFFB020.toInt()
+private const val PARKED_GREY = 0xFF7F9A8B.toInt()
+/** A parked icon against a flying one of the same type. */
+private const val PARKED_ICON_SCALE = 0.7
+const val PARKED_GROUPS_ID = "parked-groups"
+const val PARKED_SINGLES_ID = "parked-singles"
+
+/**
+ * The markers of [collapseParked], under the aircraft. One parked aircraft is a dim dot where it stands. Several are
+ * a small dark badge with their count, set up and to the right so it sits beside the airport's own dot and not on it.
+ * Both are quieter than any aircraft icon.
+ */
+private fun addParkedLayers(style: Style) {
+    val several = Expression.gt(Expression.get("n"), Expression.literal(1))
+    style.addLayer(
+        CircleLayer(PARKED_SINGLES_ID, "parked").withFilter(Expression.not(several)).withProperties(
+            PropertyFactory.circleColor(PARKED_GREY),
+            PropertyFactory.circleOpacity(0.7f),
+            PropertyFactory.circleRadius(2.2f),
+            PropertyFactory.circleStrokeWidth(0.6f),
+            PropertyFactory.circleStrokeColor("rgba(4,6,10,0.8)"),
+        ),
+    )
+    val badge = arrayOf(9f, -9f)
+    style.addLayer(
+        CircleLayer(PARKED_GROUPS_ID, "parked").withFilter(several).withProperties(
+            PropertyFactory.circleColor("#0E141B"),
+            PropertyFactory.circleOpacity(0.9f),
+            PropertyFactory.circleStrokeColor(PARKED_GREY),
+            PropertyFactory.circleStrokeOpacity(0.8f),
+            PropertyFactory.circleStrokeWidth(1f),
+            PropertyFactory.circleTranslate(badge),
+            PropertyFactory.circleRadius(
+                Expression.step(
+                    Expression.zoom(),
+                    Expression.literal(3f),
+                    Expression.stop(
+                        PARKED_COUNT_ZOOM,
+                        Expression.step(Expression.get("n"), Expression.literal(7f), Expression.stop(10, 8.5f), Expression.stop(100, 10.5f)),
+                    ),
+                ),
+            ),
+        ),
+    )
+    val counts = SymbolLayer("parked-counts", "parked").withFilter(several).withProperties(
+        PropertyFactory.textField(Expression.toString(Expression.get("n"))),
+        PropertyFactory.textFont(arrayOf("Noto Sans Regular")),
+        PropertyFactory.textSize(9.5f),
+        PropertyFactory.textColor("#B4CCBE"),
+        PropertyFactory.textTranslate(badge),
+        PropertyFactory.textAllowOverlap(true),
+        PropertyFactory.textIgnorePlacement(true),
+    )
+    counts.minZoom = PARKED_COUNT_ZOOM.toFloat()
+    style.addLayer(counts)
+}
 private val iconCache = java.util.concurrent.ConcurrentHashMap<Silhouette, android.graphics.Bitmap>()
 
 /** Builds the icon SDFs off the main thread, so the first style load only has to add them. */
@@ -905,7 +989,12 @@ private fun warmIcons(context: Context) {
 }
 
 private fun scaledStop(zoom: Double, size: Double): Expression.Stop {
-    return Expression.stop(zoom, Expression.product(Expression.literal(size), iconScaleExpression()))
+    val parked = Expression.switchCase(
+        Expression.all(Expression.eq(Expression.get("pk"), true), Expression.neq(Expression.get("sel"), true)),
+        Expression.literal(PARKED_ICON_SCALE),
+        Expression.literal(1.0),
+    )
+    return Expression.stop(zoom, Expression.product(Expression.literal(size), iconScaleExpression(), parked))
 }
 
 private fun airportsJson(airports: List<Airport>): String {
