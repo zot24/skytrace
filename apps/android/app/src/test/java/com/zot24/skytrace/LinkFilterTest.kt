@@ -31,6 +31,20 @@ class LinkFilterTest {
         assertEquals(MainActivity::class.java.name, opener("skytrace://airport/EGLL"))
     }
 
+    /** A link passed on to a browser asks for the browser by category, so it cannot come straight back to this app. */
+    @Test
+    fun aLinkForTheBrowserIsNotOfferedBackToTheApp() {
+        val app = RuntimeEnvironment.getApplication()
+        val link = "https://skytrace.skylog.lat/#/stats"
+        val intent = browserIntent(link)
+        assertEquals(link, intent.dataString)
+        assertEquals(Intent.ACTION_MAIN, intent.action)
+        assertEquals(setOf(Intent.CATEGORY_APP_BROWSER), intent.selector?.categories)
+        assertNull(app.packageManager.resolveActivity(intent, 0)?.activityInfo?.takeIf { it.packageName == app.packageName })
+        // The plain way would: this is the loop the selector avoids.
+        assertEquals(MainActivity::class.java.name, opener(link))
+    }
+
     /** The same host serves the backend's API, and other sites are none of the app's business. */
     @Test
     fun theApiAndOtherSitesDoNot() {

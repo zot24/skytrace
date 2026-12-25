@@ -5,6 +5,7 @@ import android.net.Uri
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -29,6 +30,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -39,6 +41,14 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInParent
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.layout.ContentScale
@@ -59,6 +69,12 @@ internal val SheetPaper = Color(0xFFE8EEF6)
 internal val SheetMuted = Color(0xFF93A1B3)
 internal val SheetGold = Color(0xFFE6B15A)
 internal val SheetPanel = Color(0xEB080B10)
+/** The panel's colour without its transparency, for the fade over a body that scrolls. */
+internal val SheetFade = Color(0xFF080B10)
+/** A list dropped from the header. Opaque, since it can lie over a sheet, whose text would show through. */
+internal val DropPanel = SheetFade
+/** What a sheet is painted with: [SheetPanel] over the map, and [SheetFade] where it has to cover part of the header. */
+internal val LocalSheetPanel = compositionLocalOf { SheetPanel }
 internal val SheetLine = Color(0x1FFFFFFF)
 internal val SheetAlert = Color(0xFFFF6B5E)
 
@@ -79,7 +95,7 @@ fun SwipeSheet(
         modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(16.dp))
-            .background(SheetPanel)
+            .background(LocalSheetPanel.current)
             .border(1.dp, SheetLine, RoundedCornerShape(16.dp))
             .pointerInput(key) {
                 var pulled = 0f
@@ -106,19 +122,38 @@ fun SwipeSheet(
 /**
  * The part of a sheet that gives way when the screen is short: it takes what the header, the sheet's fixed rows and
  * the credit line leave, at most [maxScreenFraction] of the screen, and scrolls when its content is taller. While
- * everything fits it does not scroll, so a swipe on it still moves the sheet.
+ * everything fits, or while it is not [scrollable], it does not scroll, so a swipe on it still moves the sheet.
+ * Its bottom edge fades while there is more below.
  */
 @Composable
-fun ColumnScope.SheetScroll(maxScreenFraction: Float = 1f, content: @Composable ColumnScope.() -> Unit) {
-    val state = rememberScrollState()
+fun ColumnScope.SheetScroll(
+    maxScreenFraction: Float = 1f,
+    state: ScrollState = rememberScrollState(),
+    scrollable: Boolean = true,
+    content: @Composable ColumnScope.() -> Unit,
+) {
     Column(
         Modifier
             .weight(1f, fill = false)
             .heightIn(max = (LocalConfiguration.current.screenHeightDp * maxScreenFraction).dp)
-            .verticalScroll(state, enabled = state.canScrollForward || state.canScrollBackward),
+            .drawWithContent {
+                drawContent()
+                if (state.canScrollForward) {
+                    val fade = 28.dp.toPx().coerceAtMost(size.height)
+                    drawRect(Brush.verticalGradient(listOf(Color.Transparent, SheetFade), size.height - fade, size.height), Offset(0f, size.height - fade), Size(size.width, fade))
+                }
+            }
+            .verticalScroll(state, enabled = scrollable && (state.canScrollForward || state.canScrollBackward)),
         content = content,
     )
 }
+
+/**
+ * Where to scroll a body [viewport] pixels tall so that what begins at [at] shows: [want] pixels of it, or half
+ * the body where that is shorter. Null when that much shows already at [now].
+ */
+fun revealScroll(at: Int, viewport: Int, want: Int, now: Int, max: Int): Int? =
+    (at - (viewport - minOf(want, viewport / 2))).coerceAtMost(max).takeIf { it > now }
 
 @Composable
 private fun SheetTitle(title: String, star: Boolean?, onStar: () -> Unit, onClose: () -> Unit) {
@@ -154,8 +189,21 @@ fun FlightSheet(vm: SkyViewModel, detail: PlaneDetail, favourite: Boolean, modif
     ) {
         SheetTitle(detail.title, favourite, { vm.toggleAircraft(detail.hex) }, { vm.hideDetail() })
         detail.emergency?.let { EmergencyBanner(it) }
-        // Everything between the title and the buttons gives way on a short screen, and scrolls once expanded.
-        SheetScroll {
+        val scroll = rememberScrollState()
+        // Where the expanded part begins in the body, in pixels.
+        var moreAt by remember { mutableIntStateOf(0) }
+        val want = with(LocalDensity.current) { 200.dp.roundToPx() }
+        // On a short screen the collapsed body already fills its room, and what expanding adds lies below the fold:
+        // the body moves up to show it, or expanding would change nothing. Folded, it starts from the top again.
+        LaunchedEffect(expanded, detail.hex) {
+            scroll.scrollTo(0)
+            if (!expanded) return@LaunchedEffect
+            withFrameNanos { }
+            revealScroll(moreAt, scroll.viewportSize, want, scroll.value, scroll.maxValue)?.let { scroll.animateScrollTo(it) }
+        }
+        // Everything between the title and the buttons gives way on a short screen. It scrolls once expanded: folded,
+        // a swipe up on it expands the sheet and a swipe down puts it away.
+        SheetScroll(state = scroll, scrollable = expanded) {
             flightSubtitle(detail.title, detail.type, detail.reg)?.let { line ->
                 Text(line, color = SheetPaper, fontSize = 13.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
             }
@@ -168,6 +216,7 @@ fun FlightSheet(vm: SkyViewModel, detail: PlaneDetail, favourite: Boolean, modif
                 Text(detail.seen, color = SheetMuted, fontSize = 12.sp, modifier = Modifier.padding(top = 6.dp))
             }
             if (expanded) {
+                Spacer(Modifier.onGloballyPositioned { moreAt = it.positionInParent().y.toInt() })
                 // Looked up only now, so a tap on an aircraft that is never expanded asks the photo API nothing.
                 LaunchedEffect(detail.hex) { vm.loadPhoto(detail.hex) }
                 // The same goes for the callsign's history: one request, when the sheet is expanded. A callsign heard late asks then.
@@ -189,7 +238,7 @@ fun FlightSheet(vm: SkyViewModel, detail: PlaneDetail, favourite: Boolean, modif
                 detail.vertical?.let { SheetFact("Vertical rate", it) }
                 detail.squawk?.let { SheetFact("Squawk", it, if (detail.emergency != null) SheetAlert else SheetPaper) }
                 // Last of the lists, under the aircraft's own facts: it is about the flight number, not this airframe.
-                pastCallsignFlights(vm.callsignFlights, detail.hex)?.let { CallsignFlights(vm, vm.callsignFlightsOf ?: detail.title, it, withNote = recent == null) }
+                pastCallsignFlights(vm.callsignFlights, detail.hex)?.let { CallsignFlights(vm, vm.callsignFlightsOf ?: detail.title, it) }
                 vm.route?.let { route ->
                     if (route.label.count { it == '→' } > 1) SheetFact("Stops", route.label)
                     route.note?.let { Text(it, color = SheetMuted, fontSize = 11.sp) }
@@ -365,7 +414,7 @@ private fun RouteCard(route: FlightRoute?, lookedUp: Boolean, callsign: String) 
  */
 @Composable
 private fun RecentFlights(vm: SkyViewModel, legs: List<FlightLeg>) {
-    LegList(vm, "Recent flights", legs.take(FLIGHT_ROWS), "Observed take-offs and landings. Tap one to replay its track.", withAircraft = false, withNote = true)
+    LegList(vm, "Recent flights", legs.take(FLIGHT_ROWS), "Observed take-offs and landings. Tap one to replay its track.", withAircraft = false)
 }
 
 /**
@@ -373,22 +422,20 @@ private fun RecentFlights(vm: SkyViewModel, legs: List<FlightLeg>) {
  * history of a flight number. Each row names the aircraft that flew it. Left out on a server without the route.
  */
 @Composable
-private fun CallsignFlights(vm: SkyViewModel, callsign: String, legs: List<FlightLeg>, withNote: Boolean) {
+private fun CallsignFlights(vm: SkyViewModel, callsign: String, legs: List<FlightLeg>) {
     LegList(
         vm,
         "Past flights of $callsign",
         legs,
         "Flights observed under this callsign in the last 30 days, by any aircraft. Tap one to replay its track.",
         withAircraft = true,
-        withNote = withNote,
     )
 }
 
 @Composable
-private fun LegList(vm: SkyViewModel, title: String, legs: List<FlightLeg>, caption: String, withAircraft: Boolean, withNote: Boolean) {
+private fun LegList(vm: SkyViewModel, title: String, legs: List<FlightLeg>, caption: String, withAircraft: Boolean) {
     val now = System.currentTimeMillis()
     Text(title, color = SheetMuted, fontSize = 12.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 6.dp))
-    if (withNote) vm.replayNote?.let { Text(it, color = SheetAlert, fontSize = 11.sp) }
     for (leg in legs) {
         val summary = legSummary(leg, now)
         Row(
@@ -400,9 +447,11 @@ private fun LegList(vm: SkyViewModel, title: String, legs: List<FlightLeg>, capt
                     Text(summary.route, color = SheetGold, fontSize = 13.sp, fontWeight = FontWeight.Bold)
                     Text("  ${summary.date}", color = SheetPaper, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
+                // Why a tap opened no replay is said in the row that was tapped, so it is on screen wherever the row is.
+                val note = vm.replayNote?.takeIf { it.legId == leg.id }?.text
                 Text(
-                    "${summary.duration} · ${summary.status}" + if (withAircraft) " · ${legAircraft(leg)}" else "",
-                    color = SheetMuted,
+                    note ?: ("${summary.duration} · ${summary.status}" + if (withAircraft) " · ${legAircraft(leg)}" else ""),
+                    color = if (note != null) SheetAlert else SheetMuted,
                     fontSize = 12.sp,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
@@ -622,7 +671,7 @@ fun TypeFilter(
             .fillMaxWidth()
             .heightIn(max = 320.dp)
             .clip(RoundedCornerShape(14.dp))
-            .background(Color(0xF0080B10))
+            .background(DropPanel)
             .border(1.dp, SheetLine, RoundedCornerShape(14.dp))
             .verticalScroll(rememberScrollState()),
     ) {
@@ -709,7 +758,7 @@ fun LayersPanel(choices: List<LayerChoice>) {
             .padding(top = 6.dp)
             .fillMaxWidth()
             .clip(RoundedCornerShape(14.dp))
-            .background(Color(0xF0080B10))
+            .background(DropPanel)
             .border(1.dp, SheetLine, RoundedCornerShape(14.dp)),
     ) {
         for (choice in choices) {
@@ -754,7 +803,7 @@ fun EmergencyPanel(rows: List<EmergencyRow>, onPick: (EmergencyRow) -> Unit) {
             .fillMaxWidth()
             .heightIn(max = 280.dp)
             .clip(RoundedCornerShape(14.dp))
-            .background(Color(0xF0080B10))
+            .background(DropPanel)
             .border(1.dp, SheetLine, RoundedCornerShape(14.dp))
             .verticalScroll(rememberScrollState()),
     ) {

@@ -36,7 +36,8 @@
                 the app for such a link. It is a plain filter, not a verified app link: nothing is hosted at
                 /.well-known/assetlinks.json, so Android 12 and later open the link in the browser unless the owner
                 of the phone turns on "Open supported links" for Skytrace. Only "/" is claimed, because the same host
-                serves the backend's API.
+                serves the backend's API. A filter cannot see what follows the #, so the app is also handed links to
+                views it lacks, such as the statistics: it passes those on to the browser (linkForBrowser).
             -->
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />

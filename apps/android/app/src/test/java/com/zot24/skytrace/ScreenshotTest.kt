@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.unit.dp
 import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasText
@@ -30,6 +31,13 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Rule
+import org.junit.rules.ExternalResource
+import org.robolectric.Shadows.shadowOf
+import android.content.ComponentName
+import androidx.activity.ComponentActivity
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.getBoundsInRoot
+import androidx.compose.ui.test.swipeUp
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
@@ -53,7 +61,16 @@ import java.util.TimeZone
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 @Config(sdk = [35], qualifiers = "w360dp-h640dp-xhdpi")
 class ScreenshotTest {
-    @get:Rule
+    /** The compose rule draws in a bare ComponentActivity, which no manifest of the app declares: it is declared here, for every build type. */
+    @get:Rule(order = 0)
+    val host = object : ExternalResource() {
+        override fun before() {
+            val app = RuntimeEnvironment.getApplication()
+            shadowOf(app.packageManager).addActivityIfNotPresent(ComponentName(app.packageName, ComponentActivity::class.java.name))
+        }
+    }
+
+    @get:Rule(order = 1)
     val compose = createComposeRule()
 
     private lateinit var vm: SkyViewModel
@@ -123,6 +140,10 @@ class ScreenshotTest {
         compose.onRoot().captureRoboImage("build/screenshots/$name.png")
     }
 
+    /** How far the flight sheet's body is scrolled, in pixels. */
+    private fun bodyScroll(): Float =
+        compose.onNodeWithText("DUB").fetchSemanticsNode().let { dub -> -dub.positionInRoot.y }
+
     private fun open(hex: String) {
         compose.runOnIdle { vm.focusAircraft(hex) }
         await("the flights of $hex") { vm.detail?.hex == hex && vm.flightsHex == hex && vm.routeLookedUp && vm.route != null }
@@ -164,7 +185,11 @@ class ScreenshotTest {
         assertEquals("Squawk 7700 · general emergency", vm.detail?.emergency?.let { it.substringBefore(" · ") + " · " + it.substringAfter(" · ").lowercase() })
         shot("flight_emergency_collapsed")
         assertSheetFits()
+        val folded = bodyScroll()
         expand()
+        // The folded sheet already fills its room here, so expanding has to bring what it adds into view.
+        await("the expanded part") { bodyScroll() > folded }
+        compose.onNode(hasContentDescription("Photo of this aircraft", substring = true)).assertIsDisplayed()
         shot("flight_expanded")
         assertSheetFits()
         compose.onNode(hasContentDescription("Photo of this aircraft", substring = true)).performScrollTo()
@@ -196,6 +221,101 @@ class ScreenshotTest {
         }
         compose.onNodeWithText("EIN154").performTouchInput { swipeDown(startY = centerY, endY = centerY + 300f) }
         compose.runOnIdle { assertEquals(true, vm.detailHidden) }
+    }
+
+    /** Folded, the body does not scroll, even where it is cut short: a swipe up on it expands the sheet. */
+    @Test
+    fun aSwipeUpOnTheFoldedBodyExpandsTheSheet() {
+        start()
+        open(FakeBackend.HERO)
+        compose.onNodeWithText("DUB").performTouchInput { swipeUp(startY = centerY, endY = centerY - 300f) }
+        compose.runOnIdle { assertEquals(true, vm.detailExpanded) }
+    }
+
+    /** A list dropped from the header lies over the sheet for as long as it is open. The sheet keeps its room. */
+    @Test
+    fun aListDroppedFromTheHeaderDoesNotSqueezeTheSheet() {
+        start()
+        open(FakeBackend.HERO)
+        val sheet = vm.mapInsets.bottom
+        compose.onNodeWithText("All aircraft").performClick()
+        compose.onNodeWithText("Airliners").assertIsDisplayed()
+        shot("flight_under_filter")
+        assertEquals(sheet, vm.mapInsets.bottom)
+        compose.onNodeWithText("Follow").assertIsDisplayed()
+        compose.onNodeWithText("All aircraft").performClick()
+        compose.onNodeWithText("Layers ▾").performClick()
+        compose.onNodeWithText("Weather radar").assertIsDisplayed()
+        assertEquals(sheet, vm.mapInsets.bottom)
+        compose.onNodeWithText("Layers ▴").performClick()
+        compose.onNode(hasSetTextAction()).performTextInput("ba 117")
+        await("the search reply") { vm.aircraftHits.size >= 3 }
+        shot("flight_under_search")
+        assertEquals(sheet, vm.mapInsets.bottom)
+        compose.onNodeWithText("Follow").assertIsDisplayed()
+    }
+
+    /** Held sideways the header leaves the sheet too little, so the sheet takes its least room and covers part of the header. */
+    @Test
+    @Config(sdk = [35], qualifiers = "w640dp-h360dp-xhdpi")
+    fun aPhoneHeldSideways() {
+        start()
+        open(FakeBackend.HERO)
+        shot("landscape_flight_collapsed")
+        compose.onNodeWithText("EIN154").assertIsDisplayed()
+        compose.onNodeWithText("Follow").assertIsDisplayed()
+        assertTrue(compose.onNodeWithText("Follow").getBoundsInRoot().let { it.bottom - it.top } > 16.dp)
+        expand()
+        compose.onNodeWithText("Registration").performScrollTo().assertIsDisplayed()
+        shot("landscape_flight_expanded")
+        compose.onNodeWithText("Follow").assertIsDisplayed()
+        compose.runOnIdle { vm.focusAirport(vm.airports.first { it.icao == "EGLL" }) }
+        await("the board and the weather") { vm.board != null && vm.metar != null }
+        shot("landscape_airport")
+    }
+
+    /** A flight whose track is gone says so under the row that was tapped, in the list it was tapped in. */
+    @Test
+    @Config(sdk = [35], qualifiers = "w360dp-h800dp-xhdpi")
+    fun aReplayThatFailsSaysSoWhereItWasTapped() {
+        start()
+        open(FakeBackend.HERO)
+        expand()
+        await("the callsign's flights") { vm.callsignFlights != null }
+        backend.lostTracks = true
+        val row = compose.onNodeWithText("EI-NSA", substring = true).performScrollTo().getBoundsInRoot()
+        compose.onNodeWithText("EI-NSA", substring = true).performClick()
+        await("the note") { vm.replayNote != null }
+        val note = compose.onNodeWithText("That flight's track is not available.").assertIsDisplayed().getBoundsInRoot()
+        assertEquals(row.top, note.top)
+        assertTrue(note.top > compose.onNodeWithText("Past flights of EIN154").getBoundsInRoot().bottom)
+        shot("tall_replay_failed")
+        assertNull(vm.replay)
+    }
+
+    /** The app is offered every link to the web app. One it cannot show goes on to a browser, and none is left waiting. */
+    @Test
+    fun aWebLinkTheAppCannotShowIsPassedToABrowser() {
+        start()
+        for (hash in listOf("#/cs/BA117", "#/alerts", "#4.20/47.0000/8.0000/stats", "#4.20/47.0000/8.0000", "#/apt/US-0571")) {
+            val link = "https://skytrace.skylog.lat/$hash"
+            compose.runOnIdle { vm.openLink(link) }
+            compose.runOnIdle {
+                assertEquals(link, vm.browserLink)
+                vm.browserLink = null
+            }
+        }
+        for (link in listOf("https://skytrace.skylog.lat/", "https://skytrace.skylog.lat/#", "skytrace://airport/ZZZZ", "skytrace://nothing/here")) {
+            compose.runOnIdle { vm.openLink(link) }
+            compose.runOnIdle { assertNull(link, vm.browserLink) }
+        }
+        compose.runOnIdle { vm.openLink("https://skytrace.skylog.lat/#/apt/LHR") }
+        await("the airport") { vm.airportSheet?.icao == "EGLL" }
+        assertNull(vm.browserLink)
+        // The unknown airports above are not left waiting to open later.
+        compose.runOnIdle { vm.closeAirport() }
+        await("nothing reopens") { true }
+        assertNull(vm.airportSheet)
     }
 
     /** A backend without the route, or one that knows no flight under the callsign, answers 404: no heading, and no second request. */

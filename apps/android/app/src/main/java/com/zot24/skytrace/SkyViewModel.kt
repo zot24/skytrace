@@ -93,6 +93,9 @@ data class FramePicture(
 )
 
 /** A past flight ready to draw: its solid runs, the lines over its silences, and the aircraft to move along it. */
+/** [text] says why the flight [legId] did not open for a replay. */
+data class ReplayNote(val legId: String, val text: String)
+
 class Replay(
     val leg: FlightLeg,
     val points: List<TimedPoint>,
@@ -143,7 +146,8 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
     var playback by mutableStateOf<Playback?>(null)
     /** The id of the flight whose track is being fetched for a replay. */
     var replayLoading by mutableStateOf<String?>(null)
-    var replayNote by mutableStateOf<String?>(null)
+    /** Why the last flight tapped for a replay did not open. */
+    var replayNote by mutableStateOf<ReplayNote?>(null)
     private var airportGrid = AirportGrid(emptyList())
     private val airportsByIcao by lazy { airports.associateBy { it.icao } }
     var baseUrl by mutableStateOf(DEFAULT_BASE)
@@ -185,6 +189,10 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
     var radarFrame by mutableStateOf<RadarFrame?>(null)
     private var radarAskedAt = 0L
     private var pendingLink: AppLink? = null
+    /** The web link [pendingLink] came from, if it was one. */
+    private var pendingWebLink: String? = null
+    /** A link to the web app that this app cannot show, until the activity has passed it to a browser. */
+    var browserLink by mutableStateOf<String?>(null)
     /** The aircraft a link named that has been asked for by address, so it is asked once. */
     private var linkAsked: String? = null
     private val metarCache = HashMap<String, Pair<Long, String>>()
@@ -459,7 +467,13 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
 
     /** A `skytrace://` link from the widget, or a web app link from a shared flight. See [parseAppLink]. */
     fun openLink(uri: String?) {
-        pendingLink = parseAppLink(uri) ?: return
+        val link = parseAppLink(uri)
+        if (link == null) {
+            linkForBrowser(uri)?.let { browserLink = it }
+            return
+        }
+        pendingLink = link
+        pendingWebLink = uri?.trim()?.takeIf { it.startsWith("http", ignoreCase = true) }
         linkAsked = null
         applyPendingLink()
     }
@@ -482,8 +496,14 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
         when (val link = pendingLink ?: return) {
             is AppLink.AirportLink -> {
                 // A web link may name the airport by its IATA code.
-                val airport = airports.firstOrNull { it.icao == link.icao } ?: airports.firstOrNull { it.iata == link.icao } ?: return
+                if (airports.isEmpty()) return
+                val airport = airports.firstOrNull { it.icao == link.icao } ?: airports.firstOrNull { it.iata == link.icao }
                 pendingLink = null
+                if (airport == null) {
+                    // The web app lists small fields this app's list leaves out.
+                    browserLink = pendingWebLink
+                    return
+                }
                 focusAirport(airport)
             }
             is AppLink.AircraftLink -> {
@@ -1021,7 +1041,7 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
 
     /**
      * Fetches [leg]'s track, draws it and opens its replay, paused at the start. The camera moves to show the
-     * whole flight. On an older backend, or for a flight whose track is gone, a line under the list says so.
+     * whole flight. On an older backend, or for a flight whose track is gone, the row that was tapped says so.
      */
     fun openReplay(leg: FlightLeg) {
         val url = flightUrl(baseUrl, leg.id) ?: return
@@ -1035,7 +1055,7 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
             val track = reply?.takeIf { it.first in 200..299 }?.let { withContext(Dispatchers.Default) { parseLegTrack(it.second) } }
             val start = track?.let { playbackFor(it.points) }
             if (track == null || start == null) {
-                replayNote = if (reply == null) "Couldn't load that flight. Try again." else "That flight's track is not available."
+                replayNote = ReplayNote(leg.id, if (reply == null) "Couldn't load that flight. Try again." else "That flight's track is not available.")
                 return@launch
             }
             val split = splitAtGaps(track.points)

@@ -36,9 +36,11 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -48,6 +50,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
@@ -57,7 +60,9 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.zIndex
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import java.text.NumberFormat
@@ -91,6 +96,8 @@ fun SkyScreen(
     var about by remember { mutableStateOf(false) }
     var filterOpen by remember { mutableStateOf(false) }
     var layersOpen by remember { mutableStateOf(false) }
+    /** The header's bottom edge in pixels with none of its lists open. */
+    var headerRest by remember { mutableIntStateOf(0) }
     var emergenciesOpen by remember { mutableStateOf(false) }
     var fpsLine by remember { mutableStateOf<String?>(null) }
     val hits = if (query.isBlank()) emptyList() else searchAirports(vm.airports, query)
@@ -160,10 +167,18 @@ fun SkyScreen(
                 contentScale = androidx.compose.ui.layout.ContentScale.FillBounds,
             )
         }
+        // A list dropped from the header: the layers, the emergencies, the aircraft filter, the search results.
+        val dropOpen = layersOpen || emergencyList || filterOpen || showFavs || resultsOpen
         Column(
             Modifier
                 .fillMaxWidth()
-                .onGloballyPositioned { vm.mapInsets = vm.mapInsets.copy(top = it.boundsInRoot().bottom.toInt()) }
+                // A dropped list lies over the sheet for as long as it is open, as a menu does.
+                .zIndex(if (dropOpen) 1f else 0f)
+                .onGloballyPositioned {
+                    val bottom = it.boundsInRoot().bottom.toInt()
+                    vm.mapInsets = vm.mapInsets.copy(top = bottom)
+                    if (!dropOpen || headerRest == 0) headerRest = bottom
+                }
                 .statusBarsPadding()
                 .padding(horizontal = 12.dp, vertical = 10.dp),
         ) {
@@ -323,7 +338,7 @@ fun SkyScreen(
                         .padding(top = 6.dp)
                         .fillMaxWidth()
                         .clip(Pill)
-                        .background(Color(0xF0080B10))
+                        .background(DropPanel)
                         .border(1.dp, Line, Pill)
                         // Eight airports and as many aircraft are taller than a small phone: the list scrolls in place.
                         .heightIn(max = 300.dp)
@@ -344,7 +359,10 @@ fun SkyScreen(
 
         // The sheet and the credit line get the room under the header and no more: on a short phone a sheet's body
         // scrolls instead of covering the search box, and the credit line is measured first, so it is never pushed off.
-        val headerBottom = with(LocalDensity.current) { vm.mapInsets.top.toDp() }
+        // The header is taken as it is at rest: a list dropped from it lies over the sheet and does not squeeze it.
+        // Where the header leaves too little, as on a phone held sideways, the sheet covers part of the header instead.
+        val headerRestDp = with(LocalDensity.current) { headerRest.toDp() }
+        val headerBottom = sheetTop(headerRestDp, LocalConfiguration.current.screenHeightDp.dp)
         Column(
             Modifier
                 .align(Alignment.BottomCenter)
@@ -361,12 +379,15 @@ fun SkyScreen(
             val airport = vm.airportSheet
             val replay = vm.replay
             val sheet = Modifier.weight(1f, fill = false)
-            when {
-                vm.picker.isNotEmpty() -> PickerSheet(vm, sheet)
-                airport != null -> AirportSheet(vm, airport, favAirports.contains(airport.icao), sheet)
-                replay != null -> ReplaySheet(vm, replay, sheet)
-                detail != null && vm.detailHidden -> SelectedPill(detail.title, vm::showDetail, vm::closeDetail)
-                detail != null -> FlightSheet(vm, detail, favAircraft.contains(detail.hex), sheet)
+            // A sheet that covers part of the header is opaque, or the header's text would show through its own.
+            CompositionLocalProvider(LocalSheetPanel provides if (headerBottom < headerRestDp) SheetFade else SheetPanel) {
+                when {
+                    vm.picker.isNotEmpty() -> PickerSheet(vm, sheet)
+                    airport != null -> AirportSheet(vm, airport, favAirports.contains(airport.icao), sheet)
+                    replay != null -> ReplaySheet(vm, replay, sheet)
+                    detail != null && vm.detailHidden -> SelectedPill(detail.title, vm::showDetail, vm::closeDetail)
+                    detail != null -> FlightSheet(vm, detail, favAircraft.contains(detail.hex), sheet)
+                }
             }
             Spacer(Modifier.height(8.dp))
             Credits(mapStyle, feedCredit(vm.source), feedLicences(vm.source), radarOn, sheet) { about = true }
@@ -680,3 +701,12 @@ private fun AboutSheet(vm: SkyViewModel, hasFavourites: Boolean, onSave: (String
         }
     }
 }
+
+/** What a sheet and the credit line always get, however tall the header: a title, a few lines and the buttons. */
+val SHEET_MIN_ROOM: Dp = 300.dp
+
+/**
+ * How far from the top of a [screen] the room for the sheet begins: under the [header], unless that leaves less
+ * than [SHEET_MIN_ROOM], and then as far down as leaves it.
+ */
+fun sheetTop(header: Dp, screen: Dp): Dp = minOf(header, screen - SHEET_MIN_ROOM).coerceAtLeast(0.dp)

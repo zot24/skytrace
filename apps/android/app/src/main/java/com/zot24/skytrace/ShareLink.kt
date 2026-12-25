@@ -44,18 +44,11 @@ private fun airportLink(code: String): AppLink? = code.uppercase(Locale.US).take
 /**
  * The web app's scheme, from its `src/link.ts`: an optional `zoom/lat/lon`, then the one thing that is open.
  * `ac/{hex}` and `apt/{code}` open here as they do there. `flight/{id}` opens the aircraft that flew it. The map
- * position and the web app's other views (`cs/`, `stats`, `alerts`) have no counterpart, so the app just opens.
+ * position and the web app's other views (`cs/`, `stats`, `alerts`) have no counterpart: see [linkForBrowser].
  * Only the web app's own host is taken, whatever the path: the intent filter hands over nothing else.
  */
 private fun parseWebLink(text: String): AppLink? {
-    val rest = when {
-        text.startsWith("https://", ignoreCase = true) -> text.substring(8)
-        text.startsWith("http://", ignoreCase = true) -> text.substring(7)
-        else -> return null
-    }
-    if (!rest.substringBefore('/').substringBefore('#').substringBefore('?').equals(WEB_HOST, ignoreCase = true)) return null
-    if ('#' !in rest) return null
-    val parts = rest.substringAfter('#').split('/').filter { it.isNotEmpty() }
+    val parts = webLinkParts(text) ?: return null
     val at = if (isPosition(parts)) 3 else 0
     val value = parts.getOrNull(at + 1).orEmpty()
     return when (parts.getOrNull(at)) {
@@ -64,6 +57,29 @@ private fun parseWebLink(text: String): AppLink? {
         "flight" -> LINK_LEG.matchEntire(value.lowercase(Locale.US))?.let { AppLink.AircraftLink(it.groupValues[1]) }
         else -> null
     }
+}
+
+/** The parts after the `#` of a link to the web app's host. Null for any other text, empty for a link without any. */
+private fun webLinkParts(text: String): List<String>? {
+    val rest = when {
+        text.startsWith("https://", ignoreCase = true) -> text.substring(8)
+        text.startsWith("http://", ignoreCase = true) -> text.substring(7)
+        else -> return null
+    }
+    if (!rest.substringBefore('/').substringBefore('#').substringBefore('?').equals(WEB_HOST, ignoreCase = true)) return null
+    return rest.substringAfter('#', "").split('/').filter { it.isNotEmpty() }
+}
+
+/**
+ * The link itself when it is one to the web app that opens something this app cannot show: a flight number, the
+ * statistics, the emergencies, a place on the map. The manifest's filter cannot see what follows the `#`, so the
+ * app is offered every link to the web app, and has to pass these on to a browser instead of swallowing them. Null
+ * for a link the app opens, for one that names nothing, where the app just opens, and for any other text.
+ */
+fun linkForBrowser(uri: String?): String? {
+    val text = uri?.trim().orEmpty()
+    val parts = webLinkParts(text) ?: return null
+    return text.takeIf { parts.isNotEmpty() && parseWebLink(text) == null }
 }
 
 /** Whether a link starts with `zoom/lat/lon`, by the web app's rule: zoom 0 to 22, and a place on the Earth. */

@@ -1,13 +1,22 @@
 package com.zot24.skytrace
 
 import android.content.Intent
+import android.net.Uri
 import android.os.Bundle
 import android.view.MotionEvent
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
+import androidx.compose.runtime.LaunchedEffect
 import org.maplibre.android.MapLibre
+
+/**
+ * Opens [url] in the phone's browser. A plain VIEW of a web app link could come straight back here, since this app
+ * is offered those links, so the browser is asked for by its category.
+ */
+fun browserIntent(url: String): Intent =
+    Intent.makeMainSelectorActivity(Intent.ACTION_MAIN, Intent.CATEGORY_APP_BROWSER).setData(Uri.parse(url)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
 
 class MainActivity : ComponentActivity() {
     private val vm: SkyViewModel by viewModels()
@@ -46,6 +55,13 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
         if (savedInstanceState == null) vm.openLink(intent?.dataString)
         setContent {
+            val forBrowser = vm.browserLink
+            LaunchedEffect(forBrowser) {
+                if (forBrowser != null) {
+                    vm.browserLink = null
+                    runCatching { startActivity(browserIntent(forBrowser)) }
+                }
+            }
             SkytraceTheme {
                 SkyScreen(vm)
             }

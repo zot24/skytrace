@@ -26,6 +26,8 @@ class FakeBackend(private val photoPng: ByteArray, private val now: () -> Long =
     /** When false, every `/v1/` route answers 404, as adsb.lol and an older backend do. */
     @Volatile
     var skytraceRoutes = true
+    /** When set, no flight's track is kept any more: `/v1/flights/{id}` answers 404. */
+    var lostTracks = false
 
     override fun intercept(chain: Interceptor.Chain): Response {
         val url = chain.request().url
@@ -44,6 +46,7 @@ class FakeBackend(private val photoPng: ByteArray, private val now: () -> Long =
             path.endsWith("/history") -> if (HERO in path) json(history()) else json(JSONObject().put("stays", JSONArray()).put("segments", JSONArray()))
             path.startsWith("/v1/aircraft/") && path.endsWith("/flights") -> json(flightsOf(path.split('/')[3]))
             path.startsWith("/v1/callsign/") && path.endsWith("/flights") -> callsignFlights(path.split('/')[3])
+            path.startsWith("/v1/flights/") && lostTracks -> notFound()
             path.startsWith("/v1/flights/") -> json(flightTrack(path.substringAfterLast('/')))
             path.startsWith("/v1/airports/") && path.endsWith("/board") -> json(board(path.split('/')[3]))
             else -> notFound()

@@ -118,7 +118,7 @@ class ShareLinkTest {
     }
 
     @Test
-    fun aWebAppLinkToSomethingTheAppHasNoneOfJustOpensTheApp() {
+    fun aWebAppLinkToSomethingTheAppHasNoneOfOpensNothingHere() {
         assertNull(parseAppLink("https://skytrace.skylog.lat/"))
         assertNull(parseAppLink("https://skytrace.skylog.lat/#9.50/41.3000/2.0800"))
         assertNull(parseAppLink("https://skytrace.skylog.lat/#/stats"))
@@ -126,6 +126,24 @@ class ShareLinkTest {
         assertNull(parseAppLink("https://skytrace.skylog.lat/#/ac/nothex"))
         assertNull(parseAppLink("https://skytrace.skylog.lat/#/ac/4ca7b5,4ca7b6"))
         assertNull(parseAppLink("https://skytrace.skylog.lat/#/apt/../../v1"))
+    }
+
+    /** The manifest cannot tell these from a shared flight, so the app is handed them and has to pass them on. */
+    @Test
+    fun aWebAppLinkTheAppCannotShowIsOneForTheBrowser() {
+        for (hash in listOf("#9.50/41.3000/2.0800", "#/stats", "#/alerts", "#11.00/41.3000/2.0800/cs/ba117", "#/ac/nothex", "#/settings/x")) {
+            val link = "https://skytrace.skylog.lat/$hash"
+            assertEquals(link, linkForBrowser(" $link "))
+        }
+        // One the app opens, one that names nothing, and text that is no link to the web app.
+        assertNull(linkForBrowser("https://skytrace.skylog.lat/#7.00/51.2346/-0.1234/ac/4ca7b5"))
+        assertNull(linkForBrowser("https://skytrace.skylog.lat/#/apt/LGW"))
+        assertNull(linkForBrowser("https://skytrace.skylog.lat/"))
+        assertNull(linkForBrowser("https://skytrace.skylog.lat"))
+        assertNull(linkForBrowser("https://skytrace.skylog.lat/#/"))
+        assertNull(linkForBrowser("skytrace://aircraft/zz"))
+        assertNull(linkForBrowser("https://example.com/#/stats"))
+        assertNull(linkForBrowser(null))
     }
 
     @Test

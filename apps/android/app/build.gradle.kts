@@ -110,5 +110,4 @@ dependencies {
     testImplementation("androidx.compose.ui:ui-test-junit4")
     // The view model schedules alert work as it starts; under Robolectric WorkManager has to be set up by hand.
     testImplementation("androidx.work:work-testing:2.10.0")
-    debugImplementation("androidx.compose.ui:ui-test-manifest")
 }
