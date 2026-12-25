@@ -332,7 +332,10 @@ try {
       await page.locator('#ap-tabs label', { hasText: 'Arrivals' }).click();
       await page.waitForFunction(() => (document.querySelector('#ap-board')?.textContent || '').includes('AFR1680'), null, { timeout: 20_000 }).catch(() => undefined);
       text = await panelText(page);
-      has(text, ['Heathrow', 'Arrivals 0', 'Departures 2', 'Ground 1', 'Likely on approach', 'AFR1680'], 'Heathrow arrivals');
+      // The backend expects AFR1680 here from its published route, so it is listed once, as expected, and not again
+      // under "Likely on approach", which the page reads from position alone.
+      has(text, ['Heathrow', 'Arrivals 0', 'Departures 2', 'Ground 1', 'Expected', 'published route', 'AFR1680'], 'Heathrow arrivals');
+      lacks(text, ['Likely on approach'], 'Heathrow arrivals');
       await shot(page, `${kind}-10-heathrow-approach`);
       await page.locator('#ap-tabs label', { hasText: 'Departures' }).click();
       await page.waitForFunction(() => (document.querySelector('#ap-board')?.textContent || '').includes('BAW12'), null, { timeout: 5000 });
