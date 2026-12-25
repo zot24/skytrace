@@ -170,6 +170,8 @@ fun FlightSheet(vm: SkyViewModel, detail: PlaneDetail, favourite: Boolean, modif
             if (expanded) {
                 // Looked up only now, so a tap on an aircraft that is never expanded asks the photo API nothing.
                 LaunchedEffect(detail.hex) { vm.loadPhoto(detail.hex) }
+                // The same goes for the callsign's history: one request, when the sheet is expanded. A callsign heard late asks then.
+                LaunchedEffect(detail.hex, detail.title) { vm.loadCallsignFlights(detail.hex) }
                 Spacer(Modifier.height(8.dp))
                 vm.photo?.takeIf { vm.photoHex == detail.hex }?.let { photo ->
                     PhotoBlock(vm, photo)
@@ -179,12 +181,15 @@ fun FlightSheet(vm: SkyViewModel, detail: PlaneDetail, favourite: Boolean, modif
                     ProfileChart(profile)
                     Spacer(Modifier.height(8.dp))
                 }
-                vm.flights?.takeIf { vm.flightsHex == detail.hex && it.isNotEmpty() }?.let { RecentFlights(vm, it) }
+                val recent = vm.flights?.takeIf { vm.flightsHex == detail.hex && it.isNotEmpty() }
+                recent?.let { RecentFlights(vm, it) }
                 SheetFact("Type", detail.type)
                 SheetFact("Registration", detail.reg)
                 SheetFact("Heading", detail.heading)
                 detail.vertical?.let { SheetFact("Vertical rate", it) }
                 detail.squawk?.let { SheetFact("Squawk", it, if (detail.emergency != null) SheetAlert else SheetPaper) }
+                // Last of the lists, under the aircraft's own facts: it is about the flight number, not this airframe.
+                pastCallsignFlights(vm.callsignFlights, detail.hex)?.let { CallsignFlights(vm, vm.callsignFlightsOf ?: detail.title, it, withNote = recent == null) }
                 vm.route?.let { route ->
                     if (route.label.count { it == '→' } > 1) SheetFact("Stops", route.label)
                     route.note?.let { Text(it, color = SheetMuted, fontSize = 11.sp) }
@@ -360,10 +365,31 @@ private fun RouteCard(route: FlightRoute?, lookedUp: Boolean, callsign: String) 
  */
 @Composable
 private fun RecentFlights(vm: SkyViewModel, legs: List<FlightLeg>) {
+    LegList(vm, "Recent flights", legs.take(FLIGHT_ROWS), "Observed take-offs and landings. Tap one to replay its track.", withAircraft = false, withNote = true)
+}
+
+/**
+ * The flights flown under this callsign on other days and by other aircraft, as the backend observed them: the
+ * history of a flight number. Each row names the aircraft that flew it. Left out on a server without the route.
+ */
+@Composable
+private fun CallsignFlights(vm: SkyViewModel, callsign: String, legs: List<FlightLeg>, withNote: Boolean) {
+    LegList(
+        vm,
+        "Past flights of $callsign",
+        legs,
+        "Flights observed under this callsign in the last 30 days, by any aircraft. Tap one to replay its track.",
+        withAircraft = true,
+        withNote = withNote,
+    )
+}
+
+@Composable
+private fun LegList(vm: SkyViewModel, title: String, legs: List<FlightLeg>, caption: String, withAircraft: Boolean, withNote: Boolean) {
     val now = System.currentTimeMillis()
-    Text("Recent flights", color = SheetMuted, fontSize = 12.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(top = 6.dp))
-    vm.replayNote?.let { Text(it, color = SheetAlert, fontSize = 11.sp) }
-    for (leg in legs.take(FLIGHT_ROWS)) {
+    Text(title, color = SheetMuted, fontSize = 12.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 6.dp))
+    if (withNote) vm.replayNote?.let { Text(it, color = SheetAlert, fontSize = 11.sp) }
+    for (leg in legs) {
         val summary = legSummary(leg, now)
         Row(
             Modifier.fillMaxWidth().clickable { vm.openReplay(leg) }.padding(vertical = 7.dp),
@@ -374,12 +400,18 @@ private fun RecentFlights(vm: SkyViewModel, legs: List<FlightLeg>) {
                     Text(summary.route, color = SheetGold, fontSize = 13.sp, fontWeight = FontWeight.Bold)
                     Text("  ${summary.date}", color = SheetPaper, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
-                Text("${summary.duration} · ${summary.status}", color = SheetMuted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(
+                    "${summary.duration} · ${summary.status}" + if (withAircraft) " · ${legAircraft(leg)}" else "",
+                    color = SheetMuted,
+                    fontSize = 12.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
             }
             Text(if (vm.replayLoading == leg.id) "…" else "▶", color = SheetGold, fontSize = 14.sp, modifier = Modifier.padding(start = 8.dp))
         }
     }
-    Text("Observed take-offs and landings. Tap one to replay its track.", color = SheetMuted, fontSize = 10.sp)
+    Text(caption, color = SheetMuted, fontSize = 10.sp)
     Spacer(Modifier.height(8.dp))
 }
 

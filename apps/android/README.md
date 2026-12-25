@@ -29,11 +29,12 @@ Share, on the flight sheet, sends the flight in plain words and a link to the we
 
 The https filter in the manifest is a plain one, for `https://skytrace.skylog.lat/` only, not the API paths on the same host. It is not a verified app link, so on Android 12 and later a tapped link goes to the browser unless the phone's owner turns on "Open supported links" for Skytrace in its app settings. Verified links would need three things: `android:autoVerify="true"` on that filter, a release signing key that is kept private (the debug keystore in this repository has a public password, so anyone could sign an app that passes), and `https://skytrace.skylog.lat/.well-known/assetlinks.json` served by the site, naming `com.zot24.skytrace` and that key's SHA-256 fingerprint.
 
-Five things use routes that only a newer Skytrace backend has. Each is left out, with no error, when the route answers 404, and none is asked of `https://api.adsb.lol`.
+Six things use routes that only a newer Skytrace backend has. Each is left out, with no error, when the route answers 404, and none is asked of `https://api.adsb.lol`.
 
 | What | Route | When it is asked |
 |---|---|---|
 | Recent flights in the expanded flight sheet, the take-off line, and whether the route shown is scheduled or observed | `/v1/aircraft/{icao}/flights` | every minute while an aircraft is open |
+| "Past flights of EIN154" in the expanded flight sheet: the legs flown under the open aircraft's callsign in the last 30 days, by any aircraft, each replayable | `/v1/callsign/{callsign}/flights` | once per callsign, when the sheet is expanded |
 | Replay of one flight: its track on the map, a scrubber, play, pause and speed | `/v1/flights/{id}` | once, on a tap on a recent flight |
 | The airport sheet's Departures, Arrivals and Ground, with times | `/v1/airports/{icao}/board` | every minute while an airport is open |
 | The mark beside Layers while an aircraft declares an emergency, and its list | `/v1/emergencies` | every minute while the app is open |
@@ -80,6 +81,6 @@ Every frame dead-reckons from the last fresh ground speed and track. A new fix e
 ./gradlew recordRoborazziDebug --tests '*ScreenshotTest*'
 ```
 
-This writes 32 PNGs, about 3 MB, to `app/build/screenshots`. They are not committed: they show clock times, so they differ from one run to the next, and they would nearly double the repository. A plain `./gradlew testDebugUnitTest` runs the same steps without writing images, and still checks that the header and the bottom sheet never overlap, that a swipe down folds the expanded flight sheet before it hides it, and that `api.adsb.lol` is asked for none of a Skytrace backend's own routes.
+This writes 34 PNGs, about 3 MB, to `app/build/screenshots`. They are not committed: they show clock times, so they differ from one run to the next, and they would nearly double the repository. A plain `./gradlew testDebugUnitTest` runs the same steps without writing images, and still checks that the header and the bottom sheet never overlap, that a swipe down folds the expanded flight sheet before it hides it, and that `api.adsb.lol` is asked for none of a Skytrace backend's own routes.
 
 The app has one colour scheme, dark, over all three map styles. The pictures cover the flight sheet folded and expanded, the replay, the airport board, search, the layers and aircraft lists, the emergencies list, credits, About, and the selected pill. What they cannot show: the map itself, the status and navigation bar insets, which are zero here, and fonts other than the ones Robolectric ships.

@@ -10,6 +10,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasSetTextAction
+import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.onRoot
@@ -172,6 +173,9 @@ class ScreenshotTest {
         shot("flight_expanded_profile")
         compose.onNodeWithText("Recent flights").performScrollTo()
         shot("flight_expanded_flights")
+        await("the callsign's flights") { vm.callsignFlights != null }
+        compose.onNodeWithText("Past flights of EIN154").performScrollTo()
+        shot("flight_expanded_callsign")
         compose.onNodeWithText("Registration").performScrollTo()
         shot("flight_expanded_scrolled")
         compose.runOnIdle { vm.toggleFollow() }
@@ -194,6 +198,23 @@ class ScreenshotTest {
         compose.runOnIdle { assertEquals(true, vm.detailHidden) }
     }
 
+    /** A backend without the route, or one that knows no flight under the callsign, answers 404: no heading, and no second request. */
+    @Test
+    fun aCallsignWithoutHistoryShowsNoListAndIsAskedOnce() {
+        start()
+        open(FakeBackend.LONG_HAUL)
+        expand()
+        await("the callsign request") { backend.asked.any { "/v1/callsign/BAW117/flights" in it } }
+        compose.waitForIdle()
+        assertNull(vm.callsignFlights)
+        assertEquals(0, compose.onAllNodes(hasText("Past flights of", substring = true)).fetchSemanticsNodes().size)
+        compose.runOnIdle { vm.detailExpanded = false }
+        expand()
+        assertEquals(1, backend.asked.count { "/v1/callsign/" in it })
+        // The aircraft's own list is still there.
+        compose.onNodeWithText("Recent flights").performScrollTo()
+    }
+
     /** The same sheets on a phone of today's usual height, where nothing has to give way. */
     @Test
     @Config(sdk = [35], qualifiers = "w360dp-h800dp-xhdpi")
@@ -208,6 +229,8 @@ class ScreenshotTest {
         compose.onNodeWithText("Recent flights").performScrollTo()
         shot("tall_flight_expanded_chart")
         compose.onNodeWithText("Registration").performScrollTo()
+        compose.onNodeWithText("Past flights of EIN154").performScrollTo()
+        shot("tall_flight_expanded_callsign")
         shot("tall_flight_expanded_end")
         assertSheetFits()
         compose.runOnIdle { vm.focusAirport(vm.airports.first { it.icao == "EGLL" }) }
