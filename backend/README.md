@@ -22,7 +22,17 @@ cargo test
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo clippy --target wasm32-unknown-unknown -- -D warnings
+cargo clippy --target wasm32-unknown-unknown --features replay -- -D warnings
 ```
+
+Run the end-to-end test from the repository root. It builds the Worker as a deployment does and runs it in a local workerd on replayed feed replies, so it polls no feed. See [End-to-end test](#end-to-end-test):
+
+```bash
+npm ci && (cd e2e && npm ci)
+node e2e/run.mjs
+```
+
+`wrangler.toml` builds through `scripts/build.sh`, which runs the web app's `vite build` and then `worker-build --release` with the web app's files embedded. So `wrangler dev` and a deployment need `npm ci` at the repository root first. `SKYTRACE_WEB=0` in the environment builds the API alone, without Node. See [The web app on the same origin](#the-web-app-on-the-same-origin).
 
 Start the Worker locally. `--test-scheduled` adds a route that fires the cron handler:
 
@@ -52,7 +62,7 @@ This repository does not deploy the backend.
 
 ## Endpoints
 
-Every response is JSON with `access-control-allow-origin: *`. Bad input gets a `400` with `{"error": "<one line>"}`. A `bbox` is `minLon,minLat,maxLon,maxLat`. When `minLon` is greater than `maxLon`, the box crosses the antimeridian. Without a `bbox`, an endpoint covers the whole world.
+Every response of the API is JSON with `access-control-allow-origin: *` and `cache-control: no-store`. The API is `/health` and everything under `/v1` and `/v2`, and an unknown path there gets a `404` with `{"error": "not found"}`. Every other path belongs to [the web app](#the-web-app-on-the-same-origin). Bad input gets a `400` with `{"error": "<one line>"}`. A `bbox` is `minLon,minLat,maxLon,maxLat`. When `minLon` is greater than `maxLon`, the box crosses the antimeridian. Without a `bbox`, an endpoint covers the whole world.
 
 | Route | Returns |
 |---|---|
@@ -331,6 +341,41 @@ A leg is written when it opens and when it closes, and again only when it goes o
 A start reads the `flights` table once to put the legs in the air and those of the last 12 hours back, and once more to count today's. A leg put back in the air gets 30 minutes from the start to be heard again. Its distance then counts the part flown before the start as the straight line from where its row left it, and its highest altitude only what is heard after the start, unless the row had it.
 
 On 24 December 2026, under `wrangler dev` 4.177.0 with no cron and no tick, a database seeded with four legs and one segment started with `restored_flights` 2, and all five routes answered from it as documented here. No tick ran there, so the leg writes ran only on the tests' SQLite, not in workerd.
+
+## The web app on the same origin
+
+The Worker serves the web app at `/`, so one origin has the site and the API, and a share link opens a real page. The self-hosted workerd this backend deploys to refuses a config with `[assets]` (its `workerd-deploy.mjs` host lists `assets` and `site` among the bindings it does not provide, and answers the deploy with a `400`). So the files are embedded instead: `build.rs` reads the folder named by `SKYTRACE_WEB_DIR`, which `scripts/build.sh` sets to the output of `vite build`, and compiles every file into the `.wasm` with a hash of its bytes as its entity tag. Without `SKYTRACE_WEB_DIR` nothing is embedded and every path outside the API is a JSON `404`, which is what `cargo test` and the lints build. A web build over 8 MiB is refused.
+
+| Request | Reply |
+|---|---|
+| `GET /` or `/index.html` | the page, `cache-control: no-cache` |
+| `GET /assets/...` | a file Vite named by its content hash, `public, max-age=31536000, immutable` |
+| `GET /sw.js` | the service worker, `no-cache` |
+| `GET` of any other file of the build: icons, manifest, `airports.json` | the file, `public, max-age=3600` |
+| `GET` of a path that is no file, has no extension in its last part, and asks for `text/html` | the page: the app reads its link from the fragment, so a mistyped path still opens it |
+| anything else outside the API, and every method but `GET` and `HEAD` | `404` with `{"error": "not found"}` |
+| anything under `/v1`, `/v2` or `/health` | the API, never the page |
+
+Every file carries an `etag`, and a request whose `if-none-match` names it gets a `304`. Files are sent as they are: the Worker does not compress, and relies on the proxy in front of it for that. The rules are in `src/web.rs` and are tested there.
+
+On 25 December 2026 the web build was 14 files and 2,195,970 bytes, and the release `.wasm` was 3,389,892 bytes with it, 1,187,913 without. The deploy host accepts 40 MiB. The files live in the Worker's memory. The web app's default backend is `https://skytrace.skylog.lat`, so served from that origin it calls its own origin.
+
+## End-to-end test
+
+`node e2e/run.mjs`, from the repository root, runs the release build in a local workerd and replays a scripted hour of feed replies through real ticks: aircraft depart, fly, land and park, one goes silent, one squawks 7700, the Worker restarts in mid-flight, and a database of the first schema is migrated. A second run keeps the Worker down for 15 minutes while aircraft land and take off. It asserts through the public routes only. It also checks the site and the API on one origin, and measures 20,000 aircraft. [`e2e/README.md`](../e2e/README.md) says how it works and why it cannot poll a feed.
+
+The replies come in through `POST /replay/tick`, which exists only in a build with the cargo feature `replay`. A deployment never enables it, so the deployed `.wasm` has none of that code, and the test checks the deployed bundle for it.
+
+What it measured on 25 December 2026, with workerd 1.20261127.1 on one machine, all on loopback:
+
+- The scripted hour: 57 ticks with 4 aircraft wrote 95 rows, 1.67 a tick and at most 4, 8 of them leg writes. One row every tick is adsb.fi's `source_hours`, and one more every third tick is adsb.lol's.
+- 20,000 aircraft seen for the first time, 15,033 of them in the air, wrote 30,074 rows: a leg and its callsign index entry each. The next ticks wrote 1 row each, until the 2,470 standing aircraft opened their stays in one tick after 5 minutes.
+- A tick that parses one 7.3 MB reply with all 20,000 took 165 to 190 ms in the Worker.
+- With 20,000 aircraft live, the median of 25 requests: `/v1/aircraft` for the whole world 104 ms for 6.6 MB, for Europe 10 ms, for a 2° box 7 ms, `/v2/point` at 250 nm 4 ms, `/v1/stationary` for the world 8 ms, `/v1/emergencies` 4 ms, `/v1/airports/LHR/board` 3 ms, `/v1/search` 1 to 2 ms, `/v1/stats` 1 ms, and the routes of one aircraft under 1 ms.
+- Memory: the Worker's wasm memory was 1.9 MB empty and 89 MB once it held the 20,000 aircraft, taken in 2,500 at a time. That is about 4.4 KB an aircraft, all of its state together. It is the first measurement in the Worker: the figures under [Cost](#cost) and [Known limits](#known-limits) are estimates of parts of it. Parsing a whole 7.3 MB reply took it to 157 MB, and wasm memory never shrinks. The workerd process was 77 MB, 192 MB and 425 MB resident at those three points. Cloudflare allows a Durable Object 128 MB. The self-hosted workerd sets no limit.
+- A restart with 15,033 legs in the air had them back 170 ms after the process started.
+- The 15 minutes down showed a bug, since fixed: a leg found on the ground after a silence counted the unheard stretch twice, 168.3 km for the 86.7 km from Gatwick to Stansted.
+- The flight that was in the air across the restart kept its leg, take-off and origin. Its track began at the first fix after the restart, 13 minutes into the flight, and its highest altitude read 10,500 ft where it had cruised at 14,000. Both are the limits described under [Known limits](#known-limits).
 
 ## How one fix is chosen
 

@@ -41,5 +41,6 @@ A cargo feature, not a runtime switch, so the deployed binary does not contain t
 ## The tests
 
 - `test/scenario.test.mjs`: an hour around London, one tick a minute, with adsb.fi and adsb.lol replies built by `lib/feed.mjs` in the shape of the replies recorded in `backend/tests/fixtures`. Four aircraft: one taxis, flies, lands and parks; one stands in a database of the first schema, leaves and goes silent in the air; one squawks 7700 and lands; one flies through a restart. Every assertion reads a public route, and the replies are compared by shape with `contract/fixtures`.
+- `test/downtime.test.mjs`: the Worker is down for 15 minutes while one aircraft flies on, one lands, one stays parked and one takes off.
 - `test/site.test.mjs`: `GET /` is the page `vite build` wrote, every file is served byte for byte with its cache header, the API answers JSON, and an unknown `/v1/x` is a JSON `404`.
 - `test/load.test.mjs`: 20,000 synthetic aircraft, then the latency of every route and the memory held. It prints its numbers.
