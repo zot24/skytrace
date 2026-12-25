@@ -1,5 +1,6 @@
 import { craftFromV2, type Craft } from './traffic.ts';
 import { kindFor } from './kinds.ts';
+import { cleanSquawk, emergencyOf } from './emergency.ts';
 
 export type Airport = { icao: string; iata: string; name: string; lat: number; lon: number; kind: 'L' | 'M'; city: string };
 export type AirportRow = [string, string, string, number, number, 'L' | 'M', string];
@@ -50,6 +51,17 @@ export function searchable(query: string): boolean {
   return key.length >= 2 && key.length <= 16;
 }
 
+export const searchPath = (query: string, limit = 8) => `/v1/search?q=${encodeURIComponent(searchKey(query))}&limit=${limit}`;
+
+/**
+ * True for text that can be a callsign or a flight number: an airline's two or three characters, a
+ * number, and at most two letters, such as `BA117`, `RYR6TL` or `U2 8123`. A registration that is
+ * flown as a callsign, such as `N123AB`, fits too.
+ */
+export function flightNumberLike(query: string): boolean {
+  return /^([A-Z]{2,3}|[A-Z][0-9]|[0-9][A-Z])[0-9]{1,4}[A-Z]{0,2}$/.test(searchKey(query));
+}
+
 type Json = Record<string, unknown>;
 
 /** The reply of `/v1/search`. */
@@ -83,7 +95,9 @@ export function hitsFromSearch(body: unknown, clientNow: number): AircraftHit[] 
         ground,
         gs: typeof r.gs_kt === 'number' ? r.gs_kt : 0,
         track: typeof r.track === 'number' ? r.track : 0,
-        vrate: null,
+        vrate: typeof r.vert_rate_fpm === 'number' ? r.vert_rate_fpm : null,
+        squawk: cleanSquawk(r.squawk),
+        emergency: typeof r.emergency === 'string' ? r.emergency : emergencyOf(cleanSquawk(r.squawk), ''),
         fixAt: clientNow - ageS * 1000,
         parked: state === 'parked',
         parkedSince: parkedSince === null ? null : clientNow - (serverNow - parkedSince),

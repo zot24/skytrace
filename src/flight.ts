@@ -6,7 +6,7 @@ export const TRACE_GAP_MS = 10 * 60_000;
 const STOP_SPEED_SHARE = 0.5;
 
 /** One point of a flown track. The backend stores 0 ft for a fix on the ground. */
-export type TimedPoint = { t: number; lat: number; lon: number; alt: number; gs: number };
+export type TimedPoint = { t: number; lat: number; lon: number; alt: number; gs: number; track?: number };
 export type Stay = { started: number; ended: number | null; ground: boolean };
 export type History = { stays: Stay[]; points: TimedPoint[] };
 

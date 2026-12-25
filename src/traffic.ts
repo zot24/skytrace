@@ -1,6 +1,7 @@
 import { deadReckon, type LatLon } from './geo.ts';
 import { kindFor, groupOf, type Group, type Kind } from './kinds.ts';
 import { bandOf, type Band } from './altitude.ts';
+import { cleanSquawk, emergencyOf } from './emergency.ts';
 
 export type Craft = {
   hex: string;
@@ -18,6 +19,10 @@ export type Craft = {
   track: number;
   /** Feet per minute, when a feed row carries it. */
   vrate: number | null;
+  /** The transponder code, four digits, when a row carries it. */
+  squawk?: string;
+  /** What the aircraft declares, as in emergency.ts. Empty or missing when nothing. */
+  emergency?: string;
   /** When the position was measured, on this device's clock. */
   fixAt: number;
   /** The backend holds the aircraft as parked, with its transponder quiet. */
@@ -67,13 +72,18 @@ export function craftFromV2(row: Json, clientNow: number, serverNow: number): Cr
     gs: num(row.gs) ?? 0,
     track: num(row.track) ?? num(row.true_heading) ?? 0,
     vrate: num(row.baro_rate) ?? num(row.geom_rate),
+    squawk: cleanSquawk(row.squawk),
+    emergency: emergencyOf(cleanSquawk(row.squawk), str(row.emergency)),
     fixAt: clientNow - seen * 1000,
     parked: parkedSince !== null,
     parkedSince: parkedSince === null ? null : clientNow - (serverNow - parkedSince),
   };
 }
 
-/** One row of `/v1/aircraft`. It has no emitter category and never a quiet parked aircraft. */
+/**
+ * One row of `/v1/aircraft` or `/v1/emergencies`. It has no emitter category and never a quiet parked
+ * aircraft. The vertical rate, the squawk and the emergency are there only when a feed gave them.
+ */
 export function craftFromV1(row: Json, clientNow: number, serverNow: number): Craft | null {
   const hex = str(row.icao).toLowerCase();
   const lat = num(row.lat);
@@ -96,7 +106,9 @@ export function craftFromV1(row: Json, clientNow: number, serverNow: number): Cr
     ground,
     gs: num(row.gs_kt) ?? 0,
     track: num(row.track) ?? 0,
-    vrate: null,
+    vrate: num(row.vert_rate_fpm),
+    squawk: cleanSquawk(row.squawk),
+    emergency: str(row.emergency) || emergencyOf(cleanSquawk(row.squawk), ''),
     fixAt: clientNow - Math.max(0, serverNow - fix),
     parked: false,
     parkedSince: null,

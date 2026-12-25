@@ -1,7 +1,7 @@
 import { ApiError, getJson } from './api.ts';
 import { $, h } from './dom.ts';
 import { ageText, altText, title } from './format.ts';
-import { fallbackPaths, hitsFromLookups, hitsFromSearch, searchable, searchAirports, searchKey, type AircraftHit, type Airport } from './search.ts';
+import { fallbackPaths, hitsFromLookups, hitsFromSearch, searchable, searchAirports, searchPath, type AircraftHit, type Airport } from './search.ts';
 import type { Craft } from './traffic.ts';
 
 type Option = { kind: 'aircraft'; hit: AircraftHit } | { kind: 'airport'; airport: Airport };
@@ -50,7 +50,7 @@ export class SearchBox {
     if (!searchable(text)) return [];
     if (!this.exactOnly) {
       try {
-        return hitsFromSearch(await getJson(this.api, `/v1/search?q=${encodeURIComponent(searchKey(text))}&limit=8`), Date.now());
+        return hitsFromSearch(await getJson(this.api, searchPath(text)), Date.now());
       } catch (error) {
         if (!(error instanceof ApiError) || error.status !== 404) throw error;
         this.exactOnly = true;

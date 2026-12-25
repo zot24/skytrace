@@ -154,6 +154,31 @@ test('links round-trip and reject junk', () => {
   assert.equal(formatLink({}), '#');
 });
 
+test('links: a flight leg, a callsign, statistics and emergencies', () => {
+  const view = { zoom: 5, lat: 46.5, lon: 1 };
+  const leg = { ...view, flight: '4ca6fb-1800000000000' };
+  assert.equal(formatLink(leg), '#5.00/46.5000/1.0000/flight/4ca6fb-1800000000000');
+  assert.deepEqual(parseLink(formatLink(leg)), leg);
+  assert.deepEqual(parseLink('#/flight/4CA6FB-1800000000000'), { flight: '4ca6fb-1800000000000' });
+  assert.deepEqual(parseLink('#flight/~2a0001-1800000000000'), { flight: '~2a0001-1800000000000' });
+  for (const bad of ['#flight/4ca6fb', '#flight/4ca6fb-', '#flight/4ca6fb-12x', '#flight/zzzzzz-1800000000000', '#flight/4ca6fb-1800000000000-1']) assert.deepEqual(parseLink(bad), {}, bad);
+
+  assert.equal(formatLink({ ...view, callsign: 'BA117' }), '#5.00/46.5000/1.0000/cs/BA117');
+  assert.deepEqual(parseLink('#cs/ba117'), { callsign: 'BA117' });
+  assert.deepEqual(parseLink('#cs/ba%20117'), { callsign: 'BA117' });
+  assert.deepEqual(parseLink('#cs/EZY12KP'), { callsign: 'EZY12KP' });
+  for (const bad of ['#cs/', '#cs/A', '#cs/ABCDEFGHI', '#cs/%E0%A4%A']) assert.deepEqual(parseLink(bad), {}, bad);
+
+  assert.equal(formatLink({ view: 'stats' }), '#/stats');
+  assert.deepEqual(parseLink('#/stats'), { view: 'stats' });
+  assert.deepEqual(parseLink('#3.50/47.0000/8.0000/alerts'), { zoom: 3.5, lat: 47, lon: 8, view: 'alerts' });
+  assert.deepEqual(parseLink('#stats/extra'), { view: 'stats' });
+  assert.deepEqual(parseLink('#nonsense'), {});
+  // One thing is open at a time: an aircraft wins over the rest.
+  assert.equal(formatLink({ aircraft: '4ca6fb', flight: '4ca6fb-1', airport: 'LEBL', callsign: 'BA117', view: 'stats' }), '#/ac/4ca6fb');
+  assert.equal(formatLink({ flight: '4ca6fb-1', airport: 'LEBL' }), '#/flight/4ca6fb-1');
+});
+
 test('text for people', () => {
   assert.equal(compass(350), 'N');
   assert.equal(compass(135), 'SE');
