@@ -1,3 +1,4 @@
+import { cleanCallsign } from './callsign.ts';
 import { craftFromV2, type Craft } from './traffic.ts';
 import { kindFor } from './kinds.ts';
 import { cleanSquawk, emergencyOf } from './emergency.ts';
@@ -84,7 +85,7 @@ export function hitsFromSearch(body: unknown, clientNow: number): AircraftHit[] 
       via: typeof r.via === 'string' ? r.via : '',
       craft: {
         hex: r.icao.toLowerCase(),
-        callsign: typeof r.callsign === 'string' ? r.callsign.trim() : '',
+        callsign: cleanCallsign(r.callsign),
         reg: typeof r.reg === 'string' ? r.reg : '',
         type,
         category,

@@ -23,6 +23,7 @@ import { kindFor } from './kinds.ts';
 import { AIRPORT_LAYERS, airportPoints, emptySources, installLayers, mapCredit, setData, STYLE_IDS, styleFor, type StyleId } from './mapview.ts';
 import { PlaneLayer } from './plane-layer.ts';
 import { heldUntil, nextDelay, POINT_EVERY_MS, WIDE_EVERY_MS, waitBefore } from './poll.ts';
+import { groundPoints, parseGround, type GroundAirport } from './ground.ts';
 import { airportsFromRows, type Airport, type AirportRow } from './search.ts';
 import { SearchBox } from './searchbox.ts';
 import { shapePath } from './shapes.ts';
@@ -31,7 +32,8 @@ import { NO_LINES, trailLines, unwrapLons } from './trail.ts';
 
 declare global {
   interface Window {
-    __skytrace: { ready: boolean; firstMapLoadMs: number; fps: number; count: number; polls: number; api: string };
+    /** `ground` is how many airports show a count of the aircraft on their ground. */
+    __skytrace: { ready: boolean; firstMapLoadMs: number; fps: number; count: number; polls: number; api: string; ground: number };
     __map: MlMap;
     __samplePlane: (hex?: string) => { x: number; y: number; hex: string } | null;
   }
@@ -65,7 +67,7 @@ const SCRUB_STEPS = 1000;
 const GREY = '#93a0b2';
 const GREEN = '#7cf29a';
 
-window.__skytrace = { ready: false, firstMapLoadMs: 0, fps: 0, count: 0, polls: 0, api };
+window.__skytrace = { ready: false, firstMapLoadMs: 0, fps: 0, count: 0, polls: 0, api, ground: 0 };
 
 const store = new Traffic();
 const layer = new PlaneLayer(store);
@@ -343,6 +345,7 @@ async function poll() {
     const body = await getJson(api, queryPath(q), control.signal);
     const now = Date.now();
     store.replace(parseTraffic(body, now), now, q.kind === 'bbox', layer.animate);
+    paintGround(parseGround(body));
     failures = 0;
     holdUntil = 0;
     lastOk = now;
@@ -1525,6 +1528,17 @@ function tick() {
   paintLabels();
   paintStatus();
   if (!layer.animate) map?.triggerRepaint();
+}
+
+/**
+ * The count beside each airport: the backend's own, over every aircraft it holds. A reply without one,
+ * from an older backend, leaves the airports as bare dots, as they were before the backend counted.
+ */
+function paintGround(ground: GroundAirport[] | null) {
+  const points = groundPoints(ground);
+  window.__skytrace.ground = points.features.length;
+  if (!points.features.length && !sources.ground.features.length) return;
+  setData(map, sources, 'ground', points);
 }
 
 function paintLabels() {

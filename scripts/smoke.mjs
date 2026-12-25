@@ -54,9 +54,11 @@ const LIVE = [
 ];
 const PARKED = { hex: '3420cc', flight: 'IBE04FR', r: 'EC-IZR', t: 'A320', category: 'A3', alt_baro: 'ground', track: 154.7 };
 
-function pointBody() {
+// A backend that counts each airport's ground says so in `airports`. An older one, and adsb.lol, do not.
+function pointBody(counted = false) {
   const now = Date.now();
   return {
+    ...(counted ? { airports: [{ icao: 'LEBL', lat: 41.2971, lon: 2.0785, parked: 87, moving: 4 }, { icao: 'LELL', lat: 41.5209, lon: 2.1051, parked: 0, moving: 0 }] } : {}),
     now,
     msg: 'No error',
     total: LIVE.length + 1,
@@ -213,7 +215,7 @@ function answer(url) {
   const json = (status, body) => ({ status, contentType: 'application/json', headers: { 'access-control-allow-origin': '*', 'cache-control': 'no-store' }, body: JSON.stringify(body) });
   const now = Date.now();
   let m;
-  if (path.startsWith('/v2/point/')) return failPoint ? json(500, { error: 'boom' }) : json(200, pointBody());
+  if (path.startsWith('/v2/point/')) return failPoint ? json(500, { error: 'boom' }) : json(200, pointBody(url.origin === NEW_API));
   if (path === '/v1/aircraft') {
     return json(200, { now_ms: now, count: 2, aircraft: [
       { icao: 'bbb001', callsign: 'WIDE1', reg: 'D-AAAA', type: 'A320', lat: 48, lon: 9, alt_ft: 35000, ground: false, gs_kt: 430, track: 90, fix_ms: now - 20_000, state: 'moving' },
@@ -315,6 +317,7 @@ try {
   must(first && /^\/v2\/point\/41\.30\/2\.08\/\d+$/.test(first.path), `first request was ${first?.path}`);
   must(await page.evaluate(() => window.__skytrace.api) === OLD_API, '?api= was not used');
   ok('map loads and asks the backend for the view', first.path);
+  must(await page.evaluate(() => window.__skytrace.ground === 0 && window.__map.querySourceFeatures('ground').length === 0), 'an airport shows a ground count the old backend never sent');
 
   const sample = await page.evaluate(() => window.__samplePlane('aaa002'));
   const world = await shot(page, 'map');
@@ -503,6 +506,11 @@ try {
   // --- 12. Phone: bottom sheet, and search on a backend with /v1/search finds a parked aircraft
   const phone = await open(`/?api=${encodeURIComponent(NEW_API)}#11.00/41.3000/2.0800`, { width: 390, height: 800 });
   await phone.waitForFunction(() => window.__skytrace.count >= 5, null, { timeout: 15_000 });
+  // This backend counts the ground: Barcelona's 87 parked and 4 moving stand beside its dot, though the reply lists one parked row.
+  await phone.waitForFunction(() => window.__skytrace.ground === 1 && window.__map.queryRenderedFeatures({ layers: ['airport-ground'] }).length === 1, null, { timeout: 10_000 });
+  const badge = await phone.evaluate(() => window.__map.queryRenderedFeatures({ layers: ['airport-ground'] })[0].properties);
+  must(badge.icao === 'LEBL' && badge.n === 91, `the airport's ground count is ${JSON.stringify(badge)}`);
+  ok('an airport shows the backend\'s count of the aircraft on its ground', 'LEBL 91');
   await phone.fill('#q', 'ibe04');
   await phone.waitForFunction(() => [...document.querySelectorAll('#hits [role="option"]')].some((li) => li.textContent.includes('IBE04FR') && li.textContent.includes('parked')), null, { timeout: 10_000 });
   await phone.click('#hits [role="option"]');

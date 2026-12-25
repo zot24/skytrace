@@ -1,6 +1,7 @@
 import { deadReckon, type LatLon } from './geo.ts';
 import { kindFor, groupOf, type Group, type Kind } from './kinds.ts';
 import { bandOf, type Band } from './altitude.ts';
+import { cleanCallsign } from './callsign.ts';
 import { cleanSquawk, emergencyOf } from './emergency.ts';
 
 export type Craft = {
@@ -42,8 +43,6 @@ type Json = Record<string, unknown>;
 
 const num = (v: unknown): number | null => (typeof v === 'number' && Number.isFinite(v) ? v : null);
 const str = (v: unknown): string => (typeof v === 'string' ? v.trim() : '');
-/** Feeds send `@@@@@@@@` for a callsign the transponder has not set. */
-const callsign = (v: unknown): string => str(v).replace(/^[@?_.\s]+$/, '');
 
 /** One row of `/v2/point`, `/v2/hex`, `/v2/callsign` or `/v2/reg`. Null when it has no usable position. */
 export function craftFromV2(row: Json, clientNow: number, serverNow: number): Craft | null {
@@ -60,7 +59,7 @@ export function craftFromV2(row: Json, clientNow: number, serverNow: number): Cr
   const category = str(row.category);
   return {
     hex,
-    callsign: callsign(row.flight),
+    callsign: cleanCallsign(row.flight),
     reg: str(row.r),
     type,
     category,
@@ -95,7 +94,7 @@ export function craftFromV1(row: Json, clientNow: number, serverNow: number): Cr
   const fix = num(row.fix_ms) ?? serverNow;
   return {
     hex,
-    callsign: callsign(row.callsign),
+    callsign: cleanCallsign(row.callsign),
     reg: str(row.reg),
     type,
     category,

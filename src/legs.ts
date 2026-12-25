@@ -1,3 +1,4 @@
+import { cleanCallsign } from './callsign.ts';
 import { bridgedTimes, localClock, span, type Clock, type TimedPoint } from './flight.ts';
 import { craftFromV1, type Craft } from './traffic.ts';
 
@@ -87,7 +88,7 @@ export function parseLeg(v: unknown): Leg | null {
   return {
     id,
     hex,
-    callsign: str(r.callsign),
+    callsign: cleanCallsign(r.callsign),
     reg: str(r.reg),
     type: str(r.type),
     status: r.status === 'airborne' ? 'airborne' : r.status === 'lost' ? 'lost' : 'landed',
@@ -208,7 +209,7 @@ export function parseBoard(body: unknown): AirportBoard | null {
     if (!r || !hex || lat === null || lon === null) continue;
     ground.push({
       hex,
-      callsign: str(r.callsign),
+      callsign: cleanCallsign(r.callsign),
       reg: str(r.reg),
       type: str(r.type),
       category: str(r.category),

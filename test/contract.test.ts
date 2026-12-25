@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { parseTraffic } from '../src/traffic.ts';
 import { queryPath } from '../src/geo.ts';
+import { groundPoints, parseGround } from '../src/ground.ts';
 import { fallbackPaths, hitsFromLookups, hitsFromSearch, searchPath } from '../src/search.ts';
 import { latestFlight, parseHistory, splitAtGaps } from '../src/flight.ts';
 import {
@@ -34,6 +35,16 @@ test('contract: /v2/point gives live rows, and parked ones with since when', () 
   const parked = parseTraffic(fixture('v2_point_parked'), later);
   assert.deepEqual(parked.map((c) => [c.hex, c.parked, c.ground]), [['40649f', true, true], ['4081bc', true, true]]);
   assert.deepEqual([parked[0]!.lat, parked[0]!.lon, parked[0]!.parkedSince, parked[0]!.fixAt], [51.472914, -0.480347, 1_795_826_475_371, later - 240_630]);
+});
+
+test('contract: both area replies count each airport\'s ground, and a lookup does not', () => {
+  const heathrow = { icao: 'EGLL', lat: 51.4707, lon: -0.4599 };
+  assert.deepEqual(parseGround(fixture('v2_point')), [{ ...heathrow, parked: 0, moving: 3 }]);
+  // The same two aircraft as the parked rows above: here the rows and the count agree.
+  assert.deepEqual(parseGround(fixture('v2_point_parked')), [{ ...heathrow, parked: 2, moving: 0 }]);
+  assert.deepEqual(groundPoints(parseGround(fixture('v2_point_parked'))).features.map((f) => f.properties), [{ icao: 'EGLL', n: 2 }]);
+  assert.deepEqual(parseGround(fixture('v1_aircraft')), []);
+  assert.equal(parseGround(fixture('v2_hex')), null);
 });
 
 test('contract: /v2/hex gives the one aircraft a lookup asked for', () => {
