@@ -13,7 +13,7 @@ npm run dev        # http://127.0.0.1:5173, reading the default backend
 
 It reads `https://skytrace.skylog.lat` unless told otherwise:
 
-- At build time, set `VITE_SKYTRACE_API`, for example `VITE_SKYTRACE_API=http://127.0.0.1:8789 npm run build`.
+- At build time, set `VITE_SKYTRACE_API`, for example `VITE_SKYTRACE_API=http://127.0.0.1:8789 npm run build`. The value `self` means the origin the page is served from. The backend's own build sets it, so the site a backend serves reads that backend, whatever its host.
 - For one page load, add `?api=`, for example `http://127.0.0.1:5173/?api=http://127.0.0.1:8789`. Only an http or https URL is taken. A built site takes it only for a backend on the same machine: `localhost`, a loopback address, or a name under `.localhost` or `.test`. The app sends the backend the map's centre every few seconds, so a link must not be able to point it at someone else's server. `npm run dev` takes any.
 
 `npm run build` writes the site to `dist/`. Its URLs are relative, so it can be served from any path. This repo does not deploy it.

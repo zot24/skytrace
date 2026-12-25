@@ -48,7 +48,7 @@ type Open =
 type BoardTab = 'arrivals' | 'departures' | 'ground';
 
 const started = performance.now();
-const api = apiBase(location.search, import.meta.env.VITE_SKYTRACE_API as string | undefined, import.meta.env.DEV);
+const api = apiBase(location.search, import.meta.env.VITE_SKYTRACE_API as string | undefined, import.meta.env.DEV, location.origin);
 const params = new URLSearchParams(location.search);
 const syntheticCount = Math.max(0, Math.min(50_000, Math.floor(Number(params.get('synthetic')) || 0)));
 const reduced = matchMedia('(prefers-reduced-motion: reduce)');

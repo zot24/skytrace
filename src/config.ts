@@ -3,6 +3,8 @@
  * only for a backend on this machine, unless `anyHost` is set as it is under `npm run dev`.
  */
 export const DEFAULT_API = 'https://skytrace.skylog.lat';
+/** The build value that names the page's own origin. */
+export const SAME_ORIGIN = 'self';
 
 /** Only an http(s) URL is taken, without query or fragment. Anything else falls through. */
 export function cleanBase(raw: string | null | undefined): string | null {
@@ -31,9 +33,13 @@ export function isLocal(base: string): boolean {
  * The app sends the backend the map's centre every few seconds, and a link is passed on with its
  * query. So a link must not be able to name a backend somewhere else: `?api=` is taken only for a
  * local one.
+ *
+ * The build value `self` means the origin the page came from. The backend's own build sets it
+ * (backend/scripts/build.sh), so the site a Worker serves reads that Worker, whatever its host.
  */
-export function apiBase(search: string, buildValue: string | undefined, anyHost = false): string {
+export function apiBase(search: string, buildValue: string | undefined, anyHost = false, origin?: string): string {
   const asked = cleanBase(new URLSearchParams(search).get('api'));
   const taken = asked && (anyHost || isLocal(asked)) ? asked : null;
-  return taken ?? cleanBase(buildValue) ?? DEFAULT_API;
+  const built = buildValue?.trim() === SAME_ORIGIN ? cleanBase(origin) : cleanBase(buildValue);
+  return taken ?? built ?? DEFAULT_API;
 }

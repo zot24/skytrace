@@ -358,7 +358,7 @@ The Worker serves the web app at `/`, so one origin has the site and the API, an
 
 Every file carries an `etag`, and a request whose `if-none-match` names it gets a `304`. Files are sent as they are: the Worker does not compress, and relies on the proxy in front of it for that. The rules are in `src/web.rs` and are tested there.
 
-On 25 December 2026 the web build was 14 files and 2,195,970 bytes, and the release `.wasm` was 3,389,892 bytes with it, 1,187,913 without. The deploy host accepts 40 MiB. The files live in the Worker's memory. The web app's default backend is `https://skytrace.skylog.lat`, so served from that origin it calls its own origin.
+On 25 December 2026 the web build was 14 files and 2,195,970 bytes, and the release `.wasm` was 3,389,892 bytes with it, 1,187,913 without. The deploy host accepts 40 MiB. The files live in the Worker's memory. `scripts/build.sh` builds the web app with `VITE_SKYTRACE_API=self` unless that variable is already set, so the site calls the origin that served it, on any host.
 
 ## End-to-end test
 

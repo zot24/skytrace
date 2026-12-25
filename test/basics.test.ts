@@ -12,6 +12,10 @@ import { ageText, compass, rateText } from '../src/format.ts';
 test('api base: query beats build value beats default', () => {
   assert.equal(apiBase('', undefined), DEFAULT_API);
   assert.equal(apiBase('', 'https://b.example/'), 'https://b.example');
+  // The backend's own build: the page reads the origin that served it.
+  assert.equal(apiBase('', 'self', false, 'https://own.example'), 'https://own.example');
+  assert.equal(apiBase('?api=http://127.0.0.1:8789', 'self', false, 'https://own.example'), 'http://127.0.0.1:8789');
+  assert.equal(apiBase('', 'self', false, 'null'), DEFAULT_API);
   assert.equal(apiBase('?api=http://127.0.0.1:8789/', 'https://b.example'), 'http://127.0.0.1:8789');
   assert.equal(apiBase('?api=javascript:alert(1)', 'https://b.example'), 'https://b.example');
   assert.equal(apiBase('?api=nonsense', ''), DEFAULT_API);

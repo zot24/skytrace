@@ -9,7 +9,8 @@ set -eu
 cd "$(dirname "$0")/.."
 if [ "${SKYTRACE_WEB:-1}" != 0 ]; then
   [ -d ../node_modules ] || { echo "build.sh: run 'npm ci' at the repository root first, or set SKYTRACE_WEB=0" >&2; exit 1; }
-  (cd .. && npm run build)
+  # The site reads the Worker that serves it, whatever host that is.
+  (cd .. && VITE_SKYTRACE_API="${VITE_SKYTRACE_API:-self}" npm run build)
   SKYTRACE_WEB_DIR="$(cd ../dist && pwd)"
   export SKYTRACE_WEB_DIR
 else
