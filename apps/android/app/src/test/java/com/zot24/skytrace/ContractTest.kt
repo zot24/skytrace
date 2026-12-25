@@ -84,7 +84,9 @@ class ContractTest {
         assertEquals(listOf(9_000.0, 250.0, 95.0, -2_500.0), listOf(first.altFt, first.gsKt, first.trackDeg, first.vertRateFpm))
         assertEquals(now - 1_000L, first.fixAtMs)
         // A medical flight asking for priority is not an emergency in the list.
-        assertEquals(listOf("EIN1AB", "4CA002"), emergencyRows(rows).map { it.title })
+        assertEquals(listOf("4CA002", "EIN1AB"), emergencyRows(rows).map { it.title })
+        // 4ca002 has no altitude and is not on the ground: both are in the air, in order of name.
+        assertEquals(listOf("in the air, altitude not known", "A320 · EI-DVM · 9,000 ft"), emergencyRows(rows).map { it.line })
     }
 
     private fun assertTheFlight(leg: FlightLeg) {

@@ -28,7 +28,12 @@ data class PlaneRow(
     val squawk: String = "",
     /** The feed's emergency status, such as "general" or "nordo"; blank for none. */
     val emergency: String = "",
+    /** In the air by the feed's word, but it gave no altitude, so [altFt] is 0 and must not be read as on the ground. */
+    val airborneNoAlt: Boolean = false,
 )
+
+/** On the ground as far as the row says: [isOnGround], except for a row the feed holds in the air without an altitude. */
+fun rowOnGround(row: PlaneRow): Boolean = !row.airborneNoAlt && isOnGround(row.altFt, row.gsKt)
 
 data class TrailPoint(val lon: Double, val lat: Double, val altFt: Double)
 

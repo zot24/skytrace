@@ -63,6 +63,26 @@ class EmergenciesTest {
     }
 
     @Test
+    fun anAircraftInTheAirWithoutAnAltitudeIsNotOnTheGround() {
+        // Placed by multilateration: the backend holds it in the air and has no altitude or speed for it.
+        val mlat = """
+            {"now_ms": $serverNow, "count": 2, "aircraft": [
+             {"icao":"4ca002","callsign":null,"reg":null,"type":null,"lat":53.1,"lon":-6.0,"alt_ft":null,"ground":false,
+              "gs_kt":null,"track":null,"fix_ms":$serverNow,"squawk":"7600","emergency":"nordo"},
+             {"icao":"40649f","callsign":"BAW5GU","reg":"G-EUYK","type":"A320","lat":51.47,"lon":-0.48,"alt_ft":null,"ground":true,
+              "gs_kt":0.0,"track":270.0,"fix_ms":$serverNow,"squawk":"7600","emergency":"nordo"}
+            ]}
+        """.trimIndent()
+        val rows = parseEmergencies(mlat, serverNow)!!
+        assertEquals(listOf(false, true), rows.map { rowOnGround(it) })
+        val list = emergencyRows(rows.reversed())
+        // In the air first, and its line does not say it is on the ground.
+        assertEquals(listOf("4CA002", "BAW5GU"), list.map { it.title })
+        assertEquals("in the air, altitude not known", list[0].line)
+        assertEquals("A320 · G-EUYK · on the ground", list[1].line)
+    }
+
+    @Test
     fun aPriorityFlightIsNotAnEmergency() {
         val rows = parseEmergencies(body, serverNow)!!
         assertTrue(rows.any { it.emergency == "lifeguard" })

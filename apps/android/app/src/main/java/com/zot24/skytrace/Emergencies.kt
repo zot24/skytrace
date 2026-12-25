@@ -52,6 +52,7 @@ fun parseEmergencies(json: String, receivedAt: Long = System.currentTimeMillis()
                 vertRateFpm = if (o.isNull("vert_rate_fpm")) null else o.optDouble("vert_rate_fpm").takeIf { it.isFinite() },
                 squawk = text(o, "squawk"),
                 emergency = text(o, "emergency").lowercase(Locale.US),
+                airborneNoAlt = !ground && o.isNull("alt_ft"),
             ),
         )
     }
@@ -64,14 +65,19 @@ data class EmergencyRow(val row: PlaneRow, val title: String, val what: String, 
 /**
  * The rows the list shows, the ones in the air first. Only what the flight sheet's red banner would also call an
  * emergency is kept, so a medical flight asking for priority ("lifeguard") is not listed. A code is taken as the
- * backend gives it: a transponder test on the ground shows too, and its line says it is on the ground.
+ * backend gives it: a transponder test on the ground shows too, and its line says it is on the ground. An
+ * aircraft in the air whose altitude the feed does not have, such as one placed by multilateration, is in the air.
  */
 fun emergencyRows(rows: List<PlaneRow>): List<EmergencyRow> {
     val numbers = NumberFormat.getIntegerInstance(Locale.US)
     return rows.mapNotNull { row ->
         val what = emergencyBanner(row.squawk, row.emergency) ?: return@mapNotNull null
-        val where = if (isOnGround(row.altFt, row.gsKt)) "on the ground" else "${numbers.format(row.altFt.toLong())} ft"
+        val where = when {
+            row.airborneNoAlt -> "in the air, altitude not known"
+            rowOnGround(row) -> "on the ground"
+            else -> "${numbers.format(row.altFt.toLong())} ft"
+        }
         val id = listOf(row.typeCode, row.reg).filter { it.isNotBlank() && !it.equals(row.callsign, ignoreCase = true) }
         EmergencyRow(row, row.callsign.ifBlank { row.reg.ifBlank { row.hex.uppercase(Locale.US) } }, what, (id + where).joinToString(" · "))
-    }.sortedWith(compareBy<EmergencyRow> { isOnGround(it.row.altFt, it.row.gsKt) }.thenBy { it.title })
+    }.sortedWith(compareBy<EmergencyRow> { rowOnGround(it.row) }.thenBy { it.title })
 }
