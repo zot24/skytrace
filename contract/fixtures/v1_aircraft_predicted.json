@@ -1,0 +1,39 @@
+{
+  "now_ms": 1800184800000,
+  "count": 1,
+  "aircraft": [
+    {
+      "icao": "4ca6fb",
+      "callsign": "BAW117",
+      "reg": "EI-DYX",
+      "type": "B738",
+      "lat": 46.765363514492755,
+      "lon": -32.311335,
+      "alt_ft": 36000,
+      "ground": false,
+      "gs_kt": 407.4,
+      "track": 160.0,
+      "fix_ms": 1800184790000,
+      "src": "adsb.fi",
+      "kind": "adsb",
+      "err_m": 93.4,
+      "sources": 1,
+      "agree": 1,
+      "conflict": false,
+      "state": "moving",
+      "predicted": {
+        "destination": {
+          "icao": "KJFK",
+          "iata": "JFK",
+          "lat": 40.6394,
+          "lon": -73.7793
+        },
+        "source": "learned",
+        "confidence": 1.0,
+        "observations": 2,
+        "distance_remaining_km": 3361.7,
+        "eta_ms": 1800201360000
+      }
+    }
+  ]
+}

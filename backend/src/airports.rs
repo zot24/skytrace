@@ -23,6 +23,16 @@ pub struct Airport {
 pub struct AirportId(u16);
 
 impl AirportId {
+    /// Its place in the table, for a key that sorts by airport.
+    pub fn index(self) -> u16 {
+        self.0
+    }
+
+    /// The airport at a place `index` gave, in the same table.
+    pub fn from_index(index: u16) -> AirportId {
+        AirportId(index)
+    }
+
     pub fn get(self) -> &'static Airport {
         &table().by_ident[usize::from(self.0)]
     }
@@ -67,6 +77,11 @@ pub fn find(code: &str) -> Option<AirportId> {
     let by_ident = t.by_ident.binary_search_by(|a| a.ident.cmp(code.as_str())).ok();
     let i = by_ident.or_else(|| t.by_ident.iter().position(|a| !a.iata.is_empty() && a.iata == code))?;
     Some(AirportId(i as u16))
+}
+
+/// The airport with exactly this ident, as storage keeps it.
+pub fn find_ident(ident: &str) -> Option<AirportId> {
+    table().by_ident.binary_search_by(|a| a.ident.cmp(ident)).ok().map(|i| AirportId(i as u16))
 }
 
 /// The airport nearest to a place and at most `max_km` from it, with the distance in km.

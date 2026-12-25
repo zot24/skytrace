@@ -9,8 +9,9 @@ use crate::aim::{ActiveView, Aim, Circle, ServedFix, ViewedCell};
 use crate::feeds::{self, Call, Config, PollOutcome, Scheduler, SourceSchedule};
 use crate::flight::{self, FlightRow, Flights, GroundRef, Who};
 use crate::fuse::{self, Decision, fuse};
-use crate::model::{Bbox, Class, Fix, Icao, SourceId, Telemetry};
+use crate::model::{Bbox, Class, Fix, Icao, Latest, Report, SourceId, Telemetry, Text};
 use crate::motion::{self, Motion, StayEvent};
+use crate::routes::RouteRow;
 use crate::search::Names;
 use crate::track::{Point, Segment};
 
@@ -74,6 +75,16 @@ pub enum Write {
     UpsertFlight {
         row: Box<FlightRow>,
         renamed: bool,
+    },
+    /// A learned route as it is now. See `routes`.
+    UpsertRoute {
+        row: Box<RouteRow>,
+    },
+    /// A learned route whose only leg flew on after all.
+    DeleteRoute {
+        callsign: String,
+        origin: String,
+        dest: String,
     },
     UpsertSourceHour {
         hour_ms: i64,
@@ -258,11 +269,11 @@ impl Stats {
     }
 
     fn record(&mut self, d: &Decision, now_ms: i64) {
-        for &(source, dev) in &d.deviations {
+        for (source, dev) in d.deviations.iter() {
             if source == d.fix.source {
                 continue;
             }
-            let outlier = d.outliers.contains(&source);
+            let outlier = d.outliers.contains(source);
             let h = self.get(source, now_ms);
             h.compared += 1;
             h.outliers += u32::from(outlier);
@@ -274,18 +285,18 @@ impl Stats {
 #[derive(Clone, Debug)]
 pub struct Craft {
     pub icao: Icao,
-    /// Newest fix per source, indexed by `SourceId::index()`.
-    pub latest: [Option<Fix>; SourceId::COUNT],
+    /// The newest fix of each source.
+    pub latest: Latest,
     /// The last decision. Its fix is the served fix.
     pub decision: Option<Decision>,
     pub motion: Motion,
     pub segment: Option<Segment>,
-    pub callsign: Option<String>,
-    pub reg: Option<String>,
-    pub type_code: Option<String>,
+    pub callsign: Option<Text>,
+    pub reg: Option<Text>,
+    pub type_code: Option<Text>,
     /// The first emitter category any feed gave. It does not change in flight, and a feed
     /// without one does not clear it.
-    pub category: Option<String>,
+    pub category: Option<Text>,
     /// The callsign, registration and address as a search matches them.
     pub names: Names,
     dirty: bool,
@@ -297,7 +308,7 @@ impl Craft {
     fn new(icao: Icao) -> Self {
         Craft {
             icao,
-            latest: [const { None }; SourceId::COUNT],
+            latest: Latest::default(),
             decision: None,
             motion: Motion::default(),
             segment: None,
@@ -320,7 +331,7 @@ impl Craft {
     /// another's. A fix older than the newest by more than `CODES_LAG_MS` gives nothing,
     /// and one older by more than `FLIGHT_LAG_MS` gives only its squawk and emergency.
     pub fn telemetry(&self) -> Telemetry {
-        let mut fixes: Vec<&Fix> = self.latest.iter().flatten().collect();
+        let mut fixes: Vec<&Fix> = self.latest.iter().collect();
         fixes.sort_unstable_by_key(|f| std::cmp::Reverse(f.at_ms));
         let mut merged = Telemetry::default();
         let Some(newest) = fixes.first().map(|f| f.at_ms) else { return merged };
@@ -359,7 +370,7 @@ impl Craft {
     }
 
     fn last_heard_ms(&self) -> i64 {
-        let newest = self.latest.iter().flatten().map(|f| f.at_ms).max();
+        let newest = self.latest.iter().map(|f| f.at_ms).max();
         newest.unwrap_or(i64::MIN).max(self.motion.last_ms())
     }
 
@@ -385,10 +396,10 @@ impl Craft {
             ground,
             last_seen_ms,
             ended_ms,
-            callsign: self.callsign.clone(),
-            reg: self.reg.clone(),
-            type_code: self.type_code.clone(),
-            category: self.category.clone(),
+            callsign: self.callsign.as_deref().map(str::to_string),
+            reg: self.reg.as_deref().map(str::to_string),
+            type_code: self.type_code.as_deref().map(str::to_string),
+            category: self.category.as_deref().map(str::to_string),
             expired,
         }
     }
@@ -460,7 +471,9 @@ impl Craft {
 
 #[derive(Clone, Debug)]
 pub struct Tracker {
-    crafts: HashMap<Icao, Craft>,
+    /// Each aircraft in a block of its own, so the table holds a pointer for it and the
+    /// room the table keeps spare is room for pointers.
+    crafts: HashMap<Icao, Box<Craft>>,
     dirty: Vec<Icao>,
     stats: Stats,
     pub sched: Scheduler,
@@ -509,7 +522,7 @@ impl Tracker {
                 lon: f.lon,
                 at_ms: f.at_ms,
                 growth_m_per_s: fuse::err_growth_m_per_s(f.gs_kt),
-                heard_ms: c.latest[source.index()].as_ref().map_or(i64::MIN, |h| h.at_ms),
+                heard_ms: c.latest.get(source).map_or(i64::MIN, |h| h.at_ms),
             })
         });
         let centre = self.aim.aim(source, served, now_ms);
@@ -554,40 +567,37 @@ impl Tracker {
         h.errors += u32::from(matches!(outcome, PollOutcome::Failed { .. }));
     }
 
-    /// Keeps the newest fix per aircraft and source. Never replaces a fix with an older
-    /// one. Returns the number of fixes accepted.
-    pub fn ingest(&mut self, fixes: Vec<Fix>, now_ms: i64) -> usize {
+    /// Keeps the newest fix per aircraft and source, and the names that came with it, once
+    /// per aircraft. Never replaces a fix with an older one. Returns the number of fixes
+    /// accepted.
+    pub fn ingest(&mut self, reports: impl IntoIterator<Item = impl Into<Report>>, now_ms: i64) -> usize {
         let mut accepted = 0;
-        for fix in fixes {
+        for report in reports {
+            let Report { fix, callsign, reg, type_code, category } = report.into();
             if fix.at_ms < now_ms - fuse::MAX_AGE_MS || fix.at_ms > now_ms + MAX_FUTURE_MS {
                 continue;
             }
-            let craft = self.crafts.entry(fix.icao).or_insert_with(|| Craft::new(fix.icao));
-            let slot = &mut craft.latest[fix.source.index()];
-            if slot.as_ref().is_some_and(|old| old.at_ms >= fix.at_ms) {
+            let craft = self.crafts.entry(fix.icao).or_insert_with(|| Box::new(Craft::new(fix.icao)));
+            if !craft.latest.put(fix) {
                 continue;
             }
-            let renamed = (fix.callsign.is_some() && fix.callsign != craft.callsign)
-                || (fix.reg.is_some() && fix.reg != craft.reg);
-            for (held, new) in [
-                (&mut craft.callsign, &fix.callsign),
-                (&mut craft.reg, &fix.reg),
-                (&mut craft.type_code, &fix.type_code),
-            ] {
+            let renamed = (callsign.is_some() && callsign != craft.callsign) || (reg.is_some() && reg != craft.reg);
+            for (held, new) in
+                [(&mut craft.callsign, callsign), (&mut craft.reg, reg), (&mut craft.type_code, type_code)]
+            {
                 if new.is_some() {
-                    held.clone_from(new);
+                    *held = new;
                 }
             }
             if renamed {
                 craft.names = Names::new(craft.callsign.as_deref(), craft.reg.as_deref(), craft.icao);
             }
             if craft.category.is_none() {
-                craft.category.clone_from(&fix.category);
+                craft.category = category;
             }
             let h = self.stats.get(fix.source, now_ms);
             h.fixes += 1;
             h.age.add((now_ms - fix.at_ms).max(0) as f32 / 1000.0);
-            *slot = Some(fix);
             if !craft.dirty {
                 craft.dirty = true;
                 self.dirty.push(craft.icao);
@@ -604,10 +614,10 @@ impl Tracker {
         for icao in std::mem::take(&mut self.dirty) {
             let Some(craft) = self.crafts.get_mut(&icao) else { continue };
             craft.dirty = false;
-            let cands: Vec<&Fix> = craft.latest.iter().flatten().collect();
+            let cands: Vec<&Fix> = craft.latest.iter().collect();
             let Some(d) = fuse(&cands, craft.served(), now_ms) else { continue };
             self.stats.record(&d, now_ms);
-            let fix = d.fix.clone();
+            let fix = d.fix;
             let ground = craft.ground_ref();
             craft.decision = Some(d);
             craft.advance(&fix, &mut out);
@@ -667,7 +677,7 @@ impl Tracker {
                 continue;
             }
             let Ok(raw) = u32::try_from(r.icao) else { continue };
-            let craft = self.crafts.entry(Icao(raw)).or_insert_with(|| Craft::new(Icao(raw)));
+            let craft = self.crafts.entry(Icao(raw)).or_insert_with(|| Box::new(Craft::new(Icao(raw))));
             if craft.motion.since_ms().is_some_and(|s| s > r.started_ms) {
                 continue;
             }
@@ -678,9 +688,31 @@ impl Tracker {
                 ground: r.ground != 0,
             };
             craft.stay_written_ms = r.last_seen_ms;
-            (craft.callsign, craft.reg, craft.type_code, craft.category) = (r.callsign, r.reg, r.type_code, r.category);
+            let text = |s: Option<String>| s.map(Text::from);
+            (craft.callsign, craft.reg, craft.type_code, craft.category) =
+                (text(r.callsign), text(r.reg), text(r.type_code), text(r.category));
             craft.names = Names::new(craft.callsign.as_deref(), craft.reg.as_deref(), craft.icao);
         }
+    }
+
+    /// After a start put the open stays and the legs back: ends the leg of every aircraft
+    /// that stands parked on the ground since after its leg's last fix. See
+    /// `Flights::on_parked`.
+    pub fn land_parked(&mut self) -> Vec<Write> {
+        let mut out = Vec::new();
+        let mut parked: Vec<(Icao, i64, (f64, f64))> = self
+            .crafts
+            .values()
+            .filter_map(|c| match c.motion {
+                Motion::Stationary { anchor, since_ms, ground: true, .. } => Some((c.icao, since_ms, anchor)),
+                _ => None,
+            })
+            .collect();
+        parked.sort_unstable_by_key(|p| p.0);
+        for (icao, since_ms, (lat, lon)) in parked {
+            self.flights.on_parked(icao, since_ms, lat, lon, &mut out);
+        }
+        out
     }
 
     /// Carries the current hour's counters across a restart. The histograms start empty.
@@ -695,12 +727,64 @@ impl Tracker {
         }
     }
 
+    /// What the tracker holds, part by part. See `mem`.
+    #[cfg(any(test, feature = "replay"))]
+    pub fn memory(&self) -> crate::mem::Memory {
+        use crate::mem::{Memory, Parts, Sizes, table_bytes};
+        let text = |s: &Option<Text>| s.as_ref().map_or(0, Text::heap_bytes);
+        let entry = size_of::<(Icao, Box<Craft>)>();
+        let decision = size_of::<Option<Decision>>();
+        let n = self.crafts.len();
+        let mut bytes = Parts {
+            crafts: n * (entry + size_of::<Craft>() - decision),
+            craft_table_slack: table_bytes(self.crafts.capacity(), entry) - n * entry,
+            decisions: n * decision,
+            aim: self.aim.memory(),
+            ..Parts::default()
+        };
+        let (mut tracks, mut points) = (0, 0);
+        for c in self.crafts.values() {
+            bytes.names += text(&c.callsign) + text(&c.reg) + text(&c.type_code) + text(&c.category);
+            bytes.source_fixes += c.latest.heap_bytes();
+            if let Some(seg) = &c.segment {
+                let (room, held) = seg.memory();
+                tracks += 1;
+                points += held;
+                bytes.track_points += held * size_of::<Point>();
+                bytes.track_slack += room - held * size_of::<Point>();
+            }
+        }
+        let (legs, held, slack) = self.flights.memory();
+        (bytes.legs, bytes.leg_slack) = (held, slack);
+        let (routes, held, slack) = self.flights.routes.memory();
+        bytes.routes = held + slack;
+        Memory {
+            aircraft: n,
+            tracks,
+            track_points: points,
+            legs,
+            routes,
+            sizes: Sizes {
+                craft: size_of::<Craft>(),
+                fix: size_of::<Fix>(),
+                decision: size_of::<Decision>(),
+                telemetry: size_of::<Telemetry>(),
+                motion: size_of::<Motion>(),
+                segment: size_of::<Segment>(),
+                point: size_of::<Point>(),
+                names: size_of::<Names>(),
+                flight: size_of::<flight::Flight>(),
+            },
+            bytes: bytes.sum(),
+        }
+    }
+
     pub fn craft(&self, icao: Icao) -> Option<&Craft> {
-        self.crafts.get(&icao)
+        self.crafts.get(&icao).map(|c| &**c)
     }
 
     pub fn crafts(&self) -> impl Iterator<Item = &Craft> {
-        self.crafts.values()
+        self.crafts.values().map(|c| &**c)
     }
 
     pub fn hour_stats(&self, source: SourceId) -> &HourStats {
@@ -774,7 +858,7 @@ mod tests {
     /// One source reports one aircraft 5 km off between minutes 4 and 11.
     fn traffic(rng: &mut Rng, t0: i64) -> Vec<(i64, Vec<Fix>)> {
         let truth = parse_adsbfi(&fixture("fra-adsbfi.json")).unwrap();
-        let truth: Vec<Fix> = truth.into_iter().filter(|f| !f.ground).collect();
+        let truth: Vec<Fix> = truth.into_iter().map(|r| r.fix).filter(|f| !f.ground).collect();
         let feeds = [
             (SourceId::AdsbFi, 0, 3_000.0),
             (SourceId::AdsbLol, 30_000, 3_000.0),
@@ -797,7 +881,7 @@ mod tests {
                         // OpenSky timestamps are whole seconds.
                         let at_ms = if source == SourceId::OpenSky { measured / 1000 * 1000 } else { measured };
                         let epu_m = if source == SourceId::OpenSky { 100.0 } else { 10.0 };
-                        Fix { source, at_ms, lat, lon, kind: FixKind::Adsb, epu_m, ..base.clone() }
+                        Fix { source, at_ms, lat, lon, kind: FixKind::Adsb, epu_m, ..*base }
                     })
                     .collect();
                 batches.push((poll + (rng.unit() * 30_000.0) as i64, batch));
@@ -850,24 +934,23 @@ mod tests {
         println!("{went_back} of {decisions} served fixes went back after being out-voted");
     }
 
-    fn ground_fix(at_ms: i64, gs: f32, lat: f64) -> Fix {
-        Fix {
-            source: SourceId::AdsbLol,
-            icao: Icao(0x40649f),
-            at_ms,
-            lat,
-            lon: -0.4803,
-            alt_ft: None,
-            ground: true,
-            gs_kt: Some(gs),
-            track_deg: Some(270.0),
-            kind: FixKind::Adsb,
-            epu_m: 10.0,
+    fn ground_fix(at_ms: i64, gs: f32, lat: f64) -> Report {
+        Report {
             callsign: Some("BAW5GU".into()),
-            reg: None,
-            type_code: None,
-            category: None,
-            tele: crate::model::Telemetry::default(),
+            ..Report::from(Fix {
+                source: SourceId::AdsbLol,
+                icao: Icao(0x40649f),
+                at_ms,
+                lat,
+                lon: -0.4803,
+                alt_ft: None,
+                ground: true,
+                gs_kt: Some(gs),
+                track_deg: Some(270.0),
+                kind: FixKind::Adsb,
+                epu_m: 10.0,
+                tele: crate::model::Telemetry::default(),
+            })
         }
     }
 
@@ -876,7 +959,7 @@ mod tests {
         let t0 = 1_800_000_000_000;
         let mut t = Tracker::new();
         let mut writes = Vec::new();
-        let feed = |t: &mut Tracker, f: Fix| {
+        let feed = |t: &mut Tracker, f: Report| {
             let now = f.at_ms + 1_000;
             t.ingest(vec![f], now);
             let mut w = t.settle(now);
@@ -926,11 +1009,10 @@ mod tests {
     fn the_first_emitter_category_stays_when_later_feeds_lack_one() {
         let t0 = 1_800_000_000_000;
         let mut t = Tracker::new();
-        let heli = |at_ms: i64, source: SourceId, category: Option<&str>| Fix {
-            source,
-            category: category.map(str::to_string),
-            tele: crate::model::Telemetry::default(),
-            ..ground_fix(at_ms, 0.0, 51.47)
+        let heli = |at_ms: i64, source: SourceId, category: Option<&str>| {
+            let mut f = Report { category: category.map(Text::from), ..ground_fix(at_ms, 0.0, 51.47) };
+            f.source = source;
+            f
         };
         t.ingest(vec![heli(t0, SourceId::OpenSky, None)], t0);
         assert_eq!(t.craft(Icao(0x40649f)).unwrap().category, None);
@@ -944,11 +1026,8 @@ mod tests {
     fn telemetry_takes_each_field_from_the_newest_feed_that_has_it() {
         let t0 = 1_800_000_000_000;
         let mut t = Tracker::new();
-        let flying = |at_ms: i64, source: SourceId, tele: Telemetry| Fix {
-            source,
-            ground: false,
-            gs_kt: Some(400.0),
-            tele,
+        let flying = |at_ms: i64, source: SourceId, tele: Telemetry| Report {
+            fix: Fix { source, ground: false, gs_kt: Some(400.0), tele, ..*ground_fix(at_ms, 0.0, 51.47) },
             ..ground_fix(at_ms, 0.0, 51.47)
         };
         let squawk = |code: u16| Some(crate::model::Squawk(code));
@@ -981,12 +1060,12 @@ mod tests {
         let named = |t: &Tracker, q: &str| {
             crate::search::Query::parse(q).unwrap().find(&t.craft(Icao(0x40649f)).unwrap().names).is_some()
         };
-        t.ingest(vec![Fix { reg: Some("G-EUYK".into()), ..ground_fix(t0, 0.0, 51.47) }], t0);
+        t.ingest(vec![Report { reg: Some("G-EUYK".into()), ..ground_fix(t0, 0.0, 51.47) }], t0);
         assert!(named(&t, "BAW5GU") && named(&t, "GEUYK"));
-        t.ingest(vec![Fix { callsign: Some("BAW6HX".into()), ..ground_fix(t0 + 1_000, 0.0, 51.47) }], t0 + 1_000);
+        t.ingest(vec![Report { callsign: Some("BAW6HX".into()), ..ground_fix(t0 + 1_000, 0.0, 51.47) }], t0 + 1_000);
         assert!(named(&t, "BAW6HX") && !named(&t, "BAW5GU") && named(&t, "G-EUYK"));
         // A feed without a callsign keeps the one held.
-        t.ingest(vec![Fix { callsign: None, ..ground_fix(t0 + 2_000, 0.0, 51.47) }], t0 + 2_000);
+        t.ingest(vec![Report { callsign: None, ..ground_fix(t0 + 2_000, 0.0, 51.47) }], t0 + 2_000);
         assert!(named(&t, "BAW6HX"));
     }
 
@@ -995,7 +1074,8 @@ mod tests {
         let t0 = 1_800_000_000_000;
         let mut t = Tracker::new();
         for i in 0..5 {
-            let f = Fix { gs_kt: Some(200.0), ground: false, ..ground_fix(t0 + i * MIN, 0.0, 51.4 + i as f64 * 0.05) };
+            let mut f = ground_fix(t0 + i * MIN, 0.0, 51.4 + i as f64 * 0.05);
+            (f.gs_kt, f.ground) = (Some(200.0), false);
             t.ingest(vec![f], t0 + i * MIN);
             assert!(t.settle(t0 + i * MIN).iter().all(|w| matches!(w, Write::UpsertFlight { .. })));
         }
@@ -1073,7 +1153,9 @@ mod tests {
         // Two aircraft parked at t0. One is heard at its stand on day 3.
         t.restore_open_stays(vec![silent_stay(0x40649f, t0, t0 + MIN), silent_stay(0x4ca6fb, t0, t0 + MIN)]);
         let day3 = t0 + 3 * 24 * 60 * MIN;
-        t.ingest(vec![Fix { icao: Icao(0x4ca6fb), ..ground_fix(day3, 0.0, 51.4745) }], day3);
+        let mut other = ground_fix(day3, 0.0, 51.4745);
+        other.icao = Icao(0x4ca6fb);
+        t.ingest(vec![other], day3);
         t.settle(day3);
         let silent_for_7_days = t0 + MIN + PARKED_EXPIRE_MS;
         let stays = |w: Vec<Write>| w.into_iter().filter(|w| matches!(w, Write::UpsertStay { .. })).collect::<Vec<_>>();

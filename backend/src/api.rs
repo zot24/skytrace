@@ -7,11 +7,14 @@ use serde_json::{Map, Value, json};
 use crate::aim::{ACTIVE_MS, Circle, ViewedCell};
 use crate::airports::{self, AirportId};
 use crate::feeds;
-use crate::flight::{Flight, FlightRow, GROUND_AIRPORT_KM, RECENT_MS, Status};
+use crate::flight::{Basis, Flight, FlightRow, GROUND_AIRPORT_KM, Prediction, RECENT_MS, Status};
 use crate::fuse;
-use crate::model::{Bbox, Class, EARTH_RADIUS_M, Fix, Icao, SourceId, Squawk, Telemetry, distance_m};
+use crate::model::{Bbox, Class, EARTH_RADIUS_M, Fix, Icao, SourceId, Squawk, Telemetry, distance_m, great_circle_m};
 use crate::motion::Motion;
+use crate::routes::{self, Callsign};
 use crate::search::{self, Found, Key, Query};
+use crate::standing;
+use crate::track::{self, Point};
 use crate::tracker::{Craft, PARKED_EXPIRE_MS, SourceHourRow, StayRow, Tracker};
 
 const DAY_MS: i64 = 24 * 3_600_000;
@@ -49,6 +52,9 @@ const BOARD_MAX: usize = 200;
 /// A flight number's history looks under at most this many callsigns: the one typed and
 /// the airlines that share its IATA code.
 const CALLSIGNS_MAX: usize = 4;
+/// An airport's route map lists this many destinations unless `limit` asks otherwise.
+const AIRPORT_ROUTES_DEFAULT: usize = 200;
+const AIRPORT_ROUTES_MAX: usize = 1_000;
 /// `/v1/stats` ranks airports by their take-offs and landings of the last hour, and lists
 /// this many.
 const BUSIEST_WINDOW_MS: i64 = 3_600_000;
@@ -119,6 +125,16 @@ pub enum Route {
     /// The callsign asked for, then those its flight number stands for.
     CallsignFlights {
         callsigns: Vec<String>,
+        limit: usize,
+    },
+    /// The learned and the published routes of the callsign asked for and of those its
+    /// flight number stands for.
+    CallsignRoutes {
+        callsigns: Vec<String>,
+    },
+    /// The destinations seen from an airport.
+    AirportRoutes {
+        airport: AirportId,
         limit: usize,
     },
     Stats,
@@ -199,20 +215,17 @@ pub fn route(method: &str, path: &str, query: &[(String, String)], now_ms: i64) 
                 Some(_) => return Err(bad("kind must be arrivals, departures or ground")),
             };
             let limit = parse_limit(param("limit"), BOARD_DEFAULT, BOARD_MAX)?;
-            let airport = airports::find(code).ok_or_else(|| ApiError {
-                status: 404,
-                message: format!("no airport {code}: use the ICAO or IATA code of a large or medium airport"),
-            })?;
-            Route::Board { airport, kind, limit }
+            Route::Board { airport: parse_airport(code)?, kind, limit }
         }
-        ["v1", "callsign", callsign, "flights"] => {
-            let query = Query::parse(callsign).map_err(|_| bad("a callsign has 2 to 16 letters and digits"))?;
-            let mut callsigns = vec![query.typed().to_string()];
-            callsigns.extend(query.flights.iter().map(|f| f.callsign().to_string()));
-            callsigns.dedup();
-            callsigns.truncate(CALLSIGNS_MAX);
-            Route::CallsignFlights { callsigns, limit: parse_limit(param("limit"), FLIGHTS_DEFAULT, FLIGHTS_MAX)? }
+        ["v1", "airports", code, "routes"] => {
+            let limit = parse_limit(param("limit"), AIRPORT_ROUTES_DEFAULT, AIRPORT_ROUTES_MAX)?;
+            Route::AirportRoutes { airport: parse_airport(code)?, limit }
         }
+        ["v1", "callsign", callsign, "flights"] => Route::CallsignFlights {
+            callsigns: parse_callsigns(callsign)?,
+            limit: parse_limit(param("limit"), FLIGHTS_DEFAULT, FLIGHTS_MAX)?,
+        },
+        ["v1", "routes", callsign] => Route::CallsignRoutes { callsigns: parse_callsigns(callsign)? },
         ["v1", "stats"] => Route::Stats,
         ["v2", "point", lat, lon, radius] => parse_point(lat, lon, radius, parse_vehicles(param("vehicles"))?)?,
         ["v2", "hex", list] => {
@@ -236,6 +249,24 @@ pub fn route(method: &str, path: &str, query: &[(String, String)], now_ms: i64) 
 
 fn parse_icao(s: &str) -> Result<Icao, ApiError> {
     Icao::parse(s).ok_or_else(|| bad("icao must be 6 hex digits, e.g. 4ca7b5"))
+}
+
+fn parse_airport(code: &str) -> Result<AirportId, ApiError> {
+    airports::find(code).ok_or_else(|| ApiError {
+        status: 404,
+        message: format!("no airport {code}: use the ICAO or IATA code of a large or medium airport"),
+    })
+}
+
+/// The callsign asked for, then those its flight number stands for: `BA117` is also
+/// `BAW117` and `SHT117`.
+fn parse_callsigns(callsign: &str) -> Result<Vec<String>, ApiError> {
+    let query = Query::parse(callsign).map_err(|_| bad("a callsign has 2 to 16 letters and digits"))?;
+    let mut callsigns = vec![query.typed().to_string()];
+    callsigns.extend(query.flights.iter().map(|f| f.callsign().to_string()));
+    callsigns.dedup();
+    callsigns.truncate(CALLSIGNS_MAX);
+    Ok(callsigns)
 }
 
 fn parse_limit(v: Option<&str>, default: usize, max: usize) -> Result<usize, ApiError> {
@@ -418,6 +449,51 @@ pub struct LiveRow<'a> {
     class: Option<&'static str>,
     #[serde(flatten)]
     reported: Reported,
+    /// Where the aircraft's leg is expected to land. Left out when nothing predicts it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    predicted: Option<PredictedRow>,
+}
+
+#[derive(Serialize)]
+struct AirportRow {
+    icao: &'static str,
+    iata: Option<&'static str>,
+    lat: f64,
+    lon: f64,
+}
+
+impl AirportRow {
+    fn of(id: AirportId) -> AirportRow {
+        let a = id.get();
+        AirportRow { icao: a.ident, iata: Some(a.iata).filter(|s| !s.is_empty()), lat: a.lat, lon: a.lon }
+    }
+}
+
+/// A predicted destination, on a leg and on an aircraft's row. It is never an observation:
+/// a leg's `destination` is where it landed, and this is where it is expected to.
+#[derive(Serialize)]
+struct PredictedRow {
+    destination: AirportRow,
+    /// `learned` or `standing`.
+    source: &'static str,
+    /// From 0.5 to 1 for `learned`, null for `standing`.
+    confidence: Option<f64>,
+    observations: u16,
+    distance_remaining_km: f64,
+    eta_ms: Option<i64>,
+}
+
+impl PredictedRow {
+    fn of(p: Prediction) -> PredictedRow {
+        PredictedRow {
+            destination: AirportRow::of(p.dest),
+            source: p.basis.name(),
+            confidence: p.confidence.map(|c| (f64::from(c) * 100.0).round() / 100.0),
+            observations: p.observations,
+            distance_remaining_km: p.remaining_km,
+            eta_ms: p.eta_ms,
+        }
+    }
 }
 
 /// `vehicle` or `obstacle` for a row's `class`. `None`, so no field, for an aircraft.
@@ -431,7 +507,7 @@ fn parked_listed(c: &Craft, vehicles: bool) -> bool {
     vehicles || c.class() == Class::Aircraft
 }
 
-fn live_row(c: &Craft, now_ms: i64) -> Option<LiveRow<'_>> {
+fn live_row<'a>(t: &Tracker, c: &'a Craft, now_ms: i64) -> Option<LiveRow<'a>> {
     let d = c.decision.as_ref()?;
     let f = &d.fix;
     Some(LiveRow {
@@ -456,6 +532,7 @@ fn live_row(c: &Craft, now_ms: i64) -> Option<LiveRow<'_>> {
         since_ms: c.motion.since_ms(),
         class: class_name(c),
         reported: Reported::of(&c.telemetry()),
+        predicted: t.flights.latest(c.icao).and_then(|leg| leg.prediction(now_ms)).map(PredictedRow::of),
     })
 }
 
@@ -463,15 +540,29 @@ fn is_live(c: &Craft, now_ms: i64) -> bool {
     c.served().is_some_and(|f| f.at_ms >= now_ms - LIVE_MAX_AGE_MS)
 }
 
-pub fn aircraft(t: &Tracker, boxes: &[Bbox], now_ms: i64) -> Value {
+/// The reply of `/v1/aircraft`, written out row by row. With no bbox it is every live
+/// aircraft, 6.5 MB for 20,000, and as a `Value` it took about 50 MB to build.
+#[derive(Serialize)]
+pub struct AircraftList<'a> {
+    now_ms: i64,
+    count: usize,
+    aircraft: Vec<LiveRow<'a>>,
+}
+
+pub fn aircraft_list<'a>(t: &'a Tracker, boxes: &[Bbox], now_ms: i64) -> AircraftList<'a> {
     let mut rows: Vec<LiveRow> = t
         .crafts()
         .filter(|c| is_live(c, now_ms))
-        .filter_map(|c| live_row(c, now_ms))
+        .filter_map(|c| live_row(t, c, now_ms))
         .filter(|r| inside(boxes, r.lat, r.lon))
         .collect();
     rows.sort_unstable_by_key(|r| r.icao);
-    json!({ "now_ms": now_ms, "count": rows.len(), "aircraft": rows })
+    AircraftList { now_ms, count: rows.len(), aircraft: rows }
+}
+
+/// `aircraft_list` as a `Value`, for what reads the reply and does not send it.
+pub fn aircraft(t: &Tracker, boxes: &[Bbox], now_ms: i64) -> Value {
+    json!(aircraft_list(t, boxes, now_ms))
 }
 
 /// Every live aircraft, anywhere, that declares an emergency: squawk 7500, 7600 or 7700,
@@ -481,7 +572,7 @@ pub fn emergencies(t: &Tracker, now_ms: i64) -> Value {
     let mut rows: Vec<LiveRow> = t
         .crafts()
         .filter(|c| is_live(c, now_ms) && c.telemetry().declared().is_some())
-        .filter_map(|c| live_row(c, now_ms))
+        .filter_map(|c| live_row(t, c, now_ms))
         .collect();
     rows.sort_unstable_by_key(|r| r.icao);
     json!({ "now_ms": now_ms, "count": rows.len(), "aircraft": rows })
@@ -579,7 +670,7 @@ pub fn one(t: &Tracker, icao: Icao, stays: &[StayRow], now_ms: i64) -> Option<Va
     if craft.is_none() && stays.is_empty() {
         return None;
     }
-    let live = craft.and_then(|c| live_row(c, now_ms));
+    let live = craft.and_then(|c| live_row(t, c, now_ms));
     let motion = craft.map(|c| match c.motion {
         Motion::Moving { last_ms } => json!({ "state": "moving", "last_ms": last_ms }),
         Motion::Settling { anchor, since_ms, last_ms, ground } => {
@@ -594,14 +685,11 @@ pub fn one(t: &Tracker, icao: Icao, stays: &[StayRow], now_ms: i64) -> Option<Va
             let d = c.decision.as_ref();
             c.latest
                 .iter()
-                .flatten()
                 .map(|f| {
                     let mut v = fix_json(f, now_ms);
                     v["src"] = json!(f.source);
-                    v["deviation_m"] = json!(
-                        d.and_then(|d| d.deviations.iter().find(|(s, _)| *s == f.source)).map(|(_, m)| round1(*m))
-                    );
-                    v["outlier"] = json!(d.is_some_and(|d| d.outliers.contains(&f.source)));
+                    v["deviation_m"] = json!(d.and_then(|d| d.deviations.get(f.source)).map(round1));
+                    v["outlier"] = json!(d.is_some_and(|d| d.outliers.contains(f.source)));
                     v
                 })
                 .collect()
@@ -624,21 +712,35 @@ pub struct SegmentRow {
     pub started_ms: i64,
     pub ended_ms: i64,
     pub points: String,
+    /// `track::SIMPLIFIER` as it was when the row was written, 0 before the column existed.
+    #[serde(default)]
+    pub simplifier: i64,
+}
+
+impl SegmentRow {
+    /// The stored points, and the times of those that start a bridged step. See
+    /// `track::bridged`.
+    fn read(&self) -> (Value, Vec<i64>) {
+        let stored: Value = serde_json::from_str(&self.points).unwrap_or(Value::Null);
+        let points: Option<Vec<Point>> = stored.as_array().and_then(|p| p.iter().map(Point::from_json).collect());
+        let bridged = points.map_or_else(Vec::new, |p| track::bridged(&p, self.simplifier));
+        (stored, bridged)
+    }
 }
 
 pub fn history(t: &Tracker, icao: Icao, from_ms: i64, to_ms: i64, stays: &[StayRow], segments: &[SegmentRow]) -> Value {
     let mut segs: Vec<Value> = segments
         .iter()
         .map(|s| {
-            let points: Value = serde_json::from_str(&s.points).unwrap_or(Value::Null);
-            json!({ "started_ms": s.started_ms, "ended_ms": s.ended_ms, "open": false, "points": points })
+            let (points, bridged) = s.read();
+            json!({ "started_ms": s.started_ms, "ended_ms": s.ended_ms, "open": false, "points": points, "bridged": bridged })
         })
         .collect();
     if let Some(seg) = t.craft(icao).and_then(|c| c.segment.as_ref()) {
         let points = seg.points();
         let ended = points.last().map_or(seg.started_ms, |p| p.t_ms);
         if seg.started_ms <= to_ms && ended >= from_ms {
-            segs.push(json!({ "started_ms": seg.started_ms, "ended_ms": ended, "open": true, "points": points }));
+            segs.push(json!({ "started_ms": seg.started_ms, "ended_ms": ended, "open": true, "points": points, "bridged": [] }));
         }
     }
     json!({
@@ -1048,12 +1150,12 @@ pub fn search(t: &Tracker, query: &Query, limit: usize, vehicles: bool, now_ms: 
 }
 
 fn airport_json(id: AirportId) -> Value {
-    let a = id.get();
-    json!({ "icao": a.ident, "iata": Some(a.iata).filter(|s| !s.is_empty()), "lat": a.lat, "lon": a.lon })
+    json!(AirportRow::of(id))
 }
 
-/// A flight leg, in every route that lists one.
-pub fn flight_json(f: &Flight) -> Value {
+/// A flight leg, in every route that lists one. `predicted` is null unless the leg is in the
+/// air and something says where it is going.
+pub fn flight_json(f: &Flight, now_ms: i64) -> Value {
     let round5 = |v: f64| (v * 1e5).round() / 1e5;
     json!({
         "id": f.id(),
@@ -1070,6 +1172,7 @@ pub fn flight_json(f: &Flight) -> Value {
         "last_seen_ms": f.last_ms,
         "origin": f.origin.map(airport_json),
         "destination": f.dest.map(airport_json),
+        "predicted": f.prediction(now_ms).map(PredictedRow::of),
         "max_alt_ft": f.max_alt_ft,
         "distance_km": f.distance_km(),
         "touch_and_goes": f.touch_and_goes,
@@ -1091,7 +1194,7 @@ fn leg(t: &Tracker, row: FlightRow, now_ms: i64) -> Option<Flight> {
 }
 
 fn legs(t: &Tracker, rows: Vec<FlightRow>, now_ms: i64) -> Vec<Value> {
-    rows.into_iter().filter_map(|r| leg(t, r, now_ms)).map(|f| flight_json(&f)).collect()
+    rows.into_iter().filter_map(|r| leg(t, r, now_ms)).map(|f| flight_json(&f, now_ms)).collect()
 }
 
 /// `/v1/aircraft/{icao}/flights`: the stored legs of one aircraft, newest first.
@@ -1137,9 +1240,11 @@ pub fn flight(
     };
     let to_ms = if f.status == Status::Airborne { i64::MAX } else { f.last_ms };
     let mut points: Vec<(i64, Value)> = Vec::new();
+    let mut bridged: Vec<i64> = Vec::new();
     for s in segments {
-        let Ok(Value::Array(stored)) = serde_json::from_str(&s.points) else { continue };
+        let (Value::Array(stored), steps) = s.read() else { continue };
         points.extend(stored.into_iter().filter_map(|p| Some((p.get(0)?.as_i64()?, p))));
+        bridged.extend(steps);
     }
     if let Some(seg) = t.craft(icao).and_then(|c| c.segment.as_ref()) {
         points.extend(seg.points().into_iter().map(|p| (p.t_ms, json!(p))));
@@ -1147,8 +1252,10 @@ pub fn flight(
     points.retain(|(at, _)| (f.started_ms..=to_ms).contains(at));
     points.sort_by_key(|(at, _)| *at);
     points.dedup_by_key(|(at, _)| *at);
+    // A step is still bridged when the leg holds both its ends.
+    bridged.retain(|at| points.binary_search_by_key(at, |(t, _)| *t).is_ok_and(|i| i + 1 < points.len()));
     let points: Vec<Value> = points.into_iter().map(|(_, p)| p).collect();
-    Some(json!({ "now_ms": now_ms, "flight": flight_json(&f), "points": points }))
+    Some(json!({ "now_ms": now_ms, "flight": flight_json(&f, now_ms), "points": points, "bridged": bridged }))
 }
 
 /// Which list of an airport's board a request asks for.
@@ -1233,15 +1340,23 @@ fn ground_row(c: &Craft, now_ms: i64) -> Option<Value> {
 }
 
 /// `/v1/airports/{code}/board`: the legs that landed at an airport and those that left it,
-/// of the last 12 hours and newest first, and the aircraft on the ground there now. `kind`
-/// picks one list, and `counts` always says how long each is before `limit` cuts it.
+/// of the last 12 hours and newest first, the legs in the air that are predicted to land
+/// there, soonest first, and the aircraft on the ground there now. `kind` picks one list,
+/// `arrivals` with `inbound` beside it, and `counts` always says how long each is before
+/// `limit` cuts it.
 ///
-/// No route or schedule data is behind this: a destination is known once a leg has ended,
-/// so arrivals are the legs that landed, not those on their way.
+/// No schedule is behind this. `arrivals` are the legs that landed. `inbound` are
+/// predictions, from what the same callsign flew before or from its published route, and a
+/// leg in it has no `destination`, only `predicted`.
 pub fn board(t: &Tracker, airport: AirportId, kind: Option<BoardKind>, limit: usize, now_ms: i64) -> Value {
     let mut arrivals: Vec<&Flight> =
         t.flights.all().filter(|f| f.dest == Some(airport) && f.status == Status::Landed).collect();
     arrivals.sort_unstable_by_key(|f| (std::cmp::Reverse(arrived_ms(f)), f.icao));
+    let mut inbound: Vec<(Prediction, &Flight)> =
+        t.flights.all().filter_map(|f| Some((f.prediction(now_ms).filter(|p| p.dest == airport)?, f))).collect();
+    // Those with no arrival time last, the nearest of them first.
+    inbound.sort_unstable_by_key(|(p, f)| (p.eta_ms.unwrap_or(i64::MAX), (p.remaining_km * 10.0) as i64, f.icao));
+    let inbound: Vec<&Flight> = inbound.into_iter().map(|(_, f)| f).collect();
     let mut departures: Vec<&Flight> = t.flights.all().filter(|f| f.origin == Some(airport)).collect();
     departures.sort_unstable_by_key(|f| (std::cmp::Reverse(left_ms(f)), f.icao));
     let mut ground: Vec<(i64, &Craft)> =
@@ -1254,7 +1369,7 @@ pub fn board(t: &Tracker, airport: AirportId, kind: Option<BoardKind>, limit: us
             // The leg that brought it here, when that is its latest.
             let brought = t.flights.latest(c.icao).filter(|f| f.dest == Some(airport) && f.status == Status::Landed);
             if let Some(f) = brought {
-                row["flight"] = flight_json(f);
+                row["flight"] = flight_json(f, now_ms);
             }
             Some(row)
         });
@@ -1264,9 +1379,15 @@ pub fn board(t: &Tracker, airport: AirportId, kind: Option<BoardKind>, limit: us
     body.insert("now_ms".into(), json!(now_ms));
     body.insert("airport".into(), airport_json(airport));
     body.insert("window_ms".into(), json!(RECENT_MS));
-    let counts = json!({ "arrivals": arrivals.len(), "departures": departures.len(), "ground": ground.len() });
+    let counts = json!({
+        "arrivals": arrivals.len(),
+        "inbound": inbound.len(),
+        "departures": departures.len(),
+        "ground": ground.len(),
+    });
     body.insert("counts".into(), counts);
-    let listed = |legs: Vec<&Flight>| json!(legs.into_iter().take(limit).map(flight_json).collect::<Vec<_>>());
+    let listed =
+        |legs: Vec<&Flight>| json!(legs.into_iter().take(limit).map(|f| flight_json(f, now_ms)).collect::<Vec<_>>());
     for k in BoardKind::ALL.into_iter().filter(|k| kind.is_none_or(|only| only == *k)) {
         let list = match k {
             BoardKind::Arrivals => listed(std::mem::take(&mut arrivals)),
@@ -1274,8 +1395,113 @@ pub fn board(t: &Tracker, airport: AirportId, kind: Option<BoardKind>, limit: us
             BoardKind::Ground => json!(ground_rows(limit)),
         };
         body.insert(k.name().into(), list);
+        if k == BoardKind::Arrivals {
+            body.insert("inbound".into(), listed(inbound.clone()));
+        }
     }
     Value::Object(body)
+}
+
+fn km_between(a: AirportId, b: AirportId) -> f64 {
+    let (a, b) = (a.get(), b.get());
+    (great_circle_m(a.lat, a.lon, b.lat, b.lon) / 100.0).round() / 10.0
+}
+
+/// `/v1/routes/{callsign}`: what this backend saw the callsign fly in the last 30 days,
+/// newest first, and what VRS standing data publishes for it. `callsigns` are the one asked
+/// for and those its flight number stands for. A route is what was flown, not a schedule.
+pub fn callsign_routes(t: &Tracker, callsigns: &[String], now_ms: i64) -> Value {
+    let learned = &t.flights.routes;
+    let mut seen: Vec<Callsign> = Vec::new();
+    let mut rows: Vec<Value> = Vec::new();
+    let mut published: Vec<Value> = Vec::new();
+    for callsign in callsigns.iter().filter_map(|c| Callsign::parse(c)) {
+        if seen.contains(&callsign) {
+            continue;
+        }
+        seen.push(callsign);
+        let text = callsign.text();
+        let mut flown: Vec<&routes::Route> = learned.of(callsign).iter().collect();
+        flown.sort_by_key(|r| (std::cmp::Reverse(r.last_ms()), r.origin(), r.dest));
+        for r in flown {
+            let (share, predicts) = learned.share_of(r, now_ms);
+            if share <= 0.0 {
+                continue;
+            }
+            rows.push(json!({
+                "callsign": text,
+                "origin": airport_json(r.origin()),
+                "destination": airport_json(r.dest),
+                "observations": r.seen,
+                "last_seen_ms": r.last_ms(),
+                "share": (f64::from(share) * 100.0).round() / 100.0,
+                "predicts": predicts,
+                "typical_duration_s": r.typical_duration_s(),
+                "typical_departure_utc_min": r.typical_departure_min(),
+                "days_utc": r.days(),
+                "distance_km": km_between(r.origin(), r.dest),
+            }));
+        }
+        for (from, to) in standing::steps(&text) {
+            published.push(json!({
+                "callsign": text,
+                "origin": airport_json(from),
+                "destination": airport_json(to),
+                "distance_km": km_between(from, to),
+            }));
+        }
+    }
+    json!({
+        "callsign": callsigns.first(),
+        "tried": callsigns,
+        "now_ms": now_ms,
+        "window_ms": routes::EXPIRE_MS,
+        "count": rows.len(),
+        "routes": rows,
+        "standing_as_of": standing::as_of(),
+        "standing": published,
+    })
+}
+
+/// `/v1/airports/{code}/routes`: where the legs that left an airport landed, over the last
+/// 30 days, the most flown first: a route map of what was seen. Only the legs of airline
+/// callsigns count, as in `routes`.
+pub fn airport_routes(t: &Tracker, airport: AirportId, limit: usize, now_ms: i64) -> Value {
+    // Destination: legs, callsigns, last seen.
+    let mut to: std::collections::BTreeMap<AirportId, (u32, u32, i64)> = std::collections::BTreeMap::new();
+    for r in
+        t.flights.routes.all().iter().filter(|r| r.origin() == airport && now_ms - r.last_ms() <= routes::EXPIRE_MS)
+    {
+        let entry = to.entry(r.dest).or_default();
+        entry.0 += u32::from(r.seen);
+        entry.1 += 1;
+        entry.2 = entry.2.max(r.last_ms());
+    }
+    let observations: u32 = to.values().map(|e| e.0).sum();
+    let mut rows: Vec<(AirportId, (u32, u32, i64))> = to.into_iter().collect();
+    rows.sort_by_key(|(dest, (legs, ..))| (std::cmp::Reverse(*legs), *dest));
+    let count = rows.len();
+    let rows: Vec<Value> = rows
+        .into_iter()
+        .take(limit)
+        .map(|(dest, (legs, callsigns, last_ms))| {
+            json!({
+                "destination": airport_json(dest),
+                "observations": legs,
+                "callsigns": callsigns,
+                "last_seen_ms": last_ms,
+                "distance_km": km_between(airport, dest),
+            })
+        })
+        .collect();
+    json!({
+        "now_ms": now_ms,
+        "airport": airport_json(airport),
+        "window_ms": routes::EXPIRE_MS,
+        "count": count,
+        "observations": observations,
+        "routes": rows,
+    })
 }
 
 /// `/v1/stats`: what the backend holds now, how each feed is doing, the legs of today, and
@@ -1311,8 +1537,13 @@ pub fn stats(t: &Tracker, now_ms: i64) -> Value {
     let since = now_ms - BUSIEST_WINDOW_MS;
     let mut moved: std::collections::HashMap<AirportId, (u32, u32)> = std::collections::HashMap::new();
     let mut in_the_air = 0usize;
+    // The legs in the air with a prediction, by `Basis::ALL`.
+    let mut predicted = [0usize; 2];
     for f in t.flights.all() {
         in_the_air += usize::from(f.status == Status::Airborne);
+        if let Some(p) = f.prediction(now_ms) {
+            predicted[p.basis as usize] += 1;
+        }
         if let Some(a) = f.origin.filter(|_| left_ms(f) >= since) {
             moved.entry(a).or_default().0 += 1;
         }
@@ -1345,6 +1576,18 @@ pub fn stats(t: &Tracker, now_ms: i64) -> Value {
             "day_start_ms": now_ms - now_ms.rem_euclid(DAY_MS),
             "airborne": in_the_air,
         },
+        "predictions": {
+            "routes": t.flights.routes.len(),
+            "airborne": {
+                "learned": predicted[Basis::Learned as usize],
+                "standing": predicted[Basis::Standing as usize],
+                "none": in_the_air - predicted[0] - predicted[1],
+            },
+            "since_start": {
+                "learned": t.flights.score(Basis::Learned),
+                "standing": t.flights.score(Basis::Standing),
+            },
+        },
         "feeds": feeds,
         "busiest_window_ms": BUSIEST_WINDOW_MS,
         "busiest_airports": busiest,
@@ -1355,6 +1598,7 @@ pub fn stats(t: &Tracker, now_ms: i64) -> Value {
 mod tests {
     use super::*;
     use crate::feeds::parse_adsbfi;
+    use crate::model::Report;
 
     fn q(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
         pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
@@ -1425,6 +1669,8 @@ mod tests {
         t.ingest(parse_adsbfi(&body).unwrap(), now);
         t.settle(now);
         let all = aircraft(&t, &[WORLD], now);
+        // The reply as it is sent, written without the tree, is the tree's text.
+        assert_eq!(serde_json::to_string(&aircraft_list(&t, &[WORLD], now)).unwrap(), all.to_string());
         assert_eq!(all["count"], 25);
         let heathrow = aircraft(&t, &parse_bbox(Some("-0.5,51.45,-0.4,51.5")).unwrap(), now);
         let row = heathrow["aircraft"].as_array().unwrap().iter().find(|r| r["icao"] == "40649f").unwrap();
@@ -1890,23 +2136,25 @@ mod tests {
         assert_eq!((r.lat, r.lon, r.alt_ft, r.callsign.as_str()), (51.4745, -0.4803, 0.0, "BAW5GU"));
         assert_eq!((r.seen_pos, r.parked_since), (((now - t0 - MIN) / 1000) as f64, t0));
 
-        let fix = |at_ms: i64, gs: f32| Fix {
-            source: SourceId::AdsbFi,
-            icao: Icao(0x40649f),
-            at_ms,
-            lat: 51.4745,
-            lon: -0.4803,
-            alt_ft: None,
-            ground: true,
-            gs_kt: Some(gs),
-            track_deg: Some(270.0),
-            kind: crate::model::FixKind::Adsb,
-            epu_m: 10.0,
+        let fix = |at_ms: i64, gs: f32| Report {
+            fix: Fix {
+                source: SourceId::AdsbFi,
+                icao: Icao(0x40649f),
+                at_ms,
+                lat: 51.4745,
+                lon: -0.4803,
+                alt_ft: None,
+                ground: true,
+                gs_kt: Some(gs),
+                track_deg: Some(270.0),
+                kind: crate::model::FixKind::Adsb,
+                epu_m: 10.0,
+                tele: crate::model::Telemetry::default(),
+            },
             callsign: Some("BAW5GU".into()),
             reg: Some("G-EUYK".into()),
             type_code: Some("A320".into()),
             category: Some("A3".into()),
-            tele: crate::model::Telemetry::default(),
         };
         // The transponder comes on at the stand: one live row, without `parked_since`.
         t.ingest(vec![fix(now, 0.0)], now);
@@ -2104,23 +2352,22 @@ mod tests {
         assert_eq!((&row["state"], &row["alt_ft"], row["age_s"].as_f64()), (&json!("quiet"), &json!(250), Some(240.5)));
         assert!(!row.as_object().unwrap().contains_key("parked_since_ms"));
         // A live aircraft comes before a parked one with the same match.
-        let fix = Fix {
-            source: SourceId::AdsbFi,
-            icao: Icao(0x4ca000),
-            at_ms: later,
-            lat: 53.0,
-            lon: -6.0,
-            alt_ft: Some(30_000),
-            ground: false,
-            gs_kt: Some(450.0),
-            track_deg: Some(90.0),
-            kind: crate::model::FixKind::Adsb,
-            epu_m: 10.0,
+        let fix = Report {
             callsign: Some("BAW5GU".into()),
-            reg: None,
-            type_code: None,
-            category: None,
-            tele: crate::model::Telemetry::default(),
+            ..Report::from(Fix {
+                source: SourceId::AdsbFi,
+                icao: Icao(0x4ca000),
+                at_ms: later,
+                lat: 53.0,
+                lon: -6.0,
+                alt_ft: Some(30_000),
+                ground: false,
+                gs_kt: Some(450.0),
+                track_deg: Some(90.0),
+                kind: crate::model::FixKind::Adsb,
+                epu_m: 10.0,
+                tele: crate::model::Telemetry::default(),
+            })
         };
         t.ingest(vec![fix], later);
         t.settle(later);
@@ -2168,24 +2415,26 @@ mod tests {
         let t0 = 1_800_000_000_000;
         let mut t = Tracker::new();
         let codes = ["RYR", "EZY", "BAW", "IBE", "DAL", "AAL", "UAL", "SWA", "DLH", "AFR"];
-        let fixes: Vec<Fix> = (0..13_000u32)
-            .map(|i| Fix {
-                source: SourceId::AdsbFi,
-                icao: Icao(0x100000 + i),
-                at_ms: t0,
-                lat: f64::from(i % 160) - 80.0,
-                lon: f64::from(i % 360) - 180.0,
-                alt_ft: Some(30_000),
-                ground: false,
-                gs_kt: Some(450.0),
-                track_deg: Some(90.0),
-                kind: crate::model::FixKind::Adsb,
-                epu_m: 10.0,
-                callsign: Some(format!("{}{}", codes[i as usize % codes.len()], i % 9_000)),
-                reg: Some(format!("N{}AB", i)),
+        let fixes: Vec<Report> = (0..13_000u32)
+            .map(|i| Report {
+                fix: Fix {
+                    source: SourceId::AdsbFi,
+                    icao: Icao(0x100000 + i),
+                    at_ms: t0,
+                    lat: f64::from(i % 160) - 80.0,
+                    lon: f64::from(i % 360) - 180.0,
+                    alt_ft: Some(30_000),
+                    ground: false,
+                    gs_kt: Some(450.0),
+                    track_deg: Some(90.0),
+                    kind: crate::model::FixKind::Adsb,
+                    epu_m: 10.0,
+                    tele: crate::model::Telemetry::default(),
+                },
+                callsign: Some(format!("{}{}", codes[i as usize % codes.len()], i % 9_000).into()),
+                reg: Some(format!("N{}AB", i).into()),
                 type_code: Some("B738".into()),
                 category: Some("A3".into()),
-                tele: crate::model::Telemetry::default(),
             })
             .collect();
         t.ingest(fixes, t0);
@@ -2250,11 +2499,22 @@ mod tests {
         (sim, down)
     }
 
+    /// A stored segment as the first simplifier would have cut it.
+    pub(super) fn first_simplifier(s: &SegmentRow) -> SegmentRow {
+        let stored: Vec<Value> = serde_json::from_str(&s.points).unwrap();
+        let points: Vec<Point> = stored.iter().map(|p| Point::from_json(p).unwrap()).collect();
+        let points = serde_json::to_string(&track::simplify_first(&points)).unwrap();
+        SegmentRow { points, simplifier: 0, ..s.clone() }
+    }
+
     pub(super) fn stored_segments(sim: &Sim) -> Vec<SegmentRow> {
         let segment = |w: &Write| match w {
-            Write::UpsertSegment { started_ms, ended_ms, points_json, .. } => {
-                Some(SegmentRow { started_ms: *started_ms, ended_ms: *ended_ms, points: points_json.clone() })
-            }
+            Write::UpsertSegment { started_ms, ended_ms, points_json, .. } => Some(SegmentRow {
+                started_ms: *started_ms,
+                ended_ms: *ended_ms,
+                points: points_json.clone(),
+                simplifier: track::SIMPLIFIER,
+            }),
             _ => None,
         };
         sim.writes.iter().filter_map(segment).collect()
@@ -2312,6 +2572,18 @@ mod tests {
             Route::CallsignFlights { callsigns: callsigns(&["BA117", "BAW117", "SHT117"]), limit: 20 }
         );
         assert_eq!(err("/v1/callsign/x/flights", &[]).message, "a callsign has 2 to 16 letters and digits");
+        assert_eq!(
+            ok("/v1/routes/ba117", &[]),
+            Route::CallsignRoutes { callsigns: callsigns(&["BA117", "BAW117", "SHT117"]) }
+        );
+        assert_eq!(err("/v1/routes/x", &[]).message, "a callsign has 2 to 16 letters and digits");
+        assert_eq!(ok("/v1/airports/bcn/routes", &[]), Route::AirportRoutes { airport: lebl, limit: 200 });
+        assert_eq!(
+            ok("/v1/airports/LEBL/routes", &[("limit", "1000")]),
+            Route::AirportRoutes { airport: lebl, limit: 1000 }
+        );
+        assert_eq!(err("/v1/airports/LEBL/routes", &[("limit", "1001")]).status, 400);
+        assert_eq!(err("/v1/airports/XXXX/routes", &[]).status, 404);
         assert_eq!(ok("/v1/stats", &[]), Route::Stats);
         assert_eq!(route("POST", "/v1/stats", &[], now).unwrap_err().status, 405);
     }
@@ -2346,6 +2618,7 @@ mod tests {
                 "last_seen_ms",
                 "origin",
                 "destination",
+                "predicted",
                 "max_alt_ft",
                 "distance_km",
                 "touch_and_goes",
@@ -2378,7 +2651,7 @@ mod tests {
         // An airport without an IATA code has a null one.
         let mut high = sim.latest().clone();
         high.origin = airports::all().iter().find(|a| a.iata.is_empty()).and_then(|a| airports::find(a.ident));
-        assert_eq!(flight_json(&high)["origin"]["iata"], Value::Null);
+        assert_eq!(flight_json(&high, T0)["origin"]["iata"], Value::Null);
     }
 
     #[test]
@@ -2444,9 +2717,10 @@ mod tests {
         let id = format!("4ca6fb-{T0}");
         let at_lebl = board(&sim.t, lebl, None, 50, now);
         let keys: Vec<&str> = at_lebl.as_object().unwrap().keys().map(String::as_str).collect();
-        assert_eq!(keys, ["now_ms", "airport", "window_ms", "counts", "arrivals", "departures", "ground"]);
+        assert_eq!(keys, ["now_ms", "airport", "window_ms", "counts", "arrivals", "inbound", "departures", "ground"]);
         assert_eq!(at_lebl["airport"], json!({ "icao": "LEBL", "iata": "BCN", "lat": 41.2971, "lon": 2.0785 }));
-        assert_eq!(at_lebl["counts"], json!({ "arrivals": 1, "departures": 0, "ground": 1 }));
+        assert_eq!(at_lebl["counts"], json!({ "arrivals": 1, "inbound": 0, "departures": 0, "ground": 1 }));
+        assert_eq!(at_lebl["inbound"], json!([]));
         assert_eq!((ids(&at_lebl["arrivals"]), ids(&at_lebl["departures"])), (vec![id.as_str()], vec![]));
         // It is still taxiing in, and the row says which leg brought it.
         let on_ground = &at_lebl["ground"][0];
@@ -2457,9 +2731,11 @@ mod tests {
         );
         assert_eq!((&on_ground["state"], &on_ground["flight"]["id"]), (&json!("active"), &json!(id)));
         let at_egll = board(&sim.t, egll, Some(BoardKind::Departures), 50, now);
-        assert_eq!(at_egll["counts"], json!({ "arrivals": 0, "departures": 1, "ground": 0 }));
+        assert_eq!(at_egll["counts"], json!({ "arrivals": 0, "inbound": 0, "departures": 1, "ground": 0 }));
         assert_eq!(ids(&at_egll["departures"]), [id.as_str()]);
-        assert!(at_egll.get("arrivals").is_none() && at_egll.get("ground").is_none());
+        assert!(
+            at_egll.get("arrivals").is_none() && at_egll.get("ground").is_none() && at_egll.get("inbound").is_none()
+        );
 
         // Parked after 3 minutes of silence at the stand, and off again an hour later: the next
         // leg joins the departures, and the arrival stays on the board.
@@ -2489,12 +2765,135 @@ mod tests {
         sim.taxi(BARCELONA, off);
         sim.fly(BARCELONA, HEATHROW, off, TRIP_MIN, 1..5);
         let later = board(&sim.t, lebl, None, 50, off + 5 * MIN);
-        assert_eq!(later["counts"], json!({ "arrivals": 1, "departures": 1, "ground": 0 }));
+        assert_eq!(later["counts"], json!({ "arrivals": 1, "inbound": 0, "departures": 1, "ground": 0 }));
         assert_eq!(ids(&later["departures"]), [format!("4ca6fb-{off}")]);
         assert_eq!(later["departures"][0]["status"], "airborne");
         // After 12 hours the arrival has left the board.
         sim.t.sweep(down + RECENT_MS + 1);
         assert_eq!(board(&sim.t, lebl, None, 50, down + RECENT_MS + 1)["counts"]["arrivals"], 0);
+    }
+
+    const JFK: (f64, f64) = (40.6394, -73.7793);
+    const JFK_MIN: i64 = 460;
+
+    /// BAW117 flew from Heathrow to New York on two days, and is 200 minutes into the third.
+    pub(super) fn predicted() -> (Sim, i64) {
+        let mut sim = Sim::named("BAW117");
+        sim.hop(T0, HEATHROW, JFK, JFK_MIN);
+        sim.hop(T0 + DAY_MS, HEATHROW, JFK, JFK_MIN);
+        let third = T0 + 2 * DAY_MS;
+        sim.taxi(HEATHROW, third);
+        sim.fly(HEATHROW, JFK, third, JFK_MIN, 1..200);
+        (sim, third + 200 * MIN)
+    }
+
+    #[test]
+    fn a_prediction_shows_on_the_leg_the_aircraft_row_and_the_boards_apart_from_what_was_observed() {
+        let (sim, now) = predicted();
+        let (egll, kjfk) = (airports::find("EGLL").unwrap(), airports::find("KJFK").unwrap());
+        let row = sim.flight_rows().last().unwrap().clone();
+        let leg = aircraft_flights(&sim.t, ICAO, vec![row], now)["flights"][0].clone();
+        // Where it landed is not known. Where it is expected to is a field of its own.
+        assert_eq!((&leg["status"], &leg["destination"]), (&json!("airborne"), &Value::Null));
+        let p = &leg["predicted"];
+        let keys: Vec<&str> = p.as_object().unwrap().keys().map(String::as_str).collect();
+        assert_eq!(keys, ["destination", "source", "confidence", "observations", "distance_remaining_km", "eta_ms"]);
+        assert_eq!(p["destination"], json!({ "icao": "KJFK", "iata": "JFK", "lat": 40.6394, "lon": -73.7793 }));
+        assert_eq!((&p["source"], &p["confidence"], &p["observations"]), (&json!("learned"), &json!(1.0), &json!(2)));
+        let left = p["distance_remaining_km"].as_f64().unwrap();
+        assert!((3_300.0..3_400.0).contains(&left), "{left} km to go of 5,540");
+        // 260 minutes of flight are left, and 9 are allowed for the descent. The scripted
+        // speed is that of a straight line on the map, a little slower than the great circle needs.
+        let eta_min = (p["eta_ms"].as_i64().unwrap() - now) / MIN;
+        assert!((260..=280).contains(&eta_min), "the ETA is {eta_min} minutes away");
+
+        let live = aircraft(&sim.t, &[WORLD], now);
+        assert_eq!(live["aircraft"][0]["predicted"], *p);
+        assert_eq!(live["aircraft"][0].as_object().unwrap().keys().next_back().map(String::as_str), Some("predicted"));
+        assert_eq!(one(&sim.t, ICAO, &[], now).unwrap()["live"]["predicted"], *p);
+
+        // New York lists it as inbound, never as an arrival.
+        let at_jfk = board(&sim.t, kjfk, None, 50, now);
+        assert_eq!(at_jfk["counts"], json!({ "arrivals": 0, "inbound": 1, "departures": 0, "ground": 0 }));
+        assert_eq!((ids(&at_jfk["inbound"]), ids(&at_jfk["arrivals"])), (vec![leg["id"].as_str().unwrap()], vec![]));
+        assert_eq!(at_jfk["inbound"][0], leg);
+        let arrivals = board(&sim.t, kjfk, Some(BoardKind::Arrivals), 50, now);
+        let keys: Vec<&str> = arrivals.as_object().unwrap().keys().map(String::as_str).collect();
+        assert_eq!(keys, ["now_ms", "airport", "window_ms", "counts", "arrivals", "inbound"]);
+        // Heathrow's departures say where it is expected.
+        let at_egll = board(&sim.t, egll, Some(BoardKind::Departures), 50, now);
+        assert_eq!(at_egll["departures"][0]["predicted"]["destination"]["icao"], "KJFK");
+
+        let s = stats(&sim.t, now);
+        assert_eq!(
+            s["predictions"],
+            json!({
+                "routes": 1,
+                "airborne": { "learned": 1, "standing": 0, "none": 0 },
+                // On the first two days only the published route said New York, and was right.
+                "since_start": {
+                    "learned": { "right": 0, "wrong": 0, "dropped": 0 },
+                    "standing": { "right": 2, "wrong": 0, "dropped": 0 },
+                },
+            })
+        );
+        // A row without a prediction has no such key, and a landed leg's is null.
+        let (flown, down) = flown();
+        assert!(aircraft(&flown.t, &[WORLD], down)["aircraft"][0].get("predicted").is_none());
+        assert_eq!(flight_json(flown.latest(), down)["predicted"], Value::Null);
+    }
+
+    #[test]
+    fn the_routes_of_a_flight_number_and_of_an_airport_are_what_was_flown() {
+        let (sim, now) = predicted();
+        let tried = ["BA117".to_string(), "BAW117".to_string(), "SHT117".to_string()];
+        let body = callsign_routes(&sim.t, &tried, now);
+        let keys: Vec<&str> = body.as_object().unwrap().keys().map(String::as_str).collect();
+        assert_eq!(keys, ["callsign", "tried", "now_ms", "window_ms", "count", "routes", "standing_as_of", "standing"]);
+        assert_eq!(
+            (&body["callsign"], &body["count"], &body["window_ms"]),
+            (&json!("BA117"), &json!(1), &json!(30 * DAY_MS))
+        );
+        let egll = json!({ "icao": "EGLL", "iata": "LHR", "lat": 51.4707, "lon": -0.4599 });
+        let kjfk = json!({ "icao": "KJFK", "iata": "JFK", "lat": 40.6394, "lon": -73.7793 });
+        assert_eq!(
+            body["routes"],
+            json!([{
+                "callsign": "BAW117",
+                "origin": egll,
+                "destination": kjfk,
+                "observations": 2,
+                "last_seen_ms": T0 + DAY_MS + MIN,
+                "share": 1.0,
+                "predicts": true,
+                // 08:01 UTC, a Friday and a Saturday, 7 h 39 min from take-off to landing.
+                "typical_duration_s": 27_540,
+                "typical_departure_utc_min": 481,
+                "days_utc": [5, 6],
+                "distance_km": 5_539.8,
+            }])
+        );
+        // What VRS publishes for the same number, apart.
+        assert_eq!(
+            body["standing"],
+            json!([{ "callsign": "BAW117", "origin": egll, "destination": kjfk, "distance_km": 5_539.8 }])
+        );
+        assert_eq!(body["standing_as_of"].as_str().map(str::len), Some(10));
+        let none = callsign_routes(&sim.t, &["GABCD".to_string()], now);
+        assert_eq!((&none["count"], &none["routes"], &none["standing"]), (&json!(0), &json!([]), &json!([])));
+
+        let map = airport_routes(&sim.t, airports::find("LHR").unwrap(), 200, now);
+        let keys: Vec<&str> = map.as_object().unwrap().keys().map(String::as_str).collect();
+        assert_eq!(keys, ["now_ms", "airport", "window_ms", "count", "observations", "routes"]);
+        assert_eq!((&map["airport"], &map["count"], &map["observations"]), (&egll, &json!(1), &json!(2)));
+        assert_eq!(
+            map["routes"],
+            json!([{ "destination": kjfk, "observations": 2, "callsigns": 1, "last_seen_ms": T0 + DAY_MS + MIN, "distance_km": 5_539.8 }])
+        );
+        // Nothing was seen to leave New York, and 31 days on nothing is left of Heathrow's.
+        assert_eq!(airport_routes(&sim.t, airports::find("JFK").unwrap(), 200, now)["count"], 0);
+        assert_eq!(airport_routes(&sim.t, airports::find("LHR").unwrap(), 200, now + 31 * DAY_MS)["count"], 0);
+        assert_eq!(callsign_routes(&sim.t, &tried, now + 31 * DAY_MS)["count"], 0);
     }
 
     #[test]
@@ -2536,6 +2935,7 @@ mod tests {
                 "on_ground",
                 "parked",
                 "flights",
+                "predictions",
                 "feeds",
                 "busiest_window_ms",
                 "busiest_airports"
@@ -2602,7 +3002,7 @@ mod tests {
 /// `SKYTRACE_WRITE_FIXTURES=1 cargo test contract`.
 #[cfg(test)]
 mod contract {
-    use super::tests::{MIN, flown, london, open_stay, stored_segments};
+    use super::tests::{MIN, first_simplifier, flown, london, open_stay, stored_segments};
     use super::*;
     use crate::feeds::{PollOutcome, parse_adsbfi};
     use crate::flight::tests::{BARCELONA, ICAO, T0, fix};
@@ -2666,10 +3066,20 @@ mod contract {
         fixture("v1_flights", &aircraft_flights(&sim.t, ICAO, vec![row.clone()], now));
         let tried = ["FR922".to_string(), "RYR922".to_string()];
         fixture("v1_callsign_flights", &callsign_flights(&sim.t, &tried, vec![row.clone()], now));
-        fixture("v1_flight", &flight(&sim.t, ICAO, T0, Some(row), &segments, now).unwrap());
+        fixture("v1_flight", &flight(&sim.t, ICAO, T0, Some(row.clone()), &segments, now).unwrap());
         let before =
             StayRow { ended_ms: Some(T0 - MIN), ..open_stay(ICAO.0, 51.4707, -0.4599, true, T0 - 300 * MIN, T0 - MIN) };
-        fixture("v1_history", &history(&sim.t, ICAO, T0 - 24 * 60 * MIN, now, &[before], &segments));
+        fixture(
+            "v1_history",
+            &history(&sim.t, ICAO, T0 - 24 * 60 * MIN, now, std::slice::from_ref(&before), &segments),
+        );
+        // The same flight as the code deployed before this one stored it: its simplifier kept
+        // the cruise as two points half an hour apart, which `bridged` tells from a silence.
+        let first: Vec<SegmentRow> = segments.iter().map(first_simplifier).collect();
+        let bridged = flight(&sim.t, ICAO, T0, Some(row), &first, now).unwrap();
+        assert!(!bridged["bridged"].as_array().unwrap().is_empty());
+        fixture("v1_flight_bridged", &bridged);
+        fixture("v1_history_bridged", &history(&sim.t, ICAO, T0 - 24 * 60 * MIN, now, &[before], &first));
         fixture("v1_board", &board(&sim.t, lebl, None, 20, now));
         for (source, outcome) in [
             (SourceId::AdsbFi, PollOutcome::Ok { fixes: 1 }),
@@ -2679,6 +3089,15 @@ mod contract {
             sim.t.note_poll(&call, now, &outcome);
         }
         fixture("v1_stats", &stats(&sim.t, now));
+        // A flight number flown twice and in the air a third time: what is predicted for it.
+        let (ahead, at) = super::tests::predicted();
+        let row = ahead.flight_rows().last().unwrap().clone();
+        fixture("v1_flights_predicted", &aircraft_flights(&ahead.t, ICAO, vec![row], at));
+        fixture("v1_aircraft_predicted", &aircraft(&ahead.t, &[WORLD], at));
+        fixture("v1_board_inbound", &board(&ahead.t, airports::find("KJFK").unwrap(), None, 20, at));
+        let tried = ["BA117".to_string(), "BAW117".to_string(), "SHT117".to_string()];
+        fixture("v1_routes", &callsign_routes(&ahead.t, &tried, at));
+        fixture("v1_airport_routes", &airport_routes(&ahead.t, airports::find("EGLL").unwrap(), 200, at));
         // Parked at the stand after 3 minutes of silence.
         sim.feed(fix(now, BARCELONA, None, 0.0));
         sim.silence(now, now + 5 * MIN);

@@ -48,6 +48,18 @@ function reply(minute, nowMs, part = fleet) {
 const quantile = (sorted, q) => sorted[Math.min(sorted.length - 1, Math.floor(q * sorted.length))];
 const mb = (bytes) => `${(bytes / 1048576).toFixed(1)} MB`;
 
+/** Where the Worker's memory is, from `/replay/stats`: each part in bytes an aircraft, largest first. */
+function breakdown(stats) {
+  const { aircraft, tracks, track_points: points, legs, sizes, bytes } = stats.tracker;
+  const parts = Object.entries(bytes).filter(([name, n]) => name !== 'accounted' && n > 0).sort((a, b) => b[1] - a[1]);
+  return [
+    `  ${aircraft} aircraft, ${tracks} open segments with ${points} points, ${legs} legs`,
+    `  the allocator holds ${mb(stats.heap.live_bytes)} in ${stats.heap.blocks} blocks, ${Math.round(stats.heap.live_bytes / aircraft)} bytes an aircraft; the parts below account for ${mb(bytes.accounted)}`,
+    ...parts.map(([name, n]) => `  ${name.padEnd(18)} ${mb(n).padStart(8)}  ${String(Math.round(n / aircraft)).padStart(5)} bytes an aircraft`),
+    `  sizes in bytes: ${Object.entries(sizes).map(([name, n]) => `${name} ${n}`).join(', ')}`,
+  ].join('\n');
+}
+
 describe(`${COUNT} aircraft at once`, () => {
   before(() => backend.start());
   after(async () => {
@@ -69,8 +81,10 @@ describe(`${COUNT} aircraft at once`, () => {
       first.rows += log.rows_written;
       first.legs += log.flight_writes;
     }
-    const held = (await backend.get('/replay/stats')).wasm_memory_bytes;
+    const heldStats = await backend.get('/replay/stats');
+    const held = heldStats.wasm_memory_bytes;
     const rssHeld = backend.rssBytes();
+    console.log(`load memory, ${COUNT} aircraft seen once, taken in 2,500 at a time:\n${breakdown(heldStats)}`);
     const logs = [];
     let bodyBytes = 0;
     for (let minute = 0; minute < TICKS; minute++) {
@@ -83,6 +97,7 @@ describe(`${COUNT} aircraft at once`, () => {
       assert.equal(log.polls['adsb.fi'].fixes, COUNT, `tick ${minute} parsed every row`);
       assert.equal(log.tracked, COUNT);
     }
+    const ticked = await backend.get('/replay/stats');
     console.log(`load: ${COUNT} aircraft, one adsb.fi reply of ${mb(bodyBytes)} a tick`);
     console.log(`load first sight of ${COUNT} aircraft: ${first.rows} rows written, ${first.legs} of them legs opened (each also writes its callsign index entry)`);
     console.log(`load ticks: rows written ${logs.map((l) => l.rows).join(' ')}; leg writes ${logs.map((l) => l.legs).join(' ')};`
@@ -131,9 +146,16 @@ describe(`${COUNT} aircraft at once`, () => {
     console.log(`load route latency, 25 requests each, one at a time, on loopback:\n${lines.join('\n')}`);
 
     const after = await backend.get('/replay/stats');
+    const tick = after.last_tick_heap;
+    console.log(`load memory after ${TICKS} ticks a minute apart:\n${breakdown(after)}`);
+    console.log(`load memory in a tick that parses one ${mb(bodyBytes)} reply: ${mb(tick.before_bytes)} held before with the reply, ${mb(tick.peak_bytes)} at the most, ${mb(tick.after_bytes)} after;`
+      + ` the tick took ${mb(tick.peak_bytes - tick.before_bytes)} above what it began with`);
+    // The replay route holds the request's text and the reply it carries besides, about
+    // twice the reply, which a deployed tick does not. The allocator's most is with those.
     console.log(`load memory: wasm ${mb(wasmEmpty)} empty, ${mb(held)} with ${COUNT} aircraft taken in 2,500 at a time,`
-      + ` ${mb(after.wasm_memory_bytes)} after parsing whole ${mb(bodyBytes)} replies; workerd RSS ${mb(rssEmpty)}, ${mb(rssHeld)}, ${mb(backend.rssBytes())};`
-      + ` database ${mb(after.database_bytes)}`);
+      + ` ${mb(ticked.wasm_memory_bytes)} after ${TICKS} ticks of whole ${mb(bodyBytes)} replies (the allocator held ${mb(ticked.heap.high_bytes)} at the most),`
+      + ` ${mb(after.wasm_memory_bytes)} after the routes (${mb(after.heap.high_bytes)} at the most);`
+      + ` workerd RSS ${mb(rssEmpty)}, ${mb(rssHeld)}, ${mb(backend.rssBytes())}; database ${mb(after.database_bytes)}`);
   });
 
   it('comes back after a restart with every leg', async () => {

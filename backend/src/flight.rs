@@ -11,7 +11,9 @@ use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 
 use crate::airports::{self, AirportId};
-use crate::model::{Fix, Icao, distance_m};
+use crate::model::{Fix, Icao, MPS_PER_KT, Text, distance_m, great_circle_m};
+use crate::routes::{Callsign, Observation, Routes, Undone};
+use crate::standing;
 use crate::tracker::Write;
 
 const HOUR_MS: i64 = 3_600_000;
@@ -64,6 +66,80 @@ const STEP_M: f64 = 500.0;
 const MAX_STEP_M_PER_S: f64 = 1_000.0;
 /// Altitudes above this are bad data and do not count as the highest.
 const MAX_ALT_FT: i32 = 65_000;
+/// A predicted destination is dropped once the aircraft is this much farther from it than
+/// it has been. A departure the other way, a hold and a long downwind all stay within it:
+/// the widest of them, a downwind at a busy airport, takes an aircraft some 60 km back out.
+pub const RECEDE_M: f64 = 80_000.0;
+/// No arrival time is worked out below this ground speed: the aircraft is not on its way.
+const ETA_MIN_KT: f32 = 80.0;
+/// What an arrival takes beyond the remaining distance at the present ground speed: the
+/// approach, and a minute for each `ETA_FT_PER_MIN` of altitude, since the descent is flown
+/// slower than the cruise. From 36,000 ft that is 9 minutes. Both are guesses: an airliner
+/// leaves 36,000 ft some 200 km out and takes about 24 minutes from there, where the cruise
+/// would cover it in 15. Neither was fitted to arrivals.
+const ETA_APPROACH_S: f64 = 120.0;
+const ETA_FT_PER_MIN: f64 = 5_000.0;
+
+/// Where a predicted destination comes from.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Basis {
+    /// The legs this backend saw the callsign fly from the same airport. See `routes`.
+    Learned,
+    /// The published route of the callsign. See `standing`.
+    Standing,
+}
+
+impl Basis {
+    pub const ALL: [Basis; 2] = [Basis::Learned, Basis::Standing];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Basis::Learned => "learned",
+            Basis::Standing => "standing",
+        }
+    }
+}
+
+/// Where a leg in the air is expected to land, as held with the leg.
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct Predicted {
+    dest: AirportId,
+    basis: Basis,
+    /// The route's share of the callsign's legs from this airport. `None` for a published
+    /// route: nothing here says how often those are right.
+    confidence: Option<f32>,
+    /// How many legs this backend saw fly the route.
+    observations: u16,
+    /// The nearest the leg has been to `dest`.
+    closest_m: f32,
+}
+
+/// A leg's predicted destination as it stands now. Never an observation: the leg's own
+/// `dest` is set only once it has landed.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Prediction {
+    pub dest: AirportId,
+    pub basis: Basis,
+    pub confidence: Option<f32>,
+    pub observations: u16,
+    /// The great-circle distance from the last fix to `dest`.
+    pub remaining_km: f64,
+    /// When it would land, to the minute: the remaining distance at the last ground speed,
+    /// and an allowance for the descent and the approach. `None` when the aircraft is slow,
+    /// has no speed, or that time has passed.
+    pub eta_ms: Option<i64>,
+}
+
+/// How the predictions of the legs that landed since the start turned out, for one basis.
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug, Serialize)]
+pub struct Score {
+    /// Landed at the predicted airport.
+    pub right: u32,
+    /// Landed at another airport of the table.
+    pub wrong: u32,
+    /// Dropped in flight, because the aircraft flew away from the predicted airport.
+    pub dropped: u32,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Status {
@@ -144,9 +220,9 @@ pub struct Flight {
     /// The first fix of the leg: the last one on the ground when the take-off was
     /// observed, or else the first one in the air.
     pub started_ms: i64,
-    pub callsign: Option<String>,
-    pub reg: Option<String>,
-    pub type_code: Option<String>,
+    pub callsign: Option<Text>,
+    pub reg: Option<Text>,
+    pub type_code: Option<Text>,
     /// The first fix in the air, set only when the take-off was observed: the aircraft was
     /// heard on the ground at most `GAP_MS` before.
     pub takeoff_ms: Option<i64>,
@@ -185,6 +261,8 @@ pub struct Flight {
     /// Put back after a restart and not heard since. Its last fix is the one of its row,
     /// from when the leg was last written, which is usually the take-off.
     unheard: bool,
+    /// Where it is expected to land, while it is in the air.
+    predicted: Option<Predicted>,
 }
 
 impl Flight {
@@ -203,9 +281,9 @@ impl Flight {
         FlightRow {
             icao: i64::from(self.icao.0),
             started_ms: self.started_ms,
-            callsign: self.callsign.clone(),
-            reg: self.reg.clone(),
-            type_code: self.type_code.clone(),
+            callsign: self.callsign.as_deref().map(str::to_string),
+            reg: self.reg.as_deref().map(str::to_string),
+            type_code: self.type_code.as_deref().map(str::to_string),
             takeoff_ms: self.takeoff_ms,
             landed_ms: self.landed_ms,
             status: self.status.code(),
@@ -229,9 +307,9 @@ impl Flight {
         Some(Flight {
             icao: Icao(u32::try_from(r.icao).ok()?),
             started_ms: r.started_ms,
-            callsign: r.callsign,
-            reg: r.reg,
-            type_code: r.type_code,
+            callsign: r.callsign.map(Text::from),
+            reg: r.reg.map(Text::from),
+            type_code: r.type_code.map(Text::from),
             takeoff_ms: r.takeoff_ms,
             landed_ms: r.landed_ms,
             status,
@@ -252,7 +330,77 @@ impl Flight {
             renamed: false,
             renamed_ms: None,
             unheard: true,
+            predicted: None,
         })
+    }
+
+    /// Where the leg is expected to land. `None` once it has ended, when nothing predicts
+    /// it, and for a leg put back after a restart until it is heard again: its last fix is
+    /// then as old as its row.
+    pub fn prediction(&self, now_ms: i64) -> Option<Prediction> {
+        let p = self.predicted.filter(|_| self.status == Status::Airborne && !self.unheard)?;
+        let to = p.dest.get();
+        let remaining_m = great_circle_m(self.last_lat, self.last_lon, to.lat, to.lon);
+        let eta_ms = self.last_gs_kt.filter(|gs| *gs >= ETA_MIN_KT).and_then(|gs| {
+            let alt_ft = f64::from(self.last_alt_ft.unwrap_or(0).clamp(0, MAX_ALT_FT));
+            let s = remaining_m / (f64::from(gs) * MPS_PER_KT) + ETA_APPROACH_S + alt_ft / ETA_FT_PER_MIN * 60.0;
+            let at = self.last_ms + (s / 60.0).round() as i64 * 60_000;
+            Some(at - at.rem_euclid(60_000)).filter(|at| *at >= now_ms)
+        });
+        Some(Prediction {
+            dest: p.dest,
+            basis: p.basis,
+            confidence: p.confidence,
+            observations: p.observations,
+            remaining_km: (remaining_m / 100.0).round() / 10.0,
+            eta_ms,
+        })
+    }
+
+    /// The leg as an observation of its route: it has an airline's callsign and both
+    /// airports, and they differ.
+    fn observation(&self) -> Option<Observation> {
+        let (origin, dest) = (self.origin?, self.dest?);
+        let callsign = Callsign::parse(self.callsign.as_deref()?)?;
+        let duration_s = match (self.takeoff_ms, self.landed_ms) {
+            (Some(off), Some(on)) if on > off => u32::try_from((on - off) / 1000).ok(),
+            _ => None,
+        };
+        let left_ms = self.takeoff_ms.unwrap_or(self.started_ms);
+        (origin != dest).then_some(Observation { callsign, origin, dest, left_ms, duration_s })
+    }
+
+    /// Works out where the leg is expected to land, from where it is now.
+    ///
+    /// With an origin: the learned route when `Routes::predict` names one. Otherwise the
+    /// published route's next stop from there, unless the callsign's latest leg from there
+    /// went somewhere else. Without an origin: the far end of a published direct route, when
+    /// the aircraft is no farther from it than the route is long.
+    fn predict(&mut self, routes: &Routes, now_ms: i64) {
+        self.predicted = None;
+        let Some(text) = self.callsign.as_deref().filter(|_| self.status == Status::Airborne) else { return };
+        let Some(callsign) = Callsign::parse(text) else { return };
+        let here = (self.last_lat, self.last_lon);
+        let away = |to: AirportId| great_circle_m(here.0, here.1, to.get().lat, to.get().lon);
+        let found = match self.origin {
+            Some(origin) => {
+                match (routes.predict(callsign, origin, now_ms), routes.latest_from(callsign, origin, now_ms)) {
+                    (Some(e), _) => Some((e.dest, Basis::Learned, Some(e.share), e.seen)),
+                    (None, latest) => standing::next_stop(text, origin)
+                        .filter(|to| latest.is_none_or(|l| l.dest == *to))
+                        .map(|to| (to, Basis::Standing, None, latest.map_or(0, |l| l.seen))),
+                }
+            }
+            None => standing::direct(text)
+                .filter(|(from, to)| {
+                    away(*to) <= great_circle_m(from.get().lat, from.get().lon, to.get().lat, to.get().lon) + RECEDE_M
+                })
+                .map(|(_, to)| (to, Basis::Standing, None, 0)),
+        };
+        self.predicted =
+            found.filter(|(to, ..)| self.origin != Some(*to)).map(|(dest, basis, confidence, observations)| {
+                Predicted { dest, basis, confidence, observations, closest_m: away(dest) as f32 }
+            });
     }
 
     /// The write of the leg as it is now.
@@ -276,9 +424,9 @@ impl Flight {
         let mut flight = Flight {
             icao: fix.icao,
             started_ms: at_ms,
-            callsign: who.callsign.map(str::to_string),
-            reg: who.reg.map(str::to_string),
-            type_code: who.type_code.map(str::to_string),
+            callsign: who.callsign.map(Text::new),
+            reg: who.reg.map(Text::new),
+            type_code: who.type_code.map(Text::new),
             takeoff_ms: seen.map(|_| fix.at_ms),
             landed_ms: None,
             status: Status::Airborne,
@@ -299,6 +447,7 @@ impl Flight {
             renamed: false,
             renamed_ms: None,
             unheard: false,
+            predicted: None,
         };
         flight.advance(fix);
         flight
@@ -327,8 +476,10 @@ impl Flight {
         }
     }
 
-    /// Takes a newer fix into the leg.
-    fn advance(&mut self, fix: &Fix) {
+    /// Takes a newer fix into the leg. Returns the basis of a prediction that the fix
+    /// contradicts: the aircraft is `RECEDE_M` farther from the airport than it has been.
+    /// The prediction is then gone for the rest of the leg.
+    fn advance(&mut self, fix: &Fix) -> Option<Basis> {
         let dt = fix.at_ms - self.last_ms;
         let alt = if fix.ground { Some(0) } else { fix.alt_ft };
         self.vert_fpm = fix.tele.vert_rate_fpm().map(i32::from).or_else(|| {
@@ -342,20 +493,33 @@ impl Flight {
         (self.last_ms, self.last_lat, self.last_lon, self.last_alt_ft) = (fix.at_ms, fix.lat, fix.lon, alt);
         self.last_gs_kt = fix.gs_kt;
         (self.heard_ms, self.unheard) = (fix.at_ms, false);
+        let p = self.predicted.as_mut()?;
+        let to = p.dest.get();
+        let away = great_circle_m(fix.lat, fix.lon, to.lat, to.lon);
+        if away <= f64::from(p.closest_m) {
+            p.closest_m = away as f32;
+            return None;
+        }
+        if away <= f64::from(p.closest_m) + RECEDE_M {
+            return None;
+        }
+        self.predicted.take().map(|p| p.basis)
     }
 
-    /// Takes the aircraft's names.
-    fn name(&mut self, who: &Who) {
+    /// Takes the aircraft's names. Returns true when the callsign changed.
+    fn name(&mut self, who: &Who) -> bool {
         if self.reg.is_none() {
-            self.reg = who.reg.map(str::to_string);
+            self.reg = who.reg.map(Text::new);
         }
         if self.type_code.is_none() {
-            self.type_code = who.type_code.map(str::to_string);
+            self.type_code = who.type_code.map(Text::new);
         }
-        if who.callsign.is_some() && who.callsign != self.callsign.as_deref() {
-            self.callsign = who.callsign.map(str::to_string);
+        let changed = who.callsign.is_some() && who.callsign != self.callsign.as_deref();
+        if changed {
+            self.callsign = who.callsign.map(Text::new);
             self.renamed = true;
         }
+        changed
     }
 
     /// True when a change of callsign waits to be written and the last one was written
@@ -411,7 +575,9 @@ fn low_airport(lat: f64, lon: f64, alt_ft: Option<i32>) -> Option<(AirportId, f6
 /// last `RECENT_MS` and have an airport, for the boards.
 #[derive(Clone, Debug, Default)]
 pub struct Flights {
-    current: HashMap<Icao, Flight>,
+    /// Each leg in a block of its own, so the room the table keeps spare is room for
+    /// pointers.
+    current: HashMap<Icao, Box<Flight>>,
     past: Vec<Flight>,
     /// The UTC day `opened` counts.
     day: i64,
@@ -419,22 +585,51 @@ pub struct Flights {
     /// When the instance before a restart was last known to run: the newest fix of the rows
     /// put back. Legs open and close every few seconds, so it is close to when it stopped.
     down_from_ms: i64,
+    /// What the legs that ended taught: where each callsign flies. See `routes`.
+    pub routes: Routes,
+    /// How the predictions turned out since the start, by `Basis::ALL`.
+    scores: [Score; 2],
 }
 
 impl Flights {
     /// The latest leg of an aircraft, if it is airborne or ended in the last `RECENT_MS`.
     pub fn latest(&self, icao: Icao) -> Option<&Flight> {
-        self.current.get(&icao)
+        self.current.get(&icao).map(|f| &**f)
     }
 
     /// Every leg held, in no order.
     pub fn all(&self) -> impl Iterator<Item = &Flight> {
-        self.current.values().chain(&self.past)
+        self.current.values().map(|f| &**f).chain(&self.past)
     }
 
     /// Legs that started in the UTC day of `now_ms`.
     pub fn opened_today(&self, now_ms: i64) -> u32 {
         if now_ms.div_euclid(DAY_MS) == self.day { self.opened } else { 0 }
+    }
+
+    /// How the predictions of one basis turned out since the start.
+    pub fn score(&self, basis: Basis) -> Score {
+        self.scores[basis as usize]
+    }
+
+    /// A leg has ended with a destination: its route is learned, and its prediction scored.
+    fn ended(routes: &mut Routes, scores: &mut [Score; 2], f: &mut Flight, out: &mut Vec<Write>) {
+        if let (Some(p), Some(dest)) = (f.predicted.take(), f.dest) {
+            let score = &mut scores[p.basis as usize];
+            if p.dest == dest { score.right += 1 } else { score.wrong += 1 }
+        }
+        if let Some(o) = f.observation() {
+            out.push(Write::UpsertRoute { row: Box::new(routes.learn(&o)) });
+        }
+    }
+
+    /// A leg that had ended flies on: what it taught is taken back.
+    fn went_on(routes: &mut Routes, f: &Flight, out: &mut Vec<Write>) {
+        match f.observation().and_then(|o| routes.unlearn(&o)) {
+            Some(Undone::Row(row)) => out.push(Write::UpsertRoute { row: Box::new(row) }),
+            Some(Undone::Gone { callsign, origin, dest }) => out.push(Write::DeleteRoute { callsign, origin, dest }),
+            None => {}
+        }
     }
 
     fn count_opened(&mut self, started_ms: i64) {
@@ -481,6 +676,7 @@ impl Flights {
                 f.dest = airports::nearest(fix.lat, fix.lon, GROUND_AIRPORT_KM).map(|(id, _)| id);
                 f.resumable = false;
                 out.push(f.write());
+                Self::ended(&mut self.routes, &mut self.scores, f, out);
             }
         }
     }
@@ -511,18 +707,24 @@ impl Flights {
         match act {
             Act::Update => {
                 let f = self.current.get_mut(&fix.icao).expect("matched");
-                f.advance(fix);
-                f.name(who);
+                if let Some(basis) = f.advance(fix) {
+                    self.scores[basis as usize].dropped += 1;
+                }
+                if f.name(who) {
+                    f.predict(&self.routes, fix.at_ms);
+                }
                 if f.rename_due(fix.at_ms) {
                     out.push(f.write());
                 }
             }
             Act::GoOn { touch_and_go } if flying => {
                 let f = self.current.get_mut(&fix.icao).expect("matched");
+                Self::went_on(&mut self.routes, f, out);
                 (f.status, f.landed_ms, f.dest, f.resumable) = (Status::Airborne, None, None, false);
                 f.touch_and_goes += u16::from(touch_and_go);
                 f.advance(fix);
                 f.name(who);
+                f.predict(&self.routes, fix.at_ms);
                 out.push(f.write());
             }
             Act::New if flying => {
@@ -530,31 +732,65 @@ impl Flights {
                 if let Some(f) = self.current.get_mut(&fix.icao).filter(|f| f.status == Status::Airborne) {
                     (f.status, f.dest, f.resumable) = (Status::Landed, f.low_destination(), false);
                     out.push(f.write());
+                    Self::ended(&mut self.routes, &mut self.scores, f, out);
                 }
                 let mut flight = Flight::open(who, ground, fix);
+                flight.predict(&self.routes, fix.at_ms);
                 out.push(flight.write());
                 self.count_opened(flight.started_ms);
-                if let Some(old) = self.current.insert(fix.icao, flight)
+                if let Some(old) = self.current.insert(fix.icao, Box::new(flight))
                     && (old.origin.is_some() || old.dest.is_some())
                 {
-                    self.past.push(old);
+                    self.past.push(*old);
                 }
             }
             Act::GoOn { .. } | Act::New => {}
         }
     }
 
+    /// Ends the leg of an aircraft that is found parked on the ground at `(lat, lon)` since
+    /// `since_ms`, when the leg's last fix is older than that. Nobody heard it land: the leg
+    /// ends as `landed`, landing not observed, at the airport it stands at. This is for a
+    /// start: a leg was in the air when this code stopped, and other code, which keeps stays
+    /// and no legs, saw the aircraft park before this code started again.
+    pub fn on_parked(&mut self, icao: Icao, since_ms: i64, lat: f64, lon: f64, out: &mut Vec<Write>) {
+        let Some(f) = self.current.get_mut(&icao) else { return };
+        if f.status == Status::Landed || since_ms <= f.last_ms {
+            return;
+        }
+        f.add_unheard_end(lat, lon, since_ms);
+        f.status = Status::Landed;
+        f.dest = airports::nearest(lat, lon, GROUND_AIRPORT_KM).map(|(id, _)| id);
+        f.resumable = false;
+        out.push(f.write());
+        Self::ended(&mut self.routes, &mut self.scores, f, out);
+    }
+
+    /// `(legs, bytes of the legs with their names, bytes of room for legs not held)`.
+    #[cfg(any(test, feature = "replay"))]
+    pub(crate) fn memory(&self) -> (usize, usize, usize) {
+        let names = |f: &Flight| {
+            [&f.callsign, &f.reg, &f.type_code].iter().map(|s| s.as_ref().map_or(0, Text::heap_bytes)).sum::<usize>()
+        };
+        let entry = size_of::<(Icao, Box<Flight>)>();
+        let table = crate::mem::table_bytes(self.current.capacity(), entry);
+        let held = self.current.len() * (entry + size_of::<Flight>()) + self.past.len() * size_of::<Flight>();
+        let room = table + (self.current.len() + self.past.capacity()) * size_of::<Flight>();
+        (self.current.len() + self.past.len(), held + self.all().map(names).sum::<usize>(), room - held)
+    }
+
     /// Closes the legs not heard for `LOST_MS`, and forgets those that ended over
     /// `RECENT_MS` ago. Call once per tick.
     pub fn sweep(&mut self, now_ms: i64, out: &mut Vec<Write>) {
         let silent = |f: &&mut Flight| f.status == Status::Airborne && now_ms - f.heard_ms >= LOST_MS;
-        let mut lost: Vec<&mut Flight> = self.current.values_mut().filter(silent).collect();
+        let mut lost: Vec<&mut Flight> = self.current.values_mut().map(|f| &mut **f).filter(silent).collect();
         lost.sort_unstable_by_key(|f| f.icao);
         for f in lost {
             f.dest = f.low_destination();
             f.status = if f.dest.is_some() { Status::Landed } else { Status::Lost };
             f.resumable = true;
             out.push(f.write());
+            Self::ended(&mut self.routes, &mut self.scores, f, out);
         }
         self.current.retain(|_, f| f.status == Status::Airborne || now_ms - f.last_ms <= RECENT_MS);
         self.past.retain(|f| now_ms - f.last_ms <= RECENT_MS);
@@ -572,15 +808,19 @@ impl Flights {
             if f.status != Status::Airborne && now_ms - f.last_ms > RECENT_MS {
                 continue;
             }
-            if let Some(mut old) = self.current.insert(f.icao, f) {
+            if let Some(mut old) = self.current.insert(f.icao, Box::new(f)) {
                 // Only an aircraft's latest leg can still be in the air.
                 if old.status == Status::Airborne {
                     old.status = Status::Lost;
                 }
                 if old.origin.is_some() || old.dest.is_some() {
-                    self.past.push(old);
+                    self.past.push(*old);
                 }
             }
+        }
+        // `routes` was put back first. A leg's prediction shows once it is heard again.
+        for f in self.current.values_mut().filter(|f| f.status == Status::Airborne) {
+            f.predict(&self.routes, now_ms);
         }
     }
 }
@@ -588,7 +828,7 @@ impl Flights {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::model::{FixKind, SourceId, Telemetry};
+    use crate::model::{FixKind, Report, SourceId, Telemetry, Text};
     use crate::store::{self, testing};
     use crate::tracker::{StayRow, Tracker};
 
@@ -601,24 +841,26 @@ pub(crate) mod tests {
     pub(crate) const TRIP_MIN: i64 = 125;
 
     /// A fix in the air at `alt_ft`, or on the ground when it is `None`.
-    pub(crate) fn fix(at_ms: i64, at: (f64, f64), alt_ft: Option<i32>, gs_kt: f32) -> Fix {
-        Fix {
-            source: SourceId::AdsbFi,
-            icao: ICAO,
-            at_ms,
-            lat: at.0,
-            lon: at.1,
-            alt_ft,
-            ground: alt_ft.is_none(),
-            gs_kt: Some(gs_kt),
-            track_deg: Some(160.0),
-            kind: FixKind::Adsb,
-            epu_m: 10.0,
+    pub(crate) fn fix(at_ms: i64, at: (f64, f64), alt_ft: Option<i32>, gs_kt: f32) -> Report {
+        Report {
+            fix: Fix {
+                source: SourceId::AdsbFi,
+                icao: ICAO,
+                at_ms,
+                lat: at.0,
+                lon: at.1,
+                alt_ft,
+                ground: alt_ft.is_none(),
+                gs_kt: Some(gs_kt),
+                track_deg: Some(160.0),
+                kind: FixKind::Adsb,
+                epu_m: 10.0,
+                tele: Telemetry::default(),
+            },
             callsign: Some("RYR922".into()),
             reg: Some("EI-DYX".into()),
             type_code: Some("B738".into()),
             category: Some("A3".into()),
-            tele: Telemetry::default(),
         }
     }
 
@@ -629,14 +871,24 @@ pub(crate) mod tests {
     pub(crate) struct Sim {
         pub(crate) t: Tracker,
         pub(crate) writes: Vec<Write>,
+        /// The callsign every fix is given, in place of `fix`'s own.
+        pub(crate) callsign: Option<&'static str>,
     }
 
     impl Sim {
         pub(crate) fn new() -> Sim {
-            Sim { t: Tracker::new(), writes: Vec::new() }
+            Sim { t: Tracker::new(), writes: Vec::new(), callsign: None }
         }
 
-        pub(crate) fn feed(&mut self, f: Fix) {
+        /// A tracker whose aircraft flies under `callsign`.
+        pub(crate) fn named(callsign: &'static str) -> Sim {
+            Sim { callsign: Some(callsign), ..Sim::new() }
+        }
+
+        pub(crate) fn feed(&mut self, mut f: Report) {
+            if let Some(callsign) = self.callsign {
+                f.callsign = Some(Text::new(callsign));
+            }
             let now = f.at_ms + 1_000;
             self.t.ingest(vec![f], now);
             self.writes.extend(self.t.settle(now));
@@ -710,6 +962,10 @@ pub(crate) mod tests {
 
     fn name(s: &str) -> Option<String> {
         Some(s.to_string())
+    }
+
+    fn text(s: &str) -> Option<Text> {
+        Some(Text::new(s))
     }
 
     #[test]
@@ -818,7 +1074,9 @@ pub(crate) mod tests {
         let first = |at: (f64, f64), alt_ft: i32, rate_fpm: Option<i16>| {
             let mut sim = Sim::new();
             let tele = Telemetry { baro_rate_fpm: rate_fpm, ..Telemetry::default() };
-            sim.feed(Fix { tele, ..fix(T0, at, Some(alt_ft), 180.0) });
+            let mut f = fix(T0, at, Some(alt_ft), 180.0);
+            f.tele = tele;
+            sim.feed(f);
             sim.rows()
         };
         // Climbing through 2,500 ft, 4 km from Heathrow: first seen there, take-off not observed.
@@ -929,7 +1187,7 @@ pub(crate) mod tests {
     }
 
     /// A fix of a hold 35 km north of Heathrow, flown at 250 kt round a circle 5 km across.
-    fn holding(at_ms: i64) -> Fix {
+    fn holding(at_ms: i64) -> Report {
         let turn = (at_ms - T0) as f64 / 120_000.0 * std::f64::consts::TAU;
         let at = (HEATHROW.0 + 0.315 + 0.0225 * turn.sin(), HEATHROW.1 + 0.036 * turn.cos());
         fix(at_ms, at, Some(7_000), 250.0)
@@ -960,6 +1218,51 @@ pub(crate) mod tests {
         assert_eq!(after.rows().len(), 2);
     }
 
+    /// After a rollback and a second upgrade: the code in between keeps stays and no legs.
+    #[test]
+    fn a_leg_whose_aircraft_parked_under_other_code_ends_where_it_stands() {
+        let mut before = Sim::new();
+        before.taxi(HEATHROW, T0);
+        before.fly(HEATHROW, BARCELONA, T0, TRIP_MIN, 1..60);
+        let parked = T0 + (TRIP_MIN + 5) * MIN;
+        let stay = |since_ms: i64, ground: bool| StayRow {
+            icao: i64::from(ICAO.0),
+            started_ms: since_ms,
+            lat: BARCELONA.0,
+            lon: BARCELONA.1,
+            ground: i64::from(ground),
+            last_seen_ms: since_ms + MIN,
+            ended_ms: None,
+            callsign: None,
+            reg: None,
+            type_code: None,
+            category: None,
+            expired: 0,
+        };
+        let start = |stay: StayRow| {
+            let mut after = restarted(&before, T0 + 59 * MIN, parked + 60 * MIN);
+            after.t.restore_open_stays(vec![stay]);
+            after.writes = after.t.land_parked();
+            after
+        };
+        let after = start(stay(parked, true));
+        let row = after.flight_rows().last().unwrap();
+        assert_eq!((row.status, row.dest.as_deref(), row.landed_ms), (1, Some("LEBL"), None));
+        assert_eq!((row.started_ms, row.origin.as_deref(), row.last_ms), (T0, Some("EGLL"), T0 + MIN));
+        let direct = distance_m(HEATHROW.0, HEATHROW.1, BARCELONA.0, BARCELONA.1) / 1000.0;
+        assert!((row.dist_km - direct).abs() < 3.0, "{} against {direct}", row.dist_km);
+        assert!(!after.latest().resumable);
+        // Asked again, it writes nothing.
+        let mut after = after;
+        assert_eq!(after.t.land_parked(), []);
+
+        // A stay from before the leg's last fix says nothing about where the leg went, and
+        // neither does one in the air.
+        assert_eq!(start(stay(T0 - MIN, true)).writes, []);
+        assert_eq!(start(stay(parked, false)).writes, []);
+        assert_eq!(start(stay(T0 - MIN, true)).latest().status, Status::Airborne);
+    }
+
     #[test]
     fn a_leg_that_touches_down_during_a_restart_ends_at_its_first_fix_on_the_ground() {
         let mut before = Sim::new();
@@ -985,9 +1288,9 @@ pub(crate) mod tests {
     fn feeds_that_disagree_about_a_callsign_rename_the_leg_at_most_every_10_minutes() {
         let mut sim = Sim::new();
         for step in 0..120 {
-            let callsign = name(if step % 2 == 0 { "RYR922" } else { "RYR92X" });
+            let callsign = text(if step % 2 == 0 { "RYR922" } else { "RYR92X" });
             let at = (50.0 - step as f64 * 0.01, 0.0);
-            sim.feed(Fix { callsign, ..fix(T0 + step * 10_000, at, Some(30_000), 430.0) });
+            sim.feed(Report { callsign, ..fix(T0 + step * 10_000, at, Some(30_000), 430.0) });
         }
         let renames = sim.writes.iter().filter(|w| matches!(w, Write::UpsertFlight { renamed: true, .. })).count();
         // 20 minutes: the first change at once, and one each 10 minutes after.
@@ -995,8 +1298,8 @@ pub(crate) mod tests {
 
         // A correction soon after a first rename is still written, when its turn comes.
         let mut sim = Sim::new();
-        let named = |s: i64, callsign: &str| Fix {
-            callsign: name(callsign),
+        let named = |s: i64, callsign: &str| Report {
+            callsign: text(callsign),
             ..fix(T0 + s * 1000, (50.0 - s as f64 * 0.001, 0.0), Some(30_000), 430.0)
         };
         sim.feed(named(0, "RYR922"));
@@ -1109,8 +1412,8 @@ pub(crate) mod tests {
         let mut sim = Sim::new();
         sim.fly(HEATHROW, BARCELONA, T0, TRIP_MIN, 10..12);
         let mid = T0 + 12 * MIN;
-        sim.feed(Fix { callsign: name("RYR9ZZ"), ..fix(mid, (50.5, -0.2), Some(24_000), 430.0) });
-        sim.feed(Fix { callsign: None, ..fix(mid + 10_000, (50.49, -0.2), Some(24_300), 430.0) });
+        sim.feed(Report { callsign: text("RYR9ZZ"), ..fix(mid, (50.5, -0.2), Some(24_000), 430.0) });
+        sim.feed(Report { callsign: None, ..fix(mid + 10_000, (50.49, -0.2), Some(24_300), 430.0) });
         let renames: Vec<(Option<&str>, bool)> = sim
             .writes
             .iter()
@@ -1122,12 +1425,278 @@ pub(crate) mod tests {
         assert_eq!(renames, [(Some("RYR922"), false), (Some("RYR9ZZ"), true)]);
 
         let mut sim = Sim::new();
-        let van = |at_ms: i64, alt_ft| Fix { type_code: name("GND"), ..fix(at_ms, HEATHROW, alt_ft, 40.0) };
+        let van = |at_ms: i64, alt_ft| Report { type_code: text("GND"), ..fix(at_ms, HEATHROW, alt_ft, 40.0) };
         sim.feed(van(T0, None));
         sim.feed(van(T0 + 10_000, Some(100)));
         // An aircraft that reports itself airborne while it taxis opens no leg either.
-        sim.feed(Fix { icao: Icao(0x400002), ..fix(T0 + 20_000, HEATHROW, Some(100), 12.0) });
+        let mut taxiing = fix(T0 + 20_000, HEATHROW, Some(100), 12.0);
+        taxiing.icao = Icao(0x400002);
+        sim.feed(taxiing);
         assert_eq!(sim.rows(), []);
+    }
+
+    const DAY: i64 = DAY_MS;
+    const GIRONA: (f64, f64) = (41.901, 2.7605);
+    /// No airline has this code, so no published route gets in the way of what is learned.
+    const UNLISTED: &str = "ZZT123";
+
+    impl Sim {
+        /// One whole flight from Heathrow to `to`, taking off a minute after `start_ms`.
+        fn trip(&mut self, start_ms: i64, to: (f64, f64)) {
+            self.hop(start_ms, HEATHROW, to, TRIP_MIN);
+        }
+
+        /// One whole flight of `minutes`, taking off a minute after `start_ms`.
+        pub(crate) fn hop(&mut self, start_ms: i64, from: (f64, f64), to: (f64, f64), minutes: i64) {
+            self.taxi(from, start_ms);
+            self.fly(from, to, start_ms, minutes, 1..minutes);
+            self.feed(fix(start_ms + minutes * MIN, to, None, 120.0));
+        }
+
+        /// The predicted destination now, as `(ident, basis, confidence in percent, observations)`.
+        fn predicted(&self, now_ms: i64) -> Option<(&'static str, &'static str, Option<u32>, u16)> {
+            let p = self.latest().prediction(now_ms)?;
+            let percent = p.confidence.map(|c| (c * 100.0).round() as u32);
+            Some((p.dest.get().ident, p.basis.name(), percent, p.observations))
+        }
+
+        fn route_rows(&self) -> Vec<(&str, &str, &str, i64)> {
+            let rows = self.writes.iter().filter_map(|w| match w {
+                Write::UpsertRoute { row } => Some((&*row.callsign, &*row.origin, &*row.dest, row.seen)),
+                _ => None,
+            });
+            rows.collect()
+        }
+    }
+
+    #[test]
+    fn a_flight_number_flown_twice_is_predicted_the_third_time() {
+        let mut sim = Sim::named(UNLISTED);
+        for day in 0..2 {
+            sim.taxi(HEATHROW, T0 + day * DAY);
+            sim.fly(HEATHROW, BARCELONA, T0 + day * DAY, TRIP_MIN, 1..60);
+            // Nothing is said on the first day, and nothing after one flight.
+            assert_eq!(sim.predicted(T0 + day * DAY + 60 * MIN), None, "day {day}");
+            sim.fly(HEATHROW, BARCELONA, T0 + day * DAY, TRIP_MIN, 60..TRIP_MIN);
+            sim.feed(fix(T0 + day * DAY + TRIP_MIN * MIN, BARCELONA, None, 120.0));
+        }
+        // One row a leg that landed, and nothing else was written for the routes.
+        assert_eq!(sim.route_rows(), [(UNLISTED, "EGLL", "LEBL", 1), (UNLISTED, "EGLL", "LEBL", 2)]);
+        assert_eq!(sim.writes.iter().filter(|w| matches!(w, Write::DeleteRoute { .. })).count(), 0);
+        let learned = sim.t.flights.routes.all()[0];
+        assert_eq!((learned.typical_duration_s(), learned.typical_departure_min()), (Some(7_440), 481));
+
+        let third = T0 + 2 * DAY;
+        sim.taxi(HEATHROW, third);
+        sim.fly(HEATHROW, BARCELONA, third, TRIP_MIN, 1..2);
+        // From its first fix in the air, and the leg's own destination is still unknown.
+        assert_eq!(sim.predicted(third + 2 * MIN), Some(("LEBL", "learned", Some(100), 2)));
+        assert_eq!(sim.latest().dest, None);
+        let direct = great_circle_m(HEATHROW.0, HEATHROW.1, BARCELONA.0, BARCELONA.1) / 1000.0;
+        let mut left = direct;
+        for minute in [30, 60, 90, 120] {
+            sim.fly(HEATHROW, BARCELONA, third, TRIP_MIN, minute - 28..minute);
+            let now = third + minute * MIN;
+            let p = sim.latest().prediction(now).unwrap();
+            assert!(p.remaining_km < left, "{} km left at minute {minute}, {left} before", p.remaining_km);
+            left = p.remaining_km;
+            // It lands at minute 125, and keeps its cruise speed to the runway as no aircraft
+            // does, so the estimate is late by the allowance for the descent: 9 minutes from
+            // 36,000 ft, and less as it comes down. Whole minutes.
+            let late = (p.eta_ms.unwrap() - third) / MIN - TRIP_MIN;
+            assert!((0..=10).contains(&late), "at minute {minute} the ETA is {late} minutes after the landing");
+            assert_eq!(p.eta_ms.unwrap() % MIN, 0);
+        }
+        assert!((left - direct * 5.0 / 125.0).abs() < 3.0, "{left} km left 5 minutes out");
+        sim.fly(HEATHROW, BARCELONA, third, TRIP_MIN, 120..TRIP_MIN);
+        sim.feed(fix(third + TRIP_MIN * MIN, BARCELONA, None, 120.0));
+        // Landed: the destination is observed, and the prediction is gone.
+        assert_eq!(
+            (sim.latest().dest.map(|a| a.get().ident), sim.predicted(third + TRIP_MIN * MIN)),
+            (Some("LEBL"), None)
+        );
+        let score = sim.t.flights.score(Basis::Learned);
+        assert_eq!((score.right, score.wrong, score.dropped), (1, 0, 0));
+        assert_eq!(sim.route_rows().last(), Some(&(UNLISTED, "EGLL", "LEBL", 3)));
+    }
+
+    #[test]
+    fn a_prediction_is_dropped_when_the_aircraft_flies_away_from_it() {
+        let mut sim = Sim::named(UNLISTED);
+        sim.trip(T0, BARCELONA);
+        sim.trip(T0 + DAY, BARCELONA);
+        let third = T0 + 2 * DAY;
+        sim.taxi(HEATHROW, third);
+        sim.fly(HEATHROW, BARCELONA, third, TRIP_MIN, 1..60);
+        assert_eq!(sim.predicted(third + 60 * MIN), Some(("LEBL", "learned", Some(100), 2)));
+        // It turns back for Paris at 14 km a minute. 5 minutes on it is under 80 km farther
+        // from Barcelona, which a hold or a long downwind could be. 8 minutes on it is over
+        // 80 km farther, and Barcelona is dropped.
+        let turned = sim.latest().clone();
+        let paris = (49.0097, 2.5479);
+        let back = |sim: &mut Sim, minute: i64| {
+            let k = minute as f64 / 22.0;
+            let at =
+                (turned.last_lat + k * (paris.0 - turned.last_lat), turned.last_lon + k * (paris.1 - turned.last_lon));
+            sim.feed(fix(third + (60 + minute) * MIN, at, Some(30_000), 420.0));
+        };
+        (1..=5).for_each(|m| back(&mut sim, m));
+        assert_eq!(sim.predicted(third + 65 * MIN).map(|p| p.0), Some("LEBL"));
+        (6..=8).for_each(|m| back(&mut sim, m));
+        assert_eq!(sim.predicted(third + 68 * MIN), None);
+        // Turning for Barcelona again does not bring it back: the leg has shown it may go anywhere.
+        sim.feed(fix(third + 70 * MIN, (turned.last_lat, turned.last_lon), Some(30_000), 420.0));
+        assert_eq!(sim.predicted(third + 70 * MIN), None);
+        (19..=21).for_each(|m| back(&mut sim, m));
+        sim.feed(fix(third + 100 * MIN, paris, None, 120.0));
+        let score = sim.t.flights.score(Basis::Learned);
+        assert_eq!((score.right, score.wrong, score.dropped), (0, 0, 1));
+        assert_eq!(sim.route_rows().last(), Some(&(UNLISTED, "EGLL", "LFPG", 1)));
+
+        // The next day nothing is said, since its latest flight went elsewhere. That one
+        // lands at Barcelona, and the day after it is predicted again.
+        sim.taxi(HEATHROW, third + DAY);
+        sim.fly(HEATHROW, BARCELONA, third + DAY, TRIP_MIN, 1..TRIP_MIN);
+        assert_eq!(sim.predicted(third + DAY + 100 * MIN), None);
+        sim.feed(fix(third + DAY + TRIP_MIN * MIN, BARCELONA, None, 120.0));
+        sim.taxi(HEATHROW, third + 2 * DAY);
+        sim.fly(HEATHROW, BARCELONA, third + 2 * DAY, TRIP_MIN, 1..30);
+        assert_eq!(sim.predicted(third + 2 * DAY + 30 * MIN), Some(("LEBL", "learned", Some(74), 3)));
+    }
+
+    #[test]
+    fn a_callsign_flown_on_another_route_is_not_predicted_on_the_old_one_for_long() {
+        let mut sim = Sim::named(UNLISTED);
+        for day in 0..3 {
+            sim.trip(T0 + day * DAY, BARCELONA);
+        }
+        // The number now flies to Girona, 80 km short of Barcelona. The first such flight is
+        // predicted to Barcelona, and is never far enough from it to be dropped.
+        sim.taxi(HEATHROW, T0 + 3 * DAY);
+        sim.fly(HEATHROW, GIRONA, T0 + 3 * DAY, TRIP_MIN, 1..TRIP_MIN);
+        assert_eq!(sim.predicted(T0 + 3 * DAY + 124 * MIN).map(|p| p.0), Some("LEBL"));
+        sim.feed(fix(T0 + 3 * DAY + TRIP_MIN * MIN, GIRONA, None, 120.0));
+        assert_eq!(sim.t.flights.score(Basis::Learned).wrong, 1);
+        let mut said = Vec::new();
+        for day in 4..8 {
+            sim.taxi(HEATHROW, T0 + day * DAY);
+            sim.fly(HEATHROW, GIRONA, T0 + day * DAY, TRIP_MIN, 1..TRIP_MIN);
+            said.push(sim.predicted(T0 + day * DAY + 60 * MIN).map(|p| (p.0, p.2.unwrap())));
+            sim.feed(fix(T0 + day * DAY + TRIP_MIN * MIN, GIRONA, None, 120.0));
+        }
+        // Nothing is said while the two routes are in doubt, then Girona with what share it has.
+        assert_eq!(said, [None, None, Some(("LEGE", 57)), Some(("LEGE", 65))]);
+    }
+
+    #[test]
+    fn a_learned_route_is_stored_and_predicts_again_after_a_restart() {
+        let db = testing::open();
+        let mut before = Sim::named(UNLISTED);
+        before.trip(T0, BARCELONA);
+        before.trip(T0 + DAY, BARCELONA);
+        // The third flight is in the air when the backend stops.
+        let third = T0 + 2 * DAY;
+        before.taxi(HEATHROW, third);
+        before.fly(HEATHROW, BARCELONA, third, TRIP_MIN, 1..50);
+        testing::apply(&db, &before.writes);
+        let stored: i64 = db.query_row("SELECT seen FROM routes", [], |r| r.get(0)).unwrap();
+        assert_eq!(stored, 2, "one row for the route, written twice");
+
+        let start = |now: i64| {
+            let mut sim = Sim::named(UNLISTED);
+            sim.t.flights.routes.restore(&testing::routes(&db, now - crate::routes::EXPIRE_MS), now);
+            sim.t.flights.restore(testing::flights(&db, store::RESTORE_FLIGHTS, &[&(now - RECENT_MS)]), 0, now);
+            sim
+        };
+        let mut after = start(third + 52 * MIN);
+        assert_eq!(after.t.flights.routes.all(), before.t.flights.routes.all());
+        // Its last fix is the take-off's until it is heard again, so nothing is said yet.
+        assert_eq!(after.predicted(third + 52 * MIN), None);
+        after.fly(HEATHROW, BARCELONA, third, TRIP_MIN, 53..54);
+        let p = after.latest().prediction(third + 54 * MIN).unwrap();
+        assert_eq!((p.dest.get().ident, p.basis, p.observations), ("LEBL", Basis::Learned, 2));
+        let direct = great_circle_m(HEATHROW.0, HEATHROW.1, BARCELONA.0, BARCELONA.1) / 1000.0;
+        assert!((p.remaining_km - direct * 71.0 / 125.0).abs() < 5.0, "{} km left", p.remaining_km);
+        after.fly(HEATHROW, BARCELONA, third, TRIP_MIN, 54..TRIP_MIN);
+        after.feed(fix(third + TRIP_MIN * MIN, BARCELONA, None, 120.0));
+        testing::apply(&db, &after.writes);
+        assert_eq!(after.route_rows(), [(UNLISTED, "EGLL", "LEBL", 3)]);
+
+        // A start 31 days after its last flight reads nothing, and the daily purge deletes the row.
+        let last = third + MIN;
+        assert_eq!(start(last + crate::routes::EXPIRE_MS).t.flights.routes.len(), 1);
+        assert_eq!(start(last + crate::routes::EXPIRE_MS + MIN).t.flights.routes.len(), 0);
+        assert_eq!(db.execute(store::PURGE_ROUTES, [last - 1]).unwrap(), 0);
+        assert_eq!(db.execute(store::PURGE_ROUTES, [last + MIN]).unwrap(), 1);
+    }
+
+    #[test]
+    fn a_landing_followed_by_a_touch_and_go_is_not_a_route() {
+        let mut sim = Sim::named(UNLISTED);
+        sim.trip(T0, BARCELONA);
+        assert_eq!(sim.route_rows(), [(UNLISTED, "EGLL", "LEBL", 1)]);
+        // Off again 40 seconds later: the leg goes on, and what it taught is taken back.
+        sim.feed(fix(T0 + TRIP_MIN * MIN + 40_000, (BARCELONA.0 - 0.02, BARCELONA.1), Some(600), 140.0));
+        let gone = Write::DeleteRoute { callsign: UNLISTED.into(), origin: "EGLL".into(), dest: "LEBL".into() };
+        assert_eq!(sim.writes.iter().filter(|w| **w == gone).count(), 1);
+        assert!(sim.t.flights.routes.is_empty());
+        // It lands at Girona, and that is the route.
+        sim.feed(fix(T0 + TRIP_MIN * MIN + 15 * MIN, GIRONA, None, 100.0));
+        assert_eq!(sim.route_rows().last(), Some(&(UNLISTED, "EGLL", "LEGE", 1)));
+        assert_eq!(sim.t.flights.routes.len(), 1);
+        // Storage ends with what memory holds.
+        let db = testing::open();
+        testing::apply(&db, &sim.writes);
+        let stored = testing::routes(&db, 0);
+        assert_eq!(stored.iter().map(|r| (&*r.dest, r.seen)).collect::<Vec<_>>(), [("LEGE", 1)]);
+
+        // A registration flown as a callsign, and a flight back to where it left, teach nothing.
+        let mut sim = Sim::named("GABCD");
+        sim.trip(T0, BARCELONA);
+        sim.callsign = Some(UNLISTED);
+        sim.trip(T0 + DAY, HEATHROW);
+        assert_eq!(sim.route_rows(), []);
+    }
+
+    #[test]
+    fn a_published_route_predicts_until_this_backend_has_seen_the_flight_go_elsewhere() {
+        // AAE127 is Liège to Hong Kong in VRS standing data, and nobody here has seen it fly.
+        let at = |code: &str| airports::find(code).map(|a| (a.get().lat, a.get().lon)).unwrap();
+        let (liege, hong_kong, minutes) = (at("EBLG"), at("VHHH"), 11 * 60);
+        let mut sim = Sim::named("AAE127");
+        sim.taxi(liege, T0);
+        sim.fly(liege, hong_kong, T0, minutes, 1..30);
+        // Published, not observed: no confidence is claimed for it.
+        assert_eq!(sim.predicted(T0 + 30 * MIN), Some(("VHHH", "standing", None, 0)));
+        let p = sim.latest().prediction(T0 + 30 * MIN).unwrap();
+        let direct = great_circle_m(liege.0, liege.1, hong_kong.0, hong_kong.1) / 1000.0;
+        assert!((9_300.0..9_500.0).contains(&direct), "{direct}");
+        assert!(p.remaining_km < direct && p.remaining_km > direct * 0.9, "{} of {direct}", p.remaining_km);
+
+        // First heard in cruise, with no origin: the far end of a direct route, as long as the
+        // aircraft is not beyond the route's own length from it.
+        let mut sim = Sim::named("AAE127");
+        sim.fly(liege, hong_kong, T0, minutes, 200..202);
+        assert_eq!((sim.latest().origin, sim.predicted(T0 + 202 * MIN).map(|p| p.0)), (None, Some("VHHH")));
+        let mut sim = Sim::named("AAE127");
+        sim.fly((-34.8, -58.5), (-23.4, -46.6), T0, 150, 60..62);
+        assert_eq!(sim.predicted(T0 + 62 * MIN), None, "over South America, it is not on its way from Liège");
+        // The way back has another number, so nothing is said from Hong Kong.
+        let mut sim = Sim::named("AAE127");
+        sim.taxi(hong_kong, T0);
+        sim.fly(hong_kong, liege, T0, minutes, 1..30);
+        assert_eq!(sim.predicted(T0 + 30 * MIN), None);
+
+        // Seen once from Liège to Barcelona: the published route is no longer believed.
+        let mut sim = Sim::named("AAE127");
+        sim.taxi(liege, T0);
+        sim.fly(liege, BARCELONA, T0, TRIP_MIN, 1..TRIP_MIN);
+        assert_eq!(sim.predicted(T0 + 100 * MIN), None, "dropped on the way: Hong Kong is the other way");
+        assert_eq!(sim.t.flights.score(Basis::Standing).dropped, 1);
+        sim.feed(fix(T0 + TRIP_MIN * MIN, BARCELONA, None, 120.0));
+        sim.taxi(liege, T0 + DAY);
+        sim.fly(liege, BARCELONA, T0 + DAY, TRIP_MIN, 1..3);
+        assert_eq!(sim.predicted(T0 + DAY + 3 * MIN), None);
     }
 
     #[test]

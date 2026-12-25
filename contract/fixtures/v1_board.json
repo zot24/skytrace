@@ -9,6 +9,7 @@
   "window_ms": 43200000,
   "counts": {
     "arrivals": 1,
+    "inbound": 0,
     "departures": 0,
     "ground": 1
   },
@@ -38,6 +39,7 @@
         "lat": 41.2971,
         "lon": 2.0785
       },
+      "predicted": null,
       "max_alt_ft": 36000,
       "distance_km": 1147.9,
       "touch_and_goes": 0,
@@ -48,6 +50,7 @@
       }
     }
   ],
+  "inbound": [],
   "departures": [],
   "ground": [
     {
@@ -86,6 +89,7 @@
           "lat": 41.2971,
           "lon": 2.0785
         },
+        "predicted": null,
         "max_alt_ft": 36000,
         "distance_km": 1147.9,
         "touch_and_goes": 0,

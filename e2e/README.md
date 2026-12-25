@@ -1,6 +1,6 @@
 # End-to-end test of the backend
 
-`node e2e/run.mjs` builds the backend Worker twice, runs both builds in a local [workerd](https://github.com/cloudflare/workerd), and drives them over HTTP. No feed is polled and nothing is deployed.
+`node e2e/run.mjs` builds the backend Worker twice, and once more from the commit that is deployed today, runs the builds in a local [workerd](https://github.com/cloudflare/workerd), and drives them over HTTP. No feed is polled and nothing is deployed.
 
 ```bash
 npm ci                 # at the repository root: the web app is part of the deployed build
@@ -16,6 +16,9 @@ It needs what the backend needs (Rust with the `wasm32-unknown-unknown` target, 
 |---|---|---|
 | `.out/prod` | `wrangler deploy --dry-run` on `backend/wrangler.toml`, as `workerd-deploy.mjs` runs it | the site and the API from one origin, and that there is no replay route |
 | `.out/replay` | the same on `e2e/wrangler.replay.toml`: the same code with the cargo feature `replay` | the scripted hour and the load measurement |
+| `.out/deployed` | `wrangler deploy --dry-run` on the `backend/wrangler.toml` of the deployed commit, taken from git into `.out/src/<commit>` | the upgrade and the rollback |
+
+`run.mjs` names the deployed commit, `087f3ac` now, and `SKYTRACE_E2E_DEPLOYED_REF` overrides it. Move it at each deployment, so the test is always of the next one. Its cargo target folder is `.out/target-deployed` and is kept between runs.
 
 `lib/workerd.mjs` writes a Cap'n Proto config for one workerd process, as the host does: the bundle's modules, the `Hub` Durable Object on SQLite files in a temporary folder, and one HTTP socket on a free loopback port. Stopping the process and starting it on the same folder is the restart the tests do.
 
@@ -36,14 +39,27 @@ A cargo feature, not a runtime switch, so the deployed binary does not contain t
 - The 1.1 s wait between a source's calls is skipped.
 - The clock is the real one plus an offset. It is stored in a `replay_clock` table, so a restart goes on at the replayed time, and `SKYTRACE_REPLAY_START_MS` sets it for a database no tick has run on.
 
-`GET /replay/stats` reports the size of the Worker's memory and of its database, which no public route does.
+`GET /replay/stats` reports the size of the Worker's memory and of its database, which no public route does. It also reports what the allocator holds, the most it held during the last tick and since the start, and the tracker's memory part by part: the replay build counts every allocation, and `backend/src/mem.rs` says how.
+
+## The deployed build on scripted traffic
+
+The deployed commit has no replay feature, and it is built unchanged. `lib/deployed-driver.mjs` is loaded as the entry module of its workerd config in the bundle's place, imports the bundle, and gives it from outside what the feature gives the current build from inside:
+
+- `Date` is the real clock plus an offset. The offset is kept in the same `replay_clock` table the feature uses, so a restart goes on at the replayed time whichever build ran last.
+- `fetch` answers a feed's URL with the body posted for that feed, once, and with an empty reply after that. The deployed code makes all 44 adsb.fi calls of a tick: the first gets the reply and the rest get no aircraft. Any other URL is refused.
+- `setTimeout` skips waits of 5 s or less, which are the 1.1 s between adsb.fi calls.
+- The Durable Object class is wrapped. `POST /v1/__replay/tick` sets the clock and the bodies and then asks the wrapped object for `/tick`, as the cron handler does. The path is under `/v1` because that build's entry passes only `/health`, `/v1` and `/v2` on to the object.
+
+This works because workerd runs a Worker and its Durable Objects in one isolate, so the globals the driver replaces are the ones the bundle's wasm glue calls. Everything below those three globals is the deployed code: its scheduler, its SQL, its simplifier.
 
 ## The tests
 
 - `test/scenario.test.mjs`: an hour around London, one tick a minute, with adsb.fi and adsb.lol replies built by `lib/feed.mjs` in the shape of the replies recorded in `backend/tests/fixtures`. Four aircraft: one taxis, flies, lands and parks; one stands in a database of the first schema, leaves and goes silent in the air; one squawks 7700 and lands; one flies through a restart. Every assertion reads a public route, and the replies are compared by shape with `contract/fixtures`.
 - `test/downtime.test.mjs`: the Worker is down for 15 minutes while one aircraft flies on, one lands, one stays parked and one takes off.
 - `test/site.test.mjs`: `GET /` is the page `vite build` wrote, every file is served byte for byte with its cache header, the API answers JSON, and an unknown `/v1/x` is a JSON `404`.
-- `test/load.test.mjs`: 20,000 synthetic aircraft, then the latency of every route and the memory held. It prints its numbers.
+- `test/predict.test.mjs`: three days of one flight number, Gatwick to Birmingham, with a restart after the second. Nothing is predicted on the first two days. On the third, flown by another aircraft, the leg has `predicted` from its first fix in the air: on the leg, on the aircraft's row, among Birmingham's `inbound` and Gatwick's departures, with the distance remaining and an ETA held against the scripted landing. A callsign never seen before gets the route VRS publishes for it, as `standing` with no confidence. When the legs land they move to `arrivals` and `/v1/stats` counts both predictions as right. `/v1/routes/{callsign}` and `/v1/airports/{code}/routes` are read after each day, and the `routes` table from the stopped database.
+- `test/upgrade.test.mjs`: the first deployment of this code and the way back, on one storage folder. The deployed build runs 45 minutes of four aircraft and makes a database of the first schema. This build starts on it and runs 35 minutes. The deployed build starts on what this build left, must answer `/health`, `/v1/stationary`, `/v2/point` and `/v1/aircraft/{icao}/history` from it, and runs 33 minutes: it closes a stay, opens one and stores a segment. Then this build starts again. The test reads the SQLite file between the builds: the tables and columns each left, and which simplifier each segment names. A second test has the deployed build hold 8,000 aircraft in the air, and measures the first tick of this build, which opens a leg for each.
+- `test/load.test.mjs`: 20,000 synthetic aircraft, then the latency of every route and the memory held: bytes an aircraft by part, and the most a tick held while it parsed a whole reply. It prints its numbers.
 
 ## The web app against the backend
 

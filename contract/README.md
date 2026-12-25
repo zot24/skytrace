@@ -2,6 +2,8 @@
 
 `fixtures/` holds one real reply of every backend route the Android app and the web app call. The backend's `contract` test in `backend/src/api.rs` builds each reply and fails when it differs from the file. `ContractTest.kt` and `test/contract.test.ts` run the apps' own parsers on the same files.
 
+`v1_flights_predicted`, `v1_aircraft_predicted`, `v1_board_inbound`, `v1_routes` and `v1_airport_routes` are the replies with a predicted destination and the two route lists, described in `backend/README.md` under "Predicted destinations". No app asks for the two route lists yet, so they are not in `urls.json`. Add them there with the first app that does.
+
 `urls.json` lists the requests each app makes. The backend test checks that every one routes, and the apps' tests check that their URL builders make them. Every path either app asks for is listed, the flight routes included.
 
 `links.json` is the link scheme the two apps share, written out in the root README under "Links". `shared` lists aircraft with the link the Android app's share sends, which is the link the web app writes for the same aircraft and place. `opens` lists links with what the web app's `parseLink` reads from each. `test/contract.test.ts` and `ShareLinkTest.kt` both read the file. The Android app opens the aircraft and airport links, and a flight link as its aircraft.

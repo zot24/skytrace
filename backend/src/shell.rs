@@ -19,16 +19,22 @@ use crate::feeds::{
     self, Call, Config, Coverage, FETCH_TIMEOUT_MS, OPENSKY_TOKEN_URL, PollOutcome, TOKEN_EARLY_MS, USER_AGENT,
 };
 use crate::flight::{self, FlightRow};
-use crate::model::{Fix, Icao, SourceId};
+use crate::model::{Icao, Report, SourceId};
+use crate::routes::{self, RouteRow};
 use crate::store::{self, FLIGHT_RETAIN_MS, HOUR_COLUMNS, SEGMENT_RETAIN_MS, STAY_COLUMNS, STAY_RETAIN_MS};
 use crate::tracker::{SourceHourRow, StayRow, Tracker, Write};
 use crate::web;
+
+/// Counts what the Worker holds, for `/replay/stats`. See `mem`.
+#[cfg(feature = "replay")]
+#[global_allocator]
+static ALLOCATOR: crate::mem::Counting = crate::mem::Counting;
 
 const DAY_MS: i64 = 24 * 3_600_000;
 /// No call starts later than this into a tick. A call may take `FETCH_TIMEOUT_MS` more.
 const TICK_BUDGET_MS: i64 = 53_000;
 
-/// One row of `store::STAY_TABLE_INFO`.
+/// One row of `store::Table::info`.
 #[derive(serde::Deserialize)]
 struct ColumnInfo {
     name: String,
@@ -40,21 +46,23 @@ struct Count {
     n: i64,
 }
 
-/// Creates the tables and adds the columns that an older `stays` table lacks. When the
-/// column list cannot be read, every column is tried, and one the table already has is fine.
-fn migrate(sql: &SqlStorage) -> Result<usize> {
+/// Creates the tables and adds the columns that an older `stays` or `segments` table lacks.
+/// When a column list cannot be read, every column is tried, and one the table already has
+/// is fine. Returns how many columns each table gained, in the order of `store::Table::ALL`.
+fn migrate(sql: &SqlStorage) -> Result<[usize; 2]> {
     for ddl in store::SCHEMA {
         sql.exec(ddl, None)?;
     }
-    let columns: Vec<ColumnInfo> =
-        sql.exec(store::STAY_TABLE_INFO, None).and_then(|c| c.to_array()).unwrap_or_default();
-    let names: Vec<&str> = columns.iter().map(|c| c.name.as_str()).collect();
-    let mut added = 0;
-    for step in store::stay_migrations(&names) {
-        match sql.exec(&step, None) {
-            Ok(_) => added += 1,
-            Err(e) if store::is_duplicate_column(&e.to_string()) => {}
-            Err(e) => return Err(e),
+    let mut added = [0; 2];
+    for (i, table) in store::Table::ALL.into_iter().enumerate() {
+        let columns: Vec<ColumnInfo> = sql.exec(table.info(), None).and_then(|c| c.to_array()).unwrap_or_default();
+        let names: Vec<&str> = columns.iter().map(|c| c.name.as_str()).collect();
+        for step in store::migrations(table, &names) {
+            match sql.exec(&step, None) {
+                Ok(_) => added[i] += 1,
+                Err(e) if store::is_duplicate_column(&e.to_string()) => {}
+                Err(e) => return Err(e),
+            }
         }
     }
     Ok(added)
@@ -138,7 +146,7 @@ async fn scheduled(_event: ScheduledEvent, env: Env, _ctx: ScheduleContext) {
     }
 }
 
-fn respond(status: u16, body: &Value) -> Result<Response> {
+fn respond(status: u16, body: &impl serde::Serialize) -> Result<Response> {
     let mut resp = Response::from_json(body)?.with_status(status);
     let headers = resp.headers_mut();
     headers.set("access-control-allow-origin", "*")?;
@@ -174,7 +182,7 @@ impl DurableObject for Hub {
         let mut tracker = Tracker::new();
         #[cfg(feature = "replay")]
         replay::load_clock(&sql, &env);
-        let restored = (|| -> Result<(usize, usize, usize, usize)> {
+        let restored = (|| -> Result<(usize, usize, [usize; 2], usize, usize, usize)> {
             let added = migrate(&sql)?;
             let stays: Vec<StayRow> =
                 sql.exec(&format!("SELECT {STAY_COLUMNS} FROM stays WHERE ended_ms IS NULL"), None)?.to_array()?;
@@ -190,19 +198,30 @@ impl DurableObject for Hub {
             let today: Vec<Count> =
                 sql.exec(store::COUNT_FLIGHTS_SINCE, vec![(now - now.rem_euclid(DAY_MS)).into()])?.to_array()?;
             let today = today.first().map_or(0, |c| u32::try_from(c.n).unwrap_or(0));
+            // The whole `routes` table, before the legs, which are predicted from it.
+            let learned: Vec<RouteRow> =
+                sql.exec(store::RESTORE_ROUTES, vec![(now - routes::EXPIRE_MS).into()])?.to_array()?;
             let counts = (stays.len(), hours.len(), added, flights.len());
             tracker.restore_open_stays(stays);
             tracker.restore_source_hours(hours, now);
+            tracker.flights.routes.restore(&learned, now);
+            drop(learned);
             tracker.flights.restore(flights, today, now);
-            Ok(counts)
+            // A leg in the air whose aircraft has parked since, under code that keeps no legs.
+            let landed = tracker.land_parked();
+            apply(&sql, &landed)?;
+            Ok((counts.0, counts.1, counts.2, counts.3, landed.len(), tracker.flights.routes.len()))
         })();
         match restored {
-            Ok((stays, hours, added, flights)) => {
+            Ok((stays, hours, added, flights, landed, routes)) => {
                 let log = json!({
                     "restored_open_stays": stays,
                     "restored_source_hours": hours,
-                    "stay_columns_added": added,
+                    "stay_columns_added": added[0],
+                    "segment_columns_added": added[1],
                     "restored_flights": flights,
+                    "flights_landed_parked": landed,
+                    "restored_routes": routes,
                 });
                 console_log!("{}", log)
             }
@@ -253,7 +272,7 @@ impl DurableObject for Hub {
                     }),
                 )
             }
-            Route::Aircraft { boxes } => respond(200, &api::aircraft(&self.tracker.borrow(), &boxes, now)),
+            Route::Aircraft { boxes } => respond(200, &api::aircraft_list(&self.tracker.borrow(), &boxes, now)),
             Route::Stationary { boxes, vehicles } => {
                 respond(200, &api::stationary(&self.tracker.borrow(), &boxes, vehicles, now))
             }
@@ -277,13 +296,8 @@ impl DurableObject for Hub {
                     ),
                     vec![key.into(), to_ms.into(), from_ms.into()],
                 )?;
-                let segments: Vec<api::SegmentRow> = sql
-                    .exec(
-                        "SELECT started_ms, ended_ms, points FROM segments WHERE icao = ? AND started_ms <= ? \
-                         AND ended_ms >= ? ORDER BY started_ms",
-                        vec![key.into(), to_ms.into(), from_ms.into()],
-                    )?
-                    .to_array()?;
+                let segments: Vec<api::SegmentRow> =
+                    sql.exec(store::SEGMENTS_BETWEEN, vec![key.into(), to_ms.into(), from_ms.into()])?.to_array()?;
                 respond(200, &api::history(&self.tracker.borrow(), icao, from_ms, to_ms, &stays, &segments))
             }
             Route::Sources => {
@@ -339,6 +353,12 @@ impl DurableObject for Hub {
                 let rows = self.flights(&store::flights_of_callsigns(callsigns.len()), binds)?;
                 respond(200, &api::callsign_flights(&self.tracker.borrow(), &callsigns, rows, now))
             }
+            Route::CallsignRoutes { callsigns } => {
+                respond(200, &api::callsign_routes(&self.tracker.borrow(), &callsigns, now))
+            }
+            Route::AirportRoutes { airport, limit } => {
+                respond(200, &api::airport_routes(&self.tracker.borrow(), airport, limit, now))
+            }
             Route::Stats => respond(200, &api::stats(&self.tracker.borrow(), now)),
         }
     }
@@ -387,7 +407,11 @@ impl Hub {
         let mut errors: [Vec<String>; SourceId::COUNT] = std::array::from_fn(|_| Vec::new());
         let mut rows_written = 0;
         let mut flight_writes = 0;
+        let mut route_writes = 0;
         let flight_count = |w: &[Write]| w.iter().filter(|w| matches!(w, Write::UpsertFlight { .. })).count();
+        let route_count = |w: &[Write]| {
+            w.iter().filter(|w| matches!(w, Write::UpsertRoute { .. } | Write::DeleteRoute { .. })).count()
+        };
         let mut cut_short = 0usize;
         for source in slots {
             let i = source.index();
@@ -423,8 +447,9 @@ impl Hub {
                 tracker.ingest(batch, t);
                 (tracker.settle(t), spent)
             };
-            rows_written += self.apply(&writes)?;
+            rows_written += apply(&self.state.storage().sql(), &writes)?;
             flight_writes += flight_count(&writes);
+            route_writes += route_count(&writes);
             // The rest of a failing source's round waits for its backoff, and the rest of a
             // source's month waits once its quota is spent.
             if let PollOutcome::Failed { error, .. } = outcome {
@@ -462,8 +487,9 @@ impl Hub {
         let t = now_ms();
         let writes = self.tracker.borrow_mut().sweep(t);
         let expired = writes.iter().filter(|w| matches!(w, Write::UpsertStay { expired: true, .. })).count();
-        rows_written += self.apply(&writes)?;
+        rows_written += apply(&self.state.storage().sql(), &writes)?;
         flight_writes += flight_count(&writes);
+        route_writes += route_count(&writes);
         let purged = self.purge(t)?;
         let tracker = self.tracker.borrow();
         #[allow(unused_mut)]
@@ -477,11 +503,14 @@ impl Hub {
             "stationary": api::open_stay_count(&tracker),
             "rows_written": rows_written,
             "flight_writes": flight_writes,
+            "route_writes": route_writes,
+            "routes": tracker.flights.routes.len(),
             "flights_today": tracker.flights.opened_today(t),
             "stays_expired": expired,
             "segments_purged": purged.map(|p| p.0),
             "stays_purged": purged.map(|p| p.1),
             "flights_purged": purged.map(|p| p.2),
+            "routes_purged": purged.map(|p| p.3),
         });
         // The bodies no call took: their sources were not due, or are not enabled.
         #[cfg(feature = "replay")]
@@ -495,9 +524,10 @@ impl Hub {
     }
 
     /// Once per UTC day, deletes the segments, the closed stays and the flight legs that ended
-    /// longer ago than they are kept. Returns the rows each delete wrote, or `None` when it
-    /// already ran today.
-    fn purge(&self, now: i64) -> Result<Option<(usize, usize, usize)>> {
+    /// longer ago than they are kept, and the learned routes not flown for as long, from
+    /// storage and from memory. Returns the rows each delete wrote, or `None` when it already
+    /// ran today.
+    fn purge(&self, now: i64) -> Result<Option<(usize, usize, usize, usize)>> {
         let day = now.div_euclid(DAY_MS);
         if self.purged_day.get() == day {
             return Ok(None);
@@ -507,11 +537,13 @@ impl Hub {
         let segments = sql.exec(store::PURGE_SEGMENTS, vec![(now - SEGMENT_RETAIN_MS).into()])?.rows_written();
         let stays = sql.exec(store::PURGE_STAYS, vec![(now - STAY_RETAIN_MS).into()])?.rows_written();
         let flights = sql.exec(store::PURGE_FLIGHTS, vec![(now - FLIGHT_RETAIN_MS).into()])?.rows_written();
-        Ok(Some((segments, stays, flights)))
+        let learned = sql.exec(store::PURGE_ROUTES, vec![(now - routes::EXPIRE_MS).into()])?.rows_written();
+        self.tracker.borrow_mut().flights.routes.expire(now);
+        Ok(Some((segments, stays, flights, learned)))
     }
 
     /// Makes one call. Also returns the monthly use and quota when the reply reports them.
-    async fn poll(&self, call: &Call) -> (PollOutcome, Vec<Fix>, Option<(u64, u64)>) {
+    async fn poll(&self, call: &Call) -> (PollOutcome, Vec<Report>, Option<(u64, u64)>) {
         #[cfg(feature = "replay")]
         {
             let body = self.replay.borrow_mut()[call.source.index()].take();
@@ -524,7 +556,7 @@ impl Hub {
     }
 
     /// Fetches one call from its feed.
-    async fn poll_network(&self, call: &Call) -> (PollOutcome, Vec<Fix>, Option<(u64, u64)>) {
+    async fn poll_network(&self, call: &Call) -> (PollOutcome, Vec<Report>, Option<(u64, u64)>) {
         let source = call.source;
         let failed = |error: String, retry_after_ms: Option<i64>| {
             (PollOutcome::Failed { error, retry_after_ms }, Vec::new(), None)
@@ -595,100 +627,119 @@ impl Hub {
         *self.token.borrow_mut() = Some((token.clone(), now + (expires_in * 1000.0) as i64));
         Ok(token)
     }
+}
 
-    /// Runs the writes and returns the rows SQLite reports as written.
-    fn apply(&self, writes: &[Write]) -> Result<usize> {
-        let sql = self.state.storage().sql();
-        let mut rows = 0;
-        for w in writes {
-            let cursor = match w {
-                Write::UpsertStay {
-                    icao,
-                    started_ms,
-                    lat,
-                    lon,
-                    ground,
-                    last_seen_ms,
-                    ended_ms,
-                    callsign,
-                    reg,
-                    type_code,
-                    category,
-                    expired,
-                } => sql.exec(
-                    store::UPSERT_STAY,
-                    vec![
-                        key(*icao),
-                        (*started_ms).into(),
-                        (*lat).into(),
-                        (*lon).into(),
-                        i64::from(*ground).into(),
-                        (*last_seen_ms).into(),
-                        (*ended_ms).into(),
-                        callsign.clone().into(),
-                        reg.clone().into(),
-                        type_code.clone().into(),
-                        category.clone().into(),
-                        i64::from(*expired).into(),
-                    ],
-                )?,
-                Write::UpsertSegment { icao, started_ms, ended_ms, points_json } => sql.exec(
-                    store::UPSERT_SEGMENT,
-                    vec![key(*icao), (*started_ms).into(), (*ended_ms).into(), points_json.as_str().into()],
-                )?,
-                Write::UpsertFlight { row: r, renamed } => sql.exec(
-                    &store::upsert_flight(*renamed),
-                    vec![
-                        r.icao.into(),
-                        r.started_ms.into(),
-                        r.callsign.clone().into(),
-                        r.reg.clone().into(),
-                        r.type_code.clone().into(),
-                        r.takeoff_ms.into(),
-                        r.landed_ms.into(),
-                        r.status.into(),
-                        r.origin.clone().into(),
-                        r.dest.clone().into(),
-                        r.max_alt_ft.into(),
-                        r.dist_km.into(),
-                        r.last_ms.into(),
-                        r.last_lat.into(),
-                        r.last_lon.into(),
-                        r.last_alt_ft.into(),
-                        r.touch_and_goes.into(),
-                    ],
-                )?,
-                Write::UpsertSourceHour {
-                    hour_ms,
-                    source,
-                    polls,
-                    errors,
-                    fixes,
-                    compared,
-                    outliers,
-                    dev_p50_m,
-                    dev_p90_m,
-                    age_p50_s,
-                } => sql.exec(
-                    store::UPSERT_SOURCE_HOUR,
-                    vec![
-                        (*hour_ms).into(),
-                        source.name().into(),
-                        i64::from(*polls).into(),
-                        i64::from(*errors).into(),
-                        i64::from(*fixes).into(),
-                        i64::from(*compared).into(),
-                        i64::from(*outliers).into(),
-                        (*dev_p50_m).into(),
-                        (*dev_p90_m).into(),
-                        (*age_p50_s).into(),
-                    ],
-                )?,
-            };
-            rows += cursor.rows_written();
-        }
-        Ok(rows)
+/// Runs the writes and returns the rows SQLite reports as written.
+fn apply(sql: &SqlStorage, writes: &[Write]) -> Result<usize> {
+    let mut rows = 0;
+    for w in writes {
+        let cursor = match w {
+            Write::UpsertStay {
+                icao,
+                started_ms,
+                lat,
+                lon,
+                ground,
+                last_seen_ms,
+                ended_ms,
+                callsign,
+                reg,
+                type_code,
+                category,
+                expired,
+            } => sql.exec(
+                store::UPSERT_STAY,
+                vec![
+                    key(*icao),
+                    (*started_ms).into(),
+                    (*lat).into(),
+                    (*lon).into(),
+                    i64::from(*ground).into(),
+                    (*last_seen_ms).into(),
+                    (*ended_ms).into(),
+                    callsign.clone().into(),
+                    reg.clone().into(),
+                    type_code.clone().into(),
+                    category.clone().into(),
+                    i64::from(*expired).into(),
+                ],
+            )?,
+            Write::UpsertSegment { icao, started_ms, ended_ms, points_json } => sql.exec(
+                store::UPSERT_SEGMENT,
+                vec![key(*icao), (*started_ms).into(), (*ended_ms).into(), points_json.as_str().into()],
+            )?,
+            Write::UpsertFlight { row: r, renamed } => sql.exec(
+                &store::upsert_flight(*renamed),
+                vec![
+                    r.icao.into(),
+                    r.started_ms.into(),
+                    r.callsign.clone().into(),
+                    r.reg.clone().into(),
+                    r.type_code.clone().into(),
+                    r.takeoff_ms.into(),
+                    r.landed_ms.into(),
+                    r.status.into(),
+                    r.origin.clone().into(),
+                    r.dest.clone().into(),
+                    r.max_alt_ft.into(),
+                    r.dist_km.into(),
+                    r.last_ms.into(),
+                    r.last_lat.into(),
+                    r.last_lon.into(),
+                    r.last_alt_ft.into(),
+                    r.touch_and_goes.into(),
+                ],
+            )?,
+            Write::UpsertRoute { row: r } => sql.exec(
+                store::UPSERT_ROUTE,
+                vec![
+                    r.callsign.as_str().into(),
+                    r.origin.as_str().into(),
+                    r.dest.as_str().into(),
+                    r.seen.into(),
+                    r.weight.into(),
+                    r.last_ms.into(),
+                    r.prev_ms.into(),
+                    r.dur_s.into(),
+                    r.dur_n.into(),
+                    r.dep_min.into(),
+                    r.days.into(),
+                ],
+            )?,
+            Write::DeleteRoute { callsign, origin, dest } => sql.exec(
+                store::DELETE_ROUTE,
+                vec![callsign.as_str().into(), origin.as_str().into(), dest.as_str().into()],
+            )?,
+            Write::UpsertSourceHour {
+                hour_ms,
+                source,
+                polls,
+                errors,
+                fixes,
+                compared,
+                outliers,
+                dev_p50_m,
+                dev_p90_m,
+                age_p50_s,
+            } => sql.exec(
+                store::UPSERT_SOURCE_HOUR,
+                vec![
+                    (*hour_ms).into(),
+                    source.name().into(),
+                    i64::from(*polls).into(),
+                    i64::from(*errors).into(),
+                    i64::from(*fixes).into(),
+                    i64::from(*compared).into(),
+                    i64::from(*outliers).into(),
+                    (*dev_p50_m).into(),
+                    (*dev_p90_m).into(),
+                    (*age_p50_s).into(),
+                ],
+            )?,
+        };
+        rows += cursor.rows_written();
     }
+    Ok(rows)
 }
 
 /// All state lives in memory, and an idle Durable Object with nothing pending is
@@ -757,7 +808,12 @@ mod replay {
 
     use super::{Hub, respond};
     use crate::feeds::{self, PollOutcome};
-    use crate::model::{Fix, SourceId};
+    use crate::model::{Report, SourceId};
+
+    thread_local! {
+        /// What the allocator held before the last tick, the most during it, and after it.
+        static LAST_TICK_HEAP: Cell<[usize; 3]> = const { Cell::new([0; 3]) };
+    }
 
     /// The body each source's next call returns, by `SourceId::index()`.
     pub type Feeds = [Option<String>; SourceId::COUNT];
@@ -802,7 +858,7 @@ mod replay {
     }
 
     /// What a call of `source` gets from the body replayed for it: the feed's own parser reads it.
-    pub fn poll(source: SourceId, body: Option<String>) -> (PollOutcome, Vec<Fix>, Option<(u64, u64)>) {
+    pub fn poll(source: SourceId, body: Option<String>) -> (PollOutcome, Vec<Report>, Option<(u64, u64)>) {
         let Some(body) = body else {
             return (PollOutcome::Failed { error: "no replayed body".into(), retry_after_ms: None }, Vec::new(), None);
         };
@@ -838,18 +894,29 @@ mod replay {
                     sql.exec(CLOCK_TABLE, None)?;
                     sql.exec("INSERT OR REPLACE INTO replay_clock (id, offset_ms) VALUES (0, ?)", vec![offset.into()])?;
                     *self.replay.borrow_mut() = bodies;
-                    self.tick().await
+                    // The request's own text is gone by now, and the bodies are held: what a
+                    // deployed tick holds once a fetch has returned.
+                    let before = crate::mem::heap().live_bytes;
+                    crate::mem::reset_peak();
+                    let reply = self.tick().await;
+                    let after = crate::mem::heap();
+                    LAST_TICK_HEAP.with(|c| c.set([before, after.peak_bytes, after.live_bytes]));
+                    reply
                 }
                 // What no public route reports: the size of the Worker's memory and database.
                 (Method::Get, "/replay/stats") => {
                     let memory: js_sys::WebAssembly::Memory = wasm_bindgen::memory().unchecked_into();
                     let buffer: js_sys::ArrayBuffer = memory.buffer().unchecked_into();
+                    let [before, peak, after] = LAST_TICK_HEAP.with(Cell::get);
                     respond(
                         200,
                         &json!({
                             "now_ms": super::now_ms(),
                             "wasm_memory_bytes": buffer.byte_length(),
                             "database_bytes": sql.database_size(),
+                            "heap": crate::mem::heap(),
+                            "last_tick_heap": { "before_bytes": before, "peak_bytes": peak, "after_bytes": after },
+                            "tracker": self.tracker.borrow().memory(),
                         }),
                     )
                 }

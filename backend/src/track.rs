@@ -4,7 +4,8 @@
 
 use serde::ser::{Serialize, SerializeTuple, Serializer};
 
-use crate::model::Fix;
+use crate::flight::GAP_MS;
+use crate::model::{Fix, MPS_PER_KT, distance_m};
 
 const KEEP_EVERY_MS: i64 = 60_000;
 const TURN_DEG: f32 = 5.0;
@@ -22,6 +23,27 @@ const SIMPLIFY_FT: f64 = CLIMB_FT as f64;
 const SIMPLIFY_EVERY_MS: i64 = 5 * 60_000;
 /// A segment is closed once it spans this long.
 pub const SEGMENT_MAX_MS: i64 = 30 * 60_000;
+
+/// Which simplifier cut a stored segment's points, kept with the row as `simplifier`:
+///
+/// - 0, the first: a point is kept only where the track or the altitude leaves the line
+///   between its neighbours, so a stretch flown straight and level is its two ends, up to a
+///   whole segment apart. Every row written before the column existed reads 0, and so does
+///   every row that code writes after a rollback.
+/// - 1: the same, and a point at least every `SIMPLIFY_EVERY_MS` wherever there were points.
+///   A longer step is a time the aircraft was not heard.
+pub const SIMPLIFIER: i64 = 1;
+/// The longest step the first simplifier can have left where the aircraft was heard at least
+/// every `GAP_MS`: a segment closes on the first fix that takes it to `SEGMENT_MAX_MS`.
+const BRIDGE_MAX_MS: i64 = SEGMENT_MAX_MS + GAP_MS;
+/// How far the distance between the two ends of a bridged step may be from what the aircraft
+/// covers at the mean of its two speeds, as a share of it. The first simplifier did not keep
+/// changes of speed, and the wind changes over half an hour.
+const BRIDGE_SPEED_SHARE: f64 = 0.2;
+/// How far the track at either end may point from the line between the ends, in degrees. A
+/// great circle turns a few degrees over a step that the first simplifier still saw as
+/// straight.
+const BRIDGE_TURN_DEG: f64 = 15.0;
 
 /// `[t_ms, lat, lon, alt_ft, gs_kt, track]`, as in the collector.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -50,6 +72,60 @@ impl Point {
     fn on_ground(&self) -> bool {
         self.alt_ft == 0
     }
+
+    /// A point as a segment stores it. `None` for anything else.
+    pub fn from_json(v: &serde_json::Value) -> Option<Point> {
+        let p = v.as_array().filter(|p| p.len() == 6)?;
+        let n = |i: usize| p[i].as_f64();
+        Some(Point {
+            t_ms: p[0].as_i64()?,
+            lat: n(1)?,
+            lon: n(2)?,
+            alt_ft: n(3)? as i32,
+            gs_kt: n(4)? as f32,
+            track: n(5)? as f32,
+        })
+    }
+}
+
+/// The steps of a stored segment that a client should draw as flown though they are longer
+/// than `GAP_MS`, as the time of the point each starts on.
+///
+/// A segment of the first simplifier does not say whether the aircraft was heard between two
+/// of its points: a stretch flown straight and steady and a silence are both two points far
+/// apart. So this reads the two ends. The step is bridged when it is no longer than that
+/// simplifier could leave, both ends are in the air or both on the ground, and the ends fit
+/// an aircraft that flew straight from one to the other: the distance is what it covers at
+/// its speed, and its track at both ends points along the line. Had it not been heard, it
+/// still flew that line. A segment of a later simplifier has no such step.
+pub fn bridged(points: &[Point], simplifier: i64) -> Vec<i64> {
+    if simplifier != 0 {
+        return Vec::new();
+    }
+    points.windows(2).filter(|w| flown_straight(&w[0], &w[1])).map(|w| w[0].t_ms).collect()
+}
+
+fn flown_straight(a: &Point, b: &Point) -> bool {
+    let dt_ms = b.t_ms - a.t_ms;
+    if dt_ms <= GAP_MS || dt_ms > BRIDGE_MAX_MS || a.on_ground() != b.on_ground() {
+        return false;
+    }
+    let speed_mps = f64::from(a.gs_kt + b.gs_kt) / 2.0 * MPS_PER_KT;
+    let expected_m = speed_mps * dt_ms as f64 / 1000.0;
+    let covered_m = distance_m(a.lat, a.lon, b.lat, b.lon);
+    if expected_m <= 0.0 || (covered_m - expected_m).abs() > BRIDGE_SPEED_SHARE * expected_m {
+        return false;
+    }
+    let mut dlon = b.lon - a.lon;
+    if dlon > 180.0 {
+        dlon -= 360.0;
+    } else if dlon < -180.0 {
+        dlon += 360.0;
+    }
+    let east = dlon * ((a.lat + b.lat) / 2.0).to_radians().cos();
+    let line = east.atan2(b.lat - a.lat).to_degrees();
+    let off = |track: f32| ((f64::from(track) - line + 540.0).rem_euclid(360.0) - 180.0).abs();
+    off(a.track) <= BRIDGE_TURN_DEG && off(b.track) <= BRIDGE_TURN_DEG
 }
 
 fn round(v: f64, places: i32) -> f64 {
@@ -83,16 +159,27 @@ pub fn changed(a: &Point, b: &Point) -> bool {
 /// Simplifies a track. Always keeps both endpoints, and the points either side of each
 /// take-off and landing, so the stored track still says when they happened.
 pub fn simplify(points: &[Point]) -> Vec<Point> {
+    simplify_with(points, Some(SIMPLIFY_EVERY_MS))
+}
+
+/// The first simplifier, `SIMPLIFIER` 0, which the code deployed before this one runs: no
+/// point is kept for time alone.
+#[cfg(test)]
+pub(crate) fn simplify_first(points: &[Point]) -> Vec<Point> {
+    simplify_with(points, None)
+}
+
+fn simplify_with(points: &[Point], every_ms: Option<i64>) -> Vec<Point> {
     let mut out = Vec::with_capacity(points.len());
     for run in points.chunk_by(|a, b| a.on_ground() == b.on_ground()) {
-        out.extend(douglas_peucker(run));
+        out.extend(douglas_peucker(run, every_ms));
     }
     out
 }
 
 /// Douglas-Peucker on lat/lon degrees and on altitude over time. Always keeps both
-/// endpoints.
-fn douglas_peucker(points: &[Point]) -> Vec<Point> {
+/// endpoints, and with `every_ms` leaves no step longer than that where there were points.
+fn douglas_peucker(points: &[Point], every_ms: Option<i64>) -> Vec<Point> {
     if points.len() < 3 {
         return points.to_vec();
     }
@@ -105,16 +192,16 @@ fn douglas_peucker(points: &[Point]) -> Vec<Point> {
         }
     }
     if worst < 1.0 {
-        if b.t_ms - a.t_ms <= SIMPLIFY_EVERY_MS {
+        if every_ms.is_none_or(|every| b.t_ms - a.t_ms <= every) {
             return vec![*a, *b];
         }
         // Nothing stands out, but the step is long: keep the point nearest the middle in time.
         let mid = a.t_ms + (b.t_ms - a.t_ms) / 2;
         at = (1..points.len() - 1).min_by_key(|&i| (points[i].t_ms - mid).abs()).expect("three points or more");
     }
-    let mut left = douglas_peucker(&points[..=at]);
+    let mut left = douglas_peucker(&points[..=at], every_ms);
     left.pop();
-    left.extend(douglas_peucker(&points[at..]));
+    left.extend(douglas_peucker(&points[at..], every_ms));
     left
 }
 
@@ -188,6 +275,12 @@ impl Segment {
             self.tail = Some(p);
         }
         None
+    }
+
+    /// The bytes the kept points have room for, and how many points there are.
+    #[cfg(any(test, feature = "replay"))]
+    pub(crate) fn memory(&self) -> (usize, usize) {
+        (self.kept.capacity() * size_of::<Point>(), self.kept.len())
     }
 
     /// The points as stored so far, the tail included.
@@ -281,6 +374,51 @@ mod tests {
         let mut heard = cruise[..=5].to_vec();
         heard.extend_from_slice(&cruise[25..]);
         assert_eq!(seconds(&simplify(&heard)), [0, 300, 1500, 1800]);
+    }
+
+    /// What the deployed code stored for a flight heard all along must not be drawn as a
+    /// silence, and what it stored around a real silence must.
+    #[test]
+    fn a_long_step_of_the_first_simplifier_is_bridged_only_when_its_ends_fit_a_straight_flight() {
+        // 450 kt eastwards along 50°N is 0.194° of longitude a minute.
+        let east = |i: i64| Point { gs_kt: 450.0, track: 90.0, ..pt(i * 60, 50.0, 8.0 + i as f64 * 0.194_2) };
+        let cruise: Vec<Point> = (0..=30).map(east).collect();
+        let stored = simplify_first(&cruise);
+        assert_eq!(seconds(&stored), [0, 1800]);
+        assert_eq!(bridged(&stored, 0), [T0]);
+        // The same two points from this code's simplifier are a silence, and it leaves none
+        // where the aircraft was heard.
+        assert_eq!(bridged(&stored, SIMPLIFIER), [0i64; 0]);
+        assert_eq!(bridged(&simplify(&cruise), 0), [0i64; 0]);
+
+        // A climb at a steady rate and a steady course is two points too.
+        let climb: Vec<Point> = (0..=20).map(|i| Point { alt_ft: 5_000 + 1_000 * i as i32, ..east(i) }).collect();
+        assert_eq!(bridged(&simplify_first(&climb), 0), [T0]);
+
+        // Not heard for 20 minutes and then found where a straight flight does not lead:
+        // half as far, off the track, or beyond what one segment spans.
+        let from = east(0);
+        let step = |to: Point| bridged(&[from, to], 0);
+        assert_eq!(step(east(20)), [T0]);
+        assert_eq!(step(Point { lon: east(10).lon, ..east(20) }), [0i64; 0], "half the distance");
+        assert_eq!(step(Point { lat: 51.2, ..east(20) }), [0i64; 0], "off its track");
+        assert_eq!(step(Point { track: 120.0, ..east(20) }), [0i64; 0], "on another course");
+        assert_eq!(step(east(41)), [0i64; 0], "longer than a segment");
+        assert_eq!(step(east(10)), [0i64; 0], "no gap to bridge");
+        assert_eq!(step(Point { alt_ft: 0, ..east(20) }), [0i64; 0], "a landing in between");
+        assert_eq!(bridged(&[Point { gs_kt: 0.0, ..from }, Point { gs_kt: 0.0, ..east(20) }], 0), [0i64; 0]);
+        // Across the antimeridian the line is the short way round.
+        let (a, b) = (Point { lon: 178.0, ..from }, Point { lon: -178.116, ..east(20) });
+        assert_eq!(bridged(&[a, b], 0), [T0]);
+    }
+
+    #[test]
+    fn a_stored_point_reads_back() {
+        let p = Point { alt_ft: 0, gs_kt: 12.5, track: 271.3, ..pt(7, 50.123_45, -8.5) };
+        let stored: serde_json::Value = serde_json::from_str(&serde_json::to_string(&p).unwrap()).unwrap();
+        assert_eq!(Point::from_json(&stored), Some(p));
+        assert_eq!(Point::from_json(&serde_json::json!([1, 2, 3])), None);
+        assert_eq!(Point::from_json(&serde_json::json!("x")), None);
     }
 
     #[test]

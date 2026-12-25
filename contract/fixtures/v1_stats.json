@@ -10,6 +10,26 @@
     "day_start_ms": 1799971200000,
     "airborne": 0
   },
+  "predictions": {
+    "routes": 1,
+    "airborne": {
+      "learned": 0,
+      "standing": 0,
+      "none": 0
+    },
+    "since_start": {
+      "learned": {
+        "right": 0,
+        "wrong": 0,
+        "dropped": 0
+      },
+      "standing": {
+        "right": 0,
+        "wrong": 0,
+        "dropped": 0
+      }
+    }
+  },
   "feeds": [
     {
       "src": "opensky",

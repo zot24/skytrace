@@ -156,6 +156,13 @@ impl Default for Aim {
 }
 
 impl Aim {
+    #[cfg(any(test, feature = "replay"))]
+    pub(crate) fn memory(&self) -> usize {
+        self.polled.iter().map(|p| p.capacity() * size_of::<i64>()).sum::<usize>()
+            + self.views.capacity() * size_of::<(i64, Bbox)>()
+            + self.active.capacity() * size_of::<ActiveView>()
+    }
+
     /// Forgets the centres of the last tick.
     pub fn start_tick(&mut self) {
         self.tick.iter_mut().for_each(Vec::clear);
@@ -489,10 +496,6 @@ mod tests {
                 track_deg: None,
                 kind: FixKind::Adsb,
                 epu_m: 10.0,
-                callsign: None,
-                reg: None,
-                type_code: None,
-                category: None,
                 tele: crate::model::Telemetry::default(),
             }
         }
@@ -1094,7 +1097,7 @@ mod tests {
             cluster(&mut planes, 1, (unit() * 160.0 - 80.0, unit() * 360.0 - 180.0), EVERY_FEED);
         }
         let mut t = Tracker::new();
-        t.ingest(planes.iter().map(|p| p.fix(SourceId::OpenSky, T0 - 30_000)).collect(), T0);
+        t.ingest(planes.iter().map(|p| p.fix(SourceId::OpenSky, T0 - 30_000)), T0);
         t.settle(T0);
         // The most views kept, each as wide as counts.
         for _ in 0..2_000 {

@@ -7,11 +7,17 @@ pub mod aim;
 pub mod airports;
 pub mod api;
 pub mod feeds;
+#[cfg(test)]
+mod feeds_value;
 pub mod flight;
 pub mod fuse;
+#[cfg(any(test, feature = "replay"))]
+pub mod mem;
 pub mod model;
 pub mod motion;
+pub mod routes;
 pub mod search;
+pub mod standing;
 pub mod store;
 pub mod track;
 pub mod tracker;
