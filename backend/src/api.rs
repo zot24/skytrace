@@ -2664,6 +2664,8 @@ mod contract {
         let row = rows.last().unwrap().clone();
         let segments = stored_segments(&sim);
         fixture("v1_flights", &aircraft_flights(&sim.t, ICAO, vec![row.clone()], now));
+        let tried = ["FR922".to_string(), "RYR922".to_string()];
+        fixture("v1_callsign_flights", &callsign_flights(&sim.t, &tried, vec![row.clone()], now));
         fixture("v1_flight", &flight(&sim.t, ICAO, T0, Some(row), &segments, now).unwrap());
         let before =
             StayRow { ended_ms: Some(T0 - MIN), ..open_stay(ICAO.0, 51.4707, -0.4599, true, T0 - 300 * MIN, T0 - MIN) };
@@ -2723,7 +2725,7 @@ mod contract {
                 seen += 1;
             }
         }
-        assert_eq!(seen, 21);
+        assert_eq!(seen, 28);
         // The decoded query is what the route holds.
         let (path, query) = split("/v1/search?q=fr+922&limit=8");
         let expected = Route::Search { query: Query::parse("fr 922").unwrap(), limit: 8, vehicles: false };

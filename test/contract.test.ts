@@ -4,9 +4,10 @@ import { readFileSync } from 'node:fs';
 import { parseTraffic } from '../src/traffic.ts';
 import { queryPath } from '../src/geo.ts';
 import { fallbackPaths, hitsFromLookups, hitsFromSearch, searchPath } from '../src/search.ts';
-import { latestFlight, parseHistory } from '../src/flight.ts';
+import { latestFlight, parseHistory, splitAtGaps } from '../src/flight.ts';
 import { boardPath, callsignPath, EMERGENCIES_PATH, flightsPath, historyPath, legFacts, legPath, parseBoard, parseCallsignLegs, parseEmergencies, parseLegs, parseLegTrack, parseStats, routeText, STATS_PATH } from '../src/legs.ts';
 import { replayAt } from '../src/replay.ts';
+import { formatLink, parseLink, type Link } from '../src/link.ts';
 
 // Replies the backend itself wrote: its `contract` test fails when one changes, until the files in
 // contract/fixtures are written again. A field the backend renames then fails here.
@@ -83,10 +84,12 @@ test('contract: /v1/aircraft/{icao}/flights gives the legs with their airports a
 test('contract: /v1/flights/{id} gives the leg and a track a replay can run over', () => {
   const { leg, points } = parseLegTrack(fixture('v1_flight'))!;
   assert.equal(leg.id, '4ca6fb-1800000000000');
-  assert.equal(points.length, 44);
+  assert.equal(points.length, 69);
   assert.deepEqual(points[0], { t: 1_800_000_000_000, lat: 51.4707, lon: -0.4599, alt: 0, gs: 15, track: 160 });
-  assert.deepEqual(points[43], { t: 1_800_007_500_000, lat: 41.2971, lon: 2.0785, alt: 0, gs: 120, track: 160 });
+  assert.deepEqual(points[68], { t: 1_800_007_500_000, lat: 41.2971, lon: 2.0785, alt: 0, gs: 120, track: 160 });
   assert.ok(points.every((p, i) => i === 0 || p.t > points[i - 1]!.t), 'oldest first, each point once');
+  // The aircraft was heard all the way, so no step is long enough to be drawn as a silence.
+  assert.deepEqual(splitAtGaps(points).gaps, []);
   // Half way between the take-off roll and the first fix in the air.
   const fix = replayAt(points, 1_800_000_030_000)!;
   assert.deepEqual([fix.alt, fix.gs, fix.track, fix.silent], [1000, 156.25, 160, false]);
@@ -95,11 +98,9 @@ test('contract: /v1/flights/{id} gives the leg and a track a replay can run over
 });
 
 test('contract: /v1/callsign/{callsign}/flights gives the same legs under a flight number', () => {
-  // The backend writes no fixture of its own for this route: its reply is `/v1/aircraft/{icao}/flights`
-  // with `callsign` and `tried` in place of `icao`, as backend/README.md gives it.
-  const { flights, now_ms } = fixture('v1_flights') as { flights: unknown[]; now_ms: number };
-  const found = parseCallsignLegs({ callsign: 'FR922', tried: ['FR922', 'RYR922'], now_ms, count: flights.length, flights })!;
+  const found = parseCallsignLegs(fixture('v1_callsign_flights'))!;
   assert.deepEqual([found.callsign, found.tried, found.legs.length, found.legs[0]!.callsign], ['FR922', ['FR922', 'RYR922'], 1, 'RYR922']);
+  assert.deepEqual(found.legs, parseLegs(fixture('v1_flights')), 'the same leg as in the aircraft\'s own list');
   assert.equal(parseCallsignLegs({ error: 'not found' }), null);
 });
 
@@ -146,10 +147,25 @@ test('contract: /v1/search gives a live aircraft and a parked one', () => {
 test('contract: /v1/aircraft/{icao}/history gives the stays and the flight', () => {
   const history = parseHistory(fixture('v1_history'))!;
   assert.deepEqual(history.stays, [{ started: 1_799_982_000_000, ended: 1_799_999_940_000, ground: true }]);
-  assert.equal(history.points.length, 47);
+  assert.equal(history.points.length, 72);
   assert.equal(Math.max(...history.points.map((p) => p.alt)), 36000);
   const flight = latestFlight(history)!;
   assert.deepEqual([flight.times.takeoff, flight.times.landed, flight.times.ended], [1_800_000_060_000, 1_800_007_500_000, true]);
+});
+
+test('contract: links are written and read as the Android app writes and reads them', () => {
+  // contract/links.json is read by ShareLinkTest.kt too: `shared` is what the Android app's share sends,
+  // and `opens` is what each link names. The Android app opens the aircraft, airport and flight ones.
+  const links = JSON.parse(readFileSync(new URL('../contract/links.json', import.meta.url), 'utf8')) as {
+    shared: { hex: string; lat: number; lon: number; zoom: number; hash: string }[];
+    opens: { hash: string; link: Link }[];
+  };
+  for (const s of links.shared) {
+    assert.equal(formatLink({ zoom: s.zoom, lat: s.lat, lon: s.lon, aircraft: s.hex }), s.hash);
+    assert.equal(parseLink(s.hash).aircraft, s.hex);
+  }
+  for (const o of links.opens) assert.deepEqual(parseLink(o.hash), o.link, o.hash);
+  assert.ok(links.shared.length >= 4 && links.opens.length >= 20);
 });
 
 test('contract: the paths the app builds are the ones the backend routes', () => {
@@ -163,15 +179,13 @@ test('contract: the paths the app builds are the ones the backend routes', () =>
     ...fallbackPaths('g-euyk'),
     searchPath('fr 922'),
     historyPath('4ca6fb'),
+    flightsPath('4ca6fb'),
+    legPath('4ca6fb-1800000000000'),
+    // Case and spaces are the backend's to ignore, and the app drops them too.
+    callsignPath('ba 117'),
+    boardPath('lebl'),
+    EMERGENCIES_PATH,
+    STATS_PATH,
   ];
   assert.deepEqual(built, listed);
-  // The flight routes are listed for the Android app, and the backend's test counts the list, so the
-  // web app's own entries are not added there. Its builders make the same requests, but for `limit`.
-  for (const path of [flightsPath('4ca6fb', 6), legPath('4ca6fb-1800000000000'), boardPath('lebl', 20), EMERGENCIES_PATH, STATS_PATH]) {
-    assert.ok(urls.android.includes(path), `${path} is not a request the backend's test routes`);
-  }
-  assert.equal(flightsPath('4ca6fb'), '/v1/aircraft/4ca6fb/flights?limit=8');
-  assert.equal(boardPath('LEBL'), '/v1/airports/LEBL/board?limit=50');
-  // No app lists this one. backend/README.md gives the route, and case and spaces are the backend's to ignore.
-  assert.equal(callsignPath('ba 117'), '/v1/callsign/BA117/flights?limit=40');
 });

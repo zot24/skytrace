@@ -108,7 +108,7 @@ class ContractTest {
         assertTheFlight(parseFlights(fixture("v1_flights"))!!.single())
         val track = parseLegTrack(fixture("v1_flight"))!!
         assertTheFlight(track.leg)
-        assertEquals(44, track.points.size)
+        assertEquals(69, track.points.size)
         assertEquals(TimedPoint(1_800_000_000_000L, 51.4707, -0.4599, 0.0, 15.0), track.points.first())
         assertEquals(1_800_007_500_000L, track.points.last().tMs)
         assertTrue(track.points.last().onGround)
@@ -117,12 +117,19 @@ class ContractTest {
     }
 
     @Test
+    fun aCallsignsFlightsAreTheSameLegs() {
+        val legs = parseFlights(fixture("v1_callsign_flights"))!!
+        assertTheFlight(legs.single())
+        assertEquals(parseFlights(fixture("v1_flights")), legs)
+    }
+
+    @Test
     fun aHistoryReplyGivesStaysAndEveryPointOnce() {
         val history = parseHistory(fixture("v1_history"))!!
         assertEquals(listOf(Stay(1_799_982_000_000L, 1_799_999_940_000L, true)), history.stays)
         assertEquals(5, history.segments.size)
-        assertEquals(51, history.segments.sumOf { it.size })
-        assertEquals(47, history.points.size)
+        assertEquals(76, history.segments.sumOf { it.size })
+        assertEquals(72, history.points.size)
         assertEquals(36_000.0, history.points.maxOf { it.altFt }, 0.0)
         assertTrue(history.points.any { it.gsKt > 250.0 })
     }
@@ -181,6 +188,7 @@ class ContractTest {
             historyUrl(base, "4CA6FB", 1_800_007_740_000L - HISTORY_SPAN_MS)!!,
             flightsUrl(base, "4CA6FB")!!,
             flightUrl(base, "4ca6fb-1800000000000")!!,
+            callsignFlightsUrl(base, "ryr 922")!!,
             boardUrl(base, "lebl")!!,
             emergenciesUrl(base),
             statsUrl(base),
