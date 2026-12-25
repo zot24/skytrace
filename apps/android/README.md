@@ -67,3 +67,15 @@ Category A7 is drawn as a medium helicopter. The category does not carry a weigh
 ## Motion
 
 Every frame dead-reckons from the last fresh ground speed and track. A new fix eases in over 1 second, so the icon does not jump. A stale payload or HTTP 429 does not refresh that fix and does not remove aircraft. Full opacity lasts 60 seconds from the last fresh fix. The icon then fades over 10 seconds and is removed. A fresh snapshot removes aircraft that are no longer in the feed.
+
+## Screenshots without a device
+
+`ScreenshotTest` draws the real screen on the JVM with Robolectric and Roborazzi, on a 360 x 640 dp phone and, for a few sheets, a 360 x 800 dp one. MapLibre cannot run there, so a plain colour stands where the map would be, one for each map style. `FakeBackend` answers every request from memory with a made-up afternoon around London, in the backend's own reply formats, so the tests never touch the network.
+
+```sh
+./gradlew recordRoborazziDebug --tests '*ScreenshotTest*'
+```
+
+This writes 32 PNGs, about 3 MB, to `app/build/screenshots`. They are not committed: they show clock times, so they differ from one run to the next, and they would nearly double the repository. A plain `./gradlew testDebugUnitTest` runs the same steps without writing images, and still checks that the header and the bottom sheet never overlap, that a swipe down folds the expanded flight sheet before it hides it, and that `api.adsb.lol` is asked for none of a Skytrace backend's own routes.
+
+The app has one colour scheme, dark, over all three map styles. The pictures cover the flight sheet folded and expanded, the replay, the airport board, search, the layers and aircraft lists, the emergencies list, credits, About, and the selected pill. What they cannot show: the map itself, the status and navigation bar insets, which are zero here, and fonts other than the ones Robolectric ships.
