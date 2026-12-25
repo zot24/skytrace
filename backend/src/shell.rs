@@ -17,6 +17,7 @@ use crate::flight::{self, FlightRow};
 use crate::model::{Fix, Icao, SourceId};
 use crate::store::{self, FLIGHT_RETAIN_MS, HOUR_COLUMNS, SEGMENT_RETAIN_MS, STAY_COLUMNS, STAY_RETAIN_MS};
 use crate::tracker::{SourceHourRow, StayRow, Tracker, Write};
+use crate::web;
 
 const DAY_MS: i64 = 24 * 3_600_000;
 /// No call starts later than this into a tick. A call may take `FETCH_TIMEOUT_MS` more.
@@ -68,7 +69,31 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
     if path == "/health" || path.starts_with("/v1/") || path.starts_with("/v2/") {
         return hub(&env)?.fetch_with_request(req).await;
     }
+    let method = req.method();
+    if matches!(method, Method::Get | Method::Head) {
+        let accept = req.headers().get("accept")?;
+        if let Some(asset) = web::find(web::ASSETS, &path, accept.as_deref()) {
+            return file(asset, method == Method::Head, req.headers().get("if-none-match")?.as_deref());
+        }
+    }
     respond(404, &json!({ "error": "not found" }))
+}
+
+/// A file of the web app, or `304` when the client already holds it.
+fn file(asset: &web::Asset, head: bool, if_none_match: Option<&str>) -> Result<Response> {
+    let headers = Headers::new();
+    headers.set("cache-control", web::cache_control(asset.path))?;
+    headers.set("etag", asset.etag)?;
+    headers.set("x-content-type-options", "nosniff")?;
+    if web::not_modified(if_none_match, asset.etag) {
+        return Ok(Response::empty()?.with_status(304).with_headers(headers));
+    }
+    headers.set("content-type", web::content_type(asset.path))?;
+    if head {
+        headers.set("content-length", &asset.body.len().to_string())?;
+        return Ok(Response::empty()?.with_headers(headers));
+    }
+    Ok(Response::from_bytes(asset.body.to_vec())?.with_headers(headers))
 }
 
 #[event(scheduled)]

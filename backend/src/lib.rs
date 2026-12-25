@@ -15,6 +15,7 @@ pub mod search;
 pub mod store;
 pub mod track;
 pub mod tracker;
+pub mod web;
 
 #[cfg(target_arch = "wasm32")]
 mod shell;
