@@ -277,7 +277,10 @@ describe('a scripted hour, replayed through the Worker', () => {
     assert.deepEqual(stats.flights, { today: 4, day_start_ms: Date.UTC(2026, 10, 10), airborne: 0 });
     assert.deepEqual({ live: stats.live, parked: stats.parked }, { live: 0, parked: 2 });
     const fi = stats.feeds.find((f) => f.src === 'adsb.fi');
-    assert.deepEqual({ ok: fi.ok, failures: fi.failures, last_ok_ms: fi.last_ok_ms }, { ok: true, failures: 0, last_ok_ms: T0 + LAST * MIN + 1000 });
+    assert.deepEqual({ ok: fi.ok, failures: fi.failures }, { ok: true, failures: 0 });
+    // The replayed clock runs on from the tick's start, so the call lands a few real milliseconds after it.
+    const sinceTick = fi.last_ok_ms - (T0 + LAST * MIN + 1000);
+    assert.ok(sinceTick >= 0 && sinceTick < 1000, `adsb.fi last answered ${sinceTick} ms after the last tick began`);
     assert.deepEqual(
       stats.busiest_airports.map((a) => [a.icao, a.departures, a.arrivals]).sort(),
       [['EGBB', 0, 1], ['EGKK', 1, 1], ['EGLL', 2, 0], ['EGSS', 0, 1]],
