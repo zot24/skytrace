@@ -80,7 +80,7 @@ function phaseValue(a, m) {
 
 const dir = mkdtempSync(path.join(tmpdir(), 'skytrace-e2e-web-'));
 const T0 = Math.floor(Date.now() / MIN) * MIN - END * MIN;
-const backend = new Backend({ bundle: 'replay-web', dir, vars: { SKYTRACE_REPLAY: '1', SKYTRACE_REPLAY_START_MS: String(T0 - 5000) } });
+const backend = new Backend({ bundle: 'replay-web', dir, vars: { SKYTRACE_REPLAY: '1', SKYTRACE_REPLAY_START_MS: String(T0 - 5000), PERMITTED_FEEDS: 'adsb.fi,opensky' } });
 
 let ticker = null;
 let tickError = null;

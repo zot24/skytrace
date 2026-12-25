@@ -63,7 +63,7 @@ const fleet = [
 ];
 
 const dir = mkdtempSync(path.join(tmpdir(), 'skytrace-e2e-upgrade-'));
-const vars = { SKYTRACE_REPLAY: '1', SKYTRACE_REPLAY_START_MS: String(T0 - 5000) };
+const vars = { SKYTRACE_REPLAY: '1', SKYTRACE_REPLAY_START_MS: String(T0 - 5000), PERMITTED_FEEDS: 'adsb.fi,opensky' };
 const deployed = new Backend({ bundle: DEPLOYED, dir, vars });
 const current = new Backend({ bundle: 'replay', dir, vars });
 let minute = -1;

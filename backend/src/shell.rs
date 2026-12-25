@@ -176,6 +176,23 @@ pub struct Hub {
     replay: RefCell<replay::Feeds>,
 }
 
+/// A secret or a variable, when it is set and not blank.
+fn env_text(env: &Env, name: &str) -> Option<String> {
+    let v = env.secret(name).map(|s| s.to_string()).or_else(|_| env.var(name).map(|v| v.to_string()));
+    v.ok().filter(|s| !s.trim().is_empty())
+}
+
+fn env_switches(env: &Env) -> feeds::Switches {
+    feeds::switches(env_text(env, "DISABLED_FEEDS").as_deref(), env_text(env, "PERMITTED_FEEDS").as_deref())
+}
+
+/// A row of `store::FEED_LAST_HOURS`.
+#[derive(serde::Deserialize)]
+struct FeedHour {
+    source: String,
+    hour_ms: i64,
+}
+
 impl DurableObject for Hub {
     fn new(state: State, env: Env) -> Self {
         let sql = state.storage().sql();
@@ -196,6 +213,12 @@ impl DurableObject for Hub {
                 .to_array()?;
             let hour_count = hours.len();
             tracker.restore_source_hours(hours, now);
+            // What a feed gave is withheld while it is switched off, so when each last ran.
+            let last: Vec<FeedHour> = sql.exec(store::FEED_LAST_HOURS, None)?.to_array()?;
+            let last: Vec<(SourceId, i64)> =
+                last.iter().filter_map(|r| Some((SourceId::from_name(&r.source)?, r.hour_ms))).collect();
+            tracker.restore_feed_last(&last, now);
+            tracker.bar(env_switches(&env).off);
             // The learned routes, before the legs, which are predicted from them: a page at a
             // time, since the table can hold hundreds of thousands of rows.
             let mut after = (String::new(), String::new(), String::new());
@@ -396,8 +419,12 @@ impl Hub {
     }
 
     fn text(&self, name: &str) -> Option<String> {
-        let v = self.env.secret(name).map(|s| s.to_string()).or_else(|_| self.env.var(name).map(|v| v.to_string()));
-        v.ok().filter(|s| !s.trim().is_empty())
+        env_text(&self.env, name)
+    }
+
+    /// `DISABLED_FEEDS` and `PERMITTED_FEEDS`, read as `feeds::switches` reads them.
+    fn switches(&self) -> feeds::Switches {
+        env_switches(&self.env)
     }
 
     fn config(&self) -> Config {
@@ -405,7 +432,7 @@ impl Hub {
             opensky_auth: self.text("OPENSKY_CLIENT_ID").is_some() && self.text("OPENSKY_CLIENT_SECRET").is_some(),
             opensky_every_s: self.text("OPENSKY_EVERY_S").and_then(|s| s.trim().parse().ok()).filter(|s| *s > 0),
             flyitaly_key: self.text("FLYITALY_API_KEY").is_some(),
-            disabled: self.text("DISABLED_FEEDS").map_or_else(Default::default, |v| feeds::disabled_feeds(&v).0),
+            disabled: self.switches().off,
             adsblol_daily: self.text("ADSBLOL_DAILY").and_then(|s| s.trim().parse().ok()).filter(|n| *n > 0),
         }
     }
@@ -437,7 +464,8 @@ impl Hub {
             w.iter().filter(|w| matches!(w, Write::UpsertRoute { .. } | Write::DeleteRoute { .. })).count()
         };
         let mut cut_short = 0usize;
-        for source in slots {
+        let mut slow: [Option<i64>; SourceId::COUNT] = [None; SourceId::COUNT];
+        for (n, source) in slots.iter().copied().enumerate() {
             let i = source.index();
             if stopped[i] {
                 continue;
@@ -459,7 +487,8 @@ impl Hub {
                 Delay::from(Duration::from_millis(wait as u64)).await;
             }
             // Aimed just before the fetch, so the choice sees the fixes of the call before.
-            let call = self.tracker.borrow_mut().aim(source, now_ms());
+            let began = now_ms();
+            let call = self.tracker.borrow_mut().aim(source, began);
             let (outcome, batch, usage) = self.poll(&call).await;
             counts[i].0 += 1;
             counts[i].1 += batch.len();
@@ -480,6 +509,14 @@ impl Hub {
                 errors[i].push(error);
                 stopped[i] = true;
             }
+            // A follower that answers, but slowly, would take the time of its lead's calls.
+            let lead_left = feeds::spec(source)
+                .follows
+                .is_some_and(|lead| !stopped[lead.index()] && slots[n + 1..].contains(&lead));
+            if feeds::too_slow(source, t - began, lead_left) {
+                slow[i] = Some(t - began);
+                stopped[i] = true;
+            }
             if spent {
                 let tracker = self.tracker.borrow();
                 let st = tracker.schedule(source);
@@ -489,6 +526,7 @@ impl Hub {
                     "quota_month": st.quota_month,
                     "quota_day": st.quota_day,
                     "quota_left": st.quota_left,
+                    "bytes_day": st.bytes_day,
                     "next_due_ms": st.next_due_ms,
                 });
                 console_log!("{}", log);
@@ -501,6 +539,10 @@ impl Hub {
             let (n, fixes) = counts[s.index()];
             if n > 0 {
                 let mut entry = json!({ "calls": n, "fixes": fixes, "errors": errors[s.index()] });
+                // The call that took so long that the feed's round ended there.
+                if let Some(took_ms) = slow[s.index()] {
+                    entry["stopped_slow_ms"] = json!(took_ms);
+                }
                 if matches!(feeds::spec(s).coverage, Coverage::Circles { .. }) {
                     let tracker = self.tracker.borrow();
                     let centres: Vec<[f64; 2]> =
@@ -510,10 +552,13 @@ impl Hub {
                 polls.insert(s.name().into(), entry);
             }
         }
-        // The feeds `DISABLED_FEEDS` switched off, and the names in it that are no feed's.
+        // The feeds that are switched off, those of them that only lack permission, and the
+        // names in the two variables that are no feed's.
+        let switches = self.switches();
         let feeds_off: Vec<&str> =
             SourceId::ALL.into_iter().filter(|s| cfg.disabled[s.index()]).map(SourceId::name).collect();
-        let feeds_unknown = self.text("DISABLED_FEEDS").map_or_else(Vec::new, |v| feeds::disabled_feeds(&v).1);
+        let feeds_unpermitted: Vec<&str> = switches.unpermitted.iter().map(|s| s.name()).collect();
+        let feeds_unknown = switches.unknown;
         let t = now_ms();
         let writes = self.tracker.borrow_mut().sweep(t);
         let expired = writes.iter().filter(|w| matches!(w, Write::UpsertStay { expired: true, .. })).count();
@@ -529,6 +574,8 @@ impl Hub {
             "cut_short": cut_short,
             "feeds_off": feeds_off,
             "feeds_unknown": feeds_unknown,
+            "feeds_unpermitted": feeds_unpermitted,
+            "withheld_to_ms": self.tracker.borrow().withheld_to_ms(),
             "polls": polls,
             "tracked": tracker.crafts().count(),
             "live": api::live_count(&tracker, t),
@@ -820,7 +867,8 @@ async fn fetch_text(req: Request) -> std::result::Result<Reply, String> {
             header("x-rate-limit-retry-after-seconds").as_deref(),
             header("retry-after").as_deref(),
         );
-        let usage = Usage {
+        let mut usage = Usage {
+            bytes: 0,
             month: feeds::month_quota(header("x-fia-used-month").as_deref(), header("x-fia-quota-month").as_deref()),
             rate: feeds::rate_limit(
                 header("x-ratelimit-limit").as_deref(),
@@ -829,6 +877,7 @@ async fn fetch_text(req: Request) -> std::result::Result<Reply, String> {
             ),
         };
         let body = resp.text().await.map_err(|e| e.to_string())?;
+        usage.bytes = body.len() as u64;
         Ok(Reply { status, retry_after_ms, usage, body })
     };
     let timer = Delay::from(Duration::from_millis(FETCH_TIMEOUT_MS as u64));

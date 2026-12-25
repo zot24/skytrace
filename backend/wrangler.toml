@@ -20,7 +20,11 @@ new_sqlite_classes = ["Hub"]
 ip = "127.0.0.1"
 port = 8789
 
-# Feeds can be switched off without a code change, and adsb.lol's quota raised with a key.
-# See "Switching a feed off" and "adsb.lol with a key" in README.md.
+# As deployed from this file the backend asks adsb.lol alone, and FlyItalyADSB with its key.
+# OpenSky and adsb.fi get no calls, and what they gave before is withheld, until
+# PERMITTED_FEEDS names them: their published terms do not allow a public backend to pass
+# their data on. Name one only when its operator has agreed, or the backend is for your own
+# use. See "What each provider allows" and "Switching a feed off" in README.md.
 # [vars]
-# DISABLED_FEEDS = "adsb.fi"
+# PERMITTED_FEEDS = "adsb.fi,opensky"
+# DISABLED_FEEDS = "flyitaly"

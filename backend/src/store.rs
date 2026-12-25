@@ -227,6 +227,11 @@ pub const UPSERT_SOURCE_HOUR: &str = "INSERT INTO source_hours \
     outliers = excluded.outliers, dev_p50_m = excluded.dev_p50_m, \
     dev_p90_m = excluded.dev_p90_m, age_p50_s = excluded.age_p50_s";
 
+/// For each feed, the last hour it gave a fix in: what a start knows of when a feed that is
+/// switched off now last ran. It reads the whole table, 96 small rows a day.
+pub const FEED_LAST_HOURS: &str =
+    "SELECT source, max(hour_ms) AS hour_ms FROM source_hours WHERE fixes > 0 GROUP BY source";
+
 /// Binds the time before which a segment's end makes it old: now less `SEGMENT_RETAIN_MS`.
 pub const PURGE_SEGMENTS: &str = "DELETE FROM segments WHERE ended_ms < ?";
 /// Binds the time before which a stay's end makes it old: now less `STAY_RETAIN_MS`. An

@@ -532,7 +532,7 @@ fn live_row<'a>(t: &Tracker, c: &'a Craft, now_ms: i64) -> Option<LiveRow<'a>> {
         since_ms: c.motion.since_ms(),
         class: class_name(c),
         reported: Reported::of(&c.telemetry()),
-        predicted: t.flights.latest(c.icao).and_then(|leg| leg.prediction(now_ms)).map(PredictedRow::of),
+        predicted: t.leg(c.icao).and_then(|leg| leg.prediction(now_ms)).map(PredictedRow::of),
     })
 }
 
@@ -602,7 +602,7 @@ pub fn stationary(t: &Tracker, boxes: &[Bbox], vehicles: bool, now_ms: i64) -> V
         .crafts()
         .filter_map(|c| match c.motion {
             Motion::Stationary { anchor, since_ms, last_seen_ms, ground }
-                if inside(boxes, anchor.0, anchor.1) && !stay_is_stale(c, now_ms) && parked_listed(c, vehicles) =>
+                if inside(boxes, anchor.0, anchor.1) && !stay_unlisted(t, c, now_ms) && parked_listed(c, vehicles) =>
             {
                 Some(OpenStay {
                     icao: c.icao,
@@ -671,7 +671,8 @@ pub fn one(t: &Tracker, icao: Icao, stays: &[StayRow], now_ms: i64) -> Option<Va
         return None;
     }
     let live = craft.and_then(|c| live_row(t, c, now_ms));
-    let motion = craft.map(|c| match c.motion {
+    // Where it stands is withheld with its stay.
+    let motion = craft.filter(|c| !c.motion.since_ms().is_some_and(|s| t.withholds(s))).map(|c| match c.motion {
         Motion::Moving { last_ms } => json!({ "state": "moving", "last_ms": last_ms }),
         Motion::Settling { anchor, since_ms, last_ms, ground } => {
             json!({ "state": "settling", "lat": anchor.0, "lon": anchor.1, "since_ms": since_ms, "last_ms": last_ms, "ground": ground })
@@ -702,7 +703,7 @@ pub fn one(t: &Tracker, icao: Icao, stays: &[StayRow], now_ms: i64) -> Option<Va
         "last": live,
         "motion": motion,
         "sources": sources,
-        "stays": stays.iter().map(stay_json).collect::<Vec<_>>(),
+        "stays": stays.iter().filter(|s| !t.withholds(s.started_ms)).map(stay_json).collect::<Vec<_>>(),
     }))
 }
 
@@ -731,6 +732,7 @@ impl SegmentRow {
 pub fn history(t: &Tracker, icao: Icao, from_ms: i64, to_ms: i64, stays: &[StayRow], segments: &[SegmentRow]) -> Value {
     let mut segs: Vec<Value> = segments
         .iter()
+        .filter(|s| !t.withholds(s.started_ms))
         .map(|s| {
             let (points, bridged) = s.read();
             json!({ "started_ms": s.started_ms, "ended_ms": s.ended_ms, "open": false, "points": points, "bridged": bridged })
@@ -739,7 +741,7 @@ pub fn history(t: &Tracker, icao: Icao, from_ms: i64, to_ms: i64, stays: &[StayR
     if let Some(seg) = t.craft(icao).and_then(|c| c.segment.as_ref()) {
         let points = seg.points();
         let ended = points.last().map_or(seg.started_ms, |p| p.t_ms);
-        if seg.started_ms <= to_ms && ended >= from_ms {
+        if seg.started_ms <= to_ms && ended >= from_ms && !t.withholds(seg.started_ms) {
             segs.push(json!({ "started_ms": seg.started_ms, "ended_ms": ended, "open": true, "points": points, "bridged": [] }));
         }
     }
@@ -747,7 +749,7 @@ pub fn history(t: &Tracker, icao: Icao, from_ms: i64, to_ms: i64, stays: &[StayR
         "icao": icao,
         "from_ms": from_ms,
         "to_ms": to_ms,
-        "stays": stays.iter().map(stay_json).collect::<Vec<_>>(),
+        "stays": stays.iter().filter(|s| !t.withholds(s.started_ms)).map(stay_json).collect::<Vec<_>>(),
         "segments": segs,
     })
 }
@@ -770,6 +772,7 @@ pub fn sources(t: &Tracker, rows: &[SourceHourRow], now_ms: i64) -> Value {
                 "quota_month": sch.quota_month,
                 "quota_day": sch.quota_day,
                 "quota_left": sch.quota_left,
+                "bytes_day": sch.bytes_day,
                 "off": sch.off,
                 "hour": {
                     "hour_ms": h.hour_ms,
@@ -888,16 +891,18 @@ struct Stand {
     last_seen_ms: i64,
 }
 
-/// An open stay whose aircraft was not heard for `PARKED_EXPIRE_MS`. The tracker closes it
-/// at its next sweep, or a few sweeps later after a restart. Nothing lists it meanwhile.
-fn stay_is_stale(c: &Craft, now_ms: i64) -> bool {
-    matches!(c.motion, Motion::Stationary { last_seen_ms, .. } if now_ms - last_seen_ms >= PARKED_EXPIRE_MS)
+/// An open stay that nothing lists. Its aircraft was not heard for `PARKED_EXPIRE_MS`: the
+/// tracker closes it at its next sweep, or a few sweeps later after a restart. Or it began
+/// while a feed ran that is switched off now: see `Tracker::withholds`.
+fn stay_unlisted(t: &Tracker, c: &Craft, now_ms: i64) -> bool {
+    matches!(c.motion, Motion::Stationary { since_ms, last_seen_ms, .. }
+        if now_ms - last_seen_ms >= PARKED_EXPIRE_MS || t.withholds(since_ms))
 }
 
-/// `None` unless the aircraft is in an open stay on the ground that is not stale.
-fn parked_stand(c: &Craft, now_ms: i64) -> Option<Stand> {
+/// `None` unless the aircraft is in an open stay on the ground that may be listed.
+fn parked_stand(t: &Tracker, c: &Craft, now_ms: i64) -> Option<Stand> {
     match c.motion {
-        Motion::Stationary { anchor, since_ms, last_seen_ms, ground: true } if !stay_is_stale(c, now_ms) => {
+        Motion::Stationary { anchor, since_ms, last_seen_ms, ground: true } if !stay_unlisted(t, c, now_ms) => {
             Some(Stand { anchor, since_ms, last_seen_ms })
         }
         _ => None,
@@ -936,7 +941,7 @@ pub fn v2_point(t: &Tracker, lat: f64, lon: f64, radius_nm: f64, vehicles: bool,
             {
                 rows.push((c.icao, with_point(row, nm, bearing)));
             }
-        } else if let Some(stand) = parked_stand(c, now_ms).filter(|_| parked_listed(c, vehicles)) {
+        } else if let Some(stand) = parked_stand(t, c, now_ms).filter(|_| parked_listed(c, vehicles)) {
             let (nm, bearing) = range_and_bearing((lat, lon), stand.anchor);
             if nm <= radius_nm {
                 parked.push((nm, bearing, c, stand));
@@ -1035,7 +1040,14 @@ struct SearchRow<'a> {
 
 /// A parked aircraft is where it stopped, as of when it was last heard. Any other is at its
 /// served fix, or where a stay put back after a restart stood. `None` without a position.
-fn search_row<'a>(c: &'a Craft, state: SearchState, found: Found, query: &Query, now_ms: i64) -> Option<SearchRow<'a>> {
+fn search_row<'a>(
+    t: &Tracker,
+    c: &'a Craft,
+    state: SearchState,
+    found: Found,
+    query: &Query,
+    now_ms: i64,
+) -> Option<SearchRow<'a>> {
     let mut row = SearchRow {
         icao: c.icao,
         callsign: c.callsign.as_deref(),
@@ -1058,7 +1070,7 @@ fn search_row<'a>(c: &'a Craft, state: SearchState, found: Found, query: &Query,
         class: class_name(c),
         reported: if state == SearchState::Live { Reported::of(&c.telemetry()) } else { Reported::default() },
     };
-    match (state, parked_stand(c, now_ms), c.served(), c.motion) {
+    match (state, parked_stand(t, c, now_ms), c.served(), c.motion) {
         (SearchState::Parked, Some(stand), _, _) => {
             (row.lat, row.lon) = stand.anchor;
             row.fix_ms = stand.last_seen_ms;
@@ -1109,15 +1121,15 @@ pub fn search(t: &Tracker, query: &Query, limit: usize, vehicles: bool, now_ms: 
         let live = is_live(c, now_ms);
         // Not live and in a stay that no parked listing holds: one too long silent, or a
         // vehicle's or transmitter's when the request did not ask for those.
-        if !live && (stay_is_stale(c, now_ms) || (c.motion.is_stationary() && !parked_listed(c, vehicles))) {
+        if !live && (stay_unlisted(t, c, now_ms) || (c.motion.is_stationary() && !parked_listed(c, vehicles))) {
             continue;
         }
-        let state = match (live, parked_stand(c, now_ms)) {
+        let state = match (live, parked_stand(t, c, now_ms)) {
             (true, _) => SearchState::Live,
             (false, Some(_)) => SearchState::Parked,
             (false, None) => SearchState::Quiet,
         };
-        if let Some(row) = search_row(c, state, found, query, now_ms) {
+        if let Some(row) = search_row(t, c, state, found, query, now_ms) {
             hits.push(Hit { rank: found.rank(), state, value: c.names.value(found.field), row });
         }
     }
@@ -1187,7 +1199,7 @@ pub fn flight_json(f: &Flight, now_ms: i64) -> Value {
 /// and memory holds where it has got to. A row still marked airborne that memory does not
 /// hold was never closed, and reads as lost.
 fn leg(t: &Tracker, row: FlightRow, now_ms: i64) -> Option<Flight> {
-    let mut f = Flight::from_row(row, now_ms)?;
+    let mut f = Flight::from_row(row, now_ms).filter(|f| !t.withholds(f.started_ms))?;
     match t.flights.latest(f.icao).filter(|held| held.started_ms == f.started_ms) {
         Some(held) => f = held.clone(),
         None if f.status == Status::Airborne => f.status = Status::Lost,
@@ -1239,17 +1251,17 @@ pub fn flight(
 ) -> Option<Value> {
     let f = match row {
         Some(row) => leg(t, row, now_ms)?,
-        None => t.flights.all().find(|f| f.icao == icao && f.started_ms == started_ms)?.clone(),
+        None => t.legs().find(|f| f.icao == icao && f.started_ms == started_ms)?.clone(),
     };
     let to_ms = if f.status == Status::Airborne { i64::MAX } else { f.last_ms };
     let mut points: Vec<(i64, Value)> = Vec::new();
     let mut bridged: Vec<i64> = Vec::new();
-    for s in segments {
+    for s in segments.iter().filter(|s| !t.withholds(s.started_ms)) {
         let (Value::Array(stored), steps) = s.read() else { continue };
         points.extend(stored.into_iter().filter_map(|p| Some((p.get(0)?.as_i64()?, p))));
         bridged.extend(steps);
     }
-    if let Some(seg) = t.craft(icao).and_then(|c| c.segment.as_ref()) {
+    if let Some(seg) = t.craft(icao).and_then(|c| c.segment.as_ref()).filter(|seg| !t.withholds(seg.started_ms)) {
         points.extend(seg.points().into_iter().map(|p| (p.t_ms, json!(p))));
     }
     points.retain(|(at, _)| (f.started_ms..=to_ms).contains(at));
@@ -1302,11 +1314,11 @@ fn on_the_ground_at(airport: AirportId, lat: f64, lon: f64) -> bool {
 /// When an aircraft got to where it is on the ground at `airport`: parked, or else heard
 /// there in the last 180 s. Vehicles and transmitters are left out. This runs for every
 /// aircraft held, so it builds nothing.
-fn on_the_ground_since(c: &Craft, airport: AirportId, now_ms: i64) -> Option<i64> {
+fn on_the_ground_since(t: &Tracker, c: &Craft, airport: AirportId, now_ms: i64) -> Option<i64> {
     if c.class() != Class::Aircraft {
         return None;
     }
-    let (lat, lon, since_ms) = match parked_stand(c, now_ms) {
+    let (lat, lon, since_ms) = match parked_stand(t, c, now_ms) {
         Some(stand) => (stand.anchor.0, stand.anchor.1, stand.since_ms),
         None => c.served().filter(|f| f.ground && is_live(c, now_ms)).map(|f| (f.lat, f.lon, f.at_ms))?,
     };
@@ -1314,7 +1326,7 @@ fn on_the_ground_since(c: &Craft, airport: AirportId, now_ms: i64) -> Option<i64
 }
 
 /// The board's row of an aircraft that `on_the_ground_since` found.
-fn ground_row(c: &Craft, now_ms: i64) -> Option<Value> {
+fn ground_row(t: &Tracker, c: &Craft, now_ms: i64) -> Option<Value> {
     let names = |state: &str| {
         let mut row = Map::new();
         row.insert("icao".into(), json!(c.icao));
@@ -1325,7 +1337,7 @@ fn ground_row(c: &Craft, now_ms: i64) -> Option<Value> {
         row.insert("state".into(), json!(state));
         row
     };
-    if let Some(stand) = parked_stand(c, now_ms) {
+    if let Some(stand) = parked_stand(t, c, now_ms) {
         let mut row = names("parked");
         row.insert("lat".into(), json!(stand.anchor.0));
         row.insert("lon".into(), json!(stand.anchor.1));
@@ -1353,24 +1365,24 @@ fn ground_row(c: &Craft, now_ms: i64) -> Option<Value> {
 /// leg in it has no `destination`, only `predicted`.
 pub fn board(t: &Tracker, airport: AirportId, kind: Option<BoardKind>, limit: usize, now_ms: i64) -> Value {
     let mut arrivals: Vec<&Flight> =
-        t.flights.all().filter(|f| f.dest == Some(airport) && f.status == Status::Landed).collect();
+        t.legs().filter(|f| f.dest == Some(airport) && f.status == Status::Landed).collect();
     arrivals.sort_unstable_by_key(|f| (std::cmp::Reverse(arrived_ms(f)), f.icao));
     let mut inbound: Vec<(Prediction, &Flight)> =
-        t.flights.all().filter_map(|f| Some((f.prediction(now_ms).filter(|p| p.dest == airport)?, f))).collect();
+        t.legs().filter_map(|f| Some((f.prediction(now_ms).filter(|p| p.dest == airport)?, f))).collect();
     // Those with no arrival time last, the nearest of them first.
     inbound.sort_unstable_by_key(|(p, f)| (p.eta_ms.unwrap_or(i64::MAX), (p.remaining_km * 10.0) as i64, f.icao));
     let inbound: Vec<&Flight> = inbound.into_iter().map(|(_, f)| f).collect();
-    let mut departures: Vec<&Flight> = t.flights.all().filter(|f| f.origin == Some(airport)).collect();
+    let mut departures: Vec<&Flight> = t.legs().filter(|f| f.origin == Some(airport)).collect();
     departures.sort_unstable_by_key(|f| (std::cmp::Reverse(left_ms(f)), f.icao));
     let mut ground: Vec<(i64, &Craft)> =
-        t.crafts().filter_map(|c| Some((on_the_ground_since(c, airport, now_ms)?, c))).collect();
+        t.crafts().filter_map(|c| Some((on_the_ground_since(t, c, airport, now_ms)?, c))).collect();
     ground.sort_unstable_by_key(|(since_ms, c)| (std::cmp::Reverse(*since_ms), c.icao));
     // Only the rows listed are built: the rest are counted.
     let ground_rows = |limit: usize| -> Vec<Value> {
         let rows = ground.iter().take(limit).filter_map(|(_, c)| {
-            let mut row = ground_row(c, now_ms)?;
+            let mut row = ground_row(t, c, now_ms)?;
             // The leg that brought it here, when that is its latest.
-            let brought = t.flights.latest(c.icao).filter(|f| f.dest == Some(airport) && f.status == Status::Landed);
+            let brought = t.leg(c.icao).filter(|f| f.dest == Some(airport) && f.status == Status::Landed);
             if let Some(f) = brought {
                 row["flight"] = flight_json(f, now_ms);
             }
@@ -1521,7 +1533,7 @@ pub fn stats(t: &Tracker, now_ms: i64) -> Value {
             airborne += usize::from(!f.ground);
             served_by[f.source.index()] += 1;
         }
-        parked += usize::from(parked_stand(c, now_ms).is_some() && c.class() == Class::Aircraft);
+        parked += usize::from(parked_stand(t, c, now_ms).is_some() && c.class() == Class::Aircraft);
     }
     let feeds: Vec<Value> = SourceId::ALL
         .iter()
@@ -1545,7 +1557,7 @@ pub fn stats(t: &Tracker, now_ms: i64) -> Value {
     let mut in_the_air = 0usize;
     // The legs in the air with a prediction, by `Basis::ALL`.
     let mut predicted = [0usize; 2];
-    for f in t.flights.all() {
+    for f in t.legs() {
         in_the_air += usize::from(f.status == Status::Airborne);
         if let Some(p) = f.prediction(now_ms) {
             predicted[p.basis as usize] += 1;
@@ -2777,6 +2789,95 @@ mod tests {
         // After 12 hours the arrival has left the board.
         sim.t.sweep(down + RECENT_MS + 1);
         assert_eq!(board(&sim.t, lebl, None, 50, down + RECENT_MS + 1)["counts"]["arrivals"], 0);
+    }
+
+    /// `DISABLED_FEEDS` and `PERMITTED_FEEDS` are how an operator keeps to a feed's terms, and
+    /// those cover what the feed gave before, not only the calls to come.
+    #[test]
+    fn what_a_feed_gave_is_not_served_once_it_is_switched_off_and_is_served_again_when_it_is_back() {
+        // adsb.fi alone heard the flight to Barcelona and the aircraft park there.
+        let (mut sim, down) = flown();
+        let parked_at = down + 4 * MIN;
+        sim.feed(fix(parked_at, BARCELONA, None, 0.0));
+        sim.silence(parked_at, parked_at + 5 * MIN);
+        let now = parked_at + 5 * MIN;
+        let lebl = airports::find("LEBL").unwrap();
+        let segments = stored_segments(&sim);
+        let row = sim.flight_rows().last().unwrap().clone();
+        let stay = open_stay(ICAO.0, BARCELONA.0, BARCELONA.1, true, down + 3 * MIN, parked_at);
+        let query = Query::parse("4ca6fb").unwrap();
+        // What each route that serves a position, a track or a leg lists.
+        let served = |t: &Tracker, now: i64| -> Vec<usize> {
+            let len = |v: &Value| v.as_array().map_or(0, Vec::len);
+            let one = one(t, ICAO, std::slice::from_ref(&stay), now).unwrap();
+            let history = history(t, ICAO, T0, now, std::slice::from_ref(&stay), &segments);
+            let board = board(t, lebl, None, 50, now);
+            vec![
+                len(&v2_point(t, BARCELONA.0, BARCELONA.1, 50.0, false, now)["ac"]),
+                len(&stationary(t, &[WORLD], false, now)["stays"]),
+                len(&search(t, &query, 10, false, now)["results"]),
+                len(&one["stays"]) + usize::from(!one["motion"].is_null()) + len(&one["sources"]),
+                len(&history["stays"]) + len(&history["segments"]),
+                len(&aircraft_flights(t, ICAO, vec![row.clone()], now)["flights"]),
+                flight(t, ICAO, T0, Some(row.clone()), &segments, now).map_or(0, |f| len(&f["points"])),
+                usize::from(flight(t, ICAO, T0, None, &[], now).is_some()),
+                len(&board["arrivals"]) + len(&board["ground"]),
+                stats(t, now)["parked"].as_u64().unwrap() as usize,
+            ]
+        };
+        let before = served(&sim.t, now);
+        assert!(before.iter().all(|n| *n > 0), "{before:?}");
+        assert!(!sim.t.withholds(T0));
+
+        // The default: adsb.fi and OpenSky are not permitted. Nothing of the flight is served.
+        sim.t.bar(feeds::switches(None, None).off);
+        assert_eq!(served(&sim.t, now), vec![0; before.len()]);
+        assert!(sim.t.withholds(T0) && sim.t.withholds(parked_at + 61_000) && !sim.t.withholds(parked_at + 61_001));
+        assert_eq!(aircraft(&sim.t, &[WORLD], now)["count"], 0);
+
+        // adsb.lol hears the aircraft fly back an hour later. That leg is served, the old one
+        // still is not, and the aircraft is live from adsb.lol's fix.
+        let off = down + 60 * MIN;
+        for i in 1..5 {
+            let mut f = fix(off + i * MIN, (BARCELONA.0 + i as f64 * 0.1, BARCELONA.1), Some(i as i32 * 2_000), 300.0);
+            f.fix.source = SourceId::AdsbLol;
+            sim.feed(f);
+        }
+        let later = off + 5 * MIN;
+        let live = aircraft(&sim.t, &[WORLD], later);
+        assert_eq!((&live["count"], &live["aircraft"][0]["src"]), (&json!(1), &json!("adsb.lol")));
+        let rows: Vec<FlightRow> = sim.flight_rows().cloned().collect();
+        let listed = aircraft_flights(&sim.t, ICAO, rows.clone(), later);
+        let firsts: Vec<i64> =
+            listed["flights"].as_array().unwrap().iter().map(|f| f["first_seen_ms"].as_i64().unwrap()).collect();
+        assert!(!firsts.is_empty() && firsts.iter().all(|at| *at > parked_at + 61_000), "{firsts:?}");
+        assert_eq!(board(&sim.t, lebl, None, 50, later)["counts"]["arrivals"], 0);
+
+        // A fix of a switched-off feed that still arrives is not served either.
+        sim.feed(fix(later, BARCELONA, Some(9_000), 300.0));
+        assert_eq!(aircraft(&sim.t, &[WORLD], later + 1_000)["aircraft"][0]["src"], "adsb.lol");
+
+        // Permitted again: nothing was deleted, so the first leg and its track are back.
+        sim.t.bar(feeds::switches(None, Some("adsb.fi,opensky")).off);
+        let back = aircraft_flights(&sim.t, ICAO, rows, later + 2_000);
+        assert!(ids(&back["flights"]).contains(&format!("4ca6fb-{T0}").as_str()));
+        assert!(flight(&sim.t, ICAO, T0, Some(row.clone()), &segments, later + 2_000).is_some());
+
+        // After a restart the tracker knows a feed's last hour, not its last fix: what began
+        // up to the end of that hour is withheld, and never anything later than now.
+        let hour = parked_at - parked_at.rem_euclid(3_600_000);
+        let mut t = Tracker::new();
+        t.restore_feed_last(&[(SourceId::AdsbFi, hour)], later);
+        t.bar(feeds::switches(None, None).off);
+        assert!(t.withholds(parked_at) && t.withholds(hour + 3_600_000) && !t.withholds(hour + 3_661_000));
+        let mut t = Tracker::new();
+        t.restore_feed_last(&[(SourceId::AdsbFi, hour)], hour + 60_000);
+        t.bar(feeds::switches(None, None).off);
+        assert!(t.withholds(hour + 120_000) && !t.withholds(hour + 121_000));
+        // A feed that never gave a fix withholds nothing.
+        let mut t = Tracker::new();
+        t.bar([true; SourceId::COUNT]);
+        assert!(!t.withholds(0));
     }
 
     const JFK: (f64, f64) = (40.6394, -73.7793);

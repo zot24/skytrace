@@ -488,6 +488,12 @@ pub struct Tracker {
     pub sched: Scheduler,
     aim: Aim,
     pub flights: Flights,
+    /// Per feed, when a fix of it was last taken in, or 0 when none was. After a restart it
+    /// is the end of the last hour `source_hours` counted a fix of it in, or the start if
+    /// that is earlier.
+    feed_last_ms: [i64; SourceId::COUNT],
+    /// The feeds that are switched off: `Config::disabled`. What they gave is not served.
+    barred: [bool; SourceId::COUNT],
 }
 
 impl Default for Tracker {
@@ -505,15 +511,71 @@ impl Tracker {
             sched: Scheduler::default(),
             aim: Aim::default(),
             flights: Flights::default(),
+            feed_last_ms: [0; SourceId::COUNT],
+            barred: [false; SourceId::COUNT],
         }
+    }
+
+    /// Says which feeds are switched off. Their fixes leave memory at once, so no aircraft
+    /// is served from one, and what was stored while they ran is withheld: see `withholds`.
+    pub fn bar(&mut self, barred: [bool; SourceId::COUNT]) {
+        if barred == self.barred {
+            return;
+        }
+        self.barred = barred;
+        for c in self.crafts.values_mut() {
+            c.latest.retain(|source| !barred[source.index()]);
+            if c.decision.as_ref().is_some_and(|d| barred[d.fix.source.index()]) {
+                c.decision = None;
+            }
+        }
+    }
+
+    /// Puts back when each feed last gave a fix: `rows` are `(source, hour_ms)`, the last
+    /// hour `source_hours` counted a fix of that feed in.
+    pub fn restore_feed_last(&mut self, rows: &[(SourceId, i64)], now_ms: i64) {
+        for &(source, hour_ms) in rows {
+            let last = (hour_ms + HOUR_MS).min(now_ms);
+            self.feed_last_ms[source.index()] = self.feed_last_ms[source.index()].max(last);
+        }
+    }
+
+    /// True for a stay, a track segment or a leg that began at `began_ms` and may hold a
+    /// position of a feed that is switched off now. No route serves it. Nothing is deleted:
+    /// it is served again once the feed is permitted again.
+    ///
+    /// A stored row does not say which feeds it came from, since one served fix is chosen
+    /// from all of them. So every row that began before a switched-off feed's last fix could
+    /// no longer be fused, `fuse::MAX_AGE_MS` after it came in, is withheld.
+    pub fn withholds(&self, began_ms: i64) -> bool {
+        self.withheld_to_ms().is_some_and(|to_ms| began_ms <= to_ms)
+    }
+
+    /// What began up to this time is withheld, or `None` when nothing is. See `withholds`.
+    pub fn withheld_to_ms(&self) -> Option<i64> {
+        let last = |s: SourceId| Some(self.feed_last_ms[s.index()]).filter(|at| self.barred[s.index()] && *at > 0);
+        SourceId::ALL.into_iter().filter_map(last).max().map(|at| at + fuse::MAX_AGE_MS)
+    }
+
+    /// The legs held that may be served, in no order.
+    pub fn legs(&self) -> impl Iterator<Item = &flight::Flight> {
+        self.flights.all().filter(|f| !self.withholds(f.started_ms))
+    }
+
+    /// The latest leg of an aircraft, when it is held and may be served.
+    pub fn leg(&self, icao: Icao) -> Option<&flight::Flight> {
+        self.flights.latest(icao).filter(|f| !self.withholds(f.started_ms))
     }
 
     /// Starts a tick. Returns the sources of its calls, in order.
     pub fn claim(&mut self, now_ms: i64, cfg: &Config) -> Vec<SourceId> {
         self.aim.start_tick();
+        self.bar(cfg.disabled);
         let slots = self.sched.claim(now_ms, cfg);
-        let off = |lead: SourceId| self.sched.sources[lead.index()].off;
-        self.aim.set_alone(SourceId::ALL.map(|s| feeds::spec(s).follows.is_some_and(off)));
+        // A follower is alone in a tick its lead makes no call in: switched off, or waiting
+        // out a failure. Either way nothing explores for it.
+        let absent = |lead: SourceId| !slots.contains(&lead);
+        self.aim.set_alone(SourceId::ALL.map(|s| feeds::spec(s).follows.is_some_and(absent)));
         slots
     }
 
@@ -589,6 +651,10 @@ impl Tracker {
             if fix.at_ms < now_ms - fuse::MAX_AGE_MS || fix.at_ms > now_ms + MAX_FUTURE_MS {
                 continue;
             }
+            // A feed that is switched off gets no calls, so this is a reply that was on its way.
+            if self.barred[fix.source.index()] {
+                continue;
+            }
             let craft = self.crafts.entry(fix.icao).or_insert_with(|| Box::new(Craft::new(fix.icao)));
             if !craft.latest.put(fix) {
                 continue;
@@ -607,6 +673,7 @@ impl Tracker {
             if craft.category.is_none() {
                 craft.category = category;
             }
+            self.feed_last_ms[fix.source.index()] = self.feed_last_ms[fix.source.index()].max(now_ms);
             let h = self.stats.get(fix.source, now_ms);
             h.fixes += 1;
             h.age.add((now_ms - fix.at_ms).max(0) as f32 / 1000.0);

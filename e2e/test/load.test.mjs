@@ -13,7 +13,7 @@ const T0 = Date.UTC(2026, 10, 10, 12, 0, 0);
 const COUNT = 20_000;
 const TICKS = 6;
 const dir = mkdtempSync(path.join(tmpdir(), 'skytrace-e2e-load-'));
-const backend = new Backend({ bundle: 'replay', dir, vars: { SKYTRACE_REPLAY: '1', SKYTRACE_REPLAY_START_MS: String(T0 - 5000) } });
+const backend = new Backend({ bundle: 'replay', dir, vars: { SKYTRACE_REPLAY: '1', SKYTRACE_REPLAY_START_MS: String(T0 - 5000), PERMITTED_FEEDS: 'adsb.fi,opensky' } });
 
 // Three in four fly, spread over the inhabited latitudes. The rest stand or taxi on the ground.
 const rand = random(20_000);

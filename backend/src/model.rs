@@ -169,6 +169,11 @@ impl Latest {
         self.0.iter()
     }
 
+    /// Drops the fixes of the feeds `keep` refuses.
+    pub fn retain(&mut self, keep: impl Fn(SourceId) -> bool) {
+        self.0.retain(|f| keep(f.source));
+    }
+
     /// The bytes held on the heap.
     pub fn heap_bytes(&self) -> usize {
         self.0.capacity() * size_of::<Fix>()

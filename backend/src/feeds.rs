@@ -34,6 +34,15 @@ const RATE_STOP_PERCENT: u64 = 2;
 /// spends, in percent: 480 of 500, one call every 180 s.
 pub const ADSBLOL_DAILY: u64 = 500;
 const DAILY_SPEND_PERCENT: u64 = 96;
+/// adsb.lol's feeder tier allows 2 GB a day beside its 7,200 requests. Its page does not say
+/// whether that counts the reply as sent or as read, so the reply is counted as read, the
+/// larger, and adsb.lol gets no call for the rest of 24 hours once 96% of it is used.
+const ADSBLOL_BYTES_DAY: u64 = 2_000_000_000 / 100 * DAILY_SPEND_PERCENT;
+/// A follower's call that takes longer than this ends the follower's round for the tick,
+/// while its lead still has calls to make. The lead's calls are 1.1 s apart and the tick
+/// has 53 s for 44 of them, so every second a follower takes beyond that gap is a lead call
+/// dropped at the end of the tick.
+pub const FOLLOWER_SLOW_MS: i64 = 2_500;
 /// The most adsb.lol calls in one tick, whatever the quota, so a tick still ends in a minute.
 const ADSBLOL_MAX_CALLS: u64 = 12;
 const TICKS_PER_DAY: u64 = 1_440;
@@ -813,28 +822,71 @@ pub struct Config {
     pub opensky_every_s: Option<i64>,
     /// `FLYITALY_API_KEY` is set. FlyItalyADSB gets no calls without it.
     pub flyitaly_key: bool,
-    /// The feeds `DISABLED_FEEDS` names, by `SourceId::index()`. They get no calls, so nothing
-    /// of theirs is fused or served.
+    /// The feeds that are switched off, by `SourceId::index()`: `Switches::off`. They get no
+    /// calls, so nothing of theirs is fused, and what they gave before is withheld.
     pub disabled: [bool; SourceId::COUNT],
     /// `ADSBLOL_DAILY`, when set: adsb.lol's requests a day. It wins over what the replies report.
     pub adsblol_daily: Option<u64>,
 }
 
-/// Reads `DISABLED_FEEDS`: feed names separated by commas or spaces, such as `adsb.fi,opensky`.
-/// Case and punctuation are ignored, so `ADSBFI` names adsb.fi. Returns the flags by
-/// `SourceId::index()` and the names that are no feed's, for the log: a misspelt name must not
-/// pass for a feed switched off.
+/// The feeds whose published terms do not let a public backend pass their data on: OpenSky's
+/// forbid making it available to others, and adsb.fi's allow personal use only. They get no
+/// calls unless `PERMITTED_FEEDS` names them. See "What each provider allows" in README.md.
+pub const NEEDS_PERMISSION: [SourceId; 2] = [SourceId::OpenSky, SourceId::AdsbFi];
+
+/// What each feed is called in `DISABLED_FEEDS` and `PERMITTED_FEEDS`, without case and
+/// punctuation: its name here, its provider's name, and its host.
+const FEED_NAMES: [(SourceId, &[&str]); SourceId::COUNT] = [
+    (SourceId::OpenSky, &["opensky", "openskynetwork", "openskynetworkorg", "theopenskynetwork"]),
+    (SourceId::AdsbFi, &["adsbfi", "opendataadsbfi"]),
+    (SourceId::AdsbLol, &["adsblol", "apiadsblol"]),
+    (SourceId::FlyItaly, &["flyitaly", "flyitalyadsb", "flyitalyadsbcom", "apiflyitalyadsbcom", "fia"]),
+];
+
+/// Reads a list of feed names, such as `adsb.fi,opensky`. Anything but a letter, a digit, a
+/// dot, a hyphen or an underscore separates two names, and case and those three are ignored
+/// inside one, so `ADSBFI`, `adsb-fi` and `FlyItalyADSB` each name their feed. Returns the
+/// flags by `SourceId::index()` and the names that are no feed's.
 pub fn disabled_feeds(value: &str) -> ([bool; SourceId::COUNT], Vec<String>) {
     let plain = |s: &str| s.chars().filter(char::is_ascii_alphanumeric).collect::<String>().to_ascii_lowercase();
-    let mut off = [false; SourceId::COUNT];
+    let mut named = [false; SourceId::COUNT];
     let mut unknown = Vec::new();
-    for name in value.split([',', ' ', ';', '\n', '\t']).filter(|n| !n.trim().is_empty()) {
-        match SourceId::ALL.into_iter().find(|id| plain(id.name()) == plain(name)) {
-            Some(id) => off[id.index()] = true,
-            None => unknown.push(name.trim().to_string()),
+    let separates = |c: char| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'));
+    for name in value.split(separates).filter(|n| !plain(n).is_empty()) {
+        match FEED_NAMES.iter().find(|(_, names)| names.contains(&plain(name).as_str())) {
+            Some((id, _)) => named[id.index()] = true,
+            None => unknown.push(name.to_string()),
         }
     }
-    (off, unknown)
+    (named, unknown)
+}
+
+/// Which feeds get no calls, by `DISABLED_FEEDS` and `PERMITTED_FEEDS`.
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct Switches {
+    /// By `SourceId::index()`.
+    pub off: [bool; SourceId::COUNT],
+    /// The names in either variable that are no feed's.
+    pub unknown: Vec<String>,
+    /// The feeds that are off only because `PERMITTED_FEEDS` does not name them.
+    pub unpermitted: Vec<SourceId>,
+}
+
+/// Reads both switches. A feed is off when `DISABLED_FEEDS` names it, or when it is one of
+/// `NEEDS_PERMISSION` and `PERMITTED_FEEDS` does not name it.
+///
+/// Both fail towards off, since they are how an operator keeps to a provider's terms. A name
+/// in `DISABLED_FEEDS` that is no feed's switches every feed off: whichever feed was meant is
+/// then off, and a backend with no aircraft is noticed where one that still polls the feed
+/// is not. A name in `PERMITTED_FEEDS` that is no feed's permits nothing.
+pub fn switches(disabled: Option<&str>, permitted: Option<&str>) -> Switches {
+    let (named_off, mut unknown) = disabled.map(disabled_feeds).unwrap_or_default();
+    let (allowed, unknown_allowed) = permitted.map(disabled_feeds).unwrap_or_default();
+    let unpermitted: Vec<SourceId> =
+        NEEDS_PERMISSION.into_iter().filter(|s| !allowed[s.index()] && !named_off[s.index()]).collect();
+    let off = SourceId::ALL.map(|s| !unknown.is_empty() || named_off[s.index()] || unpermitted.contains(&s));
+    unknown.extend(unknown_allowed);
+    Switches { off, unknown, unpermitted }
 }
 
 /// A round of adsb.lol for a quota of `daily` requests a day, as `(every_ms, calls)`. It spends
@@ -874,6 +926,13 @@ pub fn every_ms(spec: &SourceSpec, cfg: &Config) -> i64 {
 /// `calls` calls, so the follower's calls fall evenly between the lead's.
 fn spread(i: usize, calls: usize, lead_calls: usize) -> usize {
     (((i as f64 + 0.5) * lead_calls as f64 / calls as f64).round() as usize).min(lead_calls)
+}
+
+/// True when a call of `source` that took `took_ms` should be its last of the tick: it
+/// answered, but so slowly that more such calls would cost its lead's. Nothing is recorded
+/// as a failure and nothing backs off: the next tick tries again.
+pub fn too_slow(source: SourceId, took_ms: i64, lead_has_calls_left: bool) -> bool {
+    spec(source).follows.is_some() && lead_has_calls_left && took_ms > FOLLOWER_SLOW_MS
 }
 
 /// `prior_failures` counts the consecutive failures before this one, so the first
@@ -917,6 +976,10 @@ pub struct SourceSchedule {
     pub quota_left: Option<u64>,
     /// The feed is switched off, or lacks its key, as of the last tick.
     pub off: bool,
+    /// The bytes of the replies read since `bytes_from_ms`, which is at most 24 hours ago.
+    /// Memory only, so a restart counts from nothing.
+    pub bytes_day: u64,
+    pub bytes_from_ms: i64,
 }
 
 /// What a reply said of the feed's quotas.
@@ -926,6 +989,8 @@ pub struct Usage {
     pub month: Option<(u64, u64)>,
     /// The rate windows, as adsb.lol reports them.
     pub rate: Option<RateLimit>,
+    /// The length of the reply's body as read.
+    pub bytes: u64,
 }
 
 /// What a reply's `x-ratelimit-*` headers say, as adsb.lol sends them.
@@ -1046,7 +1111,24 @@ impl Scheduler {
     pub fn note_usage(&mut self, source: SourceId, now_ms: i64, usage: &Usage) -> bool {
         let month = usage.month.is_some_and(|(used, quota)| self.note_quota(source, now_ms, used, quota));
         let rate = usage.rate.is_some_and(|rate| self.note_rate(source, now_ms, &rate));
-        month || rate
+        let bytes = self.note_bytes(source, now_ms, usage.bytes);
+        month || rate || bytes
+    }
+
+    /// Counts the bytes of a reply into the feed's 24 hours. Returns true when the feed has
+    /// a daily allowance of bytes and this reply used it up. The source then makes no more
+    /// calls until the 24 hours are over.
+    pub fn note_bytes(&mut self, source: SourceId, now_ms: i64, bytes: u64) -> bool {
+        let st = &mut self.sources[source.index()];
+        if now_ms - st.bytes_from_ms >= DAY_MS {
+            (st.bytes_day, st.bytes_from_ms) = (0, now_ms);
+        }
+        st.bytes_day = st.bytes_day.saturating_add(bytes);
+        let spent = source == SourceId::AdsbLol && st.bytes_day >= ADSBLOL_BYTES_DAY;
+        if spent {
+            st.next_due_ms = st.next_due_ms.max(st.bytes_from_ms + DAY_MS);
+        }
+        spent
     }
 
     /// Records what a reply said of the feed's rate windows. Returns true when 2% or less of
@@ -1643,17 +1725,52 @@ mod tests {
         assert_eq!(off("adsb.fi"), ("adsb.fi".into(), String::new()));
         assert_eq!(off(" ADSBFI , OpenSky "), ("opensky+adsb.fi".into(), String::new()));
         assert_eq!(off("adsb-fi adsb_lol;flyitaly"), ("adsb.fi+adsb.lol+flyitaly".into(), String::new()));
-        // A name that is no feed's is reported and switches nothing off.
+        // A name that is no feed's is reported.
         assert_eq!(off("adsb.fy,opensky"), ("opensky".into(), "adsb.fy".into()));
         assert_eq!(off("true"), (String::new(), "true".into()));
+        // The names the providers and this README use, and every way to separate two.
+        assert_eq!(off("FlyItalyADSB"), ("flyitaly".into(), String::new()));
+        assert_eq!(off("opensky-network, flyitalyadsb.com"), ("opensky+flyitaly".into(), String::new()));
+        for list in
+            ["adsb.fi/opensky", "adsb.fi|opensky", "adsb.fi+opensky", "[\"adsb.fi\",\"opensky\"]", "adsb.fi\r\nopensky"]
+        {
+            assert_eq!(off(list), ("opensky+adsb.fi".into(), String::new()), "{list}");
+        }
+    }
+
+    #[test]
+    fn the_switches_fail_towards_off() {
+        let off = |disabled: Option<&str>, permitted: Option<&str>| {
+            let s = switches(disabled, permitted);
+            let names: Vec<&str> =
+                SourceId::ALL.into_iter().filter(|id| s.off[id.index()]).map(SourceId::name).collect();
+            (names.join("+"), s.unknown.join("+"), s.unpermitted.len())
+        };
+        // Unset, the two feeds whose terms do not allow a public backend get no calls.
+        assert_eq!(off(None, None), ("opensky+adsb.fi".into(), String::new(), 2));
+        assert_eq!(off(None, Some("adsb.fi")), ("opensky".into(), String::new(), 1));
+        assert_eq!(off(None, Some("adsb.fi, OpenSky")), (String::new(), String::new(), 0));
+        // Disabled wins over permitted, and the other two need no permission.
+        assert_eq!(off(Some("adsb.fi"), Some("adsb.fi,opensky")), ("adsb.fi".into(), String::new(), 0));
+        assert_eq!(off(Some("adsb.lol"), Some("adsb.fi,opensky")), ("adsb.lol".into(), String::new(), 0));
+        // A name that is no feed's: every feed is off, since the one that was meant must be.
+        let all = "opensky+adsb.fi+adsb.lol+flyitaly";
+        assert_eq!(off(Some("adsb.fy"), Some("adsb.fi,opensky")), (all.into(), "adsb.fy".into(), 0));
+        assert_eq!(off(Some("adsbfiopensky"), Some("adsb.fi,opensky")), (all.into(), "adsbfiopensky".into(), 0));
+        // And one in the permissions permits nothing.
+        assert_eq!(off(None, Some("adsb.fy,opensky")), ("adsb.fi".into(), "adsb.fy".into(), 1));
+        assert_eq!(off(None, Some("all")), ("opensky+adsb.fi".into(), "all".into(), 2));
+        // The default takes both out of a tick.
+        let cfg = Config { disabled: switches(None, None).off, flyitaly_key: true, ..Config::default() };
+        assert_eq!(plan(&Scheduler::default().claim(1_000_000_000, &cfg)), "lyyyyyy");
     }
 
     #[test]
     fn a_switched_off_feed_gets_no_calls_and_its_followers_run_alone() {
         let t0 = 1_000_000_000;
         let keyed = Config { flyitaly_key: true, opensky_every_s: Some(120), ..Config::default() };
-        // The default: nothing is off.
-        assert_eq!(Config::default().disabled, [false; SourceId::COUNT]);
+        // With every feed permitted, nothing is off.
+        assert_eq!(switches(None, Some("opensky,adsb.fi")).off, Config::default().disabled);
         let mut s = Scheduler::default();
         assert_eq!(plan(&s.claim(t0, &keyed)).matches('f').count(), 44);
         assert!(s.sources.iter().all(|st| !st.off));
@@ -1673,6 +1790,53 @@ mod tests {
         // Switched on again, adsb.fi leads at once.
         assert_eq!(plan(&s.claim(t0 + 240_000, &keyed)).matches('f').count(), 44);
         assert!(!s.sources[SourceId::AdsbFi.index()].off);
+    }
+
+    #[test]
+    fn adsb_lol_stops_for_the_day_once_its_replies_reach_the_bytes_it_allows() {
+        let t0 = 1_800_000_000_000;
+        let cfg =
+            Config { adsblol_daily: Some(7_200), disabled: switches(None, Some("adsb.fi")).off, ..Config::default() };
+        let mut s = Scheduler::default();
+        let lol = SourceId::AdsbLol;
+        // A feeder's 4 calls a tick, each answered with 500 KB: 2.88 GB in a day of 5,760 calls.
+        let reply = Usage { bytes: 500_000, ..Usage::default() };
+        let mut calls = 0;
+        let mut stopped_at = None;
+        for tick in 0..1_440 {
+            let now = t0 + tick * 60_000;
+            for _ in s.claim(now, &cfg).into_iter().filter(|id| *id == lol) {
+                calls += 1;
+                if s.note_usage(lol, now, &reply) {
+                    stopped_at.get_or_insert(tick);
+                    break;
+                }
+            }
+        }
+        // 1.92 GB is 3,840 replies, the 960th tick. Nothing more is asked until the day is over.
+        assert_eq!((calls, stopped_at), (3_840, Some(959)));
+        assert_eq!(s.sources[lol.index()].bytes_day, 1_920_000_000);
+        assert_eq!(s.sources[lol.index()].next_due_ms, t0 + DAY_MS);
+        assert!(s.claim(t0 + DAY_MS, &cfg).contains(&lol));
+        assert!(!s.note_usage(lol, t0 + DAY_MS, &reply), "a new day counts from nothing");
+        // Only adsb.lol has such an allowance.
+        assert!(!s.note_usage(SourceId::AdsbFi, t0, &Usage { bytes: u64::MAX, ..Usage::default() }));
+    }
+
+    #[test]
+    fn a_slow_follower_stops_for_the_tick_while_its_lead_has_calls_left() {
+        // adsb.lol answers in 4 s, with 200: no failure, and no backoff.
+        assert!(too_slow(SourceId::AdsbLol, 4_000, true));
+        assert!(too_slow(SourceId::FlyItaly, 9_000, true));
+        assert!(!too_slow(SourceId::AdsbLol, 2_500, true), "a reply within the allowance");
+        // With no lead call left to delay, a slow reply costs nothing.
+        assert!(!too_slow(SourceId::AdsbLol, 9_000, false));
+        // The lead itself and OpenSky are never stopped for it.
+        assert!(!too_slow(SourceId::AdsbFi, 9_000, true) && !too_slow(SourceId::OpenSky, 9_000, true));
+        // 12 adsb.lol calls at 4 s would take 48 s of the tick's 53. One takes 4.
+        let cfg = Config { adsblol_daily: Some(20_000), ..Config::default() };
+        let slots = Scheduler::default().claim(1_800_000_000_000, &cfg);
+        assert_eq!(slots.iter().filter(|s| **s == SourceId::AdsbLol).count(), 12);
     }
 
     #[test]
@@ -1697,7 +1861,7 @@ mod tests {
         // The reply names a feeder's daily window, so the next rounds make 4 calls a tick,
         // after adsb.fi's calls 6, 17, 28 and 39.
         let rate = rate_limit(Some("600, 600;w=300, 7200;w=86400"), Some("599"), Some("12")).unwrap();
-        assert!(!s.note_usage(lol, t0, &Usage { month: None, rate: Some(rate) }));
+        assert!(!s.note_usage(lol, t0, &Usage { month: None, rate: Some(rate), bytes: 0 }));
         assert_eq!(s.sources[lol.index()].quota_day, Some(7_200));
         let f = |n: usize| "f".repeat(n);
         let four = format!("{}l{}l{}l{}l{}", f(6), f(11), f(11), f(11), f(5));

@@ -39,7 +39,7 @@ const fleet = [
 ];
 
 const dir = mkdtempSync(path.join(tmpdir(), 'skytrace-e2e-predict-'));
-const backend = new Backend({ bundle: 'replay', dir, vars: { SKYTRACE_REPLAY: '1', SKYTRACE_REPLAY_START_MS: String(T0 - 5000) } });
+const backend = new Backend({ bundle: 'replay', dir, vars: { SKYTRACE_REPLAY: '1', SKYTRACE_REPLAY_START_MS: String(T0 - 5000), PERMITTED_FEEDS: 'adsb.fi,opensky' } });
 const written = { rows: 0, routes: 0, ticks: 0 };
 
 /** Runs one tick a minute from `from` to `to`, both included, each with that minute's replies. */

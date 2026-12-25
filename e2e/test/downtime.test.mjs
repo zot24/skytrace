@@ -26,7 +26,7 @@ const fleet = [
 ];
 
 const dir = mkdtempSync(path.join(tmpdir(), 'skytrace-e2e-down-'));
-const backend = new Backend({ bundle: 'replay', dir, vars: { SKYTRACE_REPLAY: '1', SKYTRACE_REPLAY_START_MS: String(T0 - 5000) } });
+const backend = new Backend({ bundle: 'replay', dir, vars: { SKYTRACE_REPLAY: '1', SKYTRACE_REPLAY_START_MS: String(T0 - 5000), PERMITTED_FEEDS: 'adsb.fi,opensky' } });
 const at = (m) => T0 + m * MIN + 600;
 const legs = async (icao) => (await backend.get(`/v1/aircraft/${icao}/flights`)).flights;
 const near = (actual, expected, slack, what) => assert.ok(Math.abs(actual - expected) <= slack, `${what}: ${actual}, expected ${expected} ± ${slack}`);

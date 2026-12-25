@@ -45,6 +45,10 @@ const MAX_ACTIVE: usize = 256;
 /// of its area.
 const COVER_SLACK_KM: f64 = 50.0;
 
+/// A call for a watched place is centred to the nearest half degree, 55 km, not on the
+/// point requested. See `view_centre`.
+const VIEW_CENTRE_DEG: f64 = 0.5;
+
 /// A circle on the Earth's surface.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Circle {
@@ -76,7 +80,7 @@ impl Circle {
     }
 }
 
-/// A follower whose lead is switched off explores on every this many of its calls.
+/// A follower whose lead makes no call in a tick explores on every this many of its calls.
 const ALONE_EXPLORE_EVERY: usize = 5;
 
 /// A place someone is watching now: the circle of a map request that arrived in the last
@@ -144,7 +148,7 @@ pub struct Aim {
     views: VecDeque<(i64, Bbox)>,
     /// The places watched now, in the order first requested. At most `MAX_ACTIVE`.
     active: Vec<ActiveView>,
-    /// Per source, whether it is a follower whose lead is switched off.
+    /// Per source, whether it is a follower whose lead makes no call in this tick.
     alone: [bool; SourceId::COUNT],
     /// Per source, the calls aimed by demand since it last explored.
     since_explore: [usize; SourceId::COUNT],
@@ -178,9 +182,10 @@ impl Aim {
         self.followed = [0; SourceId::COUNT];
     }
 
-    /// Says which followers have their lead switched off. Nothing explores for them then, so
-    /// every `ALONE_EXPLORE_EVERY`th of their calls does: demand only goes back to aircraft
-    /// some feed already reported.
+    /// Says which followers have a lead that makes no call in this tick: it is switched off,
+    /// or it failed and waits. Nothing explores for them then, so every
+    /// `ALONE_EXPLORE_EVERY`th of their calls does: demand only goes back to aircraft some
+    /// feed already reported.
     pub fn set_alone(&mut self, alone: [bool; SourceId::COUNT]) {
         self.alone = alone;
     }
@@ -255,7 +260,7 @@ impl Aim {
         let spec = feeds::spec(source);
         let Coverage::Circles { radius_km } = spec.coverage else { return None };
         let centre = if let Some(view) = self.due_view(source, now_ms) {
-            (view.lat, view.lon)
+            view_centre(&view)
         } else if let Some(centre) = self.follow(source) {
             centre
         } else {
@@ -383,6 +388,15 @@ impl Aim {
         demand.iter_mut().zip(views).for_each(|(d, v)| *d *= 1.0 + v);
         demand
     }
+}
+
+/// Where a call for a watched place is centred: the place's centre to the nearest
+/// `VIEW_CENTRE_DEG`. The centre goes to a third party in the request's address and into the
+/// tick's log, and the point someone asked for can be where they stand. The call still
+/// covers the place: the centre moves 39 km at most, within `COVER_SLACK_KM`.
+fn view_centre(view: &Circle) -> (f64, f64) {
+    let snap = |v: f64| (v / VIEW_CENTRE_DEG).round() * VIEW_CENTRE_DEG;
+    (snap(view.lat).clamp(-90.0, 90.0), snap(view.lon))
 }
 
 /// The centre of the cell whose circle covers the most demand. Ties go to the lower cell.
@@ -888,6 +902,28 @@ mod tests {
         assert_eq!(hits, want);
     }
 
+    /// The point of a request can be where someone stands, and a call's centre goes to the
+    /// feed in the request's address and into the tick's log.
+    #[test]
+    fn a_call_for_a_watched_place_is_not_centred_on_the_point_requested() {
+        let munich = Circle { lat: 48.137154, lon: 11.576124, radius_km: 37.0 };
+        for source in [SourceId::AdsbFi, SourceId::AdsbLol, SourceId::FlyItaly] {
+            let mut aim = Aim::default();
+            aim.start_tick();
+            watch(&mut aim, munich, T0);
+            let centres: Vec<(f64, f64)> = (0..4).map(|k| call_at(&mut aim, source, T0 + k * 1_100)).collect();
+            assert!(centres.contains(&(48.0, 11.5)), "{source:?}: {centres:?}");
+            assert!(centres.iter().all(|c| great_circle_km(*c, at(munich)) > 10.0), "{source:?}: {centres:?}");
+            // The call covers the place all the same: it is not due again at once.
+            let view = aim.active_views(T0 + 5_000).next().unwrap();
+            assert!(view.polled_ms > T0 - 1, "{source:?}");
+        }
+        // The widest view a call can serve is still covered from the nearest half degree.
+        let wide = Circle { lat: 48.24, lon: 11.74, radius_km: 463.0 };
+        assert!(covers(view_centre(&wide), 463.0, &wide));
+        assert_eq!(view_centre(&Circle { lat: 89.9, lon: -179.9, radius_km: 10.0 }), (90.0, -180.0));
+    }
+
     #[test]
     fn the_watched_place_covered_longest_ago_goes_first() {
         let mut aim = Aim::default();
@@ -1105,8 +1141,9 @@ mod tests {
         }
         assert_eq!(followed, 7, "adsb.lol's call and FlyItalyADSB's six");
 
-        // adsb.fi backs off for an hour. The followers aim by their own demand: each call
-        // goes to a different place with traffic.
+        // adsb.fi fails and backs off for an hour. The followers aim by their own demand: each
+        // call goes to a different place with traffic. Every fifth explores a seed instead, as
+        // when adsb.fi is switched off, since nothing else finds traffic no feed has reported.
         sim.tracker.sched.sources[SourceId::AdsbFi.index()].next_due_ms = T0 + 60 * MIN;
         let before = sim.calls.len();
         for _ in 0..3 {
@@ -1122,9 +1159,13 @@ mod tests {
             assert!(centres.iter().enumerate().all(|(i, c)| !centres[..i].contains(c)), "{centres:?}");
             for (_, call) in tick {
                 let c = call.centre.unwrap();
-                assert!(places.iter().any(|&p| great_circle_km(c, p) <= radius_km(call.source)), "{c:?}");
+                let by_demand = places.iter().any(|&p| great_circle_km(c, p) <= radius_km(call.source));
+                assert!(by_demand || TILES.contains(&c), "{c:?}");
             }
         }
+        let explored: Vec<(f64, f64)> =
+            alone.iter().filter_map(|(_, c)| c.centre).filter(|c| TILES.contains(c)).collect();
+        assert_eq!(explored.len(), 3, "one FlyItalyADSB call in five: {explored:?}");
     }
 
     #[test]
