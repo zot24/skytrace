@@ -48,7 +48,7 @@ class MainActivity : ComponentActivity() {
         if (BuildConfig.DEBUG) {
             SyntheticTraffic.planes = intent.getIntExtra("synthetic", 0)
             SyntheticTraffic.camera = intent.getStringExtra("camera")
-            SyntheticTraffic.overlay = intent.getBooleanExtra("overlay", true)
+            SyntheticTraffic.overlay = intent.getBooleanExtra("overlay", false)
         }
         MapLibre.getInstance(this)
         SatellitePrefetch.installHttp(this)

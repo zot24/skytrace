@@ -18,8 +18,18 @@ const val RADAR_POLL_MS = 5 * 60_000L
 /** The API serves tiles to zoom 7. The map stretches them beyond that. */
 const val RADAR_MAX_ZOOM = 7
 
-/** Colour scheme 2, "Universal Blue"; smoothed (1); snow in its own colours (1). */
+/**
+ * Colour scheme 2, "Universal Blue", the only one the API documents; smoothed (1); snow in its own colours (1).
+ * Its colour table is transparent where there is no echo (below -10 dBZ), a faint tan for weak echoes up to
+ * 14 dBZ, and fully opaque blue from 15 dBZ, where rain begins. The API has no option to leave weak echoes out.
+ */
 private const val RADAR_STYLE = "2/1_1"
+
+/**
+ * How much of the radar picture is drawn. Rain is opaque in the tiles, so at this the streets and coast under it
+ * still read, and the widespread weak echoes are left as a tint and not a wash.
+ */
+const val RADAR_OPACITY = 0.45f
 
 /** The newest radar picture: when it was made, epoch seconds, and its `{z}/{x}/{y}` tile URL. */
 data class RadarFrame(val timeS: Long, val tiles: String)

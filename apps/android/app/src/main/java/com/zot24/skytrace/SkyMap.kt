@@ -836,7 +836,7 @@ private fun showRadar(style: Style, holder: MapHolder, frame: RadarFrame?) {
     tiles.minZoom = 0f
     tiles.maxZoom = RADAR_MAX_ZOOM.toFloat()
     style.addSource(RasterSource(wanted, tiles, 256))
-    val layer = RasterLayer(wanted, wanted).withProperties(PropertyFactory.rasterOpacity(0.7f))
+    val layer = RasterLayer(wanted, wanted).withProperties(PropertyFactory.rasterOpacity(RADAR_OPACITY))
     if (style.getLayer("airports-large") != null) style.addLayerBelow(layer, "airports-large") else style.addLayer(layer)
     holder.radarId = wanted
 }

@@ -12,8 +12,8 @@ object SyntheticTraffic {
     /** Opening camera "lat,lon,zoom" from the `camera` extra, for repeatable perf runs. */
     @Volatile var camera: String? = null
 
-    /** `--ez overlay false` hides the debug fps line, for demo recordings. */
-    @Volatile var overlay = true
+    /** `--ez overlay true` shows the fps line in the header. Debug builds only, and off unless asked for. */
+    @Volatile var overlay = false
 
     private const val LOOP_MS = 30 * 60_000L
     private val types = listOf("B738", "A320", "A321", "B77W", "A359", "E75L", "CRJ9", "B789", "C680", "CL35")
