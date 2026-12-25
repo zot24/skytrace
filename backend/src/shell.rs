@@ -196,7 +196,10 @@ impl DurableObject for Hub {
             tracker.restore_open_stays(stays);
             tracker.restore_source_hours(hours, now);
             tracker.flights.restore(flights, today, now);
-            Ok((counts.0, counts.1, counts.2, counts.3, 0))
+            // A leg in the air whose aircraft has parked since, under code that keeps no legs.
+            let landed = tracker.land_parked();
+            apply(&sql, &landed)?;
+            Ok((counts.0, counts.1, counts.2, counts.3, landed.len()))
         })();
         match restored {
             Ok((stays, hours, added, flights, landed)) => {

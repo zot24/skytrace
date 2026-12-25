@@ -259,6 +259,7 @@ A flight here is one leg: from leaving the ground, or from the first fix in the 
 | No fix for 30 minutes | The leg closes: as `landed`, landing not observed, when its last fix was at or below 5,000 ft, descending at 300 ft a minute or more, within 15 km of an airport. Otherwise as `lost`. |
 | A leg closed for silence is heard flying again within 12 hours, and could have flown the silence | The same leg goes on, `airborne` again: one leg across an ocean, not two. |
 | A `lost` leg's aircraft is heard on the ground within 12 hours | The leg becomes `landed` there, landing not observed. |
+| At a start, a leg in the air or `lost` whose aircraft has an open stay on the ground that began after the leg's last fix | The leg becomes `landed` where the aircraft stands, landing not observed. This happens after a rollback: the older code keeps stays and no legs, so it parks the aircraft and leaves the leg in the air. The start logs how many as `flights_landed_parked`. |
 
 Surface vehicles and tower transmitters, by `class`, fly no legs.
 

@@ -683,6 +683,26 @@ impl Tracker {
         }
     }
 
+    /// After a start put the open stays and the legs back: ends the leg of every aircraft
+    /// that stands parked on the ground since after its leg's last fix. See
+    /// `Flights::on_parked`.
+    pub fn land_parked(&mut self) -> Vec<Write> {
+        let mut out = Vec::new();
+        let mut parked: Vec<(Icao, i64, (f64, f64))> = self
+            .crafts
+            .values()
+            .filter_map(|c| match c.motion {
+                Motion::Stationary { anchor, since_ms, ground: true, .. } => Some((c.icao, since_ms, anchor)),
+                _ => None,
+            })
+            .collect();
+        parked.sort_unstable_by_key(|p| p.0);
+        for (icao, since_ms, (lat, lon)) in parked {
+            self.flights.on_parked(icao, since_ms, lat, lon, &mut out);
+        }
+        out
+    }
+
     /// Carries the current hour's counters across a restart. The histograms start empty.
     pub fn restore_source_hours(&mut self, rows: Vec<SourceHourRow>, now_ms: i64) {
         for r in rows.into_iter().filter(|r| r.hour_ms == hour_of(now_ms)) {

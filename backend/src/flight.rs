@@ -544,6 +544,23 @@ impl Flights {
         }
     }
 
+    /// Ends the leg of an aircraft that is found parked on the ground at `(lat, lon)` since
+    /// `since_ms`, when the leg's last fix is older than that. Nobody heard it land: the leg
+    /// ends as `landed`, landing not observed, at the airport it stands at. This is for a
+    /// start: a leg was in the air when this code stopped, and other code, which keeps stays
+    /// and no legs, saw the aircraft park before this code started again.
+    pub fn on_parked(&mut self, icao: Icao, since_ms: i64, lat: f64, lon: f64, out: &mut Vec<Write>) {
+        let Some(f) = self.current.get_mut(&icao) else { return };
+        if f.status == Status::Landed || since_ms <= f.last_ms {
+            return;
+        }
+        f.add_unheard_end(lat, lon, since_ms);
+        f.status = Status::Landed;
+        f.dest = airports::nearest(lat, lon, GROUND_AIRPORT_KM).map(|(id, _)| id);
+        f.resumable = false;
+        out.push(f.write());
+    }
+
     /// Closes the legs not heard for `LOST_MS`, and forgets those that ended over
     /// `RECENT_MS` ago. Call once per tick.
     pub fn sweep(&mut self, now_ms: i64, out: &mut Vec<Write>) {
@@ -958,6 +975,51 @@ pub(crate) mod tests {
         let mut after = restarted(&before, T0 + 31 * MIN + 30_000, T0 + 52 * MIN);
         after.feed(holding(T0 + 52 * MIN));
         assert_eq!(after.rows().len(), 2);
+    }
+
+    /// After a rollback and a second upgrade: the code in between keeps stays and no legs.
+    #[test]
+    fn a_leg_whose_aircraft_parked_under_other_code_ends_where_it_stands() {
+        let mut before = Sim::new();
+        before.taxi(HEATHROW, T0);
+        before.fly(HEATHROW, BARCELONA, T0, TRIP_MIN, 1..60);
+        let parked = T0 + (TRIP_MIN + 5) * MIN;
+        let stay = |since_ms: i64, ground: bool| StayRow {
+            icao: i64::from(ICAO.0),
+            started_ms: since_ms,
+            lat: BARCELONA.0,
+            lon: BARCELONA.1,
+            ground: i64::from(ground),
+            last_seen_ms: since_ms + MIN,
+            ended_ms: None,
+            callsign: None,
+            reg: None,
+            type_code: None,
+            category: None,
+            expired: 0,
+        };
+        let start = |stay: StayRow| {
+            let mut after = restarted(&before, T0 + 59 * MIN, parked + 60 * MIN);
+            after.t.restore_open_stays(vec![stay]);
+            after.writes = after.t.land_parked();
+            after
+        };
+        let after = start(stay(parked, true));
+        let row = after.flight_rows().last().unwrap();
+        assert_eq!((row.status, row.dest.as_deref(), row.landed_ms), (1, Some("LEBL"), None));
+        assert_eq!((row.started_ms, row.origin.as_deref(), row.last_ms), (T0, Some("EGLL"), T0 + MIN));
+        let direct = distance_m(HEATHROW.0, HEATHROW.1, BARCELONA.0, BARCELONA.1) / 1000.0;
+        assert!((row.dist_km - direct).abs() < 3.0, "{} against {direct}", row.dist_km);
+        assert!(!after.latest().resumable);
+        // Asked again, it writes nothing.
+        let mut after = after;
+        assert_eq!(after.t.land_parked(), []);
+
+        // A stay from before the leg's last fix says nothing about where the leg went, and
+        // neither does one in the air.
+        assert_eq!(start(stay(T0 - MIN, true)).writes, []);
+        assert_eq!(start(stay(parked, false)).writes, []);
+        assert_eq!(start(stay(T0 - MIN, true)).latest().status, Status::Airborne);
     }
 
     #[test]
