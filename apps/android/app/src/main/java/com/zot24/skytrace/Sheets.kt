@@ -9,7 +9,10 @@ import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
+import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -30,7 +33,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -56,6 +58,7 @@ import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -68,13 +71,11 @@ internal val SheetInk = Color(0xFF07090C)
 internal val SheetPaper = Color(0xFFE8EEF6)
 internal val SheetMuted = Color(0xFF93A1B3)
 internal val SheetGold = Color(0xFFE6B15A)
-internal val SheetPanel = Color(0xEB080B10)
-/** The panel's colour without its transparency, for the fade over a body that scrolls. */
-internal val SheetFade = Color(0xFF080B10)
-/** A list dropped from the header. Opaque, since it can lie over a sheet, whose text would show through. */
-internal val DropPanel = SheetFade
-/** What a sheet is painted with: [SheetPanel] over the map, and [SheetFade] where it has to cover part of the header. */
-internal val LocalSheetPanel = compositionLocalOf { SheetPanel }
+/**
+ * What every sheet, pill and dropped list is painted with. Opaque: aircraft icons and callsign labels are bright,
+ * and through a panel that lets even a little of the map show they read as text among the panel's own.
+ */
+internal val SheetPanel = Color(0xFF080B10)
 internal val SheetLine = Color(0x1FFFFFFF)
 internal val SheetAlert = Color(0xFFFF6B5E)
 
@@ -95,7 +96,7 @@ fun SwipeSheet(
         modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(16.dp))
-            .background(LocalSheetPanel.current)
+            .background(SheetPanel)
             .border(1.dp, SheetLine, RoundedCornerShape(16.dp))
             .pointerInput(key) {
                 var pulled = 0f
@@ -140,12 +141,12 @@ fun ColumnScope.SheetScroll(
                 drawContent()
                 // What has scrolled up meets the title, or a banner pinned under it, at a hard edge: it fades there too.
                 if (state.canScrollBackward) {
-                    val fade = 20.dp.toPx().coerceAtMost(size.height)
-                    drawRect(Brush.verticalGradient(listOf(SheetFade, Color.Transparent), 0f, fade), Offset.Zero, Size(size.width, fade))
+                    val fade = SHEET_TOP_FADE.toPx().coerceAtMost(size.height)
+                    drawRect(Brush.verticalGradient(listOf(SheetPanel, Color.Transparent), 0f, fade), Offset.Zero, Size(size.width, fade))
                 }
                 if (state.canScrollForward) {
                     val fade = 28.dp.toPx().coerceAtMost(size.height)
-                    drawRect(Brush.verticalGradient(listOf(Color.Transparent, SheetFade), size.height - fade, size.height), Offset(0f, size.height - fade), Size(size.width, fade))
+                    drawRect(Brush.verticalGradient(listOf(Color.Transparent, SheetPanel), size.height - fade, size.height), Offset(0f, size.height - fade), Size(size.width, fade))
                 }
             }
             .verticalScroll(state, enabled = scrollable && (state.canScrollForward || state.canScrollBackward)),
@@ -159,6 +160,20 @@ fun ColumnScope.SheetScroll(
  */
 fun revealScroll(at: Int, viewport: Int, want: Int, now: Int, max: Int): Int? =
     (at - (viewport - minOf(want, viewport / 2))).coerceAtMost(max).takeIf { it > now }
+
+/** How much of a scrolled body fades under the title. No taller than the gap above the flight numbers, see [expandScroll]. */
+val SHEET_TOP_FADE = 10.dp
+
+/**
+ * Where the flight sheet's body goes when it expands. Nowhere, null, while enough of the expanded part shows as it
+ * is, see [revealScroll]. Otherwise always to the same place, [anchor]: the gap above the altitude and speed, so the
+ * first line under the title is a whole one and not one cut in half by the fade. A body too short to scroll that
+ * far stays where it is: it ends just below the fold, and its bottom fade says so.
+ */
+fun expandScroll(anchor: Int, at: Int, viewport: Int, want: Int, now: Int, max: Int): Int? {
+    revealScroll(at, viewport, want, now, max) ?: return null
+    return anchor.takeIf { it in (now + 1)..max }
+}
 
 @Composable
 private fun SheetTitle(title: String, star: Boolean?, onStar: () -> Unit, onClose: () -> Unit) {
@@ -197,14 +212,18 @@ fun FlightSheet(vm: SkyViewModel, detail: PlaneDetail, favourite: Boolean, modif
         val scroll = rememberScrollState()
         // Where the expanded part begins in the body, in pixels.
         var moreAt by remember { mutableIntStateOf(0) }
+        // Where the altitude and speed begin in the body, in pixels.
+        var numbersAt by remember { mutableIntStateOf(0) }
         val want = with(LocalDensity.current) { 200.dp.roundToPx() }
+        val fade = with(LocalDensity.current) { SHEET_TOP_FADE.roundToPx() }
         // On a short screen the collapsed body already fills its room, and what expanding adds lies below the fold:
-        // the body moves up to show it, or expanding would change nothing. Folded, it starts from the top again.
+        // the body moves up to show it, or expanding would change nothing. It moves to one place, the altitude and
+        // speed, so no line is left cut in half under the title. Folded, it starts from the top again.
         LaunchedEffect(expanded, detail.hex) {
             scroll.scrollTo(0)
             if (!expanded) return@LaunchedEffect
             withFrameNanos { }
-            revealScroll(moreAt, scroll.viewportSize, want, scroll.value, scroll.maxValue)?.let { scroll.animateScrollTo(it) }
+            expandScroll(numbersAt - fade, moreAt, scroll.viewportSize, want, scroll.value, scroll.maxValue)?.let { scroll.animateScrollTo(it) }
         }
         // Everything between the title and the buttons gives way on a short screen. It scrolls once expanded: folded,
         // a swipe up on it expands the sheet and a swipe down puts it away.
@@ -215,8 +234,9 @@ fun FlightSheet(vm: SkyViewModel, detail: PlaneDetail, favourite: Boolean, modif
             Spacer(Modifier.height(8.dp))
             RouteCard(vm.route, vm.routeLookedUp, detail.title)
             vm.trackLine?.let { Text(it, color = SheetMuted, fontSize = 12.sp, modifier = Modifier.padding(top = 4.dp)) }
-            Spacer(Modifier.height(10.dp))
-            FlightNumbers(detail)
+            // This gap is what the top fade covers after [expandScroll], so it is as tall as the fade.
+            Spacer(Modifier.height(SHEET_TOP_FADE))
+            Box(Modifier.onGloballyPositioned { numbersAt = it.positionInParent().y.toInt() }) { FlightNumbers(detail) }
             if (detail.seen.isNotEmpty()) {
                 Text(detail.seen, color = SheetMuted, fontSize = 12.sp, modifier = Modifier.padding(top = 6.dp))
             }
@@ -307,16 +327,40 @@ private fun PhotoBlock(vm: SkyViewModel, photo: AircraftPhoto) {
             .fillMaxWidth()
             .aspectRatio(photo.width.toFloat() / photo.height.toFloat())
             .clip(RoundedCornerShape(10.dp))
-            .clickable(onClick = open),
+            .tapOnly("Open on Planespotters.net", open),
     )
     Text(
         "${photo.credit} · tap the photo to open it",
         color = SheetMuted,
         fontSize = 11.sp,
         maxLines = 2,
-        modifier = Modifier.clickable(onClick = open).padding(top = 3.dp),
+        modifier = Modifier.tapOnly("Open on Planespotters.net", open).padding(top = 3.dp),
     )
 }
+
+/**
+ * Whether a finger that went down at [down] and came up at [up] tapped, having moved no further than [slop], all in
+ * pixels.
+ */
+fun isTap(down: Offset, up: Offset, slop: Float): Boolean = (up - down).getDistance() <= slop
+
+/**
+ * Calls [onTap] for a tap and for nothing else. `clickable` takes any press that ends without having been dragged
+ * away, and a swipe whose moves are lost or late, as on a slow phone, ends that way: it has a start and an end far
+ * apart and nothing between. Here the two ends are compared, so a swipe that began on a link never opens it.
+ */
+fun Modifier.tapOnly(label: String, onTap: () -> Unit): Modifier = this
+    .semantics { onClick(label) { onTap(); true } }
+    .pointerInput(onTap) {
+        awaitEachGesture {
+            val down = awaitFirstDown()
+            val up = waitForUpOrCancellation() ?: return@awaitEachGesture
+            if (isTap(down.position, up.position, viewConfiguration.touchSlop)) {
+                up.consume()
+                onTap()
+            }
+        }
+    }
 
 /** Squawk 7500, 7600 or 7700, or an emergency the aircraft declared. Shown whether or not the sheet is expanded. */
 @Composable
@@ -703,7 +747,7 @@ fun TypeFilter(
             .fillMaxWidth()
             .heightIn(max = 320.dp)
             .clip(RoundedCornerShape(14.dp))
-            .background(DropPanel)
+            .background(SheetPanel)
             .border(1.dp, SheetLine, RoundedCornerShape(14.dp))
             .verticalScroll(rememberScrollState()),
     ) {
@@ -790,7 +834,7 @@ fun LayersPanel(choices: List<LayerChoice>) {
             .padding(top = 6.dp)
             .fillMaxWidth()
             .clip(RoundedCornerShape(14.dp))
-            .background(DropPanel)
+            .background(SheetPanel)
             .border(1.dp, SheetLine, RoundedCornerShape(14.dp)),
     ) {
         for (choice in choices) {
@@ -835,7 +879,7 @@ fun EmergencyPanel(rows: List<EmergencyRow>, onPick: (EmergencyRow) -> Unit) {
             .fillMaxWidth()
             .heightIn(max = 280.dp)
             .clip(RoundedCornerShape(14.dp))
-            .background(DropPanel)
+            .background(SheetPanel)
             .border(1.dp, SheetLine, RoundedCornerShape(14.dp))
             .verticalScroll(rememberScrollState()),
     ) {

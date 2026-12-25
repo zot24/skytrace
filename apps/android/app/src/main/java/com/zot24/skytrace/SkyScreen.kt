@@ -36,7 +36,6 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -73,7 +72,7 @@ private val Ink = Color(0xFF07090C)
 private val Paper = Color(0xFFE8EEF6)
 private val Muted = Color(0xFF93A1B3)
 private val Gold = Color(0xFFE6B15A)
-private val Panel = Color(0xEB080B10)
+private val Panel = SheetPanel
 private val Line = Color(0x1FFFFFFF)
 private val Pill = RoundedCornerShape(14.dp)
 
@@ -338,7 +337,7 @@ fun SkyScreen(
                         .padding(top = 6.dp)
                         .fillMaxWidth()
                         .clip(Pill)
-                        .background(DropPanel)
+                        .background(SheetPanel)
                         .border(1.dp, Line, Pill)
                         // Eight airports and as many aircraft are taller than a small phone: the list scrolls in place.
                         .heightIn(max = 300.dp)
@@ -347,7 +346,8 @@ fun SkyScreen(
                     if (showFavs) {
                         FavouriteBlock(vm, favAirports, favAircraft) { hideResults() }
                     }
-                    aircraftHits.forEach { hit -> AircraftHitRow(vm, hit, hideResults) }
+                    // A picked result is done with: the field empties, or the text would stay over the sheet it opened.
+                    aircraftHits.forEach { hit -> AircraftHitRow(vm, hit, clearQuery) }
                     hits.forEach { airport ->
                         AirportRow(airport, favAirports.contains(airport.icao), { goToAirport(airport) }) {
                             vm.toggleAirport(airport.icao)
@@ -379,15 +379,12 @@ fun SkyScreen(
             val airport = vm.airportSheet
             val replay = vm.replay
             val sheet = Modifier.weight(1f, fill = false)
-            // A sheet that covers part of the header is opaque, or the header's text would show through its own.
-            CompositionLocalProvider(LocalSheetPanel provides if (headerBottom < headerRestDp) SheetFade else SheetPanel) {
-                when {
-                    vm.picker.isNotEmpty() -> PickerSheet(vm, sheet)
-                    airport != null -> AirportSheet(vm, airport, favAirports.contains(airport.icao), sheet)
-                    replay != null -> ReplaySheet(vm, replay, sheet)
-                    detail != null && vm.detailHidden -> SelectedPill(detail.title, vm::showDetail, vm::closeDetail)
-                    detail != null -> FlightSheet(vm, detail, favAircraft.contains(detail.hex), sheet)
-                }
+            when {
+                vm.picker.isNotEmpty() -> PickerSheet(vm, sheet)
+                airport != null -> AirportSheet(vm, airport, favAirports.contains(airport.icao), sheet)
+                replay != null -> ReplaySheet(vm, replay, sheet)
+                detail != null && vm.detailHidden -> SelectedPill(detail.title, vm::showDetail, vm::closeDetail)
+                detail != null -> FlightSheet(vm, detail, favAircraft.contains(detail.hex), sheet)
             }
             Spacer(Modifier.height(8.dp))
             Credits(mapStyle, feedCredit(vm.source), feedLicences(vm.source), feedLinks(vm.source), radarOn, sheet) { about = true }

@@ -36,4 +36,31 @@ class SheetRoomTest {
         assertNull(revealScroll(at = 400, viewport = 400, want = 200, now = 200, max = 2000))
         assertNull(revealScroll(at = 400, viewport = 400, want = 200, now = 0, max = 0))
     }
+
+    /** Expanding moves the body to one place, the gap above the altitude and speed, so the first line shown is whole. */
+    @Test
+    fun expandingScrollsToTheFlightNumbersAndNowhereElse() {
+        assertEquals(260, expandScroll(anchor = 260, at = 400, viewport = 400, want = 200, now = 0, max = 2000))
+        assertEquals(260, expandScroll(anchor = 260, at = 400, viewport = 100, want = 200, now = 0, max = 2000))
+    }
+
+    @Test
+    fun expandingLeavesTheBodyAloneWhenTheNewPartShowsOrTheAnchorIsOutOfReach() {
+        // Enough of the expanded part shows already.
+        assertNull(expandScroll(anchor = 260, at = 300, viewport = 900, want = 200, now = 0, max = 500))
+        // The body ends before the anchor could reach the top: scrolling to its end would cut a line in half.
+        assertNull(expandScroll(anchor = 260, at = 400, viewport = 400, want = 200, now = 0, max = 120))
+        // Already there.
+        assertNull(expandScroll(anchor = 260, at = 400, viewport = 400, want = 200, now = 260, max = 2000))
+    }
+
+    /** A swipe that starts on the photo ends far from where it began, even when no move between was seen. */
+    @Test
+    fun onlyAFingerThatStayedPutIsATap() {
+        val down = androidx.compose.ui.geometry.Offset(360f, 900f)
+        assertEquals(true, isTap(down, down, 16f))
+        assertEquals(true, isTap(down, androidx.compose.ui.geometry.Offset(366f, 910f), 16f))
+        assertEquals(false, isTap(down, androidx.compose.ui.geometry.Offset(360f, 650f), 16f))
+        assertEquals(false, isTap(down, androidx.compose.ui.geometry.Offset(380f, 900f), 16f))
+    }
 }
