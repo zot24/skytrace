@@ -105,7 +105,10 @@ let alerts: Craft[] = [];
 let alertsAt = 0;
 let alertsOkAt = 0;
 let stats: Stats | null = null;
+/** When the statistics were last asked for, and when the ones shown were read. */
 let statsAt = 0;
+let statsOkAt = 0;
+let statsFailed = false;
 let callsignLegs: CallsignLegs | null = null;
 let legTrack: LegTrack | null = null;
 let legAt = 0;
@@ -1024,7 +1027,12 @@ async function loadStats() {
     if (found === null) gone.stats = true;
     else routes = true;
     stats = found;
+    statsOkAt = Date.now();
+    statsFailed = false;
   } catch {
+    // The numbers shown stay, dated by the reading that gave them.
+    statsFailed = true;
+    if (open?.kind === 'stats' && stats) $('#s-age').textContent = statsAge(Date.now());
     if (!stats && open?.kind === 'stats') $('#s-body').replaceChildren(h('p', { class: 'empty', text: 'The statistics did not load. They are tried again every minute.' }));
     return;
   }
@@ -1049,6 +1057,8 @@ async function openStats() {
   await loadStats();
 }
 
+const statsAge = (now: number) => `read ${ageText(now - statsOkAt)}${statsFailed ? ' · could not be read again' : ''}`;
+
 const FEED_NAME: Record<string, string> = { opensky: 'OpenSky Network', 'adsb.fi': 'adsb.fi', 'adsb.lol': 'adsb.lol', flyitaly: 'FlyItalyADSB' };
 
 function paintStats() {
@@ -1056,7 +1066,7 @@ function paintStats() {
   const st = stats;
   const int = (n: number) => n.toLocaleString('en-US');
   const cell = (label: string, value: number, hint: string) => h('div', { title: hint }, h('dt', { text: label }), h('dd', { text: int(value) }));
-  $('#s-age').textContent = `read ${ageText(Date.now() - statsAt)}`;
+  $('#s-age').textContent = statsAge(Date.now());
   const working = st.feeds.filter((f) => f.state === 'ok').length;
   const used = st.feeds.filter((f) => f.state !== 'off').length;
   const top = Math.max(1, ...st.busiest.map((a) => a.movements));
@@ -1275,7 +1285,7 @@ function tick() {
     if (open?.kind === 'leg' && legTrack?.leg.status === 'airborne' && now - legAt > SLOW_EVERY_MS) void loadLeg(open.id, false, true);
     if (now - alertsAt > SLOW_EVERY_MS) void loadAlerts();
   }
-  if (open?.kind === 'stats' && stats) $('#s-age').textContent = `read ${ageText(now - statsAt)}`;
+  if (open?.kind === 'stats' && stats) $('#s-age').textContent = statsAge(now);
   paintLabels();
   paintStatus();
   if (!layer.animate) map?.triggerRepaint();

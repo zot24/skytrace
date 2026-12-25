@@ -554,6 +554,24 @@ try {
   await shot(desk, 'stats');
   ok('statistics: aircraft now, flights today, each feed and the busiest airports');
 
+  // A reading that fails leaves the numbers, dated by the reading that gave them.
+  await desk.route(/\/v1\/stats/, (route) => route.abort());
+  await desk.waitForTimeout(3200);
+  await desk.click('#b-stats');
+  await desk.click('#b-stats');
+  await desk.waitForSelector('#s-body .cells', { timeout: 5000 });
+  await desk.waitForTimeout(1500);
+  let age = await desk.textContent('#s-age');
+  must(/^read ([4-9]|1\d) s ago · could not be read again$/.test(age), `after a failed reading the statistics say "${age}"`);
+  has(await panelText(desk), ['6,064', '2 of 3 working'], 'statistics after a failed reading');
+  await desk.unroute(/\/v1\/stats/);
+  await desk.click('#b-stats');
+  await desk.click('#b-stats');
+  await desk.waitForFunction(() => /^read [0-2] s ago$/.test(document.querySelector('#s-age')?.textContent || ''), null, { timeout: 5000 }).catch(() => undefined);
+  age = await desk.textContent('#s-age');
+  must(/^read [0-2] s ago$/.test(age), `after a reading that worked the statistics say "${age}"`);
+  ok('statistics: a reading that fails keeps the numbers and the time they were read');
+
   // --- 16. The airport board the backend recorded
   await desk.click('#s-body button[data-key="LEBL"]');
   await desk.waitForSelector('#ap-tabs:not([hidden])', { timeout: 10_000 });
