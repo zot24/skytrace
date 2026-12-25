@@ -28,7 +28,7 @@ const DAY_MS: i64 = 24 * 3_600_000;
 /// No call starts later than this into a tick. A call may take `FETCH_TIMEOUT_MS` more.
 const TICK_BUDGET_MS: i64 = 53_000;
 
-/// One row of `store::STAY_TABLE_INFO`.
+/// One row of `store::Table::info`.
 #[derive(serde::Deserialize)]
 struct ColumnInfo {
     name: String,
@@ -40,21 +40,23 @@ struct Count {
     n: i64,
 }
 
-/// Creates the tables and adds the columns that an older `stays` table lacks. When the
-/// column list cannot be read, every column is tried, and one the table already has is fine.
-fn migrate(sql: &SqlStorage) -> Result<usize> {
+/// Creates the tables and adds the columns that an older `stays` or `segments` table lacks.
+/// When a column list cannot be read, every column is tried, and one the table already has
+/// is fine. Returns how many columns each table gained, in the order of `store::Table::ALL`.
+fn migrate(sql: &SqlStorage) -> Result<[usize; 2]> {
     for ddl in store::SCHEMA {
         sql.exec(ddl, None)?;
     }
-    let columns: Vec<ColumnInfo> =
-        sql.exec(store::STAY_TABLE_INFO, None).and_then(|c| c.to_array()).unwrap_or_default();
-    let names: Vec<&str> = columns.iter().map(|c| c.name.as_str()).collect();
-    let mut added = 0;
-    for step in store::stay_migrations(&names) {
-        match sql.exec(&step, None) {
-            Ok(_) => added += 1,
-            Err(e) if store::is_duplicate_column(&e.to_string()) => {}
-            Err(e) => return Err(e),
+    let mut added = [0; 2];
+    for (i, table) in store::Table::ALL.into_iter().enumerate() {
+        let columns: Vec<ColumnInfo> = sql.exec(table.info(), None).and_then(|c| c.to_array()).unwrap_or_default();
+        let names: Vec<&str> = columns.iter().map(|c| c.name.as_str()).collect();
+        for step in store::migrations(table, &names) {
+            match sql.exec(&step, None) {
+                Ok(_) => added[i] += 1,
+                Err(e) if store::is_duplicate_column(&e.to_string()) => {}
+                Err(e) => return Err(e),
+            }
         }
     }
     Ok(added)
@@ -174,7 +176,7 @@ impl DurableObject for Hub {
         let mut tracker = Tracker::new();
         #[cfg(feature = "replay")]
         replay::load_clock(&sql, &env);
-        let restored = (|| -> Result<(usize, usize, usize, usize)> {
+        let restored = (|| -> Result<(usize, usize, [usize; 2], usize, usize)> {
             let added = migrate(&sql)?;
             let stays: Vec<StayRow> =
                 sql.exec(&format!("SELECT {STAY_COLUMNS} FROM stays WHERE ended_ms IS NULL"), None)?.to_array()?;
@@ -194,15 +196,17 @@ impl DurableObject for Hub {
             tracker.restore_open_stays(stays);
             tracker.restore_source_hours(hours, now);
             tracker.flights.restore(flights, today, now);
-            Ok(counts)
+            Ok((counts.0, counts.1, counts.2, counts.3, 0))
         })();
         match restored {
-            Ok((stays, hours, added, flights)) => {
+            Ok((stays, hours, added, flights, landed)) => {
                 let log = json!({
                     "restored_open_stays": stays,
                     "restored_source_hours": hours,
-                    "stay_columns_added": added,
+                    "stay_columns_added": added[0],
+                    "segment_columns_added": added[1],
                     "restored_flights": flights,
+                    "flights_landed_parked": landed,
                 });
                 console_log!("{}", log)
             }
@@ -277,13 +281,8 @@ impl DurableObject for Hub {
                     ),
                     vec![key.into(), to_ms.into(), from_ms.into()],
                 )?;
-                let segments: Vec<api::SegmentRow> = sql
-                    .exec(
-                        "SELECT started_ms, ended_ms, points FROM segments WHERE icao = ? AND started_ms <= ? \
-                         AND ended_ms >= ? ORDER BY started_ms",
-                        vec![key.into(), to_ms.into(), from_ms.into()],
-                    )?
-                    .to_array()?;
+                let segments: Vec<api::SegmentRow> =
+                    sql.exec(store::SEGMENTS_BETWEEN, vec![key.into(), to_ms.into(), from_ms.into()])?.to_array()?;
                 respond(200, &api::history(&self.tracker.borrow(), icao, from_ms, to_ms, &stays, &segments))
             }
             Route::Sources => {
@@ -423,7 +422,7 @@ impl Hub {
                 tracker.ingest(batch, t);
                 (tracker.settle(t), spent)
             };
-            rows_written += self.apply(&writes)?;
+            rows_written += apply(&self.state.storage().sql(), &writes)?;
             flight_writes += flight_count(&writes);
             // The rest of a failing source's round waits for its backoff, and the rest of a
             // source's month waits once its quota is spent.
@@ -462,7 +461,7 @@ impl Hub {
         let t = now_ms();
         let writes = self.tracker.borrow_mut().sweep(t);
         let expired = writes.iter().filter(|w| matches!(w, Write::UpsertStay { expired: true, .. })).count();
-        rows_written += self.apply(&writes)?;
+        rows_written += apply(&self.state.storage().sql(), &writes)?;
         flight_writes += flight_count(&writes);
         let purged = self.purge(t)?;
         let tracker = self.tracker.borrow();
@@ -595,100 +594,99 @@ impl Hub {
         *self.token.borrow_mut() = Some((token.clone(), now + (expires_in * 1000.0) as i64));
         Ok(token)
     }
+}
 
-    /// Runs the writes and returns the rows SQLite reports as written.
-    fn apply(&self, writes: &[Write]) -> Result<usize> {
-        let sql = self.state.storage().sql();
-        let mut rows = 0;
-        for w in writes {
-            let cursor = match w {
-                Write::UpsertStay {
-                    icao,
-                    started_ms,
-                    lat,
-                    lon,
-                    ground,
-                    last_seen_ms,
-                    ended_ms,
-                    callsign,
-                    reg,
-                    type_code,
-                    category,
-                    expired,
-                } => sql.exec(
-                    store::UPSERT_STAY,
-                    vec![
-                        key(*icao),
-                        (*started_ms).into(),
-                        (*lat).into(),
-                        (*lon).into(),
-                        i64::from(*ground).into(),
-                        (*last_seen_ms).into(),
-                        (*ended_ms).into(),
-                        callsign.clone().into(),
-                        reg.clone().into(),
-                        type_code.clone().into(),
-                        category.clone().into(),
-                        i64::from(*expired).into(),
-                    ],
-                )?,
-                Write::UpsertSegment { icao, started_ms, ended_ms, points_json } => sql.exec(
-                    store::UPSERT_SEGMENT,
-                    vec![key(*icao), (*started_ms).into(), (*ended_ms).into(), points_json.as_str().into()],
-                )?,
-                Write::UpsertFlight { row: r, renamed } => sql.exec(
-                    &store::upsert_flight(*renamed),
-                    vec![
-                        r.icao.into(),
-                        r.started_ms.into(),
-                        r.callsign.clone().into(),
-                        r.reg.clone().into(),
-                        r.type_code.clone().into(),
-                        r.takeoff_ms.into(),
-                        r.landed_ms.into(),
-                        r.status.into(),
-                        r.origin.clone().into(),
-                        r.dest.clone().into(),
-                        r.max_alt_ft.into(),
-                        r.dist_km.into(),
-                        r.last_ms.into(),
-                        r.last_lat.into(),
-                        r.last_lon.into(),
-                        r.last_alt_ft.into(),
-                        r.touch_and_goes.into(),
-                    ],
-                )?,
-                Write::UpsertSourceHour {
-                    hour_ms,
-                    source,
-                    polls,
-                    errors,
-                    fixes,
-                    compared,
-                    outliers,
-                    dev_p50_m,
-                    dev_p90_m,
-                    age_p50_s,
-                } => sql.exec(
-                    store::UPSERT_SOURCE_HOUR,
-                    vec![
-                        (*hour_ms).into(),
-                        source.name().into(),
-                        i64::from(*polls).into(),
-                        i64::from(*errors).into(),
-                        i64::from(*fixes).into(),
-                        i64::from(*compared).into(),
-                        i64::from(*outliers).into(),
-                        (*dev_p50_m).into(),
-                        (*dev_p90_m).into(),
-                        (*age_p50_s).into(),
-                    ],
-                )?,
-            };
-            rows += cursor.rows_written();
-        }
-        Ok(rows)
+/// Runs the writes and returns the rows SQLite reports as written.
+fn apply(sql: &SqlStorage, writes: &[Write]) -> Result<usize> {
+    let mut rows = 0;
+    for w in writes {
+        let cursor = match w {
+            Write::UpsertStay {
+                icao,
+                started_ms,
+                lat,
+                lon,
+                ground,
+                last_seen_ms,
+                ended_ms,
+                callsign,
+                reg,
+                type_code,
+                category,
+                expired,
+            } => sql.exec(
+                store::UPSERT_STAY,
+                vec![
+                    key(*icao),
+                    (*started_ms).into(),
+                    (*lat).into(),
+                    (*lon).into(),
+                    i64::from(*ground).into(),
+                    (*last_seen_ms).into(),
+                    (*ended_ms).into(),
+                    callsign.clone().into(),
+                    reg.clone().into(),
+                    type_code.clone().into(),
+                    category.clone().into(),
+                    i64::from(*expired).into(),
+                ],
+            )?,
+            Write::UpsertSegment { icao, started_ms, ended_ms, points_json } => sql.exec(
+                store::UPSERT_SEGMENT,
+                vec![key(*icao), (*started_ms).into(), (*ended_ms).into(), points_json.as_str().into()],
+            )?,
+            Write::UpsertFlight { row: r, renamed } => sql.exec(
+                &store::upsert_flight(*renamed),
+                vec![
+                    r.icao.into(),
+                    r.started_ms.into(),
+                    r.callsign.clone().into(),
+                    r.reg.clone().into(),
+                    r.type_code.clone().into(),
+                    r.takeoff_ms.into(),
+                    r.landed_ms.into(),
+                    r.status.into(),
+                    r.origin.clone().into(),
+                    r.dest.clone().into(),
+                    r.max_alt_ft.into(),
+                    r.dist_km.into(),
+                    r.last_ms.into(),
+                    r.last_lat.into(),
+                    r.last_lon.into(),
+                    r.last_alt_ft.into(),
+                    r.touch_and_goes.into(),
+                ],
+            )?,
+            Write::UpsertSourceHour {
+                hour_ms,
+                source,
+                polls,
+                errors,
+                fixes,
+                compared,
+                outliers,
+                dev_p50_m,
+                dev_p90_m,
+                age_p50_s,
+            } => sql.exec(
+                store::UPSERT_SOURCE_HOUR,
+                vec![
+                    (*hour_ms).into(),
+                    source.name().into(),
+                    i64::from(*polls).into(),
+                    i64::from(*errors).into(),
+                    i64::from(*fixes).into(),
+                    i64::from(*compared).into(),
+                    i64::from(*outliers).into(),
+                    (*dev_p50_m).into(),
+                    (*dev_p90_m).into(),
+                    (*age_p50_s).into(),
+                ],
+            )?,
+        };
+        rows += cursor.rows_written();
     }
+    Ok(rows)
 }
 
 /// All state lives in memory, and an idle Durable Object with nothing pending is

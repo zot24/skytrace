@@ -12,6 +12,7 @@ use crate::fuse;
 use crate::model::{Bbox, Class, EARTH_RADIUS_M, Fix, Icao, SourceId, Squawk, Telemetry, distance_m};
 use crate::motion::Motion;
 use crate::search::{self, Found, Key, Query};
+use crate::track::{self, Point};
 use crate::tracker::{Craft, PARKED_EXPIRE_MS, SourceHourRow, StayRow, Tracker};
 
 const DAY_MS: i64 = 24 * 3_600_000;
@@ -624,21 +625,35 @@ pub struct SegmentRow {
     pub started_ms: i64,
     pub ended_ms: i64,
     pub points: String,
+    /// `track::SIMPLIFIER` as it was when the row was written, 0 before the column existed.
+    #[serde(default)]
+    pub simplifier: i64,
+}
+
+impl SegmentRow {
+    /// The stored points, and the times of those that start a bridged step. See
+    /// `track::bridged`.
+    fn read(&self) -> (Value, Vec<i64>) {
+        let stored: Value = serde_json::from_str(&self.points).unwrap_or(Value::Null);
+        let points: Option<Vec<Point>> = stored.as_array().and_then(|p| p.iter().map(Point::from_json).collect());
+        let bridged = points.map_or_else(Vec::new, |p| track::bridged(&p, self.simplifier));
+        (stored, bridged)
+    }
 }
 
 pub fn history(t: &Tracker, icao: Icao, from_ms: i64, to_ms: i64, stays: &[StayRow], segments: &[SegmentRow]) -> Value {
     let mut segs: Vec<Value> = segments
         .iter()
         .map(|s| {
-            let points: Value = serde_json::from_str(&s.points).unwrap_or(Value::Null);
-            json!({ "started_ms": s.started_ms, "ended_ms": s.ended_ms, "open": false, "points": points })
+            let (points, bridged) = s.read();
+            json!({ "started_ms": s.started_ms, "ended_ms": s.ended_ms, "open": false, "points": points, "bridged": bridged })
         })
         .collect();
     if let Some(seg) = t.craft(icao).and_then(|c| c.segment.as_ref()) {
         let points = seg.points();
         let ended = points.last().map_or(seg.started_ms, |p| p.t_ms);
         if seg.started_ms <= to_ms && ended >= from_ms {
-            segs.push(json!({ "started_ms": seg.started_ms, "ended_ms": ended, "open": true, "points": points }));
+            segs.push(json!({ "started_ms": seg.started_ms, "ended_ms": ended, "open": true, "points": points, "bridged": [] }));
         }
     }
     json!({
@@ -1137,9 +1152,11 @@ pub fn flight(
     };
     let to_ms = if f.status == Status::Airborne { i64::MAX } else { f.last_ms };
     let mut points: Vec<(i64, Value)> = Vec::new();
+    let mut bridged: Vec<i64> = Vec::new();
     for s in segments {
-        let Ok(Value::Array(stored)) = serde_json::from_str(&s.points) else { continue };
+        let (Value::Array(stored), steps) = s.read() else { continue };
         points.extend(stored.into_iter().filter_map(|p| Some((p.get(0)?.as_i64()?, p))));
+        bridged.extend(steps);
     }
     if let Some(seg) = t.craft(icao).and_then(|c| c.segment.as_ref()) {
         points.extend(seg.points().into_iter().map(|p| (p.t_ms, json!(p))));
@@ -1147,8 +1164,10 @@ pub fn flight(
     points.retain(|(at, _)| (f.started_ms..=to_ms).contains(at));
     points.sort_by_key(|(at, _)| *at);
     points.dedup_by_key(|(at, _)| *at);
+    // A step is still bridged when the leg holds both its ends.
+    bridged.retain(|at| points.binary_search_by_key(at, |(t, _)| *t).is_ok_and(|i| i + 1 < points.len()));
     let points: Vec<Value> = points.into_iter().map(|(_, p)| p).collect();
-    Some(json!({ "now_ms": now_ms, "flight": flight_json(&f), "points": points }))
+    Some(json!({ "now_ms": now_ms, "flight": flight_json(&f), "points": points, "bridged": bridged }))
 }
 
 /// Which list of an airport's board a request asks for.
@@ -2250,11 +2269,22 @@ mod tests {
         (sim, down)
     }
 
+    /// A stored segment as the first simplifier would have cut it.
+    pub(super) fn first_simplifier(s: &SegmentRow) -> SegmentRow {
+        let stored: Vec<Value> = serde_json::from_str(&s.points).unwrap();
+        let points: Vec<Point> = stored.iter().map(|p| Point::from_json(p).unwrap()).collect();
+        let points = serde_json::to_string(&track::simplify_first(&points)).unwrap();
+        SegmentRow { points, simplifier: 0, ..s.clone() }
+    }
+
     pub(super) fn stored_segments(sim: &Sim) -> Vec<SegmentRow> {
         let segment = |w: &Write| match w {
-            Write::UpsertSegment { started_ms, ended_ms, points_json, .. } => {
-                Some(SegmentRow { started_ms: *started_ms, ended_ms: *ended_ms, points: points_json.clone() })
-            }
+            Write::UpsertSegment { started_ms, ended_ms, points_json, .. } => Some(SegmentRow {
+                started_ms: *started_ms,
+                ended_ms: *ended_ms,
+                points: points_json.clone(),
+                simplifier: track::SIMPLIFIER,
+            }),
             _ => None,
         };
         sim.writes.iter().filter_map(segment).collect()
@@ -2602,7 +2632,7 @@ mod tests {
 /// `SKYTRACE_WRITE_FIXTURES=1 cargo test contract`.
 #[cfg(test)]
 mod contract {
-    use super::tests::{MIN, flown, london, open_stay, stored_segments};
+    use super::tests::{MIN, first_simplifier, flown, london, open_stay, stored_segments};
     use super::*;
     use crate::feeds::{PollOutcome, parse_adsbfi};
     use crate::flight::tests::{BARCELONA, ICAO, T0, fix};
@@ -2666,10 +2696,20 @@ mod contract {
         fixture("v1_flights", &aircraft_flights(&sim.t, ICAO, vec![row.clone()], now));
         let tried = ["FR922".to_string(), "RYR922".to_string()];
         fixture("v1_callsign_flights", &callsign_flights(&sim.t, &tried, vec![row.clone()], now));
-        fixture("v1_flight", &flight(&sim.t, ICAO, T0, Some(row), &segments, now).unwrap());
+        fixture("v1_flight", &flight(&sim.t, ICAO, T0, Some(row.clone()), &segments, now).unwrap());
         let before =
             StayRow { ended_ms: Some(T0 - MIN), ..open_stay(ICAO.0, 51.4707, -0.4599, true, T0 - 300 * MIN, T0 - MIN) };
-        fixture("v1_history", &history(&sim.t, ICAO, T0 - 24 * 60 * MIN, now, &[before], &segments));
+        fixture(
+            "v1_history",
+            &history(&sim.t, ICAO, T0 - 24 * 60 * MIN, now, std::slice::from_ref(&before), &segments),
+        );
+        // The same flight as the code deployed before this one stored it: its simplifier kept
+        // the cruise as two points half an hour apart, which `bridged` tells from a silence.
+        let first: Vec<SegmentRow> = segments.iter().map(first_simplifier).collect();
+        let bridged = flight(&sim.t, ICAO, T0, Some(row), &first, now).unwrap();
+        assert!(!bridged["bridged"].as_array().unwrap().is_empty());
+        fixture("v1_flight_bridged", &bridged);
+        fixture("v1_history_bridged", &history(&sim.t, ICAO, T0 - 24 * 60 * MIN, now, &[before], &first));
         fixture("v1_board", &board(&sim.t, lebl, None, 20, now));
         for (source, outcome) in [
             (SourceId::AdsbFi, PollOutcome::Ok { fixes: 1 }),
