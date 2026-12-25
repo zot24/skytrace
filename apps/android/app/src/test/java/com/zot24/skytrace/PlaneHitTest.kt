@@ -42,4 +42,42 @@ class PlaneHitTest {
         assertEquals(listOf("q"), hexes(300f, 300f, drawn, listOf(PlaneHit("q", 310f, 300f))))
         assertEquals(listOf("a"), hexes(500f, 500f, drawn, listOf(PlaneHit("a", 500f, 500f), PlaneHit("q", 590f, 500f))))
     }
+    /** The defect: a flying aircraft within the finger's reach took a tap that was on an airport's ground badge. */
+    @Test
+    fun aTapOnAnAirportsBadgeOpensTheAirportThoughAnAircraftFliesNearby() {
+        val badge = TapMark(509f, 491f, "KJFK", 40.64, -73.78, airport = false)
+        val overhead = listOf(PlaneHit("dal1", 545f, 520f))
+        assertEquals(TapPick.Mark(badge), pickTap(510f, 492f, overhead, listOf(badge)))
+        // The same aircraft, and the finger nearer to it than to the badge.
+        assertEquals(TapPick.Aircraft(listOf("dal1")), pickTap(535f, 512f, overhead, listOf(badge)))
+    }
+
+    @Test
+    fun theNearestOfSeveralMarksIsTheOneMeantAndAnAircraftWinsATie() {
+        val dot = TapMark(500f, 500f, "KJFK", 40.64, -73.78, airport = true)
+        val badge = TapMark(520f, 480f, "KJFK", 40.64, -73.78, airport = false)
+        val other = TapMark(470f, 500f, "KLGA", 40.78, -73.87, airport = true)
+        assertEquals(TapPick.Mark(badge), pickTap(518f, 483f, emptyList(), listOf(dot, badge, other)))
+        assertEquals(TapPick.Mark(other), pickTap(474f, 500f, emptyList(), listOf(dot, badge, other)))
+        assertEquals(TapPick.Aircraft(listOf("a")), pickTap(510f, 500f, listOf(PlaneHit("a", 520f, 500f)), listOf(dot)))
+        assertEquals(TapPick.Mark(dot), pickTap(509f, 500f, listOf(PlaneHit("a", 520f, 500f)), listOf(dot)))
+    }
+
+    @Test
+    fun aTapWithOnlyAircraftOrOnlyNothingIsAsBefore() {
+        val stand = listOf(PlaneHit("a", 500f, 500f), PlaneHit("b", 506f, 500f))
+        assertEquals(TapPick.Aircraft(listOf("a", "b")), pickTap(498f, 500f, stand, emptyList()))
+        assertEquals(TapPick.Nothing, pickTap(498f, 500f, emptyList(), emptyList()))
+    }
+
+    /** The whole path: what the finger's box holds, then which of it is meant. */
+    @Test
+    fun aircraftInTheFingersBoxLoseToAMarkThatIsNearer() {
+        val rendered = listOf(PlaneHit("near", 560f, 500f), PlaneHit("out", 900f, 900f))
+        val hits = planesInHitBox(510f, 492f, 64f, 28f, rendered, emptyList())
+        assertEquals(listOf("near"), hits.map { it.hex })
+        val badge = TapMark(509f, 491f, "KTEB", 40.85, -74.06, airport = false)
+        assertEquals(TapPick.Mark(badge), pickTap(510f, 492f, hits, listOf(badge)))
+        assertEquals(TapPick.Aircraft(listOf("near")), pickTap(510f, 492f, hits, emptyList()))
+    }
 }

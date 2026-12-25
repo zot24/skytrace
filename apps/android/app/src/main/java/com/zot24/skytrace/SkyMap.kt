@@ -413,19 +413,29 @@ fun SkyMap(
                         rendered.add(PlaneHit(hex, screen.x, screen.y))
                     }
                     val hits = planesInHitBox(tapX, tapY, half, HIT_ON_ICON_DP * mapView.resources.displayMetrics.density, rendered, queried)
-                    if (hits.isNotEmpty()) {
-                        vm.onPlaneHit(hits.map { it.hex }, System.currentTimeMillis())
-                    } else {
-                        val airport = map.queryRenderedFeatures(box, "airports-large", "airports-medium")
-                            .firstNotNullOfOrNull { it.getStringProperty("icao")?.takeIf { icao -> icao.isNotEmpty() } }
-                        if (airport != null) {
-                            vm.openAirport(airport)
-                        } else {
-                            // Nothing nearer the finger than a parked marker: open what it stands for.
-                            val marker = map.queryRenderedFeatures(box, PARKED_GROUPS_ID, PARKED_SINGLES_ID).firstOrNull()
-                            val at = marker?.geometry() as? Point
-                            if (at != null) vm.openParked(at.latitude(), at.longitude(), marker.getStringProperty("icao").orEmpty())
+                    // An airport's dot and a parked marker's badge are targets too, and the nearest to the finger wins.
+                    val marks = ArrayList<TapMark>(4)
+                    for (feature in map.queryRenderedFeatures(box, "airports-large", "airports-medium")) {
+                        val icao = feature.getStringProperty("icao")?.takeIf { it.isNotEmpty() } ?: continue
+                        val at = feature.geometry() as? Point ?: continue
+                        val screen = map.projection.toScreenLocation(LatLng(at.latitude(), at.longitude()))
+                        marks.add(TapMark(screen.x, screen.y, icao, at.latitude(), at.longitude(), airport = true))
+                    }
+                    val badge = PARKED_BADGE_DP * mapView.resources.displayMetrics.density
+                    for (feature in map.queryRenderedFeatures(box, PARKED_GROUPS_ID, PARKED_SINGLES_ID)) {
+                        val at = feature.geometry() as? Point ?: continue
+                        val screen = map.projection.toScreenLocation(LatLng(at.latitude(), at.longitude()))
+                        // Several aircraft are a badge beside the place, one is a dot on it: see addParkedLayers.
+                        val shift = if ((feature.getNumberProperty("n")?.toInt() ?: 1) > 1) badge else 0f
+                        marks.add(TapMark(screen.x + shift, screen.y - shift, feature.getStringProperty("icao").orEmpty(), at.latitude(), at.longitude(), airport = false))
+                    }
+                    when (val pick = pickTap(tapX, tapY, hits, marks)) {
+                        is TapPick.Aircraft -> vm.onPlaneHit(pick.hexes, System.currentTimeMillis())
+                        is TapPick.Mark -> {
+                            val mark = pick.mark
+                            if (mark.airport) vm.openAirport(mark.icao) else vm.openParked(mark.lat, mark.lon, mark.icao)
                         }
+                        TapPick.Nothing -> Unit
                     }
                     onUserGestureState.value.invoke()
                     true
@@ -947,7 +957,7 @@ private fun addParkedLayers(style: Style) {
             PropertyFactory.circleStrokeColor("rgba(4,6,10,0.8)"),
         ),
     )
-    val badge = arrayOf(9f, -9f)
+    val badge = arrayOf(PARKED_BADGE_DP, -PARKED_BADGE_DP)
     style.addLayer(
         CircleLayer(PARKED_GROUPS_ID, "parked").withFilter(several).withProperties(
             PropertyFactory.circleColor("#0E141B"),

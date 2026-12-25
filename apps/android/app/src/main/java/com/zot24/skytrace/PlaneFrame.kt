@@ -11,6 +11,8 @@ const val HIT_HALF_DP = 32f
 const val GROUND_SPREAD_DP = 40.0
 /** The furthest a fanned-out parked aircraft is drawn from where it stands, in metres: about the width of an apron. */
 const val GROUND_SPREAD_MAX_M = 250.0
+/** How far up and to the right of its place a parked marker's count badge is drawn, so it sits beside the airport's dot. */
+const val PARKED_BADGE_DP = 9f
 /** How near the finger an icon's centre has to be for the tap to be on that icon: about half a drawn aircraft. */
 const val HIT_ON_ICON_DP = 14f
 
@@ -145,6 +147,40 @@ fun planesInHitBox(
         val nx = hit.x - nearest.x
         val ny = hit.y - nearest.y
         fx * fx + fy * fy <= reach || nx * nx + ny * ny <= reach
+    }
+}
+
+/**
+ * Something a tap can open that is not an aircraft, drawn at [x], [y] on screen: an [airport]'s own dot, or else a
+ * parked marker, whose badge stands for the aircraft on the ground at [icao], or away from any airport when blank.
+ */
+data class TapMark(val x: Float, val y: Float, val icao: String, val lat: Double, val lon: Double, val airport: Boolean)
+
+/** What a tap is taken to mean. */
+sealed interface TapPick {
+    /** The aircraft under the finger, nearest first. */
+    data class Aircraft(val hexes: List<String>) : TapPick
+
+    data class Mark(val mark: TapMark) : TapPick
+
+    data object Nothing : TapPick
+}
+
+/**
+ * Which of the things near a tap at [tapX], [tapY] it means: the aircraft in [planes], nearest first as
+ * [planesInHitBox] gives them, or one of [marks]. Whatever is drawn nearest the finger wins. An aircraft is a
+ * candidate from [HIT_HALF_DP] away, far more than a marker is wide, so an aircraft flying past an airport used to
+ * take every tap on that airport's ground badge. An aircraft and a mark equally near go to the aircraft.
+ */
+fun pickTap(tapX: Float, tapY: Float, planes: List<PlaneHit>, marks: List<TapMark>): TapPick {
+    fun squared(x: Float, y: Float): Float = (x - tapX) * (x - tapX) + (y - tapY) * (y - tapY)
+    val mark = marks.minByOrNull { squared(it.x, it.y) }
+    val plane = planes.firstOrNull()
+    return when {
+        plane == null && mark == null -> TapPick.Nothing
+        mark == null -> TapPick.Aircraft(planes.map { it.hex })
+        plane == null || squared(mark.x, mark.y) < squared(plane.x, plane.y) -> TapPick.Mark(mark)
+        else -> TapPick.Aircraft(planes.map { it.hex })
     }
 }
 
