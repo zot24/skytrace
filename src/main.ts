@@ -1088,8 +1088,8 @@ function paintStats() {
   const parts: (HTMLElement | null)[] = [
     h('dl', { class: 'cells stats-cells' },
       cell('In the air', st.airborne, 'Aircraft heard flying in the last 3 minutes'),
-      cell('Moving on the ground', st.onGround, 'Aircraft heard on the ground in the last 3 minutes'),
-      cell('Parked', st.parked, 'Aircraft standing with the transponder quiet, heard in the last 7 days'),
+      cell('On the ground', st.onGround, 'Aircraft heard on the ground in the last 3 minutes, moving or standing'),
+      cell('Parked', st.parked, 'Aircraft standing still on the ground, heard in the last 7 days. One whose transponder is still on is counted on the ground too'),
       cell('Tracked', st.tracked, 'Every aircraft the backend holds: flying, on the ground, parked or gone quiet'),
       cell('Flights today', st.flightsToday, 'Flights that began since 00:00 UTC'),
       cell('Flights in the air', st.legsAirborne, 'Flights the backend is following now'),

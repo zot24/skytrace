@@ -794,7 +794,8 @@ dialog button:hover {
   box-shadow: inset 0 0 0 1px var(--line-2);
 }
 
-.feeds li > span {
+.feeds li > span,
+.rows .bar > span {
   white-space: normal;
 }
 
