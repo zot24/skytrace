@@ -30,6 +30,8 @@ data class PlaneRow(
     val emergency: String = "",
     /** In the air by the feed's word, but it gave no altitude, so [altFt] is 0 and must not be read as on the ground. */
     val airborneNoAlt: Boolean = false,
+    /** The feed's own word that the aircraft is on the ground: adsb.lol's `alt_baro` of "ground". */
+    val ground: Boolean = false,
 )
 
 /** On the ground as far as the row says: [isOnGround], except for a row the feed holds in the air without an altitude. */
@@ -56,6 +58,8 @@ data class VisiblePlane(
     val vertRateFpm: Double? = null,
     val squawk: String = "",
     val emergency: String = "",
+    /** The feed's own word that it is on the ground; see [PlaneRow.ground]. */
+    val ground: Boolean = false,
 )
 
 fun project(lat0: Double, lon0: Double, gsKt: Double, trackDeg: Double, dtSec: Double): Pair<Double, Double> {
@@ -352,6 +356,7 @@ private fun pose(item: Craft, now: Long, resting: Boolean = false): VisiblePlane
         vertRateFpm = item.row.vertRateFpm,
         squawk = item.row.squawk,
         emergency = item.row.emergency,
+        ground = item.row.ground,
     )
 }
 

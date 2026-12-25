@@ -72,7 +72,7 @@ fun labelSpots(planes: List<VisiblePlane>, sx: FloatArray, sy: FloatArray, selec
             hex = plane.hex,
             x = sx[i],
             y = sy[i],
-            text = if (isParked(plane.altFt, plane.gsKt) || plane.resting) "" else plane.callsign.ifBlank { plane.reg },
+            text = if (isGrounded(plane)) "" else plane.callsign.ifBlank { plane.reg },
             rank = when (plane.hex) {
                 selected -> RANK_SELECTED
                 in pins -> RANK_PINNED

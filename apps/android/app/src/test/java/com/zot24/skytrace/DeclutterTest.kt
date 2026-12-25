@@ -47,12 +47,18 @@ class DeclutterTest {
     }
 
     @Test
-    fun lowSlowTrafficShowsNearAnAirportAndHidesElsewhereBelowGroundZoom() {
-        val approach = plane("near", 28.10, -16.60, altFt = 900.0, gsKt = 140.0)
+    fun groundTrafficShowsNearAnAirportAndHidesElsewhereBelowGroundZoom() {
+        val taxiing = plane("near", 28.05, -16.58, altFt = 0.0, gsKt = 14.0)
         val parked = plane("apron", 28.045, -16.572, altFt = 0.0, gsKt = 0.0)
-        val faraway = plane("far", 29.5, -18.0, altFt = 900.0, gsKt = 140.0)
-        assertEquals(setOf("near", "apron"), drawn(listOf(approach, parked, faraway), 9.0))
-        assertEquals(setOf("near", "apron", "far"), drawn(listOf(approach, parked, faraway), GROUND_ZOOM))
+        val faraway = plane("far", 29.5, -18.0, altFt = 0.0, gsKt = 14.0)
+        assertEquals(setOf("near", "apron"), drawn(listOf(taxiing, parked, faraway), 9.0))
+        assertEquals(setOf("near", "apron", "far"), drawn(listOf(taxiing, parked, faraway), GROUND_ZOOM))
+    }
+
+    @Test
+    fun lowSlowFlyingTrafficStaysOnTheMapAwayFromAirports() {
+        val lowAndSlow = plane("low", 29.5, -18.0, altFt = 900.0, gsKt = 140.0)
+        assertEquals(setOf("low"), drawn(listOf(lowAndSlow), 9.0))
     }
 
     @Test
@@ -69,7 +75,7 @@ class DeclutterTest {
     @Test
     fun parkedPlanesOnOneStandAreSpreadApartAndAirborneOnesStayPut() {
         val a = plane("ana109", 40.6413, -73.7781, altFt = 0.0, gsKt = 0.0)
-        val b = plane("rpa5822", 40.6413, -73.7781, altFt = 0.0, gsKt = 3.0)
+        val b = plane("rpa5822", 40.6413, -73.7781, altFt = 0.0, gsKt = 2.0)
         val c = plane("c", 40.64131, -73.77811, altFt = 0.0, gsKt = 0.0)
         val overhead = plane("high", 40.6413, -73.7781)
         val zoom = 14.0

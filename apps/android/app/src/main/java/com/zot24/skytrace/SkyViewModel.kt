@@ -1460,7 +1460,7 @@ internal fun planesForFrame(
     focus != null -> inView.filter { it.hex in held || planeMatchesType(it, focus) }
     chips.isEmpty() -> inView
     else -> inView.filter {
-        it.hex in held || keepsPlane(chips, it.silhouette, it.hex in favourites, isParked(it.altFt, it.gsKt))
+        it.hex in held || keepsPlane(chips, it.silhouette, it.hex in favourites, isGrounded(it))
     }
 }
 
@@ -1484,15 +1484,15 @@ internal fun wrapLon(lon: Double): Double {
 }
 
 /**
- * Below [GROUND_ZOOM], slow low traffic is hidden unless it is near an airport, where it is arrivals and departures.
- * The On ground chip turns that hiding off, so aircraft waiting on the ground stay on the map.
+ * Below [GROUND_ZOOM], an aircraft on the ground is hidden unless it is near an airport. Anything flying stays,
+ * however low and slow. The On ground chip turns that hiding off, so aircraft waiting on the ground stay on the map.
  * Helicopters and aircraft that have stopped emitting stay visible: a helicopter is low and slow away from big airports,
  * and a resting fix is the place the flight shut down.
  * Below [PLANE_CULL_ZOOM], a crowded view keeps one plane per grid cell. Pinned planes and helicopters always stay.
  */
 fun declutter(planes: List<VisiblePlane>, view: ViewBox, zoom: Double, pins: Set<String>, airports: AirportGrid, showGround: Boolean = false): List<VisiblePlane> {
     val shown = if (zoom < GROUND_ZOOM && !showGround) {
-        planes.filter { it.hex in pins || it.resting || isHelicopter(it.silhouette) || !isParked(it.altFt, it.gsKt) || airports.near(it.lat, it.lon, AIRPORT_TRAFFIC_NM) }
+        planes.filter { it.hex in pins || it.resting || isHelicopter(it.silhouette) || !isGrounded(it) || airports.near(it.lat, it.lon, AIRPORT_TRAFFIC_NM) }
     } else {
         planes
     }
@@ -1548,7 +1548,7 @@ private fun thin(planes: List<VisiblePlane>, view: ViewBox, pins: Set<String>): 
  */
 fun spreadGround(planes: List<VisiblePlane>, zoom: Double): List<VisiblePlane> {
     if (zoom < GROUND_ZOOM) return planes
-    val parked = planes.filter { isParked(it.altFt, it.gsKt) }.sortedBy { it.hex }
+    val parked = planes.filter { isParked(it) }.sortedBy { it.hex }
     if (parked.size < 2) return planes
     val gapM = GROUND_SPREAD_DP * 40_075_016.686 * cos(Math.toRadians(parked[0].lat)) / (512.0 * 2.0.pow(zoom))
     val groups = ArrayList<MutableList<VisiblePlane>>()
@@ -1649,7 +1649,27 @@ fun classifyTraffic(airport: Airport, near: List<VisiblePlane>): AirportTraffic 
 
 fun isOnGround(altFt: Double, gsKt: Double): Boolean = altFt < 50 || (altFt < 300 && gsKt < 50)
 
-fun isParked(altFt: Double, gsKt: Double): Boolean = isOnGround(altFt, gsKt) || (altFt < 1_000 && gsKt <= 160)
+/** An aircraft standing still reports a knot or two of noise; taxiing starts well above this. */
+const val PARKED_MAX_KT = 3.0
+
+/**
+ * On the ground: the backend holds it parked, the feed says so, or it stopped emitting there. Without any of those,
+ * what [isOnGround] makes of its height and speed.
+ */
+fun isGrounded(plane: VisiblePlane): Boolean =
+    plane.resting || plane.parkedSinceMs > 0L || plane.ground || isOnGround(plane.altFt, plane.gsKt)
+
+/**
+ * Standing at an airport, as opposed to taxiing, rolling or flying low over it. The backend's parked state and a
+ * resting fix settle it. Otherwise the feed's ground flag with next to no speed, and where the feed gives no flag,
+ * a height under 50 ft with next to no speed. An aircraft on short final or just off the runway is low but fast,
+ * so it is never parked.
+ */
+fun isParked(plane: VisiblePlane): Boolean = when {
+    plane.resting || plane.parkedSinceMs > 0L -> true
+    plane.gsKt >= PARKED_MAX_KT -> false
+    else -> plane.ground || plane.altFt < 50
+}
 
 /** Credit only the feed whose planes are on screen: none for synthetic traffic or before any data. */
 /** The name shown for the server at [base]: adsb.lol itself, or a Skytrace backend. */

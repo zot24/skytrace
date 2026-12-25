@@ -60,6 +60,7 @@ fun parseFeed(json: String, receivedAt: Long = System.currentTimeMillis()): Feed
                 vertRateFpm = (ac.opt("baro_rate") as? Number ?: ac.opt("geom_rate") as? Number)?.toDouble()?.takeIf { it.isFinite() },
                 squawk = ac.optString("squawk").trim(),
                 emergency = ac.optString("emergency").trim().lowercase().takeUnless { it == "none" }.orEmpty(),
+                ground = baro == "ground",
             ),
         )
     }
