@@ -130,6 +130,18 @@ class PlaybackTest {
     }
 
     @Test
+    fun timeSpentInTheBackgroundIsNotPlayed() {
+        val play = playbackFor(track)!!.copy(playing = true, speed = 120)
+        // 60 frames a second, and a slow one.
+        assertEquals(16L, playedMs(16L))
+        assertEquals(MAX_FRAME_GAP_MS, playedMs(MAX_FRAME_GAP_MS))
+        // Home for 30 s: the frame clock stood still and the next frame carries all of it.
+        assertEquals(0L, playedMs(30_000L))
+        assertEquals(play, play.advance(playedMs(30_000L)))
+        assertEquals(0L, playedMs(-5L))
+    }
+
+    @Test
     fun aPausedReplayDoesNotMove() {
         val play = playbackFor(track)!!
         assertEquals(play, play.advance(5_000L))

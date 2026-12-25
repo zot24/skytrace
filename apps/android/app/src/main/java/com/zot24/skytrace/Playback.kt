@@ -99,6 +99,16 @@ private fun heading(points: List<TimedPoint>, index: Int): Double {
  * Where a replay stands. [positionMs] is a time of the flight, between [startMs] and [endMs]. While [playing],
  * each second of real time moves it [speed] seconds.
  */
+/** Two frames further apart than this were not one after the other: the app was stopped or stalled between them. */
+const val MAX_FRAME_GAP_MS = 500L
+
+/**
+ * The playing time of the [gapMs] between two frames. Compose stops its frame clock while the activity is in the
+ * background, so the first frame after coming back carries the whole absence. That gap is not played: a replay
+ * left at 120x for 30 s would otherwise jump an hour.
+ */
+fun playedMs(gapMs: Long): Long = if (gapMs in 0L..MAX_FRAME_GAP_MS) gapMs else 0L
+
 data class Playback(
     val startMs: Long,
     val endMs: Long,
@@ -111,7 +121,10 @@ data class Playback(
     /** 0 at the start of the flight, 1 at its end. */
     val fraction: Float get() = ((positionMs - startMs).toDouble() / (endMs - startMs).toDouble()).toFloat().coerceIn(0f, 1f)
 
-    /** [realMs] of real time went by. Playback stops at the end of the flight. */
+    /**
+     * [realMs] of real time went by. Playback stops at the end of the flight. Pass what [playedMs] makes of the
+     * time between two frames, so time the app spent stopped is not played.
+     */
     fun advance(realMs: Long): Playback {
         if (!playing || realMs <= 0L) return this
         val next = positionMs + realMs * speed

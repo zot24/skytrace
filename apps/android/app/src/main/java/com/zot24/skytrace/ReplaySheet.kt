@@ -42,7 +42,7 @@ import java.util.Locale
 fun ReplaySheet(vm: SkyViewModel, replay: Replay) {
     val play = vm.playback ?: return
     val leg = replay.leg
-    // The clock runs only while playing and while this sheet is on screen.
+    // The clock runs only while playing and while this sheet is on screen: see playedMs for the app in the background.
     LaunchedEffect(leg.id, play.playing) {
         if (!play.playing) return@LaunchedEffect
         var last = withFrameNanos { it }
@@ -51,7 +51,7 @@ fun ReplaySheet(vm: SkyViewModel, replay: Replay) {
             val ms = (now - last) / 1_000_000L
             // Whole milliseconds are handed over and the rest is kept, so the speed does not drift.
             last += ms * 1_000_000L
-            vm.replayAdvance(ms)
+            vm.replayAdvance(playedMs(ms))
         }
     }
     val summary = remember(leg.id) { legSummary(leg, System.currentTimeMillis()) }
