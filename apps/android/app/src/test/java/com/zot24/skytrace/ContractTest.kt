@@ -129,7 +129,7 @@ class ContractTest {
         assertTrue(board.predicts)
         assertEquals(1, board.inboundCount)
         assertEquals(leg, board.inbound.single())
-        assertEquals(BoardRow("4ca6fb", "BAW117", "B738", "from LHR · 100%", "~15:56", expected = true), inboundRow(board.inbound.single(), java.util.TimeZone.getTimeZone("UTC")))
+        assertEquals(BoardRow("4ca6fb", "BAW117", "B738", "from LHR · 100%", "~15:56", expected = true), inboundRow(board.inbound.single(), java.util.TimeZone.getTimeZone("UTC"), 0L))
         // The boards from before predictions say so, and list nobody as expected.
         val before = parseBoard(fixture("v1_board"), "LEBL")!!
         assertTrue(before.inbound.isEmpty())

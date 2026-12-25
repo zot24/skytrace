@@ -127,9 +127,10 @@ fun arrivalRow(leg: FlightLeg, zone: TimeZone = TimeZone.getDefault()): BoardRow
 
 /**
  * A flight in the air that is expected here: where it came from, what the expectation rests on, and the expected
- * landing, or how far out it is when the backend gives no time. Null for a leg that carries no prediction.
+ * landing, or how far out it is when the backend gives no time. An expected landing whose time has passed is
+ * "due now", not a time to wait for. Null for a leg that carries no prediction.
  */
-fun inboundRow(leg: FlightLeg, zone: TimeZone = TimeZone.getDefault()): BoardRow? {
+fun inboundRow(leg: FlightLeg, zone: TimeZone = TimeZone.getDefault(), now: Long = System.currentTimeMillis()): BoardRow? {
     val predicted = leg.predicted ?: return null
     val eta = predicted.etaMs
     return BoardRow(
@@ -137,7 +138,11 @@ fun inboundRow(leg: FlightLeg, zone: TimeZone = TimeZone.getDefault()): BoardRow
         title = name(leg.callsign, leg.reg, leg.hex),
         type = leg.type.ifBlank { "—" },
         line = "from ${leg.origin?.code ?: "?"} · ${confidenceLabel(predicted)}",
-        time = if (eta != null) "~${clock(zone).format(Date(eta))}" else "${predicted.remainingKm.roundToInt()} km out",
+        time = when {
+            eta == null -> "${predicted.remainingKm.roundToInt()} km out"
+            eta < now -> "due now"
+            else -> "~${clock(zone).format(Date(eta))}"
+        },
         expected = true,
     )
 }

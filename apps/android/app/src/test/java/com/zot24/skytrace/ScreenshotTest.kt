@@ -35,6 +35,7 @@ import org.junit.rules.ExternalResource
 import org.robolectric.Shadows.shadowOf
 import android.content.ComponentName
 import androidx.activity.ComponentActivity
+import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.getBoundsInRoot
@@ -368,7 +369,7 @@ class ScreenshotTest {
         val route = vm.route!!
         assertTrue(route.expected)
         assertEquals("LHR → DUB (expected)", route.label)
-        assertEquals("Expected · usually flies to DUB · 86% confidence · 12 flights in 30 days · scheduled STN → DUB", route.basis)
+        assertEquals("Expected · usually flies to DUB · 86% confidence · 12 flights heard · scheduled STN → DUB", route.basis)
         compose.onNodeWithText("expected · Dublin").assertIsDisplayed()
         shot("flight_expected")
         assertSheetFits()
@@ -496,6 +497,10 @@ class ScreenshotTest {
         compose.onNodeWithText("ⓘ").performClick()
         shot("credits")
         assertSheetFits()
+        // Each feed and each licence that asks for a link is one that can be tapped.
+        for (label in listOf("adsb.fi ↗", "adsb.lol ↗", "Open Database License (ODbL) 1.0 ↗", "FlyItalyADSB ↗", "CC BY-SA 4.0 ↗", "The OpenSky Network ↗")) {
+            compose.onNodeWithText(label).performScrollTo().assert(androidx.compose.ui.test.hasClickAction())
+        }
         compose.onNodeWithText("About and feed URL").performClick()
         await("the statistics") { vm.stats != null }
         shot("about")

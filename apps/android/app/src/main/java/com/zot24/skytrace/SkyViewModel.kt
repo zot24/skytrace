@@ -1661,4 +1661,24 @@ fun feedLicences(source: String): String {
     }
 }
 
+/** A link the credits sheet opens: a feed's own site, or the licence its data is under. */
+data class CreditLink(val label: String, val url: String)
+
+/**
+ * Where the feeds behind [source] and their licences are read. A licence's name alone is not a link to it, and
+ * ODbL and CC BY-SA both ask for one.
+ */
+fun feedLinks(source: String): List<CreditLink> {
+    val lol = listOf(
+        CreditLink("adsb.lol", "https://adsb.lol"),
+        CreditLink("Open Database License (ODbL) 1.0", "https://opendatacommons.org/licenses/odbl/1-0/"),
+    )
+    if (source.removeSuffix(" · stale") != "skytrace") return lol
+    return listOf(CreditLink("adsb.fi", "https://adsb.fi")) + lol + listOf(
+        CreditLink("FlyItalyADSB", "https://flyitalyadsb.com"),
+        CreditLink("CC BY-SA 4.0", "https://creativecommons.org/licenses/by-sa/4.0/"),
+        CreditLink("The OpenSky Network", "https://opensky-network.org"),
+    )
+}
+
 data class MapInsets(val top: Int, val bottom: Int)

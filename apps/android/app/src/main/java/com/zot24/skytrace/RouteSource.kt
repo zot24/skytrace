@@ -302,12 +302,18 @@ private fun expectedRoute(
     val pct = expectedProgressPct(from, leg.distanceKm, to, leftNm)
     val eta = predicted.etaMs?.let { at ->
         val clock = java.text.SimpleDateFormat("HH:mm", java.util.Locale.US).apply { timeZone = zone }.format(java.util.Date(at))
-        if (at - now >= 60_000L) "~$clock expected (in ${span(at - now)})" else "~$clock expected"
+        when {
+            // The estimate's time has passed and the flight is still in the air.
+            at < now -> "due now"
+            at - now >= 60_000L -> "~$clock expected (in ${span(at - now)})"
+            else -> "~$clock expected"
+        }
     }
     val why = when (predicted.source) {
         PredictedSource.LEARNED -> {
             val sure = predicted.confidence?.let { " · ${confidenceLabel(predicted)} confidence" }.orEmpty()
-            "Expected · usually flies to ${to.code}$sure · ${predicted.observations} flights in 30 days"
+            // Every flight since the route was first heard, not those of the last 30 days.
+            "Expected · usually flies to ${to.code}$sure · ${predicted.observations} ${if (predicted.observations == 1) "flight" else "flights"} heard"
         }
         PredictedSource.STANDING -> "Expected · published route, confidence not measured"
     }

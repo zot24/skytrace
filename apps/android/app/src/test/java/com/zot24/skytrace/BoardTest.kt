@@ -130,12 +130,15 @@ class BoardTest {
 
     @Test
     fun anExpectedArrivalSaysWhatItRestsOnAndWhen() {
-        val usual = inboundRow(inbound(PredictedSource.LEARNED, 0.86, t0 + 95 * minute), utc)!!
+        val usual = inboundRow(inbound(PredictedSource.LEARNED, 0.86, t0 + 95 * minute), utc, t0)!!
         assertEquals(BoardRow("4ca6fb", "RYR922", "B738", "from LHR · 86%", "~09:35", expected = true), usual)
         val published = inboundRow(inbound(PredictedSource.STANDING, null, null), utc)!!
         assertEquals("from LHR · published route", published.line)
         assertEquals("412 km out", published.time)
         assertNull(inboundRow(leg(status = LegStatus.AIRBORNE, landed = null, destination = null), utc))
+        // An expected landing whose time has passed is not shown as a time still to come.
+        assertEquals("due now", inboundRow(inbound(PredictedSource.LEARNED, 0.86, t0 + 95 * minute), utc, t0 + 96 * minute)!!.time)
+        assertEquals("~09:35", inboundRow(inbound(PredictedSource.LEARNED, 0.86, t0 + 95 * minute), utc, t0 + 95 * minute)!!.time)
     }
 
     @Test

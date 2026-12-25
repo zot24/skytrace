@@ -326,8 +326,10 @@ class FlightsTest {
         assertFalse(route.observed)
         assertEquals("LHR → BCN (expected)", route.label)
         assertEquals(RouteEnd("BCN", "Barcelona"), route.to)
-        assertEquals("Expected · usually flies to BCN · 86% confidence · 12 flights in 30 days", route.basis)
+        assertEquals("Expected · usually flies to BCN · 86% confidence · 12 flights heard", route.basis)
         assertEquals("~09:35 expected (in 1 h 35 min)", route.eta)
+        // Five minutes after that time, still in the air: no time in the past is shown.
+        assertEquals("due now", flightRoute(null, flying(learned()), airports, plane(), false, t0 + 100 * minute, utc)!!.eta)
         assertEquals(RouteCredit.EXPECTED, route.credit)
         assertEquals(listOf("EGLL", "LEBL"), route.stops)
         assertTrue(route.progress!!.endsWith("nm to go, if it lands at BCN"))
@@ -351,7 +353,7 @@ class FlightsTest {
         val route = flightRoute(scheduled, flying(learned(dub)), airports, plane(), false, t0, utc)!!
         assertTrue(route.expected)
         assertEquals("LHR → DUB (expected)", route.label)
-        assertEquals("Expected · usually flies to DUB · 86% confidence · 12 flights in 30 days · scheduled LHR → BCN", route.basis)
+        assertEquals("Expected · usually flies to DUB · 86% confidence · 12 flights heard · scheduled LHR → BCN", route.basis)
     }
 
     @Test
@@ -397,7 +399,7 @@ class FlightsTest {
         assertEquals("? → BCN (expected)", route.label)
         assertNull(route.from)
         assertNull(route.eta)
-        assertEquals("Expected · usually flies to BCN · 12 flights in 30 days", route.basis)
+        assertEquals("Expected · usually flies to BCN · 12 flights heard", route.basis)
         assertEquals(listOf("LEBL"), route.stops)
     }
 

@@ -390,7 +390,7 @@ fun SkyScreen(
                 }
             }
             Spacer(Modifier.height(8.dp))
-            Credits(mapStyle, feedCredit(vm.source), feedLicences(vm.source), radarOn, sheet) { about = true }
+            Credits(mapStyle, feedCredit(vm.source), feedLicences(vm.source), feedLinks(vm.source), radarOn, sheet) { about = true }
         }
 
         // Bottom right, where a thumb reaches, just above whatever the bottom column shows. They stay out of

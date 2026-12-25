@@ -865,7 +865,7 @@ fun EmergencyPanel(rows: List<EmergencyRow>, onPick: (EmergencyRow) -> Unit) {
 
 /** One short credit line. The (i) opens every credit. */
 @Composable
-fun Credits(style: MapStyle, feed: String?, feedLicences: String, radar: Boolean, modifier: Modifier = Modifier, onAbout: () -> Unit) {
+fun Credits(style: MapStyle, feed: String?, feedLicences: String, feedLinks: List<CreditLink>, radar: Boolean, modifier: Modifier = Modifier, onAbout: () -> Unit) {
     var open by remember { mutableStateOf(false) }
     val context = LocalContext.current
     BackHandler(enabled = open) { open = false }
@@ -885,7 +885,22 @@ fun Credits(style: MapStyle, feed: String?, feedLicences: String, radar: Boolean
                     "Aircraft photos: Planespotters.net photo API. Each photo is © its photographer, named under it; tap a photo to open it there",
                     "Aircraft icons based on Pinhead by Quincy Morgan (CC0 1.0)",
                 )
-                for (line in lines) Text(line, color = SheetPaper, fontSize = 12.sp, lineHeight = 17.sp, modifier = Modifier.padding(vertical = 3.dp))
+                for (line in lines) {
+                    Text(line, color = SheetPaper, fontSize = 12.sp, lineHeight = 17.sp, modifier = Modifier.padding(vertical = 3.dp))
+                    if (line != feedLicences) continue
+                    // Under the feeds: each one's site and the licence its data is under, to open.
+                    for (link in feedLinks) {
+                        Text(
+                            "${link.label} ↗",
+                            color = SheetGold,
+                            fontSize = 12.sp,
+                            lineHeight = 17.sp,
+                            modifier = Modifier
+                                .clickable(onClickLabel = "Open ${link.label}") { runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(link.url))) } }
+                                .padding(start = 10.dp, top = 2.dp, bottom = 2.dp),
+                        )
+                    }
+                }
                 // RainViewer asks for this credit with a link back to its site.
                 Text(
                     "Weather radar: $RADAR_CREDIT · rainviewer.com ↗ · free for personal and educational use",
