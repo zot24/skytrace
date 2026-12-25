@@ -70,6 +70,40 @@ class ShareLinkTest {
         assertEquals("skytrace://aircraft/4ca7b5", aircraftLink(" 4CA7B5"))
     }
 
+    /**
+     * `contract/links.json`, which the web app's `test/contract.test.ts` reads too: what a share sends is what
+     * the web app writes for the same aircraft and place, and each link opens here what it names there.
+     */
+    @Test
+    fun linksAreWrittenAndReadAsTheWebAppWritesAndReadsThem() {
+        var dir: java.io.File? = java.io.File(System.getProperty("user.dir")!!).absoluteFile
+        while (dir != null && !java.io.File(dir, "contract/links.json").isFile) dir = dir.parentFile
+        val links = org.json.JSONObject(java.io.File(dir!!, "contract/links.json").readText())
+        assertEquals(WEB_HOST, links.getString("host"))
+        val shared = links.getJSONArray("shared")
+        for (i in 0 until shared.length()) {
+            val s = shared.getJSONObject(i)
+            val url = "https://$WEB_HOST/" + s.getString("hash")
+            assertEquals(url, aircraftWebLink(s.getString("hex"), s.getDouble("lat"), s.getDouble("lon"), s.getDouble("zoom")))
+            assertEquals(AppLink.AircraftLink(s.getString("hex")), parseAppLink(url))
+        }
+        val opens = links.getJSONArray("opens")
+        for (i in 0 until opens.length()) {
+            val o = opens.getJSONObject(i)
+            val link = o.getJSONObject("link")
+            // The app has an aircraft and an airport to open. A flight opens the aircraft that flew it, and
+            // the web app's other views open nothing here.
+            val expected = when {
+                link.has("aircraft") -> AppLink.AircraftLink(link.getString("aircraft"))
+                link.has("flight") -> AppLink.AircraftLink(link.getString("flight").substringBefore('-'))
+                link.has("airport") -> AppLink.AirportLink(link.getString("airport"))
+                else -> null
+            }
+            assertEquals(o.getString("hash"), expected, parseAppLink("https://$WEB_HOST/" + o.getString("hash")))
+        }
+        assertTrue(shared.length() >= 4 && opens.length() >= 20)
+    }
+
     /** The scheme of the web app's `src/link.ts`, with the examples of its README and its tests. */
     @Test
     fun aWebAppLinkOpensWhatItNames() {

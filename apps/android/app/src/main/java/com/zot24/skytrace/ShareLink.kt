@@ -17,7 +17,10 @@ const val WEB_HOST = "skytrace.skylog.lat"
 
 private val LINK_HEX = Regex("^~?[0-9a-f]{6}$")
 private val LINK_ICAO = Regex("^[A-Z0-9]{3,4}$")
-private val LINK_LEG = Regex("^(~?[0-9a-f]{6})-[0-9]{1,16}$")
+private val LINK_LEG = Regex("^(~?[0-9a-f]{6})-[0-9]{1,15}$")
+/** An airport in a web link: an ICAO or IATA code, or an OurAirports ident such as `US-0571`. */
+private val LINK_WEB_AIRPORT = Regex("^[A-Z0-9-]{2,8}$")
+private val LINK_NUMBER = Regex("^-?[0-9]+(\\.[0-9]+)?$")
 
 /**
  * `skytrace://airport/EGLL` or `skytrace://aircraft/4ca7b5`, or a web app link such as
@@ -53,14 +56,21 @@ private fun parseWebLink(text: String): AppLink? {
     if (!rest.substringBefore('/').substringBefore('#').substringBefore('?').equals(WEB_HOST, ignoreCase = true)) return null
     if ('#' !in rest) return null
     val parts = rest.substringAfter('#').split('/').filter { it.isNotEmpty() }
-    val at = if (parts.size >= 3 && parts.take(3).all { it.toDoubleOrNull() != null }) 3 else 0
+    val at = if (isPosition(parts)) 3 else 0
     val value = parts.getOrNull(at + 1).orEmpty()
     return when (parts.getOrNull(at)) {
         "ac" -> value.lowercase(Locale.US).takeIf { LINK_HEX.matches(it) }?.let { AppLink.AircraftLink(it) }
-        "apt" -> airportLink(value)
+        "apt" -> value.uppercase(Locale.US).takeIf { LINK_WEB_AIRPORT.matches(it) }?.let { AppLink.AirportLink(it) }
         "flight" -> LINK_LEG.matchEntire(value.lowercase(Locale.US))?.let { AppLink.AircraftLink(it.groupValues[1]) }
         else -> null
     }
+}
+
+/** Whether a link starts with `zoom/lat/lon`, by the web app's rule: zoom 0 to 22, and a place on the Earth. */
+private fun isPosition(parts: List<String>): Boolean {
+    if (parts.size < 3 || !parts.take(3).all { LINK_NUMBER.matches(it) }) return false
+    val (zoom, lat, lon) = parts.take(3).map { it.toDouble() }
+    return zoom in 0.0..22.0 && lat in -90.0..90.0 && lon in -180.0..180.0
 }
 
 /** The `skytrace://` link that opens [hex] in the app, which the widget uses. Null for an address that is not one. */
