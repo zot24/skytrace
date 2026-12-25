@@ -453,7 +453,7 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
         planeSymbols?.setPlaneFilter(expression)
     }
 
-    /** skytrace://airport/ICAO or skytrace://aircraft/hex, from the widget or a shared flight. */
+    /** A `skytrace://` link from the widget, or a web app link from a shared flight. See [parseAppLink]. */
     fun openLink(uri: String?) {
         pendingLink = parseAppLink(uri) ?: return
         linkAsked = null
@@ -477,7 +477,8 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
     private fun applyPendingLink() {
         when (val link = pendingLink ?: return) {
             is AppLink.AirportLink -> {
-                val airport = airports.firstOrNull { it.icao == link.icao } ?: return
+                // A web link may name the airport by its IATA code.
+                val airport = airports.firstOrNull { it.icao == link.icao } ?: airports.firstOrNull { it.iata == link.icao } ?: return
                 pendingLink = null
                 focusAirport(airport)
             }

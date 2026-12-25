@@ -25,6 +25,10 @@ Aircraft search asks the Skytrace backend's `/v1/search` once the box has been s
 
 Favourites for airports and aircraft stay on the device in DataStore. There is no account.
 
+Share, on the flight sheet, sends the flight in plain words and a link to the web app, such as `https://skytrace.skylog.lat/#7.00/51.2346/-0.1234/ac/4ca7b5`: the zoom, the aircraft's position, and its address, in the scheme of the web app's `src/link.ts`. Anyone can open it in a browser. The app opens such links too, `ac/{hex}` and `apt/{code}` as the web app does and `flight/{id}` as the aircraft that flew it; the map position in the link is not used, and a link to a view the app lacks just opens the app. The widget's `skytrace://aircraft/{hex}` and `skytrace://airport/{icao}` links still work.
+
+The https filter in the manifest is a plain one, for `https://skytrace.skylog.lat/` only, not the API paths on the same host. It is not a verified app link, so on Android 12 and later a tapped link goes to the browser unless the phone's owner turns on "Open supported links" for Skytrace in its app settings. Verified links would need three things: `android:autoVerify="true"` on that filter, a release signing key that is kept private (the debug keystore in this repository has a public password, so anyone could sign an app that passes), and `https://skytrace.skylog.lat/.well-known/assetlinks.json` served by the site, naming `com.zot24.skytrace` and that key's SHA-256 fingerprint.
+
 Five things use routes that only a newer Skytrace backend has. Each is left out, with no error, when the route answers 404, and none is asked of `https://api.adsb.lol`.
 
 | What | Route | When it is asked |
