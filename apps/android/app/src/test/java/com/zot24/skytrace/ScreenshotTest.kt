@@ -396,8 +396,9 @@ class ScreenshotTest {
         backend.predictions = false
         start()
         open(FakeBackend.DIVERTED_START)
+        // The route arrives after the sheet opens; on a slow machine the first read is too early.
+        await("the route") { vm.route?.label == "LHR → ?" }
         assertEquals(false, vm.route?.expected)
-        assertEquals("LHR → ?", vm.route?.label)
         compose.runOnIdle { vm.focusAirport(vm.airports.first { it.icao == "EGLL" }) }
         await("the board") { vm.board != null }
         assertEquals(false, vm.board?.predicts)
