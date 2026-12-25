@@ -25,11 +25,16 @@ Aircraft search asks the Skytrace backend's `/v1/search` once the box has been s
 
 Favourites for airports and aircraft stay on the device in DataStore. There is no account.
 
-Five things use routes that only a newer Skytrace backend has. Each is left out, with no error, when the route answers 404, and none is asked of `https://api.adsb.lol`.
+Share, on the flight sheet, sends the flight in plain words and a link to the web app, such as `https://skytrace.skylog.lat/#7.00/51.2346/-0.1234/ac/4ca7b5`: the zoom, the aircraft's position, and its address, in the scheme of the web app's `src/link.ts`. Anyone can open it in a browser. The app opens such links too, `ac/{hex}` and `apt/{code}` as the web app does and `flight/{id}` as the aircraft that flew it; the map position in the link is not used, and a link to a view the app lacks just opens the app. The widget's `skytrace://aircraft/{hex}` and `skytrace://airport/{icao}` links still work.
+
+The https filter in the manifest is a plain one, for `https://skytrace.skylog.lat/` only, not the API paths on the same host. It is not a verified app link, so on Android 12 and later a tapped link goes to the browser unless the phone's owner turns on "Open supported links" for Skytrace in its app settings. Verified links would need three things: `android:autoVerify="true"` on that filter, a release signing key that is kept private (the debug keystore in this repository has a public password, so anyone could sign an app that passes), and `https://skytrace.skylog.lat/.well-known/assetlinks.json` served by the site, naming `com.zot24.skytrace` and that key's SHA-256 fingerprint.
+
+Six things use routes that only a newer Skytrace backend has. Each is left out, with no error, when the route answers 404, and none is asked of `https://api.adsb.lol`.
 
 | What | Route | When it is asked |
 |---|---|---|
 | Recent flights in the expanded flight sheet, the take-off line, and whether the route shown is scheduled or observed | `/v1/aircraft/{icao}/flights` | every minute while an aircraft is open |
+| "Past flights of EIN154" in the expanded flight sheet: the legs flown under the open aircraft's callsign in the last 30 days, by any aircraft, each replayable | `/v1/callsign/{callsign}/flights` | once per callsign, when the sheet is expanded |
 | Replay of one flight: its track on the map, a scrubber, play, pause and speed | `/v1/flights/{id}` | once, on a tap on a recent flight |
 | The airport sheet's Departures, Arrivals and Ground, with times | `/v1/airports/{icao}/board` | every minute while an airport is open |
 | The mark beside Layers while an aircraft declares an emergency, and its list | `/v1/emergencies` | every minute while the app is open |
@@ -67,3 +72,15 @@ Category A7 is drawn as a medium helicopter. The category does not carry a weigh
 ## Motion
 
 Every frame dead-reckons from the last fresh ground speed and track. A new fix eases in over 1 second, so the icon does not jump. A stale payload or HTTP 429 does not refresh that fix and does not remove aircraft. Full opacity lasts 60 seconds from the last fresh fix. The icon then fades over 10 seconds and is removed. A fresh snapshot removes aircraft that are no longer in the feed.
+
+## Screenshots without a device
+
+`ScreenshotTest` draws the real screen on the JVM with Robolectric and Roborazzi, on a 360 x 640 dp phone and, for a few sheets, a 360 x 800 dp one. MapLibre cannot run there, so a plain colour stands where the map would be, one for each map style. `FakeBackend` answers every request from memory with a made-up afternoon around London, in the backend's own reply formats, so the tests never touch the network.
+
+```sh
+./gradlew recordRoborazziDebug --tests '*ScreenshotTest*'
+```
+
+This writes 34 PNGs, about 3 MB, to `app/build/screenshots`. They are not committed: they show clock times, so they differ from one run to the next, and they would nearly double the repository. A plain `./gradlew testDebugUnitTest` runs the same steps without writing images, and still checks that the header and the bottom sheet never overlap, that a swipe down folds the expanded flight sheet before it hides it, and that `api.adsb.lol` is asked for none of a Skytrace backend's own routes.
+
+The app has one colour scheme, dark, over all three map styles. The pictures cover the flight sheet folded and expanded, the replay, the airport board, search, the layers and aircraft lists, the emergencies list, credits, About, and the selected pill. What they cannot show: the map itself, the status and navigation bar insets, which are zero here, and fonts other than the ones Robolectric ships.

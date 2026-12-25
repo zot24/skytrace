@@ -1,0 +1,341 @@
+package com.zot24.skytrace
+
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Paint
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.test.hasContentDescription
+import androidx.compose.ui.test.hasSetTextAction
+import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.onRoot
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performTextInput
+import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.swipeDown
+import androidx.datastore.preferences.core.edit
+import androidx.work.testing.WorkManagerTestInitHelper
+import com.github.takahirom.roborazzi.captureRoboImage
+import kotlinx.coroutines.runBlocking
+import okhttp3.OkHttpClient
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
+import org.robolectric.shadows.ShadowSystemClock
+import java.io.ByteArrayOutputStream
+import java.time.Duration
+import java.util.TimeZone
+
+/**
+ * Draws the real screen on the JVM, on a 360 x 640 dp phone, with a plain colour where the map would be: MapLibre
+ * cannot run here. Every request is answered by [FakeBackend], so nothing reaches the network.
+ *
+ * `./gradlew recordRoborazziDebug` writes the images to `app/build/screenshots`. A plain `testDebugUnitTest`
+ * runs the same steps and their checks without writing images. The images show clock times, so they change from
+ * one recording to the next and are for looking at, not for comparing pixel by pixel.
+ */
+@RunWith(RobolectricTestRunner::class)
+@GraphicsMode(GraphicsMode.Mode.NATIVE)
+@Config(sdk = [35], qualifiers = "w360dp-h640dp-xhdpi")
+class ScreenshotTest {
+    @get:Rule
+    val compose = createComposeRule()
+
+    private lateinit var vm: SkyViewModel
+    private lateinit var backend: FakeBackend
+    private val zone = TimeZone.getDefault()
+
+    @Before
+    fun setUp() {
+        TimeZone.setDefault(TimeZone.getTimeZone("UTC"))
+        WorkManagerTestInitHelper.initializeTestWorkManager(RuntimeEnvironment.getApplication())
+        backend = FakeBackend(placeholderPhoto())
+        vm = SkyViewModel(RuntimeEnvironment.getApplication())
+        vm.http = OkHttpClient.Builder().addInterceptor(backend).build()
+    }
+
+    @After
+    fun tearDown() {
+        TimeZone.setDefault(zone)
+        // Favourites and switches are saved on the device: left behind, they would show up in the next test's pictures.
+        runBlocking { RuntimeEnvironment.getApplication().skyStore.edit { it.clear() } }
+    }
+
+    /** What the photo host serves: a grey card that says what it is, so no real photograph is in the repository. */
+    private fun placeholderPhoto(): ByteArray {
+        val bitmap = Bitmap.createBitmap(420, 280, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bitmap)
+        canvas.drawColor(0xFF3A4654.toInt())
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xFFB8C4D2.toInt(); textSize = 22f; textAlign = Paint.Align.CENTER }
+        canvas.drawText("aircraft photo placeholder", 210f, 146f, paint)
+        return ByteArrayOutputStream().also { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) }.toByteArray()
+    }
+
+    private fun start() {
+        compose.setContent {
+            SkytraceTheme {
+                SkyScreen(vm) { modifier, _, _ ->
+                    val style by vm.mapStyle.collectAsState()
+                    // Roughly what each base map looks like under the controls: night blue, forest, pale land.
+                    val ground = when (style) {
+                        MapStyle.DARK -> Color(0xFF111A24)
+                        MapStyle.SATELLITE -> Color(0xFF2F4A35)
+                        MapStyle.TERRAIN -> Color(0xFFE9E5DC)
+                    }
+                    Box(modifier.background(ground))
+                }
+            }
+        }
+        await("the first aircraft") { vm.source == "skytrace" && vm.airports.isNotEmpty() }
+    }
+
+    /** Lets the screen's timers and the fake replies run until [done]. The screen's clock is virtual, so this is quick. */
+    private fun await(what: String, done: () -> Boolean) {
+        val deadline = System.nanoTime() + 30_000_000_000L
+        while (true) {
+            compose.waitForIdle()
+            if (done()) return
+            if (System.nanoTime() > deadline) error("timed out waiting for $what")
+            compose.mainClock.advanceTimeBy(50L)
+            // The area feed times its polls on the system clock, which stands still here unless it is moved along too.
+            ShadowSystemClock.advanceBy(Duration.ofMillis(50L))
+            Thread.sleep(5L)
+        }
+    }
+
+    private fun shot(name: String) {
+        compose.waitForIdle()
+        compose.onRoot().captureRoboImage("build/screenshots/$name.png")
+    }
+
+    private fun open(hex: String) {
+        compose.runOnIdle { vm.focusAircraft(hex) }
+        await("the flights of $hex") { vm.detail?.hex == hex && vm.flightsHex == hex && vm.routeLookedUp && vm.route != null }
+    }
+
+    private fun expand() {
+        compose.runOnIdle { vm.detailExpanded = true }
+        await("the photo") { vm.photo != null }
+        await("the photo's image") { compose.onAllNodes(hasContentDescription("Photo of this aircraft", substring = true)).fetchSemanticsNodes().isNotEmpty() }
+    }
+
+    /** The header and the bottom sheet must leave the map some room: a sheet that reaches the header hides everything. */
+    private fun assertSheetFits() {
+        compose.waitForIdle()
+        val height = compose.onRoot().fetchSemanticsNode().size.height
+        val insets = vm.mapInsets
+        assertTrue("header ${insets.top}px + sheet ${insets.bottom}px on a ${height}px screen", insets.top + insets.bottom <= height)
+    }
+
+    @Test
+    fun flightSheetCollapsed() {
+        start()
+        open(FakeBackend.LONG_HAUL)
+        assertNull(vm.detail?.emergency)
+        shot("flight_collapsed")
+        assertSheetFits()
+        compose.runOnIdle { vm.setStyle(MapStyle.TERRAIN) }
+        shot("flight_collapsed_terrain")
+        compose.runOnIdle { vm.setStyle(MapStyle.SATELLITE) }
+        shot("flight_collapsed_satellite")
+        assertSheetFits()
+    }
+
+    @Test
+    fun flightSheetExpandedWithEmergency() {
+        start()
+        open(FakeBackend.HERO)
+        await("the profile") { vm.profile != null }
+        assertEquals("Squawk 7700 · general emergency", vm.detail?.emergency?.let { it.substringBefore(" · ") + " · " + it.substringAfter(" · ").lowercase() })
+        shot("flight_emergency_collapsed")
+        assertSheetFits()
+        expand()
+        shot("flight_expanded")
+        assertSheetFits()
+        compose.onNode(hasContentDescription("Photo of this aircraft", substring = true)).performScrollTo()
+        shot("flight_expanded_photo")
+        compose.onNodeWithText("Flight profile", substring = true).performScrollTo()
+        shot("flight_expanded_profile")
+        compose.onNodeWithText("Recent flights").performScrollTo()
+        shot("flight_expanded_flights")
+        await("the callsign's flights") { vm.callsignFlights != null }
+        compose.onNodeWithText("Past flights of EIN154").performScrollTo()
+        shot("flight_expanded_callsign")
+        compose.onNodeWithText("Registration").performScrollTo()
+        shot("flight_expanded_scrolled")
+        compose.runOnIdle { vm.toggleFollow() }
+        shot("flight_expanded_following")
+        assertSheetFits()
+    }
+
+    /** A swipe down on the expanded sheet folds it; it does not put the sheet away, which is what the next swipe does. */
+    @Test
+    fun aSwipeDownFoldsTheExpandedSheetBeforeItHidesIt() {
+        start()
+        open(FakeBackend.HERO)
+        expand()
+        compose.onNodeWithText("EIN154").performTouchInput { swipeDown(startY = centerY, endY = centerY + 300f) }
+        compose.runOnIdle {
+            assertEquals(false, vm.detailExpanded)
+            assertEquals(false, vm.detailHidden)
+        }
+        compose.onNodeWithText("EIN154").performTouchInput { swipeDown(startY = centerY, endY = centerY + 300f) }
+        compose.runOnIdle { assertEquals(true, vm.detailHidden) }
+    }
+
+    /** A backend without the route, or one that knows no flight under the callsign, answers 404: no heading, and no second request. */
+    @Test
+    fun aCallsignWithoutHistoryShowsNoListAndIsAskedOnce() {
+        start()
+        open(FakeBackend.LONG_HAUL)
+        expand()
+        await("the callsign request") { backend.asked.any { "/v1/callsign/BAW117/flights" in it } }
+        compose.waitForIdle()
+        assertNull(vm.callsignFlights)
+        assertEquals(0, compose.onAllNodes(hasText("Past flights of", substring = true)).fetchSemanticsNodes().size)
+        compose.runOnIdle { vm.detailExpanded = false }
+        expand()
+        assertEquals(1, backend.asked.count { "/v1/callsign/" in it })
+        // The aircraft's own list is still there.
+        compose.onNodeWithText("Recent flights").performScrollTo()
+    }
+
+    /** The same sheets on a phone of today's usual height, where nothing has to give way. */
+    @Test
+    @Config(sdk = [35], qualifiers = "w360dp-h800dp-xhdpi")
+    fun tallerPhone() {
+        start()
+        open(FakeBackend.HERO)
+        shot("tall_flight_collapsed")
+        expand()
+        shot("tall_flight_expanded")
+        compose.onNodeWithText("Flight profile", substring = true).performScrollTo()
+        shot("tall_flight_expanded_profile")
+        compose.onNodeWithText("Recent flights").performScrollTo()
+        shot("tall_flight_expanded_chart")
+        compose.onNodeWithText("Registration").performScrollTo()
+        compose.onNodeWithText("Past flights of EIN154").performScrollTo()
+        shot("tall_flight_expanded_callsign")
+        shot("tall_flight_expanded_end")
+        assertSheetFits()
+        compose.runOnIdle { vm.focusAirport(vm.airports.first { it.icao == "EGLL" }) }
+        await("the board and the weather") { vm.board != null && vm.metar != null }
+        shot("tall_airport")
+        assertSheetFits()
+    }
+
+    @Test
+    fun selectedPill() {
+        start()
+        open(FakeBackend.HERO)
+        compose.runOnIdle { vm.hideDetail() }
+        shot("selected_pill")
+    }
+
+    @Test
+    fun replaySheet() {
+        start()
+        open(FakeBackend.HERO)
+        compose.runOnIdle { vm.openReplay(vm.flights!![2]) }
+        await("the replay") { vm.replay != null }
+        compose.runOnIdle { vm.replaySeek(0.42f) }
+        shot("replay")
+        assertSheetFits()
+    }
+
+    @Test
+    fun airportSheetWithBoard() {
+        start()
+        compose.runOnIdle { vm.focusAirport(vm.airports.first { it.icao == "EGLL" }) }
+        await("the board and the weather") { vm.board != null && vm.metar != null }
+        shot("airport_departures")
+        assertSheetFits()
+        compose.onNodeWithText("Arrivals 312").performClick()
+        shot("airport_arrivals")
+        compose.onNodeWithText("Ground 87").performClick()
+        shot("airport_ground")
+        assertSheetFits()
+    }
+
+    @Test
+    fun searchResults() {
+        start()
+        compose.onNode(hasSetTextAction()).performTextInput("ba 117")
+        await("the search reply") { vm.aircraftHits.size >= 3 }
+        shot("search_flight")
+        compose.onNodeWithText("×").performClick()
+        compose.onNode(hasSetTextAction()).performTextInput("london")
+        await("no flight for a place name") { vm.aircraftHits.none { it is AircraftHit.Found } }
+        shot("search_airport")
+    }
+
+    @Test
+    fun layersControl() {
+        start()
+        compose.onNodeWithText("Layers ▾").performClick()
+        shot("layers")
+        compose.onNodeWithText("Weather radar").performClick()
+        compose.onNodeWithText("Layers ▴").performClick()
+        compose.onNodeWithText("All aircraft").performClick()
+        shot("aircraft_filter")
+    }
+
+    @Test
+    fun emergenciesList() {
+        start()
+        await("the emergencies") { vm.emergencies.size == 3 }
+        compose.onNode(hasContentDescription("3 aircraft declaring an emergency")).performClick()
+        shot("emergencies")
+    }
+
+    @Test
+    fun aboutWithStatsAndAlerts() {
+        start()
+        compose.onNodeWithText("ⓘ").performClick()
+        shot("credits")
+        assertSheetFits()
+        compose.onNodeWithText("About and feed URL").performClick()
+        await("the statistics") { vm.stats != null }
+        shot("about")
+        compose.onNodeWithText("Save").performScrollTo()
+        shot("about_scrolled")
+    }
+
+    /** With adsb.lol as the feed the app asks it for aircraft and a history, and for none of a Skytrace backend's own routes. */
+    @Test
+    fun adsbLolIsAskedForNothingNew() {
+        backend.skytraceRoutes = false
+        start()
+        compose.runOnIdle { vm.saveBaseUrl("https://api.adsb.lol") }
+        await("adsb.lol's aircraft") { vm.source == "adsb.lol" }
+        backend.asked.clear()
+        compose.runOnIdle { vm.focusAircraft(FakeBackend.HERO) }
+        await("the route") { vm.routeLookedUp && backend.asked.any { "/history" in it } }
+        expand()
+        shot("adsblol_flight_expanded")
+        compose.runOnIdle { vm.focusAirport(vm.airports.first { it.icao == "EGLL" }) }
+        await("the weather") { vm.metar != null }
+        shot("adsblol_airport")
+        compose.onNodeWithText("ⓘ").performClick()
+        compose.onNodeWithText("About and feed URL").performClick()
+        shot("adsblol_about")
+        val own = backend.asked.filter { "api.adsb.lol/v1/" in it }.map { it.substringAfter("/v1/").substringBefore('?').replace(FakeBackend.HERO, "{hex}") }.toSet()
+        assertEquals(setOf("aircraft/{hex}/history"), own)
+        assertTrue(backend.asked.none { "skytrace.skylog.lat" in it })
+    }
+}

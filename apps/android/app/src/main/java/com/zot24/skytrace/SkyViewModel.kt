@@ -133,6 +133,10 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
      */
     var flights by mutableStateOf<List<FlightLeg>?>(null)
     var flightsHex by mutableStateOf<String?>(null)
+    /** The legs flown under the open aircraft's callsign, newest first. Null until asked for, and on a server without the route. */
+    var callsignFlights by mutableStateOf<List<FlightLeg>?>(null)
+    /** The callsign [callsignFlights] was asked for, letters and digits only. Null when nothing has been asked. */
+    var callsignFlightsOf by mutableStateOf<String?>(null)
     /** A past flight drawn on the map for playback, in place of the open aircraft's live trail. Null when none is open. */
     var replay by mutableStateOf<Replay?>(null)
     /** Where the open replay stands. Changes every frame while it plays. */
@@ -217,7 +221,8 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
     private var lastTrail = 0L
     private var lastSavedCamera: String? = null
     private var cameraWritable = false
-    private val http = OkHttpClient.Builder().callTimeout(20, TimeUnit.SECONDS).build()
+    /** Every request of this screen goes through this client. The screenshot tests put one in that answers from memory. */
+    internal var http = OkHttpClient.Builder().callTimeout(20, TimeUnit.SECONDS).build()
     /** The open aircraft's photo and whose it is. Asked for only once the sheet is expanded. See [AircraftPhoto] for the terms. */
     var photo by mutableStateOf<AircraftPhoto?>(null)
     var photoHex by mutableStateOf<String?>(null)
@@ -452,7 +457,7 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
         planeSymbols?.setPlaneFilter(expression)
     }
 
-    /** skytrace://airport/ICAO or skytrace://aircraft/hex, from the widget or a shared flight. */
+    /** A `skytrace://` link from the widget, or a web app link from a shared flight. See [parseAppLink]. */
     fun openLink(uri: String?) {
         pendingLink = parseAppLink(uri) ?: return
         linkAsked = null
@@ -476,7 +481,8 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
     private fun applyPendingLink() {
         when (val link = pendingLink ?: return) {
             is AppLink.AirportLink -> {
-                val airport = airports.firstOrNull { it.icao == link.icao } ?: return
+                // A web link may name the airport by its IATA code.
+                val airport = airports.firstOrNull { it.icao == link.icao } ?: airports.firstOrNull { it.iata == link.icao } ?: return
                 pendingLink = null
                 focusAirport(airport)
             }
@@ -759,6 +765,8 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
                 profile = null
                 flights = null
                 flightsHex = null
+                callsignFlights = null
+                callsignFlightsOf = null
                 if (hex != null) {
                     kotlinx.coroutines.coroutineScope {
                         launch { pollWhileStarted(lifecycle) { fetchHistory(hex) } }
@@ -924,6 +932,30 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
         val rows = if (code in 200..299) parseEmergencies(body) else null
         emergencies = rows?.let(::emergencyRows).orEmpty()
         return if (rows == null) Long.MAX_VALUE else EMERGENCY_POLL_MS
+    }
+
+    /**
+     * The flights flown under the open aircraft's callsign over the days the backend keeps, by any aircraft. Asked
+     * once per callsign, and only when the sheet is expanded. A 4xx, such as an older backend's 404, or a body that
+     * is not the reply leaves [callsignFlights] null, so the list is not shown. adsb.lol is never asked.
+     */
+    fun loadCallsignFlights(hex: String) {
+        val callsign = fleet.one(hex, System.currentTimeMillis())?.callsign.orEmpty()
+        val url = callsignFlightsUrl(baseUrl, callsign).takeIf { onSkytrace() }
+        val key = url?.let { compactQuery(callsign) }
+        if (key == callsignFlightsOf) return
+        callsignFlightsOf = key
+        callsignFlights = null
+        if (url == null) return
+        viewModelScope.launch {
+            val reply = getText(url)
+            if (callsignFlightsOf != key) return@launch
+            when {
+                // A request that failed is asked again the next time the sheet is expanded.
+                reply == null || reply.first >= 500 -> callsignFlightsOf = null
+                reply.first in 200..299 -> callsignFlights = parseFlights(reply.second)
+            }
+        }
     }
 
     /** Asked once each time About is opened. Anything but a stats reply, such as a 404, leaves the card out. */

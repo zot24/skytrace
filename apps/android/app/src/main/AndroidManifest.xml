@@ -31,6 +31,19 @@
                 <category android:name="android.intent.category.BROWSABLE" />
                 <data android:scheme="skytrace" />
             </intent-filter>
+            <!--
+                A shared flight is a link to the web app, https://skytrace.skylog.lat/#zoom/lat/lon/ac/hex. This offers
+                the app for such a link. It is a plain filter, not a verified app link: nothing is hosted at
+                /.well-known/assetlinks.json, so Android 12 and later open the link in the browser unless the owner
+                of the phone turns on "Open supported links" for Skytrace. Only "/" is claimed, because the same host
+                serves the backend's API.
+            -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="https" android:host="skytrace.skylog.lat" android:path="/" />
+            </intent-filter>
         </activity>
         <receiver
             android:name=".FavouritesWidgetReceiver"

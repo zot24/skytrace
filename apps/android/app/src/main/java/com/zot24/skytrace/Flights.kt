@@ -132,6 +132,30 @@ fun flightsUrl(base: String, hex: String, limit: Int = FLIGHT_ROWS): String? {
     return "%s/v1/aircraft/%s/flights?limit=%d".format(Locale.US, base.trimEnd('/'), id, limit)
 }
 
+private val FLIGHT_CALLSIGN = Regex("^[A-Z0-9]{2,8}$")
+
+/**
+ * `/v1/callsign/{callsign}/flights`: the legs flown under a callsign, by any aircraft, over the days the backend
+ * keeps. Its reply has the same `flights` list as an aircraft's, so [parseFlights] reads it. Spaces and case are
+ * forgiven, as the backend forgives them. Null for a blank callsign or one that could not be a callsign.
+ */
+fun callsignFlightsUrl(base: String, callsign: String, limit: Int = FLIGHT_ROWS): String? {
+    val id = callsign.trim().uppercase(Locale.US).filter { it != ' ' }
+    if (!FLIGHT_CALLSIGN.matches(id)) return null
+    return "%s/v1/callsign/%s/flights?limit=%d".format(Locale.US, base.trimEnd('/'), id, limit)
+}
+
+/**
+ * The rows of "Past flights of …" on the sheet of [openHex]: [legs] without the flight that aircraft is on now,
+ * which the sheet already shows. Null when there is nothing to list, so the heading is left out too.
+ */
+fun pastCallsignFlights(legs: List<FlightLeg>?, openHex: String): List<FlightLeg>? =
+    legs?.filterNot { it.hex == openHex && it.status == LegStatus.AIRBORNE }?.take(FLIGHT_ROWS)?.takeIf { it.isNotEmpty() }
+
+/** Which aircraft flew a leg, for a list that mixes several: "EI-DEO · A320". The address when nothing else is known. */
+fun legAircraft(leg: FlightLeg): String =
+    listOf(leg.reg, leg.type).filter { it.isNotBlank() }.joinToString(" · ").ifEmpty { leg.hex.uppercase(Locale.US) }
+
 /** Null for anything that is not a flight id, so nothing odd is ever put in a URL. */
 fun flightUrl(base: String, id: String): String? =
     if (FLIGHT_ID.matches(id)) "%s/v1/flights/%s".format(Locale.US, base.trimEnd('/'), id) else null
