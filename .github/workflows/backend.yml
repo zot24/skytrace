@@ -31,6 +31,9 @@ jobs:
         working-directory: backend
     steps:
       - uses: actions/checkout@v4
+        with:
+          # The upgrade test builds the deployed commit from history, which a shallow clone lacks.
+          fetch-depth: 0
 
       - name: Install Rust with the wasm target
         run: |
