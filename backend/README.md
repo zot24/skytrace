@@ -363,7 +363,7 @@ On 25 December 2026 the web build was 14 files and 2,195,970 bytes, and the rele
 
 ## End-to-end test
 
-`node e2e/run.mjs`, from the repository root, runs the release build in a local workerd and replays a scripted hour of feed replies through real ticks: aircraft depart, fly, land and park, one goes silent, one squawks 7700, the Worker restarts in mid-flight, and a database of the first schema is migrated. A second run keeps the Worker down for 15 minutes while aircraft land and take off. It asserts through the public routes only. It also checks the site and the API on one origin, and measures 20,000 aircraft. [`e2e/README.md`](../e2e/README.md) says how it works and why it cannot poll a feed.
+`node e2e/run.mjs`, from the repository root, runs the release build in a local workerd and replays a scripted hour of feed replies through real ticks: aircraft depart, fly, land and park, one goes silent, one squawks 7700, the Worker restarts in mid-flight, and a database of the first schema is migrated. A second run keeps the Worker down for 15 minutes while aircraft land and take off. A third is the deployment itself: the commit deployed today, built unchanged, makes a database, this build starts on it, the deployed build starts again on what this build left, and this build once more. See [Upgrade and rollback](#upgrade-and-rollback). It asserts through the public routes only. It also checks the site and the API on one origin, and measures 20,000 aircraft. [`e2e/README.md`](../e2e/README.md) says how it works and why it cannot poll a feed.
 
 The replies come in through `POST /replay/tick`, which exists only in a build with the cargo feature `replay`. A deployment never enables it, so the deployed `.wasm` has none of that code, and the test checks the deployed bundle for it.
 
@@ -377,6 +377,18 @@ What it measured on 25 December 2026, with workerd 1.20261127.1 on one machine, 
 - A restart with 15,033 legs in the air had them back 170 ms after the process started.
 - The 15 minutes down showed a bug, since fixed: a leg found on the ground after a silence counted the unheard stretch twice, 168.3 km for the 86.7 km from Gatwick to Stansted.
 - The flight that was in the air across the restart kept its leg, take-off and origin. Its track began at the first fix after the restart, 13 minutes into the flight, and its highest altitude read 10,500 ft where it had cruised at 14,000. Both are the limits described under [Known limits](#known-limits).
+
+### Upgrade and rollback
+
+`e2e/test/upgrade.test.mjs` runs the deployed commit (`087f3ac`) and this code in turn on one database. What it showed on 25 December 2026:
+
+- **Upgrade.** This build starts on the deployed build's database, adds 4 columns to `stays` and 1 to `segments`, creates `flights` and its index, and keeps the open stay with its start. The segment the deployed build stored, 30 minutes of level cruise as 2 points, comes back with `bridged`.
+- **Rollback.** The deployed build starts on the migrated database with no step in between. It puts both open stays back, the one this build opened included, and lists them in `/v1/stationary` and `/v2/point` in the shape it had before. `/v1/aircraft/{icao}/history` returns this build's segments point for point. It then closes a stay this build had refreshed, which keeps the registration this build stored, opens a new stay, whose `reg` is null and `expired` 0, and stores a segment, whose `simplifier` reads 0. It never reads `flights`.
+- **Upgrade again.** A leg that was in the air at the rollback, and whose aircraft the deployed build then parked, came back as `airborne` and read `lost` 30 minutes later. A start now lands it where the aircraft stands. A leg that flew on through the rollback goes on as the same leg. An aircraft that took off under the deployed build gets a leg from its first fix under this one, with no origin.
+
+What a rollback loses: the legs and the `reg`, `type` and `category` of the stays opened while the older code runs, and `flights` rows are not purged meanwhile. What the test cannot show: the live database's size. `ALTER TABLE … ADD COLUMN` with a default changes the schema and rewrites no row, so it does not depend on the row count, but it was run here on a table of 2 rows.
+
+The first tick after the first deployment opens a leg for every aircraft in the air. With 8,000 in the air, all in one reply, that tick wrote 16,001 rows and took 320 to 450 ms in the Worker, where the next ticks with the same reply took 120 to 160 ms. So the legs are not spread over several ticks: it would save about 0.3 s once, and until its turn came a leg would be missing from `/v1/callsign/{callsign}/flights`, which reads the rows, and from memory after a restart. In production the fixes arrive over 45 calls, so the writes are already spread over the tick.
 
 ## How one fix is chosen
 
@@ -544,7 +556,7 @@ What was measured, on 24 December 2026:
 - In the tests a leg writes its row twice: at take-off and at landing. A leg lost over an ocean and taken up again writes 4 times, and each touch-and-go adds 2.
 - A stored leg takes 125 bytes of SQLite with its index entry: 100,000 legs written twice, after `VACUUM`. `cargo test --release flight_storage -- --ignored --nocapture` repeats it. 3 million legs are 0.4 GB.
 
-Not measured: how many legs a day there are, and how Cloudflare counts the index. The 70 legs a minute is the table's guess for arrivals. Cloudflare's pricing page says deletes count as rows written and does not mention indexes. D1's rule, one more row written for each index a write touches, is assumed here. By these guesses flights add 15 million rows a month, which takes the total past the included 50 million by 6 million, about $6 a month. The tick's log line now has `flight_writes`, the legs written in the tick, next to `rows_written`, so a day of the deployed backend will say what the real rates are. The first ticks after the first start with this code open a leg for every aircraft in the air at once, about 6,000 to 8,000 rows and as many index entries.
+Not measured: how many legs a day there are, and how Cloudflare counts the index. The 70 legs a minute is the table's guess for arrivals. Cloudflare's pricing page says deletes count as rows written and does not mention indexes. D1's rule, one more row written for each index a write touches, is assumed here. By these guesses flights add 15 million rows a month, which takes the total past the included 50 million by 6 million, about $6 a month. The tick's log line now has `flight_writes`, the legs written in the tick, next to `rows_written`, so a day of the deployed backend will say what the real rates are. The first ticks after the first start with this code open a leg for every aircraft in the air at once, about 6,000 to 8,000 rows and as many index entries. [Upgrade and rollback](#upgrade-and-rollback) has what that tick took and why it is left as it is.
 
 The other meters are small at this size:
 

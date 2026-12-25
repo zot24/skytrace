@@ -9,7 +9,7 @@
 // the web app included) and the same Worker with the `replay` feature, then runs both in a
 // local workerd. No feed is polled and nothing is deployed. See README.md here.
 import { spawnSync } from 'node:child_process';
-import { readdirSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, rmSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -33,11 +33,39 @@ function bundle(name, config, cwd, env) {
   run(`bundle ${name}`, wrangler, ['deploy', '--dry-run', '--outdir', out, '--config', config], { cwd, env });
 }
 
+/**
+ * The backend as it is deployed today, built from its commit as that commit's own
+ * `wrangler.toml` builds it. `test/upgrade.test.mjs` runs it before and after this branch's
+ * build on one database. Move the ref at each deployment.
+ */
+const DEPLOYED_REF = process.env.SKYTRACE_E2E_DEPLOYED_REF || '087f3acfd49d4a5e8f27ac8658ad2153d026d406';
+
+function bundleDeployed() {
+  const git = (argv, options) => {
+    const done = spawnSync('git', argv, { cwd: path.join(here, '..'), encoding: 'utf8', ...options });
+    if (done.status !== 0) throw new Error(`git ${argv.join(' ')}: ${done.stderr}`);
+    return done.stdout;
+  };
+  const sha = git(['rev-parse', '--verify', `${DEPLOYED_REF}^{commit}`]).trim();
+  const src = path.join(here, '.out', 'src', sha);
+  if (!existsSync(path.join(src, 'backend', 'wrangler.toml'))) {
+    rmSync(src, { recursive: true, force: true });
+    mkdirSync(src, { recursive: true });
+    const archive = git(['archive', '--format=tar', sha, 'backend'], { encoding: 'buffer', maxBuffer: 1 << 28 });
+    const untar = spawnSync('tar', ['-x', '-C', src], { input: archive });
+    if (untar.status !== 0) throw new Error(`tar: ${untar.stderr}`);
+  }
+  console.log(`\n== the deployed backend is ${sha}`);
+  // Its own target folder, kept between runs: that commit never changes.
+  bundle('deployed', 'wrangler.toml', path.join(src, 'backend'), { CARGO_TARGET_DIR: path.join(here, '.out', 'target-deployed') });
+}
+
 if (!args.includes('--no-build')) {
   // The deployed build: backend/wrangler.toml as it is, so the web app is embedded.
   bundle('prod', 'wrangler.toml', backend, {});
   // The same code with the replay feature. The site is left out: the tests of it use `prod`.
   bundle('replay', 'wrangler.replay.toml', here, { SKYTRACE_WEB: '0' });
+  bundleDeployed();
 }
 
 const tests = readdirSync(path.join(here, 'test'))

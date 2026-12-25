@@ -29,16 +29,25 @@ function freePort() {
   });
 }
 
-/** The modules of a `wrangler deploy --dry-run --outdir` bundle: the entry first. */
-export function bundleModules(dir) {
+/** What `run.mjs` names the bundle of the deployed code. See `lib/deployed-driver.mjs`. */
+export const DEPLOYED = 'deployed';
+const DRIVER = path.join(E2E_DIR, 'lib', 'deployed-driver.mjs');
+
+/**
+ * The modules of a `wrangler deploy --dry-run --outdir` bundle: the entry first. With
+ * `driver`, that module is the entry instead and imports the bundle's own as `./shim.js`.
+ */
+export function bundleModules(dir, driver) {
   const names = readdirSync(dir).filter((f) => /\.(js|mjs|wasm)$/.test(f));
   const entry = names.find((f) => /\.m?js$/.test(f));
   if (!entry || !names.some((f) => f.endsWith('.wasm'))) throw new Error(`${dir} holds no Worker bundle: run e2e/run.mjs`);
-  return [entry, ...names.filter((f) => f !== entry)].map((name) => ({
+  if (driver && entry !== 'shim.js') throw new Error(`${dir}: the driver imports ./shim.js, the bundle's entry is ${entry}`);
+  const modules = [entry, ...names.filter((f) => f !== entry)].map((name) => ({
     name,
     type: name.endsWith('.wasm') ? 'wasm' : 'esModule',
     file: path.join(dir, name),
   }));
+  return driver ? [{ name: 'driver.mjs', type: 'esModule', file: driver }, ...modules] : modules;
 }
 
 function config({ modules, port, doDir, vars, configFile }) {
@@ -79,12 +88,15 @@ ${bindings.map((b) => `    ${b},`).join('\n')}
 export class Backend {
   /**
    * @param {object} o
-   * @param {string} o.bundle  'prod' or 'replay', a folder of `.out/`
+   * @param {string} o.bundle  'prod', 'replay' or 'deployed', a folder of `.out/`
    * @param {string} o.dir     where the config and the Durable Object's database live
    * @param {Record<string, string>} [o.vars]
    */
   constructor({ bundle, dir, vars = {} }) {
     Object.assign(this, { bundle, dir, vars });
+    // The deployed code has no replay route of its own: the driver module gives it one.
+    this.driver = bundle === DEPLOYED ? DRIVER : null;
+    this.tickRoute = this.driver ? '/v1/__replay/tick' : '/replay/tick';
     this.doDir = path.join(dir, 'do');
     this.child = null;
     this.log = [];
@@ -95,7 +107,7 @@ export class Backend {
     mkdirSync(this.doDir, { recursive: true });
     const port = await freePort();
     const configFile = path.join(this.dir, 'workerd.capnp');
-    writeFileSync(configFile, config({ modules: bundleModules(bundleDir(this.bundle)), port, doDir: this.doDir, vars: this.vars, configFile }));
+    writeFileSync(configFile, config({ modules: bundleModules(bundleDir(this.bundle), this.driver), port, doDir: this.doDir, vars: this.vars, configFile }));
     this.base = `http://127.0.0.1:${port}`;
     const child = spawn(workerdBin, ['serve', configFile], { stdio: ['ignore', 'pipe', 'pipe'] });
     this.child = child;
@@ -160,12 +172,13 @@ export class Backend {
   }
 
   /**
-   * Runs one tick at `nowMs` with each feed's raw reply. Only the replay build has this route.
+   * Runs one tick at `nowMs` with each feed's raw reply. The replay build has this route, and
+   * the driver gives the deployed build one.
    * @param {number} nowMs
    * @param {Record<string, string>} feeds  a reply body by feed name
    */
   async tick(nowMs, feeds) {
-    const res = await this.fetch('/replay/tick', {
+    const res = await this.fetch(this.tickRoute, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ now_ms: nowMs, feeds }),
