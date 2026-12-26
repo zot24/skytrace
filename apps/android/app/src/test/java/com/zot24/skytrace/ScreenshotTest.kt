@@ -20,10 +20,10 @@ import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.swipeDown
-import androidx.datastore.preferences.core.edit
+import androidx.lifecycle.viewModelScope
 import androidx.work.testing.WorkManagerTestInitHelper
 import com.github.takahirom.roborazzi.captureRoboImage
-import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.cancel
 import okhttp3.OkHttpClient
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -63,8 +63,12 @@ import java.util.TimeZone
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 @Config(sdk = [35], qualifiers = "w360dp-h640dp-xhdpi")
 class ScreenshotTest {
-    /** The compose rule draws in a bare ComponentActivity, which no manifest of the app declares: it is declared here, for every build type. */
+    /** Outermost, so it also times the other rules and `tearDown`. A test here takes a few seconds, and waits 30 s at most for any one thing. */
     @get:Rule(order = 0)
+    val guard = StallGuard()
+
+    /** The compose rule draws in a bare ComponentActivity, which no manifest of the app declares: it is declared here, for every build type. */
+    @get:Rule(order = 1)
     val host = object : ExternalResource() {
         override fun before() {
             val app = RuntimeEnvironment.getApplication()
@@ -72,7 +76,7 @@ class ScreenshotTest {
         }
     }
 
-    @get:Rule(order = 1)
+    @get:Rule(order = 2)
     val compose = createComposeRule()
 
     private lateinit var vm: SkyViewModel
@@ -91,8 +95,11 @@ class ScreenshotTest {
     @After
     fun tearDown() {
         TimeZone.setDefault(zone)
+        // Nothing else ends the view model: its polls and its writes of settings would go on into the next test.
+        vm.viewModelScope.cancel()
         // Favourites and switches are saved on the device: left behind, they would show up in the next test's pictures.
-        runBlocking { RuntimeEnvironment.getApplication().skyStore.edit { it.clear() } }
+        // A write the view model asked for may still be on its way, and it needs this thread: see [clearStore].
+        clearStore(RuntimeEnvironment.getApplication().skyStore)
     }
 
     /** What the photo host serves: a grey card that says what it is, so no real photograph is in the repository. */

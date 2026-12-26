@@ -1,3 +1,5 @@
+import java.time.Duration
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
@@ -78,7 +80,10 @@ val copyAirports = tasks.register<Copy>("copyAirports") {
 tasks.named("preBuild").configure { dependsOn(copyAirports) }
 
 // ContractTest reads the backend's replies from here, so a changed file runs the tests again.
+// The tests take under a minute. One that stalls is failed by its own StallGuard rule; this ends a run that
+// stalls anywhere else, well before the CI job's limit.
 tasks.withType<Test>().configureEach {
+    timeout.set(Duration.ofMinutes(20))
     inputs.dir(rootProject.layout.projectDirectory.dir("../../contract")).withPathSensitivity(PathSensitivity.RELATIVE)
 }
 

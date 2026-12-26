@@ -13,6 +13,7 @@ import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
@@ -25,6 +26,9 @@ import java.io.ByteArrayOutputStream
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 @Config(sdk = [35])
 class RadarTileTest {
+    @get:Rule
+    val guard = StallGuard()
+
     /** A tile of four pixels in RainViewer's colours: a weak echo, the lightest rain, the heaviest blue, a downpour. */
     private val tile = intArrayOf(0x6E9E9375, 0xFF88DDEE.toInt(), 0xFF004768.toInt(), 0xFFFF4400.toInt())
 
