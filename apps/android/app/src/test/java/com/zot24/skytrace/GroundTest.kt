@@ -79,6 +79,21 @@ class GroundTest {
         assertTrue(out.containsAll(listOf("taxi", "fin", "j001")))
     }
 
+    /** A taxiing aircraft is always drawn, so a parked icon it would lie on is not. One a little further off stays. */
+    @Test
+    fun aParkedIconGivesWayToATaxiingAircraftBesideIt() {
+        val zoom = 12.0
+        val dp = metresPerDp(jfk.lat, zoom) / 111_320.0
+        val beside = parked("near", jfk.lat + (TAXI_GAP_DP - 2) * dp, jfk.lon)
+        val apart = parked("apart", jfk.lat - (TAXI_GAP_DP + 2) * dp, jfk.lon)
+        val taxi = flying("taxi", jfk.lat, jfk.lon, altFt = 0.0, gsKt = 15.0).copy(ground = true)
+        assertEquals(listOf("apart", "taxi"), collapseParked(listOf(beside, apart, taxi), zoom, emptySet(), airports).planes.map { it.hex })
+        // Flying over the apron hides nothing, and neither does the taxiing aircraft once every stand is drawn.
+        val over = flying("over", jfk.lat, jfk.lon)
+        assertEquals(3, collapseParked(listOf(beside, apart, over), zoom, emptySet(), airports).planes.size)
+        assertEquals(3, collapseParked(listOf(beside, apart, taxi), PARKED_EXPAND_ZOOM, emptySet(), airports).planes.size)
+    }
+
     @Test
     fun fromTheExpandZoomEveryParkedAircraftIsAnIcon() {
         val planes = apron(jfk, "j")
