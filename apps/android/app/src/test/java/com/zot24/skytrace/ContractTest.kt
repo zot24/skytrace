@@ -76,10 +76,22 @@ class ContractTest {
         assertEquals("Estimated position · last heard 1 h 12 min ago", estimatedLabel(row.estimate!!.lastHeardMs, now))
         assertEquals("within about 460 km · towards LHR", estimatedNote(row.estimate!!))
 
-        // The other replies of the route say nobody is estimated, and a lookup has no such list.
+        // The other replies of the route say nobody is estimated, and so does a lookup of an aircraft that is heard.
         assertEquals(emptyList<PlaneRow>(), parseFeed(fixture("v2_point"), 1_795_826_476_001L)!!.estimated)
         assertEquals(emptyList<PlaneRow>(), parseFeed(fixture("v2_point_parked"), 1_795_826_716_001L)!!.estimated)
         assertEquals(emptyList<PlaneRow>(), parseFeed(fixture("v2_hex"), 1_795_826_476_001L)!!.estimated)
+
+        // The lookup by address and the search give the same row, apart from the aircraft that are heard.
+        val looked = parseFeed(fixture("v2_hex_estimated"), now)!!
+        assertEquals(emptyList<PlaneRow>(), looked.rows)
+        assertEquals(listOf(row), looked.estimated)
+        val reply = parseSearch(fixture("v1_search_estimated"), now)!!
+        assertEquals(listOf(0, 0), listOf(reply.total, reply.results.size))
+        assertEquals(listOf(SearchResult(row, ResultState.ESTIMATED, "BA")), reply.estimated)
+        assertEquals(emptyList<SearchResult>(), parseSearch(fixture("v1_search"), 1_795_826_716_001L)!!.estimated)
+        val hit = searchHits("BA 176A", reply, emptyList(), emptyList(), now) { _, _ -> null }.single() as AircraftHit.Found
+        assertEquals(listOf("BAW176A", "British Airways · B772 · estimated position · last heard 1 h 12 min ago"), listOf(hit.title, hit.line))
+        assertEquals(ResultState.ESTIMATED, hit.result.state)
     }
 
     @Test

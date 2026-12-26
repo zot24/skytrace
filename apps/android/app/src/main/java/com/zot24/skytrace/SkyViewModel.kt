@@ -350,7 +350,8 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
 
     /**
      * Puts a search result on the map, selects it and moves there, wherever it is. A parked one rests at its stand. A
-     * quiet one, too old for the map to draw as flying, rests at its last fix until the selection moves on.
+     * quiet one, too old for the map to draw as flying, rests at its last fix until the selection moves on. An
+     * estimated one is drawn where the backend reckons it is, as the area replies' estimated aircraft are.
      */
     fun openResult(result: SearchResult) = openRow(result.row)
 
@@ -558,7 +559,8 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
                     prefsLoaded.await()
                     // On a cold start the reply can beat the map, and a camera move nobody collects is lost.
                     camera.subscriptionCount.first { it > 0 }
-                    val row = fetchFeed(hexesUrl(baseUrl, listOf(link.hex)))?.second?.rows?.firstOrNull { it.hex == link.hex }
+                    // A linked aircraft nobody hears now opens where the backend reckons it is.
+                    val row = fetchFeed(hexesUrl(baseUrl, listOf(link.hex)))?.second?.let { it.rows + it.estimated }?.firstOrNull { it.hex == link.hex }
                     if (row != null && pendingLink == link) {
                         pendingLink = null
                         showLinkedAircraft()
@@ -1411,13 +1413,14 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
                 favAttempt += 1
                 return nextPollDelay(false, favAttempt, 0L).coerceAtLeast(FAVOURITE_POLL_MS)
             }
-            rows.addAll(body.rows)
+            // The backend lists apart the ones it no longer hears and places by reckoning.
+            rows.addAll(body.rows + body.estimated)
         }
         favAttempt = 0
         val now = System.currentTimeMillis()
         val heard = rows.map { it.hex }.toSet()
-        // The open aircraft is taken only from a fix new enough to draw. An older one leaves it as it is.
-        val parked = fleet.upsert(rows.filter { it.hex != open || now - it.fixAtMs < DROP_MS }, now, ids - heard)
+        // The open aircraft is taken only from an estimate or a fix new enough to draw. An older one leaves it as it is.
+        val parked = fleet.upsert(rows.filter { it.hex != open || it.estimate != null || now - it.fixAtMs < DROP_MS }, now, ids - heard)
         if (open != null && open == selected) refreshDetail(now)
         recordFavourites(now, parked)
         return FAVOURITE_POLL_MS
@@ -1477,7 +1480,7 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
         val spaceless = needle.replace(" ", "")
         val kind = if (match == null) lookupKind(spaceless) else null
         if (kind != null) {
-            val rows = fetchFeed(lookupUrl(baseUrl, kind, spaceless))?.second?.rows.orEmpty().take(SEARCH_ROWS)
+            val rows = fetchFeed(lookupUrl(baseUrl, kind, spaceless))?.second?.let { it.rows + it.estimated }.orEmpty().take(SEARCH_ROWS)
             if (rows.isNotEmpty()) fleet.upsert(rows, System.currentTimeMillis(), emptySet())
         }
         val now = System.currentTimeMillis()

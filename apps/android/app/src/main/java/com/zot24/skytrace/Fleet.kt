@@ -140,6 +140,9 @@ class Fleet {
     /**
      * Updates only [rows], and parks [missing] at their last fix.
      * An area poll must not use this: it would leave the rest of the sky in place, which is the point for favourites.
+     *
+     * A row with an [Estimate], from a search or a lookup, is held among the resting as [merge] holds one, unless
+     * the aircraft is being heard: a fix new enough to draw wins over its estimate.
      */
     fun upsert(rows: List<PlaneRow>, now: Long, missing: Set<String>): Set<String> {
         val parked = LinkedHashSet<String>()
@@ -147,6 +150,13 @@ class Fleet {
             if (row.hex.isEmpty()) continue
             // A lookup's old fix says nothing newer than the estimate the area replies give.
             if (row.estimate == null && resting[row.hex]?.row?.estimate != null && now - fixOf(row, now) >= DROP_MS) continue
+            if (row.estimate != null) {
+                val heard = craft[row.hex]
+                if (heard != null && freshness(now - heard.fixAtMs) != null) continue
+                craft.remove(row.hex)
+                resting[row.hex] = absorb(heard ?: resting[row.hex], row, now)
+                continue
+            }
             val prior = craft[row.hex] ?: resting.remove(row.hex)
             resting.remove(row.hex)
             craft[row.hex] = absorb(prior, row, now)

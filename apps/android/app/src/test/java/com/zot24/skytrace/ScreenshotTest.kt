@@ -519,6 +519,30 @@ class ScreenshotTest {
         shot("search_airport")
     }
 
+    /** A flight nobody hears over the ocean is found by its number, and opens where the backend reckons it is, saying so. */
+    @Test
+    fun anEstimatedFlightOpensFromSearch() {
+        start()
+        compose.onNode(hasSetTextAction()).performTextInput("ba 176a")
+        await("the search reply") { vm.aircraftHits.isNotEmpty() }
+        val hit = vm.aircraftHits.single() as AircraftHit.Found
+        assertEquals(ResultState.ESTIMATED, hit.result.state)
+        assertEquals("British Airways · B772 · estimated position · last heard 1 h 12 min ago", hit.line)
+        shot("search_estimated")
+        compose.onNodeWithText("BAW176A").performClick()
+        await("the sheet") { vm.detail?.hex == FakeBackend.OCEANIC }
+        assertEquals(true, vm.detail?.estimated)
+        compose.onNodeWithText("Estimated position · last heard 1 h 12 min ago").assertIsDisplayed()
+        compose.onNodeWithText("within about 460 km · towards LHR").assertIsDisplayed()
+        compose.onNodeWithText("Altitude · as last heard").assertIsDisplayed()
+        // The map has gone to it, and the replies around it go on listing it as estimated: it stays one.
+        await("the replies around it") { backend.asked.any { "/v2/point/" in it && "/-4" in it } }
+        compose.waitForIdle()
+        assertEquals(true, vm.detail?.estimated)
+        assertEquals(53.274772, vm.detail!!.lat, 1e-6)
+        shot("flight_estimated_from_search")
+    }
+
     @Test
     fun layersControl() {
         start()

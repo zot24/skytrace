@@ -106,6 +106,32 @@ class FlightSearchTest {
         assertNull(noMatch("Madrid", reply(listOf("MADRID"))))
     }
 
+    /** An aircraft silent at cruise is a row of `estimated`, and for its first half hour also a quiet result: it is listed once. */
+    @Test
+    fun anEstimatedAircraftIsListedOnceAndNeverAsHeard() {
+        val row = """{"icao": "400773", "callsign": "BAW176A", "reg": null, "type": "B772", "estimated": true,
+            "lat": 53.27, "lon": -47.41, "alt_ft": 38000, "gs_kt": 626.1, "track": 74.4, "err_m": 460290.0,
+            "last": {"fix_ms": ${serverNow - 20 * 60_000L}, "lat": 48.39, "lon": -65.72},
+            "destination": {"icao": "EGLL", "iata": "LHR", "lat": 51.47, "lon": -0.46}, "distance_remaining_km": 3135.7,
+            "match": "exact", "field": "callsign"}"""
+        fun quiet(state: String) = """{"icao": "400773", "callsign": "BAW176A", "state": "$state", "lat": 48.39, "lon": -65.72,
+            "alt_ft": 38000, "ground": false, "gs_kt": 626.1, "track": 74.4, "age_s": 1200.0}"""
+        fun reply(results: String, estimated: String) =
+            parseSearch("""{"now_ms": $serverNow, "q": "BAW176A", "tried": ["BAW176A"], "airlines": [], "total": 1, "results": [$results], "estimated": [$estimated]}""", serverNow)!!
+        val both = reply(quiet("quiet"), row)
+        assertEquals(listOf(ResultState.QUIET), both.results.map { it.state })
+        val estimate = both.estimated.single()
+        assertEquals(listOf(ResultState.ESTIMATED, null), listOf(estimate.state, estimate.via))
+        assertEquals(Estimate(serverNow - 20 * 60_000L, 48.39, -65.72, 460_290.0, "LHR"), estimate.row.estimate)
+        val hits = searchHits("BAW176A", both, emptyList(), emptyList(), serverNow) { _, _ -> null }
+        assertEquals(listOf("British Airways · B772 · estimated position · last heard 20 min ago"), hits.map { (it as AircraftHit.Found).line })
+        // Heard again in the same reply, it is the heard one. A row that does not say when it was last heard is no hit.
+        assertEquals(emptyList<SearchResult>(), reply(quiet("live"), row).estimated)
+        assertEquals(emptyList<SearchResult>(), reply("", """{"icao": "400773", "lat": 53.27, "lon": -47.41}""").estimated)
+        // An older backend sends no list.
+        assertEquals(emptyList<SearchResult>(), parseSearch(body, serverNow)!!.estimated)
+    }
+
     @Test
     fun theListPutsTheBackendFirstThenLocalMatchesAndSaysHowManyMore() {
         val reply = parseSearch(body, serverNow)!!

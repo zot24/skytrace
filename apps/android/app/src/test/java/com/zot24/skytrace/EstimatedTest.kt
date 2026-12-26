@@ -57,6 +57,25 @@ class EstimatedTest {
         assertFalse(fleet.unconfirmed("400773", t0 + 2 * minute))
     }
 
+    /** A search result or a lookup puts one on the map without an area reply: it is held the same way. */
+    @Test
+    fun oneASearchFoundIsHeldAsTheRepliesHoldIt() {
+        val fleet = Fleet()
+        fleet.upsert(listOf(estimated()), t0, emptySet())
+        val plane = fleet.one("400773", t0 + minute)!!
+        assertEquals(estimated().estimate, plane.estimate)
+        assertEquals(ESTIMATE_OPACITY, plane.opacity, 0f)
+        assertEquals(listOf(53.274772, -47.407494), listOf(plane.lat, plane.lon))
+        assertEquals(0, fleet.tracked(t0 + minute))
+        // The same row again moves nothing, and an aircraft that is being heard is not made an estimate.
+        fleet.upsert(listOf(estimated(lat = 53.4, lon = -46.9)), t0 + 2 * minute, emptySet())
+        assertEquals(53.4, fleet.one("400773", t0 + 2 * minute)!!.lat, 1e-9)
+        fleet.accept(listOf(live("400773", t0 + 3 * minute)), t0 + 3 * minute, fresh = true, listsParked = true)
+        fleet.upsert(listOf(estimated()), t0 + 3 * minute + 1_000L, emptySet())
+        assertNull(fleet.one("400773", t0 + 3 * minute + 1_000L)!!.estimate)
+        assertEquals(1, fleet.tracked(t0 + 3 * minute + 1_000L))
+    }
+
     @Test
     fun itGoesWithTheFirstReplyThatDoesNotListIt() {
         val fleet = Fleet()
