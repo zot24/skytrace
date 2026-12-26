@@ -931,9 +931,12 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
         }
         fleet.accept(body.rows, now, fresh = false)
         if (answered) fleet.forgetEstimates(favouriteAircraft.value + listOfNotNull(selected))
-        val label = body.src.takeIf { it.isNotBlank() && it != "none" } ?: source
-        markStale(label, now)
-        logCount(body.rows.size, true)
+        // An answer that lists nobody is still the feed's answer: the place is empty, the feed is not down.
+        val named = answered && body.src != "none"
+        source = sourceAfterReply(answered, body.src, source, fleet.tracked(now))
+        recount(now)
+        refreshDetail(now)
+        logCount(body.rows.size, !named)
         return if (answered) AreaResult.Empty else AreaResult.Failed(retryAfter)
     }
 
@@ -1210,14 +1213,7 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private fun markStale(label: String, now: Long) {
-        val base = label.removeSuffix(" · stale")
-        source = if (fleet.tracked(now) > 0 && base.isNotBlank() && base != "connecting" && base != "feed unavailable") {
-            "$base · stale"
-        } else if (fleet.tracked(now) > 0) {
-            "feed unavailable"
-        } else {
-            "feed unavailable"
-        }
+        source = staleSource(label, fleet.tracked(now))
         recount(now)
         refreshDetail(now)
     }

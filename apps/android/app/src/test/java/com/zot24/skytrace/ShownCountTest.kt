@@ -65,4 +65,24 @@ class ShownCountTest {
         assertEquals("Replaying AAL94 · skytrace", headerLine(ShownCount(0, 38), "skytrace", late = false, replaying = "AAL94"))
         assertEquals("Replaying a flight · updating…", headerLine(ShownCount(3, 38), "skytrace", late = true, replaying = ""))
     }
+
+    /** The backend's reply for a place with nobody in it, as it answers over Argentina at night. */
+    @Test
+    fun anAnswerThatListsNobodyNamesTheFeedAndDoesNotCallItUnavailable() {
+        val body = parseFeed("""{"ac":[],"msg":"No error","now":$t0,"total":0,"ctime":$t0,"ptime":0,"estimated":[]}""", t0)!!
+        assertEquals(listOf(0, 0, false), listOf(body.rows.size, body.estimated.size, body.stale))
+        val src = body.copy(src = "skytrace").src
+        // It read "No aircraft in view · feed unavailable": the empty answer was taken for no answer.
+        val named = sourceAfterReply(answered = true, src = src, before = "connecting", tracked = 0)
+        assertEquals("No aircraft in view · skytrace", headerLine(ShownCount(0, 0), named, late = false))
+        // Aircraft held from the place the camera left do not make an answer stale either.
+        assertEquals("skytrace", sourceAfterReply(answered = true, src = src, before = "skytrace", tracked = 3))
+        assertEquals("adsb.lol", sourceAfterReply(answered = true, src = "", before = "connecting", tracked = 0))
+        // An error status, or a backend that names no feed, is not an answer: what is held goes stale.
+        assertEquals("skytrace · stale", sourceAfterReply(answered = false, src = src, before = "skytrace", tracked = 3))
+        assertEquals("feed unavailable", sourceAfterReply(answered = false, src = src, before = "skytrace", tracked = 0))
+        assertEquals("skytrace · stale", sourceAfterReply(answered = true, src = "none", before = "skytrace · stale", tracked = 3))
+        assertEquals("feed unavailable", sourceAfterReply(answered = true, src = "none", before = "connecting", tracked = 3))
+        assertEquals("feed unavailable", staleSource("feed unavailable", 3))
+    }
 }

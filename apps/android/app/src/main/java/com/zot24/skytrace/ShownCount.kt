@@ -80,3 +80,19 @@ fun headerLine(shown: ShownCount, source: String, late: Boolean, replaying: Stri
     val named = source.endsWith("stale") || source == "connecting" || source == "feed unavailable"
     return "$counts · ${if (late && !named) "updating…" else source}"
 }
+
+/**
+ * The feed's name for the header after an area reply. [answered] is a 2xx reply that is not marked stale, and
+ * [src] the feed it names. Such a reply is the feed's word even when it lists nobody: over Argentina at night the
+ * backend answers with no aircraft, and the header read "feed unavailable" for it, as if nothing had answered.
+ * Any other reply leaves what is held as it was, so the name [before] is marked stale: see [staleSource].
+ */
+fun sourceAfterReply(answered: Boolean, src: String, before: String, tracked: Int): String =
+    if (answered && src != "none") src.ifBlank { "adsb.lol" }
+    else staleSource(src.takeIf { it.isNotBlank() && it != "none" } ?: before, tracked)
+
+/** The feed's name once it stopped answering: "skytrace · stale" while [tracked] aircraft are still held, and "feed unavailable" with none. */
+fun staleSource(label: String, tracked: Int): String {
+    val base = label.removeSuffix(" · stale")
+    return if (tracked > 0 && base.isNotBlank() && base != "connecting" && base != "feed unavailable") "$base · stale" else "feed unavailable"
+}
