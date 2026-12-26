@@ -205,6 +205,24 @@ fun describeRoute(route: RouteResult, airports: Map<String, Airport>, plane: Vis
 }
 
 /**
+ * The part of a published route that the flight observed can be on. [stops] is what VRS lists for the flight
+ * number: one leg, or several in a row (A-B-C), and it can be stale or for another day. [from] and [to] are the
+ * airports this flight was seen to leave and reach, null when nobody saw.
+ *
+ * With an observed origin it is the one leg that starts there. Without one, and with an observed landing, the one
+ * leg that ends there. With neither, the whole route. Null when what was observed is not on the route that way:
+ * the origin is not a stop the route leaves, it leaves it for two places, or the landing is not where that leg
+ * goes. The route is then not this flight's, and the caller shows none of it.
+ */
+fun publishedLeg(stops: List<String>, from: String?, to: String?): List<String>? {
+    // Nothing observed: the route as listed, whatever it lists.
+    if (from == null && to == null) return stops
+    val legs = stops.zipWithNext().filter { (a, b) -> if (from != null) a == from else b == to }.distinct()
+    val (a, b) = legs.singleOrNull() ?: return null
+    return listOf(a, b).takeIf { to == null || b == to }
+}
+
+/**
  * The route the sheet shows, from three sources that can disagree. In the order they win:
  *
  * 1. **Observed.** [leg] says where this flight really took off and, once it is down, landed. An observed airport is
@@ -215,9 +233,14 @@ fun describeRoute(route: RouteResult, airports: Map<String, Airport>, plane: Vis
  *    two name different airports. Where they name the same one, the schedule is shown and says it is usually flown.
  * 3. **Scheduled.** [scheduled] is the route VRS standing data lists for the callsign, from the phone's own copy.
  *    It is shown when it fits what was observed, with progress and an arrival estimate from the aircraft's position.
+ *    Of a route with stops, only the leg the flight is on is shown: see [publishedLeg].
  * 4. **Published.** The backend's prediction from the same VRS data (source STANDING) says nothing the phone's
  *    schedule does not, so it is used only when the phone has no schedule that fits: the lookup found none, or
  *    the flight left from somewhere else.
+ *
+ * A flight seen to leave an airport the schedule does not leave is not the flight the schedule names: nothing of
+ * the schedule is shown then, not even as a note. Where the origin fits and the rest does not, a landing somewhere
+ * else or a learned destination, the card says what the schedule was.
  *
  * A destination from 2 or 4 is a prediction: [FlightRoute.expected] is set, the label says "expected", and
  * [FlightRoute.basis] says what it rests on and how sure it is. With none of the four, an end nobody observed
@@ -238,33 +261,37 @@ fun flightRoute(
     val same = leg != null && (leg.callsign.isBlank() || plane.callsign.isBlank() || leg.callsign.equals(plane.callsign.trim(), ignoreCase = true))
     val from = leg?.origin?.takeIf { same }
     val to = leg?.destination?.takeIf { same }
-    val stops = scheduled?.airports.orEmpty()
+    val listed = scheduled?.airports.orEmpty()
+    // The schedule as far as the observed origin allows it, for a note beside what is shown in its place.
+    val planned = publishedLeg(listed, from?.icao, null).orEmpty()
+    val stops = publishedLeg(listed, from?.icao, to?.icao).orEmpty()
+    val fitted = scheduled?.copy(airports = stops)
     // A prediction is for a flight in the air, under the callsign it was made for, and only until it lands.
     val predicted = leg?.predicted?.takeIf { same && leg.status == LegStatus.AIRBORNE && to == null && !onGround }
-    val fits = stops.size >= 2 && (from == null || from.icao == stops.first()) && (to == null || to.icao == stops.last())
+    val fits = stops.size >= 2
     val agrees = predicted != null && fits && predicted.destination.icao == stops.last()
     // What the flight number was heard to do lately wins over a schedule that names another airport.
     val learnedElsewhere = predicted != null && predicted.source == PredictedSource.LEARNED && !agrees
-    if (predicted != null && (learnedElsewhere || !fits)) return expectedRoute(leg!!, from, predicted, stops, airports, plane, now, zone)
+    if (predicted != null && (learnedElsewhere || !fits)) return expectedRoute(leg!!, from, predicted, planned, airports, plane, now, zone)
     val usual = if (agrees && predicted?.source == PredictedSource.LEARNED) " · usually flown, ${confidenceLabel(predicted)}" else ""
     if (from == null && to == null) {
-        if (scheduled == null) return null
-        return describeRoute(scheduled, airports, plane, onGround, now).copy(basis = ("Scheduled route$usual").takeIf { stops.size >= 2 }, stops = stops)
+        if (fitted == null) return null
+        return describeRoute(fitted, airports, plane, onGround, now).copy(basis = ("Scheduled route$usual").takeIf { stops.size >= 2 }, stops = stops)
     }
-    if (scheduled != null && fits) {
+    if (fitted != null && fits) {
         val seen = when {
             from != null && to != null -> "departure and arrival observed"
             from != null -> "departure observed"
             else -> "arrival observed"
         }
-        return describeRoute(scheduled, airports, plane, onGround, now).copy(basis = "Scheduled route · $seen$usual", stops = stops)
+        return describeRoute(fitted, airports, plane, onGround, now).copy(basis = "Scheduled route · $seen$usual", stops = stops)
     }
     val what = when {
         from != null && to != null -> "Observed route"
         from != null -> "Observed departure"
         else -> "Observed arrival"
     }
-    val schedule = if (stops.size >= 2) " · scheduled ${stops.joinToString(" → ") { code -> airports[code]?.iata?.ifBlank { null } ?: code }}" else ""
+    val schedule = if (planned.size >= 2) " · scheduled ${planned.joinToString(" → ") { code -> airports[code]?.iata?.ifBlank { null } ?: code }}" else ""
     fun end(airport: LegAirport) = airports[airport.icao]?.let(::routeEnd) ?: RouteEnd(airport.code, "")
     return FlightRoute(
         label = "${from?.code ?: "?"} → ${to?.code ?: "?"}",

@@ -232,7 +232,7 @@ fun FlightSheet(vm: SkyViewModel, detail: PlaneDetail, favourite: Boolean, modif
                 Text(line, color = SheetPaper, fontSize = 13.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
             }
             Spacer(Modifier.height(8.dp))
-            RouteCard(vm.route, vm.routeLookedUp, detail.title)
+            RouteCard(vm.route, !vm.routePending, detail.title)
             vm.trackLine?.let { Text(it, color = SheetMuted, fontSize = 12.sp, modifier = Modifier.padding(top = 4.dp)) }
             // This gap is what the top fade covers after [expandScroll], so it is as tall as the fade.
             Spacer(Modifier.height(SHEET_TOP_FADE))

@@ -369,7 +369,7 @@ class ScreenshotTest {
         val route = vm.route!!
         assertTrue(route.expected)
         assertEquals("LHR → DUB (expected)", route.label)
-        assertEquals("Expected · usually flies to DUB · 86% confidence · 12 flights heard · scheduled STN → DUB", route.basis)
+        assertEquals("Expected · usually flies to DUB · 86% confidence · 12 flights heard", route.basis)
         compose.onNodeWithText("expected · Dublin").assertIsDisplayed()
         shot("flight_expected")
         assertSheetFits()

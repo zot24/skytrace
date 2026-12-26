@@ -158,6 +158,14 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
      */
     var flights by mutableStateOf<List<FlightLeg>?>(null)
     var flightsHex by mutableStateOf<String?>(null)
+    /**
+     * The aircraft whose flights a Skytrace backend was asked for and has answered about, or failed to. Until then
+     * the schedule is held back: the flight may have left from somewhere the schedule does not, and the sheet
+     * must not show a route for a moment that the answer then takes away.
+     */
+    private var flightsAsked by mutableStateOf<String?>(null)
+    /** True while the route is still being worked out: the schedule's lookup, or the backend's word on the flight. */
+    val routePending: Boolean get() = !routeLookedUp || (onSkytrace() && selected != null && flightsAsked != selected)
     /** The legs flown under the open aircraft's callsign, newest first. Null until asked for, and on a server without the route. */
     var callsignFlights by mutableStateOf<List<FlightLeg>?>(null)
     /** The callsign [callsignFlights] was asked for, letters and digits only. Null when nothing has been asked. */
@@ -822,6 +830,7 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
                 profile = null
                 flights = null
                 flightsHex = null
+                flightsAsked = null
                 callsignFlights = null
                 callsignFlightsOf = null
                 if (hex != null) {
@@ -970,18 +979,22 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
      */
     private suspend fun fetchFlights(hex: String): Long {
         if (!onSkytrace()) return Long.MAX_VALUE
-        val url = flightsUrl(baseUrl, hex) ?: return Long.MAX_VALUE
-        val (code, body) = getText(url) ?: return FLIGHTS_POLL_MS
-        if (code >= 500) return FLIGHTS_POLL_MS
-        val legs = if (code in 200..299) parseFlights(body) else null
+        val url = flightsUrl(baseUrl, hex)
+        val reply = url?.let { getText(it) }
+        val legs = reply?.takeIf { it.first in 200..299 }?.let { parseFlights(it.second) }
+        val retry = url != null && (reply == null || reply.first >= 500)
         if (selected == hex) {
-            flights = legs
-            flightsHex = hex.takeIf { legs != null }
+            // A failed request keeps the flights shown. The first one leaves none, and the schedule stands alone.
+            if (!retry) {
+                flights = legs
+                flightsHex = hex.takeIf { legs != null }
+            }
+            flightsAsked = hex
             val now = System.currentTimeMillis()
             refreshDetail(now)
             refreshTrackLine(now)
         }
-        return if (legs == null) Long.MAX_VALUE else FLIGHTS_POLL_MS
+        return if (legs == null && !retry) Long.MAX_VALUE else FLIGHTS_POLL_MS
     }
 
     /**
@@ -1233,7 +1246,7 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
 
     /** The schedule's route, or the airports the backend saw this flight use where the two differ. See [flightRoute]. */
     private fun showRoute(plane: VisiblePlane, onGround: Boolean) {
-        route = if (airports.isEmpty()) {
+        route = if (airports.isEmpty() || routePending) {
             null
         } else {
             flightRoute(routeResult, legFor(plane, onGround), airportsByIcao, plane, onGround, System.currentTimeMillis())
@@ -1266,12 +1279,23 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
             sighting.takeIf { hex in force || shouldRecord(seen[hex], sighting, FAVOURITE_SIGHTING_EVERY_MS) }
         }
         if (due.isEmpty()) return
-        val withDest = withContext(Dispatchers.IO) {
-            due.map { s -> s.copy(dest = s.callsign.takeIf { it.isNotBlank() }?.let { RouteSource.lookup(it) }?.airports?.lastOrNull()) }
+        val listed = withContext(Dispatchers.IO) {
+            due.map { s -> s.callsign.takeIf { it.isNotBlank() }?.let { RouteSource.lookup(it) } }
         }
+        val withDest = due.zip(listed) { s, found -> s.copy(dest = found?.let { sightingDest(it, s.hex) }) }
         getApplication<Application>().skyStore.edit { prefs ->
             withDest.forEach { prefs[sightingKey(it.hex)] = encodeSighting(it) }
         }
+    }
+
+    /**
+     * Where a favourite's published route says it is going, for its last sighting. Only a route of one leg names
+     * a destination, and for the open aircraft only one that fits what the backend saw of its flight: a flight
+     * that left from somewhere else is not going where the schedule says. See [publishedLeg].
+     */
+    private fun sightingDest(found: RouteResult, hex: String): String? {
+        val leg = flights?.takeIf { flightsHex == hex }?.firstOrNull()?.takeIf { it.status == LegStatus.AIRBORNE }
+        return publishedLeg(found.airports, leg?.origin?.icao, null)?.takeIf { it.size == 2 }?.last()
     }
 
     fun lastSeenText(s: Sighting, now: Long): String =
