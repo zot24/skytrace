@@ -45,6 +45,7 @@ async function served() {
     sources: [...new Set(live.map((a) => a.src))].sort(),
     legs: (await backend.get('/v1/aircraft/400001/flights')).flights.map((l) => l.id),
     track: history.segments.length,
+    trackFrom: Math.min(...history.segments.map((seg) => seg.started_ms)),
     parked: (await backend.get('/v1/stationary')).stays.map((s) => s.icao),
     stays: (await backend.get('/v1/aircraft/400003')).stays.length,
     departures: (await backend.get('/v1/airports/LHR/board')).departures.map((l) => l.callsign).sort(),
@@ -82,10 +83,14 @@ describe('the feed switches', () => {
     assert.equal(fi.off, true);
     assert.ok(fi.last_ok_ms === null || fi.last_ok_ms <= T0 + 21 * MIN, 'no call to adsb.fi after the restart');
     // The aircraft are live from adsb.lol alone. The leg, track and stay that adsb.fi's
-    // fixes were part of are not served. The leg that began afterwards is.
+    // fixes were part of are not served. The leg that began afterwards is, and so is the
+    // track flown since the start, which holds adsb.lol's fixes only: a start withholds up
+    // to itself and not a minute more, or every leg first heard in that minute stays hidden.
     const now = await served();
     assert.deepEqual(now.sources, ['adsb.lol']);
-    assert.deepEqual([now.legs, now.track, now.parked, now.stays], [[], 0, [], 0]);
+    assert.deepEqual([now.legs, now.parked, now.stays], [[], [], 0]);
+    assert.equal(now.track, 1);
+    assert.ok(now.trackFrom > tick.withheld_to_ms && now.trackFrom <= T0 + 22 * MIN, String(now.trackFrom));
     assert.deepEqual(now.departures, ['EZY5']);
   });
 
