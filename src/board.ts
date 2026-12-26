@@ -17,6 +17,8 @@ export const DEPART_NM = 25;
 export function airportBoard(lat: number, lon: number, crafts: Iterable<Craft>): Board {
   const board: Board = { ground: [], arriving: [], departing: [] };
   for (const craft of crafts) {
+    // An estimated position is no evidence of an arrival or a departure.
+    if (craft.estimated) continue;
     const distNm = distanceNm(lat, lon, craft.lat, craft.lon);
     if (distNm > ARRIVE_NM) continue;
     if (craft.parked || craft.ground) {

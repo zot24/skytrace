@@ -48,6 +48,7 @@ if (!args.includes('--no-build')) {
 //   406b2c EZY81RP  Gatwick to Stansted, parks there and switches off
 //   39856a AFR1680  inbound to Heathrow from the south, descending
 //   4d2228 parked at Heathrow all along
+//   400773 BAW117   on its way to Kennedy, last heard at minute 40, 438 km west of Kerry: estimated
 
 const RYR = '4ca6fb';
 const BAW = '400a01';
@@ -55,6 +56,8 @@ const DLH = '3c6444';
 const EZY = '406b2c';
 const AFR = '39856a';
 const PARKED = '4d2228';
+const OCEAN = '400773';
+const KJFK = [40.6394, -73.7793];
 const END = 70;
 const STAND = [51.472, -0.45];
 
@@ -65,6 +68,7 @@ const fleet = [
   aircraft({ hex: DLH, callsign: 'DLH4TA', reg: 'D-AIZC', type: 'A320', phases: [[30, 200, flight([50.6, 3.9], EGKK, 20, 86, 12000)]], squawks: [[55, 200, '7700']] }),
   aircraft({ hex: EZY, callsign: 'EZY81RP', reg: 'G-EZTD', type: 'A319', phases: [[6, 8, taxi(EGKK, 6)], [9, 30, flight(EGKK, EGSS, 9, 30, 9000)], [31, 33, taxi(EGSS, 30)], [34, 42, park([EGSS[0], EGSS[1] + 0.0198])]] }),
   aircraft({ hex: AFR, callsign: 'AFR1680', reg: 'F-GKXS', type: 'A320', phases: [[40, 200, flight([49.6, 1.6], EGLL, 30, 80, 11000)]] }),
+  aircraft({ hex: OCEAN, callsign: 'BAW117', reg: 'G-VIIV', type: 'B772', category: 'A5', phases: [[0, 40, flight(EGLL, KJFK, -37, 383, 38000)]] }),
   aircraft({ hex: PARKED, callsign: 'EIN158', reg: 'EI-DVM', type: 'A320', phases: [[0, 200, park([51.4705, -0.4835])]] }),
 ];
 
@@ -384,6 +388,35 @@ try {
         }
       });
     }
+    await step(`${kind}: an estimated aircraft is joined to where it was last heard by a dashed line, and is not counted as in view`, async () => {
+      const [row] = (await backend.get(`/v2/hex/${OCEAN}`)).estimated;
+      assert.ok(row, 'the backend does not estimate BAW117');
+      // West of Ireland, with the last fix and the estimate both on the screen and nothing else.
+      const sea = await open(context, `#6.00/${((row.lat + row.last.lat) / 2).toFixed(4)}/${((row.lon + row.last.lon) / 2).toFixed(4)}/ac/${OCEAN}`);
+      try {
+        await sea.waitForFunction(() => document.querySelector('#p-title')?.textContent === 'BAW117', null, { timeout: 12_000 });
+        await expand(sea);
+        has(await panelText(sea), ['BAW117', 'Estimated', 'G-VIIV'], 'estimated aircraft');
+        // The line is in the `tail` source as a silence, and a layer of the map draws it.
+        await sea.waitForFunction(async () => ((await window.__map.getSource('tail')?.getData())?.features ?? []).some((f) => f.properties.gap === 1), null, { timeout: 10_000 });
+        const drawn = () => sea.evaluate(() => {
+          const layers = window.__map.getStyle().layers.filter((l) => l.source === 'tail').map((l) => l.id);
+          return { layers, dashed: window.__map.queryRenderedFeatures({ layers }).filter((f) => f.properties.gap === 1).map((f) => f.layer.id) };
+        });
+        await sea.waitForFunction(() => window.__map.getLayer('tail-gap') && window.__map.queryRenderedFeatures({ layers: ['tail-gap'] }).length > 0, null, { timeout: 10_000 }).catch(() => undefined);
+        const { layers, dashed } = await drawn();
+        assert.ok(dashed.length > 0, `no layer draws the line to the estimate: ${layers.join(', ')} drew nothing of it`);
+        assert.deepEqual([...new Set(dashed)], ['tail-gap']);
+        assert.deepEqual((await sea.evaluate(() => window.__map.getPaintProperty('tail-gap', 'line-dasharray'))), [1, 2.5]);
+        // Nobody hears it: the status line does not count it among the aircraft in view.
+        await sea.waitForFunction(() => /estimated/.test(document.querySelector('#stat')?.textContent ?? ''), null, { timeout: 10_000 }).catch(() => undefined);
+        assert.match(await sea.textContent('#stat'), /^0 in view · 1 estimated( · |$)/);
+        await shot(sea, `${kind}-12-estimated`);
+        return `${dashed.length} dashed line drawn by ${dashed[0]}`;
+      } finally {
+        await sea.close();
+      }
+    });
     await context.close();
   }
 

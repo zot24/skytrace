@@ -59,6 +59,42 @@ class ContractTest {
     }
 
     @Test
+    fun aPointReplyListsTheAircraftItPlacesByReckoning() {
+        // 300 ms after the server wrote it.
+        val now = 1_800_004_531_300L
+        val body = parseFeed(fixture("v2_point_estimated"), now)!!
+        assertEquals(emptyList<PlaneRow>(), body.rows)
+        val row = body.estimated.single()
+        assertEquals(listOf("400773", "BAW176A", "", "B772", ""), listOf(row.hex, row.callsign, row.reg, row.typeCode, row.category))
+        assertEquals(listOf(53.274772, -47.407494, 38_000.0, 626.1, 74.4), listOf(row.lat, row.lon, row.altFt, row.gsKt, row.trackDeg))
+        assertEquals(listOf(null, "", ""), listOf(row.vertRateFpm, row.squawk, row.emergency))
+        assertEquals(0L, row.parkedSinceMs)
+        // Last heard 72 minutes before the server clock of the reply, counted in the phone clock.
+        val heard = now - 300L - 4_320_000L
+        assertEquals(Estimate(heard, 48.38846, -65.72472, 460_290.0, "LHR"), row.estimate)
+        assertEquals(heard, row.fixAtMs)
+        assertEquals("Estimated position · last heard 1 h 12 min ago", estimatedLabel(row.estimate!!.lastHeardMs, now))
+        assertEquals("within about 460 km · towards LHR", estimatedNote(row.estimate!!))
+
+        // The other replies of the route say nobody is estimated, and so does a lookup of an aircraft that is heard.
+        assertEquals(emptyList<PlaneRow>(), parseFeed(fixture("v2_point"), 1_795_826_476_001L)!!.estimated)
+        assertEquals(emptyList<PlaneRow>(), parseFeed(fixture("v2_point_parked"), 1_795_826_716_001L)!!.estimated)
+        assertEquals(emptyList<PlaneRow>(), parseFeed(fixture("v2_hex"), 1_795_826_476_001L)!!.estimated)
+
+        // The lookup by address and the search give the same row, apart from the aircraft that are heard.
+        val looked = parseFeed(fixture("v2_hex_estimated"), now)!!
+        assertEquals(emptyList<PlaneRow>(), looked.rows)
+        assertEquals(listOf(row), looked.estimated)
+        val reply = parseSearch(fixture("v1_search_estimated"), now)!!
+        assertEquals(listOf(0, 0), listOf(reply.total, reply.results.size))
+        assertEquals(listOf(SearchResult(row, ResultState.ESTIMATED, "BA")), reply.estimated)
+        assertEquals(emptyList<SearchResult>(), parseSearch(fixture("v1_search"), 1_795_826_716_001L)!!.estimated)
+        val hit = searchHits("BA 176A", reply, emptyList(), emptyList(), now) { _, _ -> null }.single() as AircraftHit.Found
+        assertEquals(listOf("BAW176A", "British Airways · B772 · estimated position · last heard 1 h 12 min ago"), listOf(hit.title, hit.line))
+        assertEquals(ResultState.ESTIMATED, hit.result.state)
+    }
+
+    @Test
     fun aSearchReplyGivesALiveAndAParkedAircraft() {
         val now = 1_795_826_716_001L
         val reply = parseSearch(fixture("v1_search"), now)!!

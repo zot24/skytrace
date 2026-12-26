@@ -11,7 +11,9 @@ use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 
 use crate::airports::{self, AirportId};
-use crate::model::{Fix, Icao, MPS_PER_KT, Text, bearing_deg, distance_m, great_circle_m};
+use crate::model::{
+    EARTH_RADIUS_M, Fix, Icao, MPS_PER_KT, SourceId, Text, along_great_circle, bearing_deg, distance_m, great_circle_m,
+};
 use crate::routes::{Callsign, Observation, Routes, Undone};
 use crate::standing;
 use crate::tracker::Write;
@@ -87,6 +89,38 @@ const LEAVING_M: f64 = 100_000.0;
 const ETA_APPROACH_S: f64 = 120.0;
 const ETA_FT_PER_MIN: f64 = 5_000.0;
 
+/// An estimate begins once a leg at cruise has been silent this long. Fixes of one aircraft
+/// came 3 to 5 minutes apart inside coverage on 26 December 2026, and up to 13, so a shorter
+/// silence is the polling and not the edge of coverage. It is the silence the apps draw as a
+/// gap in a track.
+pub const COAST_AFTER_MS: i64 = GAP_MS;
+/// No estimate is older than this. The North Atlantic is 3 to 4 hours without a receiver,
+/// the way to Hawaii 4 to 5.
+pub const COAST_MAX_MS: i64 = 8 * HOUR_MS;
+/// Cruise: at or above this, at this speed or more, and not descending by `LEVEL_FPM`.
+pub const COAST_MIN_ALT_FT: i32 = 25_000;
+pub const COAST_MIN_KT: f32 = 300.0;
+/// The last track may differ this much from the bearing to the destination. Of 7 flights
+/// with a destination that went silent at cruise on 26 December 2026, five were 2° to 20°
+/// off, one 28°, and one 94°: a flight from Tokyo to London that left eastwards.
+pub const COAST_MAX_OFF_DEG: f64 = 20.0;
+/// The destination must be at least this far from the last fix.
+pub const COAST_MIN_M: f64 = 800_000.0;
+/// The estimate ends this far before the destination: receivers near an airport hear an
+/// aircraft from farther out than this, so one still silent here is not where it is estimated.
+pub const COAST_HANDOVER_M: f64 = 400_000.0;
+/// The error radius grows by this share of the way estimated, for a ground speed that does
+/// not hold, on top of the share its track was off the great circle by.
+pub const COAST_SPEED_SHARE: f64 = 0.1;
+/// A feed that hears an aircraft returns a position at most 60 s old, so a reply that covers
+/// where an aircraft would be and holds no fix of it newer than this has missed it. The
+/// other 10 s cover clock skew. It is the time `aim` takes a feed to have missed one after.
+pub const COAST_MISSED_MS: i64 = 70_000;
+/// No feed hears an aircraft this far from every airport of the table. Of 2,730 aircraft
+/// heard at cruise on 26 December 2026 the farthest from one was 413 km out, over the Coral
+/// Sea, and receivers in Ireland heard the flights of `ocean-adsblol.json` up to 470 km out.
+pub const COAST_UNHEARD_M: f64 = 500_000.0;
+
 /// Where a predicted destination comes from.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Basis {
@@ -152,6 +186,31 @@ pub struct Prediction {
 }
 
 /// How the predictions of the legs that landed since the start turned out, for one basis.
+/// Where a leg that went silent at cruise is estimated to be. It is never a measurement:
+/// nothing heard the aircraft there. See `Flight::coast`.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Coast {
+    /// On the great circle from the last fix to `dest`, as far along as the last ground
+    /// speed carries in the silence.
+    pub lat: f64,
+    pub lon: f64,
+    /// The bearing of that great circle at the estimate.
+    pub track_deg: f64,
+    /// The ground speed of the last fix.
+    pub gs_kt: f32,
+    /// The altitude of the last fix.
+    pub alt_ft: i32,
+    /// How far the aircraft may be from the estimate, in metres. It grows with the silence.
+    pub err_m: f64,
+    /// The last fix: when and where the aircraft was last heard.
+    pub last_ms: i64,
+    pub last_lat: f64,
+    pub last_lon: f64,
+    pub dest: AirportId,
+    /// From the estimate to `dest`.
+    pub remaining_km: f64,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug, Serialize)]
 pub struct Score {
     /// Landed at the predicted airport.
@@ -286,6 +345,18 @@ pub struct Flight {
     predicted: Option<Predicted>,
     /// Where it was last expected to land, when that is over or was taken away.
     past: Option<Past>,
+    /// The ground speed in knots and the track in degrees of the last fix that had both, when
+    /// that fix is the last one or at most `GAP_MS` before it.
+    course: Option<(f32, f32)>,
+    /// Where the leg was expected to land when it was closed as `lost`. Only an estimate of
+    /// where it is now reads this: a lost leg has no prediction.
+    lost_to: Option<AirportId>,
+    /// The feed of the last fix. `None` for a leg put back after a restart.
+    last_source: Option<SourceId>,
+    /// Since its last fix the leg left what the feeds hear: the feed of that fix looked
+    /// where it would be and did not return it, or it was estimated where no feed hears.
+    /// See `Flight::coast`.
+    left: bool,
 }
 
 impl Flight {
@@ -353,8 +424,12 @@ impl Flight {
             renamed: false,
             renamed_ms: None,
             unheard: true,
+            last_source: None,
+            left: false,
             predicted: None,
             past: None,
+            course: None,
+            lost_to: None,
         })
     }
 
@@ -387,6 +462,111 @@ impl Flight {
             observations: p.observations,
             remaining_km: (remaining_m / 100.0).round() / 10.0,
             eta_ms,
+        })
+    }
+
+    /// Where the leg is estimated to be now, when it went silent at cruise on its way to a
+    /// destination and left what the feeds hear. `None` unless all of this holds:
+    ///
+    /// - the leg is in the air, or was closed as `lost` and may still go on, and its last fix
+    ///   is from `COAST_AFTER_MS` to `COAST_MAX_MS` old;
+    /// - since that fix the leg left what the feeds hear, which silence alone does not say:
+    ///   a feed is asked for one circle at a time, so an aircraft inside coverage goes
+    ///   unheard for as long as no call covers it. Either the feed of the last fix looked
+    ///   for it and did not find it, see `Flight::missed`, or the estimate is
+    ///   `COAST_UNHEARD_M` or more from every airport, where no feed hears. A leg that was
+    ///   estimated stays so until it is heard: `Flights::sweep` keeps that with the leg;
+    /// - that fix was at `COAST_MIN_ALT_FT` or above, at `COAST_MIN_KT` or more, and not
+    ///   descending by `LEVEL_FPM` or more;
+    /// - the leg had a predicted destination, at least `COAST_MIN_M` from that fix, and its
+    ///   track was within `COAST_MAX_OFF_DEG` of the bearing there;
+    /// - the estimate is still more than `COAST_HANDOVER_M` from the destination.
+    ///
+    /// A leg put back after a restart has no speed, track or prediction, so no estimate,
+    /// until it is heard again.
+    ///
+    /// The error radius is how far the estimate is from where the aircraft would be had it
+    /// kept its last track instead of turning onto the great circle, plus `COAST_SPEED_SHARE`
+    /// of the way for the speed. For AAL5 on 26 December 2026, silent for 12.8 minutes over
+    /// Mexico with its track 29° off the bearing to Honolulu, the great circle was 71 km from
+    /// where it was heard again after 167 km, and this radius would have been 100 km.
+    ///
+    /// The place is worked out when asked. All that is kept is that the leg left coverage.
+    pub fn coast(&self, now_ms: i64) -> Option<Coast> {
+        if now_ms - self.last_ms < COAST_AFTER_MS {
+            return None;
+        }
+        let c = self.projected(now_ms)?;
+        (self.left || !airports::within(c.lat, c.lon, COAST_UNHEARD_M / 1000.0)).then_some(c)
+    }
+
+    /// A successful call of `source` at `now_ms` returned the aircraft within `radius_m` of
+    /// `centre`, and the fixes of its reply are taken in. The leg left coverage when the call
+    /// missed it: `source` gave the leg's last fix, so it heard the aircraft, that fix is
+    /// older than `COAST_MISSED_MS`, and the circle holds every place the aircraft may be,
+    /// which is the estimate and its error radius. The call of another feed says nothing:
+    /// feeds do not hear the same aircraft.
+    fn missed(&mut self, source: SourceId, centre: (f64, f64), radius_m: f64, now_ms: i64) {
+        let silent_ms = now_ms - self.last_ms;
+        if self.left || self.last_source != Some(source) || silent_ms <= COAST_MISSED_MS {
+            return;
+        }
+        // Most legs are far to the north or south of the circle: no estimate is worked out.
+        let reach_m =
+            radius_m + self.course.map_or(0.0, |(gs, _)| f64::from(gs) * MPS_PER_KT * silent_ms as f64 / 1000.0);
+        if (self.last_lat - centre.0).abs() > (reach_m / EARTH_RADIUS_M).to_degrees() {
+            return;
+        }
+        self.left = self
+            .projected(now_ms)
+            .is_some_and(|c| great_circle_m(c.lat, c.lon, centre.0, centre.1) + c.err_m <= radius_m);
+    }
+
+    /// Where the leg would be now had it flown on from its last fix: the estimate of `coast`,
+    /// however short the silence, and whether or not the leg left coverage.
+    fn projected(&self, now_ms: i64) -> Option<Coast> {
+        let silent_ms = now_ms - self.last_ms;
+        if !(0..=COAST_MAX_MS).contains(&silent_ms) || self.unheard {
+            return None;
+        }
+        let dest = match self.status {
+            Status::Airborne => self.predicted.map(|p| p.dest),
+            Status::Lost if self.resumable => self.lost_to,
+            _ => None,
+        }?;
+        let alt_ft = self.last_alt_ft.filter(|a| *a >= COAST_MIN_ALT_FT)?;
+        let (gs_kt, track) = self.course.filter(|(gs, _)| *gs >= COAST_MIN_KT)?;
+        if self.vert_fpm.is_some_and(|v| v <= -LEVEL_FPM) {
+            return None;
+        }
+        let to = dest.get();
+        let (lat, lon) = (self.last_lat, self.last_lon);
+        let whole_m = great_circle_m(lat, lon, to.lat, to.lon);
+        if whole_m < COAST_MIN_M {
+            return None;
+        }
+        let off = (f64::from(track) - bearing_deg(lat, lon, to.lat, to.lon) + 180.0).rem_euclid(360.0) - 180.0;
+        if off.abs() > COAST_MAX_OFF_DEG {
+            return None;
+        }
+        let flown_m = f64::from(gs_kt) * MPS_PER_KT * silent_ms as f64 / 1000.0;
+        if whole_m - flown_m <= COAST_HANDOVER_M {
+            return None;
+        }
+        let (est_lat, est_lon) = along_great_circle(lat, lon, to.lat, to.lon, flown_m / whole_m);
+        let err_m = flown_m * (2.0 * (off.abs().to_radians() / 2.0).sin() + COAST_SPEED_SHARE);
+        Some(Coast {
+            lat: est_lat,
+            lon: est_lon,
+            track_deg: bearing_deg(est_lat, est_lon, to.lat, to.lon),
+            gs_kt,
+            alt_ft,
+            err_m,
+            last_ms: self.last_ms,
+            last_lat: lat,
+            last_lon: lon,
+            dest,
+            remaining_km: ((whole_m - flown_m) / 100.0).round() / 10.0,
         })
     }
 
@@ -512,6 +692,10 @@ impl Flight {
             unheard: false,
             predicted: None,
             past: None,
+            course: None,
+            lost_to: None,
+            last_source: None,
+            left: false,
         };
         flight.advance(fix);
         flight
@@ -556,7 +740,13 @@ impl Flight {
         self.add_distance(fix.lat, fix.lon, fix.at_ms, false);
         (self.last_ms, self.last_lat, self.last_lon, self.last_alt_ft) = (fix.at_ms, fix.lat, fix.lon, alt);
         self.last_gs_kt = fix.gs_kt;
+        self.course = match (fix.gs_kt, fix.track_deg) {
+            (Some(gs), Some(track)) => Some((gs, track)),
+            // A fix with a position alone, as the last one before a silence often is.
+            _ => self.course.filter(|_| dt <= GAP_MS),
+        };
         (self.heard_ms, self.unheard) = (fix.at_ms, false);
+        (self.last_source, self.left) = (Some(fix.source), false);
         let p = self.predicted.as_mut()?;
         let to = p.dest.get();
         let away = great_circle_m(fix.lat, fix.lon, to.lat, to.lon);
@@ -661,6 +851,11 @@ impl Flights {
     /// The latest leg of an aircraft, if it is airborne or ended in the last `RECENT_MS`.
     pub fn latest(&self, icao: Icao) -> Option<&Flight> {
         self.current.get(&icao).map(|f| &**f)
+    }
+
+    /// Every aircraft's latest leg, in no order: the only legs that can be estimated.
+    pub fn latest_legs(&self) -> impl Iterator<Item = &Flight> {
+        self.current.values().map(|f| &**f)
     }
 
     /// Every leg held, in no order.
@@ -799,6 +994,7 @@ impl Flights {
                 let f = self.current.get_mut(&fix.icao).expect("matched");
                 Self::went_on(&mut self.routes, f, out);
                 (f.status, f.landed_ms, f.dest, f.resumable) = (Status::Airborne, None, None, false);
+                f.lost_to = None;
                 f.touch_and_goes += u16::from(touch_and_go);
                 f.advance(fix);
                 f.name(who);
@@ -871,12 +1067,24 @@ impl Flights {
         for f in lost {
             f.dest = f.low_destination();
             f.status = if f.dest.is_some() { Status::Landed } else { Status::Lost };
+            f.lost_to = f.predicted.filter(|_| f.status == Status::Lost).map(|p| p.dest);
             f.resumable = true;
             out.push(f.write());
             Self::ended(&mut self.routes, &mut self.scores, f, out);
         }
         self.current.retain(|_, f| f.status == Status::Airborne || now_ms - f.last_ms <= RECENT_MS);
         self.past.retain(|f| now_ms - f.last_ms <= RECENT_MS);
+        // A leg estimated where no feed hears stays estimated when the estimate comes near
+        // an airport again: it is still not heard.
+        for f in self.current.values_mut().filter(|f| !f.left && now_ms - f.last_ms >= COAST_AFTER_MS) {
+            f.left = f.coast(now_ms).is_some();
+        }
+    }
+
+    /// Takes a successful call of `source` that covered `radius_m` around `centre`, once its
+    /// fixes are taken in: the legs it missed left coverage. See `Flight::missed`.
+    pub fn on_call(&mut self, source: SourceId, centre: (f64, f64), radius_m: f64, now_ms: i64) {
+        self.current.values_mut().for_each(|f| f.missed(source, centre, radius_m, now_ms));
     }
 
     /// Puts the stored legs back after a restart: those still airborne, and those of the
@@ -981,6 +1189,13 @@ pub(crate) mod tests {
             self.t.ingest(vec![f], now);
             self.writes.extend(self.t.settle(now));
             self.writes.extend(self.t.sweep(now));
+        }
+
+        /// A successful call of `source` around `centre` that returned no aircraft.
+        pub(crate) fn call(&mut self, source: SourceId, centre: (f64, f64), now_ms: i64) {
+            let call = crate::feeds::Call { source, url: String::new(), centre: Some(centre) };
+            self.t.note_poll(&call, now_ms, &crate::feeds::PollOutcome::Ok { fixes: 0 });
+            self.writes.extend(self.t.settle(now_ms));
         }
 
         /// A sweep a minute with no fix, as the ticks of a silence.
@@ -1906,6 +2121,323 @@ pub(crate) mod tests {
         sim.taxi(liege, T0 + DAY);
         sim.fly(liege, BARCELONA, T0 + DAY, TRIP_MIN, 1..3);
         assert_eq!(sim.predicted(T0 + DAY + 3 * MIN), None);
+    }
+
+    /// The last four fixes of a real leg before it went silent at cruise on 26 December 2026,
+    /// as `/v1/flights/{id}` of the deployed backend gave them: the aircraft, its callsign and
+    /// type, then seconds, latitude, longitude, feet, knots and track.
+    pub(crate) type Heard = (u32, &'static str, &'static str, [(i64, f64, f64, i32, f32, f32); 4]);
+    /// Kennedy to Heathrow, last heard over the Gulf of Saint Lawrence, 13° off the great circle.
+    pub(crate) const BAW176A: Heard = (
+        0x400773,
+        "BAW176A",
+        "B772",
+        [
+            (0, 47.97176, -66.38552, 38_000, 620.3, 46.5),
+            (73, 48.11723, -66.15617, 38_000, 621.8, 46.6),
+            (134, 48.23639, -65.96734, 38_000, 625.4, 46.7),
+            (211, 48.38846, -65.72472, 38_000, 626.1, 46.9),
+        ],
+    );
+    /// Honolulu to Guam, last heard 270 km west of Honolulu.
+    const UAL201: Heard = (
+        0xa1f622,
+        "UAL201",
+        "B77W",
+        [
+            (0, 21.22642, -159.251, 28_800, 467.0, 269.9),
+            (138, 21.22535, -159.57692, 31_900, 476.0, 269.8),
+            (361, 21.22238, -160.08174, 33_000, 452.0, 269.6),
+            (506, 21.21977, -160.40588, 33_000, 452.0, 269.4),
+        ],
+    );
+    /// San Francisco to Honolulu, 20° off the great circle.
+    const UAL1509: Heard = (
+        0xa76f68,
+        "UAL1509",
+        "B753",
+        [
+            (0, 36.36866, -124.6964, 27_500, 403.4, 233.0),
+            (89, 36.26761, -124.86168, 28_000, 402.6, 232.9),
+            (394, 35.92357, -125.41887, 28_000, 403.0, 232.6),
+            (587, 35.70254, -125.77201, 28_000, 409.2, 232.4),
+        ],
+    );
+    /// Tokyo to Heathrow, leaving eastwards over the Pacific: 94° off the great circle.
+    const ANA211: Heard = (
+        0x86953e,
+        "ANA211",
+        "B77W",
+        [
+            (0, 36.50029, 142.90358, 31_000, 646.7, 71.7),
+            (61, 36.55769, 143.11993, 31_000, 647.0, 71.9),
+            (166, 36.65533, 143.49243, 31_000, 647.3, 72.1),
+            (265, 36.74574, 143.84211, 31_000, 645.5, 72.3),
+        ],
+    );
+    /// Dallas to Honolulu over Mexico, 28° off the great circle. It was heard again 12.8
+    /// minutes after the third of these fixes, at the fourth.
+    const AAL5: Heard = (
+        0xaa9093,
+        "AAL5",
+        "B772",
+        [
+            (0, 28.27579, -109.6585, 36_000, 421.5, 248.4),
+            (251, 28.09415, -110.17359, 36_000, 421.3, 248.1),
+            (377, 28.00234, -110.43134, 36_000, 422.6, 248.1),
+            (1_145, 27.72223, -111.20641, 36_000, 426.9, 247.7),
+        ],
+    );
+    /// Honolulu to Hilo, descending through 10,000 ft when it went silent.
+    const ASA1072: Heard = (
+        0xa5ff93,
+        "ASA1072",
+        "B712",
+        [
+            (0, 20.54406, -156.08012, 25_025, 474.4, 114.4),
+            (136, 20.41967, -155.79372, 23_700, 457.7, 114.9),
+            (288, 20.29179, -155.50167, 15_475, 402.1, 115.5),
+            (429, 20.17722, -155.28944, 10_375, 299.5, 138.1),
+        ],
+    );
+
+    /// A tracker that heard the fixes of a real leg from `T0`, and when it last did.
+    pub(crate) fn heard(leg: &Heard) -> (Sim, i64) {
+        let mut sim = Sim::new();
+        for &(s, lat, lon, alt_ft, gs_kt, track) in &leg.3 {
+            let mut f = fix(T0 + s * 1000, (lat, lon), Some(alt_ft), gs_kt);
+            (f.fix.icao, f.fix.track_deg) = (Icao(leg.0), Some(track));
+            (f.callsign, f.reg, f.type_code) = (text(leg.1), None, text(leg.2));
+            sim.feed(f);
+        }
+        (sim, T0 + leg.3[3].0 * 1000)
+    }
+
+    fn coast_of(sim: &Sim, leg: &Heard, now_ms: i64) -> Option<Coast> {
+        sim.t.flights.latest(Icao(leg.0)).expect("a leg").coast(now_ms)
+    }
+
+    #[test]
+    fn a_leg_silent_at_cruise_towards_its_destination_is_estimated_along_the_great_circle() {
+        let (mut sim, last) = heard(&BAW176A);
+        let heathrow = airports::find("EGLL").unwrap();
+        let (lhr, from) = (heathrow.get(), (48.38846, -65.72472));
+        // Over the Gulf of Saint Lawrence receivers hear it, so silence alone says nothing.
+        // Two minutes on adsb.fi, which heard it, asks for the circle it would be in and
+        // does not get it: it left coverage.
+        assert_eq!(coast_of(&sim, &BAW176A, last + 10 * MIN), None);
+        sim.call(SourceId::AdsbFi, (49.0, -64.0), last + 2 * MIN);
+        // Fixes came 3 to 5 minutes apart inside coverage that night: 9 minutes say nothing.
+        assert_eq!(coast_of(&sim, &BAW176A, last + 9 * MIN), None);
+        let c = coast_of(&sim, &BAW176A, last + 10 * MIN).unwrap();
+        assert_eq!(
+            (c.dest, c.last_ms, c.last_lat, c.last_lon, c.alt_ft, c.gs_kt),
+            (heathrow, last, from.0, from.1, 38_000, 626.1)
+        );
+        // 10 minutes at 626.1 kt are 193.3 km, on the great circle to Heathrow.
+        let flown = great_circle_m(from.0, from.1, c.lat, c.lon) / 1000.0;
+        let whole = great_circle_m(from.0, from.1, lhr.lat, lhr.lon) / 1000.0;
+        assert!((flown - 193.3).abs() < 0.2, "{flown}");
+        assert!((flown + c.remaining_km - whole).abs() < 0.2, "{flown} and {} of {whole}", c.remaining_km);
+        let bearing = bearing_deg(from.0, from.1, lhr.lat, lhr.lon);
+        assert!((bearing_deg(from.0, from.1, c.lat, c.lon) - bearing).abs() < 0.01);
+        // Its track was 13.3° off that bearing: had it kept its track it would be 45 km from the
+        // estimate, and a tenth of the way is for the speed.
+        assert!((bearing - 46.9 - 13.3).abs() < 0.1, "{bearing}");
+        assert!((c.err_m / 1000.0 - 64.1).abs() < 0.5, "{}", c.err_m);
+
+        // Half an hour of silence closes the leg as lost and drops the aircraft. The estimate
+        // goes on from the leg alone. The silence wrote the leg once, and the track it closed
+        // ends at the last fix: no point of it is an estimate.
+        let before = sim.writes.len();
+        sim.silence(last + MIN, last + 72 * MIN);
+        let leg = sim.t.flights.latest(Icao(BAW176A.0)).unwrap();
+        assert_eq!((leg.status, sim.t.craft(Icao(BAW176A.0)).is_none()), (Status::Lost, true));
+        assert_eq!(leg.prediction(last + 72 * MIN), None, "a lost leg has no prediction");
+        let wrote: Vec<&Write> =
+            sim.writes[before..].iter().filter(|w| !matches!(w, Write::UpsertSourceHour { .. })).collect();
+        assert!(
+            matches!(wrote.as_slice(), [Write::UpsertSegment { ended_ms, .. }, Write::UpsertFlight { row, .. }]
+                if *ended_ms == last && row.status == 2 && row.last_ms == last),
+            "{wrote:?}"
+        );
+        let later = coast_of(&sim, &BAW176A, last + 72 * MIN).unwrap();
+        assert!((great_circle_m(from.0, from.1, later.lat, later.lon) / 1000.0 - 7.2 * 193.26).abs() < 1.0);
+        assert!((later.err_m / c.err_m - 7.2).abs() < 0.01, "the radius grows with the silence");
+        assert_eq!((leg.last_ms, leg.last_lat, leg.last_lon, leg.distance_km()), (last, from.0, from.1, 67.4));
+
+        // It ends 400 km before Heathrow, 3 h 33 min on: whoever hears it there says where it is.
+        let handover = ((whole - 400.0) / (626.1 * 1.852) * 60.0) as i64;
+        assert_eq!(handover, 213);
+        assert!(coast_of(&sim, &BAW176A, last + handover * MIN).is_some_and(|c| c.remaining_km < 420.0));
+        assert_eq!(coast_of(&sim, &BAW176A, last + (handover + 1) * MIN), None);
+
+        // Heard again over Ireland after 3 hours: the leg goes on and nothing is estimated.
+        let at = last + 180 * MIN;
+        let mut f = fix(at, (53.2, -9.5), Some(38_000), 600.0);
+        (f.fix.icao, f.callsign, f.fix.track_deg) = (Icao(BAW176A.0), text("BAW176A"), Some(100.0));
+        assert!(coast_of(&sim, &BAW176A, at).is_some());
+        sim.feed(f);
+        let leg = sim.t.flights.latest(Icao(BAW176A.0)).unwrap();
+        assert_eq!((leg.status, leg.started_ms, leg.coast(at + MIN)), (Status::Airborne, T0, None));
+    }
+
+    #[test]
+    fn real_legs_that_went_silent_are_estimated_only_when_cruising_towards_their_destination() {
+        let at = |leg: &Heard, minutes: i64| {
+            let (sim, last) = heard(leg);
+            let dest = sim.t.flights.latest(Icao(leg.0)).unwrap().prediction(last).map(|p| p.dest.get().ident);
+            (dest, coast_of(&sim, leg, last + minutes * MIN).map(|c| (c.err_m / 1000.0).round()))
+        };
+        // On their way, 2° and 20° off the great circle: the radius says how far off.
+        assert_eq!(at(&UAL201, 60), (Some("PGUM"), Some(108.0)));
+        assert_eq!(at(&UAL1509, 60), (Some("PHNL"), Some(328.0)));
+        // Seen to leave Haneda 20 minutes before, expected at Heathrow, and flying east: the
+        // great circle is not its way.
+        let mut sim = Sim::new();
+        let haneda = airports::find("RJTT").map(|a| (a.get().lat, a.get().lon)).unwrap();
+        for (s, place, alt_ft) in [(-21 * 60, haneda, None), (-20 * 60, (haneda.0, haneda.1 + 0.05), Some(1_500))] {
+            let mut f = fix(T0 + s * 1000, place, alt_ft, 160.0);
+            (f.fix.icao, f.callsign) = (Icao(ANA211.0), text("ANA211"));
+            sim.feed(f);
+        }
+        let last = T0 + ANA211.3[3].0 * 1000;
+        ANA211.3.iter().for_each(|&(s, lat, lon, alt_ft, gs_kt, track)| {
+            let mut f = fix(T0 + s * 1000, (lat, lon), Some(alt_ft), gs_kt);
+            (f.fix.icao, f.callsign, f.fix.track_deg) = (Icao(ANA211.0), text("ANA211"), Some(track));
+            sim.feed(f);
+        });
+        let leg = sim.t.flights.latest(Icao(ANA211.0)).unwrap();
+        assert_eq!(leg.prediction(last).map(|p| p.dest.get().ident), Some("EGLL"));
+        assert_eq!((leg.origin.map(|a| a.get().ident), leg.coast(last + 60 * MIN)), (Some("RJTT"), None));
+        // 28° off: after 12.8 minutes of silence it was 71 km from the great circle's place.
+        assert_eq!(at(&AAL5, 60), (Some("PHNL"), None));
+        // Descending through 10,000 ft towards Hilo, 70 km on: low, slow and nearly there.
+        assert_eq!(at(&ASA1072, 60), (Some("PHTO"), None));
+
+        // A last fix with a position and no speed or track, as KAL052 had: the estimate rests
+        // on the fix before it.
+        let (mut sim, last) = heard(&UAL201);
+        let mut bare = fix(last + 3 * MIN, (21.2165, -160.83), Some(33_000), 0.0);
+        (bare.fix.icao, bare.callsign, bare.fix.gs_kt, bare.fix.track_deg) =
+            (Icao(UAL201.0), text("UAL201"), None, None);
+        sim.feed(bare);
+        let c = coast_of(&sim, &UAL201, last + 63 * MIN).unwrap();
+        assert_eq!((c.gs_kt, c.last_ms), (452.0, last + 3 * MIN));
+
+        // Guam is 5,852 km on: at 452 kt the estimate is 400 km from it after 6 h 30 min.
+        let (mut sim, last) = heard(&UAL201);
+        sim.silence(last + MIN, last + 390 * MIN);
+        assert!(coast_of(&sim, &UAL201, last + 390 * MIN).is_some());
+        assert_eq!(coast_of(&sim, &UAL201, last + 391 * MIN), None);
+        // Liège to Hong Kong is longer than 8 hours can cover: the estimate ends at 8 hours.
+        let at = |code: &str| airports::find(code).map(|a| (a.get().lat, a.get().lon)).unwrap();
+        let (liege, hong_kong) = (at("EBLG"), at("VHHH"));
+        let mut sim = Sim::named("AAE127");
+        sim.track = Some(bearing_deg(liege.0, liege.1, hong_kong.0, hong_kong.1) as f32);
+        sim.taxi(liege, T0);
+        sim.fly(liege, hong_kong, T0, 11 * 60, 1..30);
+        let (last, over) = (sim.latest().last_ms, (sim.latest().last_lat, sim.latest().last_lon));
+        sim.call(SourceId::AdsbFi, over, last + 2 * MIN);
+        sim.silence(last + MIN, last + 8 * 60 * MIN);
+        assert!(sim.latest().coast(last + 8 * 60 * MIN).is_some_and(|c| c.remaining_km > 1_000.0));
+        assert_eq!(sim.latest().coast(last + 8 * 60 * MIN + 1), None);
+
+        // After a restart the leg has no speed, track or prediction: nothing is estimated.
+        let (sim, last) = heard(&BAW176A);
+        let row = sim.flight_rows().last().unwrap().clone();
+        let put_back = Flight::from_row(row, last + 5 * MIN).unwrap();
+        assert_eq!(put_back.coast(last + 20 * MIN), None);
+    }
+
+    /// Houston to Newark on 26 December 2026, as `/v1/aircraft/a12ac8/history` of the deployed
+    /// backend gave it: the last four fixes before 9.9 minutes in which no call covered it,
+    /// over South Carolina. It was heard again 596 s after the fourth, at 34.48544, -80.05821.
+    const UAL1053: Heard = (
+        0xa12ac8,
+        "UAL1053",
+        "B39M",
+        [
+            (0, 31.89471, -81.81429, 37_000, 509.3, 28.9),
+            (240, 32.39067, -81.49059, 37_000, 510.8, 29.2),
+            (412, 32.74447, -81.25741, 37_000, 506.3, 29.2),
+            (684, 33.29532, -80.88942, 37_000, 498.4, 29.5),
+        ],
+    );
+
+    #[test]
+    fn a_silent_leg_is_estimated_only_once_it_left_what_the_feeds_hear() {
+        // Inside coverage, and not polled: one circle every 3 minutes, none of them near it.
+        let (mut sim, last) = heard(&UAL1053);
+        let leg = |sim: &Sim| sim.t.flights.latest(Icao(UAL1053.0)).unwrap().clone();
+        assert_eq!(leg(&sim).prediction(last).map(|p| p.dest.get().ident), Some("KEWR"));
+        let mut at = last;
+        for centre in [(40.6, -73.8), (41.9, -87.9), (33.9, -118.4), (51.5, -0.5), (25.8, -80.3)] {
+            at += 3 * MIN;
+            sim.call(SourceId::AdsbFi, centre, at);
+            sim.silence(at, at);
+            assert_eq!(coast_of(&sim, &UAL1053, at), None, "{} min", (at - last) / MIN);
+        }
+        assert_eq!(at, last + 15 * MIN);
+        // A circle around Atlanta holds its last fix, 291 km east, and not the place 487 km east where the
+        // aircraft would be 16 minutes on, so it says nothing either.
+        let east = |(lat, lon): (f64, f64)| (great_circle_m(33.0, -84.0, lat, lon) / 1000.0).round();
+        let then = leg(&sim).projected(last + 16 * MIN).unwrap();
+        assert_eq!((east((UAL1053.3[3].1, UAL1053.3[3].2)), east((then.lat, then.lon))), (291.0, 487.0));
+        sim.call(SourceId::AdsbFi, (33.0, -84.0), last + 16 * MIN);
+        assert_eq!(coast_of(&sim, &UAL1053, last + 16 * MIN), None, "its last fix is in the circle, it is not");
+        // Another feed looks where it would be and returns nothing: feeds hear different aircraft.
+        sim.call(SourceId::AdsbLol, (35.5, -79.5), last + 17 * MIN);
+        sim.call(SourceId::FlyItaly, (35.5, -79.5), last + 17 * MIN);
+        sim.silence(last + 17 * MIN, last + 20 * MIN);
+        assert_eq!(coast_of(&sim, &UAL1053, last + 20 * MIN), None);
+
+        // The feed that heard it looks where it would be and does not return it: an estimate.
+        // The call came 80 s after the last fix, the estimate begins at 10 minutes.
+        let (mut sim, last) = heard(&UAL1053);
+        sim.call(SourceId::AdsbFi, (33.5, -80.5), last + 60_000);
+        assert!(!leg(&sim).left, "a reply may hold a position up to 60 s old");
+        sim.call(SourceId::AdsbFi, (33.5, -80.5), last + 80_000);
+        assert!(leg(&sim).left);
+        assert_eq!(coast_of(&sim, &UAL1053, last + 10 * MIN - 1), None);
+        let c = coast_of(&sim, &UAL1053, last + 10 * MIN).unwrap();
+        assert_eq!((c.dest.get().ident, c.last_ms), ("KEWR", last));
+        // Heard again, as it was: no estimate, and the next silence starts from nothing.
+        let mut again = fix(last + 596_000, (34.48544, -80.05821), Some(37_000), 497.2);
+        (again.fix.icao, again.callsign, again.fix.track_deg) = (Icao(UAL1053.0), text("UAL1053"), Some(31.3));
+        sim.feed(again);
+        assert!(!leg(&sim).left);
+        assert_eq!(coast_of(&sim, &UAL1053, last + 596_000 + 15 * MIN), None);
+
+        // A circle that holds the estimate but not all of its error radius says nothing: the
+        // aircraft may be outside it. 30 minutes on, that radius is 82 km.
+        let (mut sim, last) = heard(&UAL1053);
+        let c = leg(&sim).projected(last + 30 * MIN).unwrap();
+        let north = c.lat + (463_000.0 - c.err_m / 2.0) / 111_195.0;
+        assert!((82_000.0..83_000.0).contains(&c.err_m), "{}", c.err_m);
+        sim.call(SourceId::AdsbFi, (north, c.lon), last + 30 * MIN);
+        assert!(!leg(&sim).left);
+        sim.call(SourceId::AdsbFi, (north - 0.5, c.lon), last + 30 * MIN);
+        assert!(leg(&sim).left);
+
+        // Over an ocean nobody asks for a circle, and no receiver would hear it: UAL201 went
+        // silent 270 km west of Honolulu. With no call at all it is estimated once the
+        // estimate is 500 km from every airport, 31 minutes on: Barking Sands on Kauai is the
+        // nearest.
+        let (mut sim, last) = heard(&UAL201);
+        let first = (10..60).find(|m| coast_of(&sim, &UAL201, last + m * MIN).is_some()).unwrap();
+        let c = coast_of(&sim, &UAL201, last + first * MIN).unwrap();
+        let kauai = airports::nearest(c.lat, c.lon, 600.0).map(|(id, km)| (id.get().ident, km.round()));
+        assert_eq!((first, kauai), (31, Some(("PHBK", 503.0))));
+        // Calls elsewhere change nothing, and it stays estimated past where the estimate comes
+        // within 500 km of Guam, since the ticks kept that it left: nothing heard it since.
+        sim.call(SourceId::AdsbFi, (21.3, -157.9), last + 5 * MIN);
+        sim.silence(last + MIN, last + 390 * MIN);
+        let near = coast_of(&sim, &UAL201, last + 390 * MIN).unwrap();
+        assert!(airports::within(near.lat, near.lon, 500.0) && near.remaining_km < 420.0);
+        // Without those ticks nothing says it left: asked only now, it is over Guam's receivers.
+        let (sim, last) = heard(&UAL201);
+        assert_eq!(coast_of(&sim, &UAL201, last + 390 * MIN), None);
     }
 
     #[test]

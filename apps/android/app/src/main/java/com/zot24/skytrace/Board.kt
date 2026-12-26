@@ -113,6 +113,23 @@ private fun clock(zone: TimeZone) = SimpleDateFormat("HH:mm", Locale.US).apply {
 
 private fun name(callsign: String, reg: String, hex: String): String = callsign.ifBlank { reg.ifBlank { hex.uppercase(Locale.US) } }
 
+/** "from JFK", or that the leg began in the air: the backend names an origin only when it heard the take-off or the climb-out. */
+private fun fromLine(leg: FlightLeg): String = leg.origin?.let { "from ${it.code}" } ?: "origin not heard"
+
+/**
+ * What an expected arrival rests on, after where it left: "from DUB · 94%". A leg first heard in the air has no
+ * origin, and the line then says only what the expectation rests on, since "from ?" told nobody anything.
+ */
+private fun inboundLine(leg: FlightLeg, predicted: Predicted): String {
+    val basis = confidenceLabel(predicted)
+    val origin = leg.origin
+    return when {
+        origin != null -> "from ${origin.code} · $basis"
+        basis.endsWith("%") -> "usual route · $basis"
+        else -> basis
+    }
+}
+
 /** A flight that landed here: where it came from, and when it touched down, or else when it was last heard in the air. */
 fun arrivalRow(leg: FlightLeg, zone: TimeZone = TimeZone.getDefault()): BoardRow {
     val landed = leg.landedMs
@@ -120,7 +137,7 @@ fun arrivalRow(leg: FlightLeg, zone: TimeZone = TimeZone.getDefault()): BoardRow
         hex = leg.hex,
         title = name(leg.callsign, leg.reg, leg.hex),
         type = leg.type.ifBlank { "—" },
-        line = "from ${leg.origin?.code ?: "?"}",
+        line = fromLine(leg),
         time = if (landed != null) "Landed ${clock(zone).format(Date(landed))}" else "After ${clock(zone).format(Date(leg.lastSeenMs))}",
     )
 }
@@ -137,7 +154,7 @@ fun inboundRow(leg: FlightLeg, zone: TimeZone = TimeZone.getDefault(), now: Long
         hex = leg.hex,
         title = name(leg.callsign, leg.reg, leg.hex),
         type = leg.type.ifBlank { "—" },
-        line = "from ${leg.origin?.code ?: "?"} · ${confidenceLabel(predicted)}",
+        line = inboundLine(leg, predicted),
         time = when {
             eta == null -> "${predicted.remainingKm.roundToInt()} km out"
             eta < now -> "due now"

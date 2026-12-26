@@ -195,7 +195,7 @@ fun SkyScreen(
                     letterSpacing = 1.6.sp,
                 )
                 Text(
-                    headerLine(vm.shown, vm.source, vm.updating),
+                    headerLine(vm.shown, vm.source, vm.updating, vm.replay?.leg?.let { it.callsign.ifBlank { it.reg } }),
                     color = Muted,
                     fontSize = 12.sp,
                 )

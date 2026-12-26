@@ -8,3 +8,4 @@ app/src/main/assets/satellite.json
 *.iml
 .cxx/
 captures/
+.kotlin/

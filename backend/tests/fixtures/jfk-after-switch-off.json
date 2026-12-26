@@ -1,0 +1,56 @@
+{
+  "about": "Recorded from https://skytrace.skylog.lat on 26 December 2026, 00:15 to 01:25 UTC. The backend started at start_ms with OpenSky switched off for the first time; source_hours last counted an OpenSky fix in the hour opensky_last_hour_ms. For the 45 minutes that followed, no aircraft that landed at JFK or LaGuardia had a leg in any route, though each was live: the legs began in the first minute after the start and were withheld. Each fix is one served fix of /v1/aircraft (461f08: the per-feed fixes of /v1/aircraft/461f08), heard_ms is when the backend had it. 461f08 was heard far more often than its three fixes here: these are the ones the routes still showed 55 minutes later.",
+  "start_ms": 1798244100061,
+  "opensky_last_hour_ms": 1798243200000,
+  "aircraft": [
+    {"icao":"461f08","callsign":"FIN15","reg":"OH-LTO","type":"A333","lands":"KJFK","fixes":[
+      {"src":"flyitaly","at_ms":1798244102943,"heard_ms":1798244103159,"lat":40.347017,"lon":-73.927673,"alt_ft":11175,"ground":false,"gs_kt":290.1,"track":178.6,"vert_rate_fpm":null},
+      {"src":"adsb.lol","at_ms":1798244304077,"heard_ms":1798244307077,"lat":40.184404,"lon":-73.670509,"alt_ft":6650,"ground":false,"gs_kt":292,"track":60.5,"vert_rate_fpm":null},
+      {"src":"adsb.fi","at_ms":1798245648744,"heard_ms":1798245651744,"lat":40.647663,"lon":-73.793365,"alt_ft":null,"ground":true,"gs_kt":0,"track":151.9,"vert_rate_fpm":null}
+    ]},
+    {"icao":"acf54f","callsign":"JBU348","reg":"N934JB","type":"A321","lands":"KJFK","fixes":[
+      {"src":"adsb.fi","at_ms":1798247673807,"heard_ms":1798247680196,"lat":40.616272,"lon":-73.69873,"alt_ft":1000,"ground":false,"gs_kt":128.3,"track":301,"vert_rate_fpm":-768},
+      {"src":"adsb.fi","at_ms":1798247699529,"heard_ms":1798247708889,"lat":40.624136,"lon":-73.716077,"alt_ft":700,"ground":false,"gs_kt":131.4,"track":300.7,"vert_rate_fpm":-576},
+      {"src":"adsb.fi","at_ms":1798247731668,"heard_ms":1798247737226,"lat":40.634125,"lon":-73.738098,"alt_ft":275,"ground":false,"gs_kt":129.1,"track":300.7,"vert_rate_fpm":-704},
+      {"src":"adsb.fi","at_ms":1798247759821,"heard_ms":1798247765553,"lat":40.642711,"lon":-73.756964,"alt_ft":-50,"ground":false,"gs_kt":127.8,"track":300.6,"vert_rate_fpm":-640},
+      {"src":"adsb.fi","at_ms":1798247780326,"heard_ms":1798247794209,"lat":40.648911,"lon":-73.770691,"alt_ft":-200,"ground":false,"gs_kt":125.5,"track":300.6,"vert_rate_fpm":-256},
+      {"src":"adsb.fi","at_ms":1798247807170,"heard_ms":1798247822529,"lat":40.651863,"lon":-73.777191,"alt_ft":-50,"ground":true,"gs_kt":21.5,"track":300.6,"vert_rate_fpm":-256},
+      {"src":"adsb.fi","at_ms":1798247848296,"heard_ms":1798247880005,"lat":40.651276,"lon":-73.779951,"alt_ft":-50,"ground":true,"gs_kt":10.8,"track":210.9,"vert_rate_fpm":null},
+      {"src":"adsb.lol","at_ms":1798247903658,"heard_ms":1798247908646,"lat":40.649496,"lon":-73.776798,"alt_ft":null,"ground":true,"gs_kt":16.5,"track":120.9,"vert_rate_fpm":null},
+      {"src":"adsb.fi","at_ms":1798247962000,"heard_ms":1798247965622,"lat":40.647285,"lon":-73.771927,"alt_ft":null,"ground":true,"gs_kt":14.8,"track":120.9,"vert_rate_fpm":null},
+      {"src":"adsb.fi","at_ms":1798247983875,"heard_ms":1798247994005,"lat":40.646132,"lon":-73.770884,"alt_ft":null,"ground":true,"gs_kt":13.8,"track":174.4,"vert_rate_fpm":null},
+      {"src":"adsb.fi","at_ms":1798248011234,"heard_ms":1798248022740,"lat":40.644825,"lon":-73.77092,"alt_ft":null,"ground":true,"gs_kt":9.2,"track":182.8,"vert_rate_fpm":null},
+      {"src":"adsb.fi","at_ms":1798248043566,"heard_ms":1798248051445,"lat":40.64441,"lon":-73.772148,"alt_ft":null,"ground":true,"gs_kt":7.2,"track":258.8,"vert_rate_fpm":null},
+      {"src":"adsb.fi","at_ms":1798248074370,"heard_ms":1798248080119,"lat":40.644352,"lon":-73.7726,"alt_ft":null,"ground":true,"gs_kt":0,"track":267.2,"vert_rate_fpm":null},
+      {"src":"adsb.fi","at_ms":1798248086659,"heard_ms":1798248108426,"lat":40.644352,"lon":-73.7726,"alt_ft":null,"ground":true,"gs_kt":0,"track":267.2,"vert_rate_fpm":null},
+      {"src":"adsb.fi","at_ms":1798248131192,"heard_ms":1798248137088,"lat":40.644356,"lon":-73.772598,"alt_ft":null,"ground":true,"gs_kt":0,"track":267.2,"vert_rate_fpm":null},
+      {"src":"adsb.fi","at_ms":1798248146269,"heard_ms":1798248165416,"lat":40.644352,"lon":-73.7726,"alt_ft":null,"ground":true,"gs_kt":0,"track":267.2,"vert_rate_fpm":null},
+      {"src":"adsb.fi","at_ms":1798248191539,"heard_ms":1798248194200,"lat":40.644356,"lon":-73.772598,"alt_ft":null,"ground":true,"gs_kt":0,"track":267.2,"vert_rate_fpm":null},
+      {"src":"adsb.lol","at_ms":1798248255127,"heard_ms":1798248280038,"lat":40.644985,"lon":-73.772903,"alt_ft":null,"ground":true,"gs_kt":5.2,"track":357.2,"vert_rate_fpm":null}
+    ]},
+    {"icao":"a03038","callsign":"DAL434","reg":"N111DC","type":"A321","lands":"KLGA","fixes":[
+      {"src":"adsb.fi","at_ms":1798247673533,"heard_ms":1798247680196,"lat":40.593551,"lon":-74.084556,"alt_ft":4250,"ground":false,"gs_kt":286.9,"track":41.5,"vert_rate_fpm":-1408},
+      {"src":"adsb.fi","at_ms":1798247699903,"heard_ms":1798247708889,"lat":40.619528,"lon":-74.054531,"alt_ft":3875,"ground":false,"gs_kt":281.3,"track":41.4,"vert_rate_fpm":-256},
+      {"src":"adsb.fi","at_ms":1798247731796,"heard_ms":1798247737226,"lat":40.650787,"lon":-74.018677,"alt_ft":3825,"ground":false,"gs_kt":279.2,"track":41.2,"vert_rate_fpm":-64},
+      {"src":"adsb.fi","at_ms":1798247759914,"heard_ms":1798247765553,"lat":40.678024,"lon":-73.987366,"alt_ft":3800,"ground":false,"gs_kt":279.2,"track":41.2,"vert_rate_fpm":-64},
+      {"src":"adsb.fi","at_ms":1798247781788,"heard_ms":1798247794209,"lat":40.698486,"lon":-73.961426,"alt_ft":3675,"ground":false,"gs_kt":284.8,"track":50.3,"vert_rate_fpm":-896},
+      {"src":"adsb.fi","at_ms":1798247819895,"heard_ms":1798247822529,"lat":40.728333,"lon":-73.908447,"alt_ft":2900,"ground":false,"gs_kt":283.4,"track":53.9,"vert_rate_fpm":-512},
+      {"src":"adsb.fi","at_ms":1798247841850,"heard_ms":1798247851284,"lat":40.745591,"lon":-73.878313,"alt_ft":2850,"ground":false,"gs_kt":282.6,"track":52.8,"vert_rate_fpm":-192},
+      {"src":"adsb.fi","at_ms":1798247863915,"heard_ms":1798247880005,"lat":40.763374,"lon":-73.84835,"alt_ft":2775,"ground":false,"gs_kt":281.1,"track":51.5,"vert_rate_fpm":-320},
+      {"src":"adsb.lol","at_ms":1798247904223,"heard_ms":1798247908646,"lat":40.797031,"lon":-73.799036,"alt_ft":2800,"ground":false,"gs_kt":256.8,"track":43.6,"vert_rate_fpm":-128},
+      {"src":"adsb.fi","at_ms":1798247925710,"heard_ms":1798247936938,"lat":40.814768,"lon":-73.777001,"alt_ft":2800,"ground":false,"gs_kt":231.3,"track":43.4,"vert_rate_fpm":192},
+      {"src":"adsb.fi","at_ms":1798247961715,"heard_ms":1798247965622,"lat":40.840604,"lon":-73.744666,"alt_ft":2825,"ground":false,"gs_kt":205.1,"track":44.2,"vert_rate_fpm":-64},
+      {"src":"adsb.fi","at_ms":1798247983875,"heard_ms":1798247994005,"lat":40.856369,"lon":-73.727112,"alt_ft":2775,"ground":false,"gs_kt":195.4,"track":26.4,"vert_rate_fpm":-448},
+      {"src":"adsb.fi","at_ms":1798248019699,"heard_ms":1798248022740,"lat":40.881409,"lon":-73.736511,"alt_ft":1950,"ground":false,"gs_kt":157,"track":314.5,"vert_rate_fpm":-1024},
+      {"src":"adsb.fi","at_ms":1798248043731,"heard_ms":1798248051445,"lat":40.891022,"lon":-73.754639,"alt_ft":1825,"ground":false,"gs_kt":153.8,"track":280.9,"vert_rate_fpm":-320},
+      {"src":"adsb.fi","at_ms":1798248075605,"heard_ms":1798248080119,"lat":40.88063,"lon":-73.781616,"alt_ft":1825,"ground":false,"gs_kt":162.3,"track":231.5,"vert_rate_fpm":0},
+      {"src":"adsb.fi","at_ms":1798248097530,"heard_ms":1798248108426,"lat":40.870331,"lon":-73.79834,"alt_ft":1800,"ground":false,"gs_kt":163.4,"track":226.2,"vert_rate_fpm":0},
+      {"src":"adsb.fi","at_ms":1798248131657,"heard_ms":1798248137088,"lat":40.849777,"lon":-73.817261,"alt_ft":1425,"ground":false,"gs_kt":145.1,"track":213.5,"vert_rate_fpm":-960},
+      {"src":"adsb.fi","at_ms":1798248159932,"heard_ms":1798248165416,"lat":40.834671,"lon":-73.829956,"alt_ft":1025,"ground":false,"gs_kt":132.6,"track":212.4,"vert_rate_fpm":-896},
+      {"src":"adsb.fi","at_ms":1798248191539,"heard_ms":1798248194200,"lat":40.818306,"lon":-73.843543,"alt_ft":625,"ground":false,"gs_kt":130.7,"track":211.9,"vert_rate_fpm":-640},
+      {"src":"adsb.fi","at_ms":1798248213801,"heard_ms":1798248222941,"lat":40.806947,"lon":-73.852844,"alt_ft":375,"ground":false,"gs_kt":129.9,"track":212.1,"vert_rate_fpm":-832},
+      {"src":"adsb.fi","at_ms":1798248239581,"heard_ms":1798248251685,"lat":40.793518,"lon":-73.864014,"alt_ft":50,"ground":false,"gs_kt":134.6,"track":211.3,"vert_rate_fpm":-704},
+      {"src":"adsb.fi","at_ms":1798248275797,"heard_ms":1798248280038,"lat":40.776295,"lon":-73.878281,"alt_ft":-50,"ground":true,"gs_kt":71,"track":212.1,"vert_rate_fpm":0}
+    ]}
+  ]
+}

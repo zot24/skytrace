@@ -738,6 +738,16 @@ private fun install(style: Style, airports: List<Airport>, context: Context): Pl
         PropertyFactory.iconPitchAlignment(Property.ICON_PITCH_ALIGNMENT_MAP),
         PropertyFactory.iconAllowOverlap(true),
         PropertyFactory.iconIgnorePlacement(true),
+        // Where icons overlap, the higher key is on top: the selected aircraft, then those in the air, then those
+        // taxiing, then the parked. Without it the one lower on the screen won, so an apron could cover a departure.
+        PropertyFactory.symbolSortKey(
+            Expression.switchCase(
+                Expression.eq(Expression.get("sel"), true), Expression.literal(3f),
+                Expression.eq(Expression.get("pk"), true), Expression.literal(0f),
+                Expression.eq(Expression.get("gnd"), true), Expression.literal(1f),
+                Expression.literal(2f),
+            ),
+        ),
         PropertyFactory.iconOpacity(Expression.get("op")),
         PropertyFactory.iconColor(
             Expression.switchCase(
@@ -758,8 +768,8 @@ private fun install(style: Style, airports: List<Airport>, context: Context): Pl
                 scaledStop(1.0, 0.22),
                 scaledStop(2.0, 0.36),
                 scaledStop(6.0, 0.58),
-                scaledStop(11.0, 0.78),
-                scaledStop(14.0, 1.0),
+                scaledStop(GROUND_ZOOM, 0.78, taxi = TAXI_ICON_SCALE),
+                scaledStop(PARKED_EXPAND_ZOOM, 1.0),
             ),
         ),
     )
@@ -859,7 +869,9 @@ private fun install(style: Style, airports: List<Airport>, context: Context): Pl
 }
 
 /**
- * Draws [frame] as a raster layer over the base map and under the airports, trails and aircraft, or clears it.
+ * Draws [frame] as a raster layer, or clears it. It goes under the labels the base map ends with, so the names of
+ * towns and roads stay readable through rain, and so under the airports, trails and aircraft, which are all added
+ * after the base map. A base map without labels, the satellite one, has it just under the airports.
  * Each frame gets its own source, since a source's tiles cannot be changed in place.
  */
 private fun showRadar(style: Style, holder: MapHolder, frame: RadarFrame?) {
@@ -875,10 +887,28 @@ private fun showRadar(style: Style, holder: MapHolder, frame: RadarFrame?) {
     tiles.minZoom = 0f
     tiles.maxZoom = RADAR_MAX_ZOOM.toFloat()
     style.addSource(RasterSource(wanted, tiles, 256))
-    val layer = RasterLayer(wanted, wanted).withProperties(PropertyFactory.rasterOpacity(RADAR_OPACITY))
-    if (style.getLayer("airports-large") != null) style.addLayerBelow(layer, "airports-large") else style.addLayer(layer)
+    // The tiles carry their own transparency, see [radarInk]. Stretched from zoom 7, they are smoothed, not blocks.
+    val layer = RasterLayer(wanted, wanted).withProperties(PropertyFactory.rasterResampling(Property.RASTER_RESAMPLING_LINEAR))
+    val under = radarGoesUnder(style.layers.map { it.id to (it is SymbolLayer) })
+    if (under != null) style.addLayerBelow(layer, under) else style.addLayer(layer)
     holder.radarId = wanted
 }
+
+/**
+ * The layer the radar is put under: the lowest of the labels the base map ends with, or the app's first layer
+ * where the base map ends with none. A label lower down, with roads or buildings drawn over it, does not count:
+ * under that one the radar would be under the buildings too. [layers] are a style's layers from the bottom up,
+ * each with whether it is a symbol layer. Null when the app's layers are not in the style.
+ */
+internal fun radarGoesUnder(layers: List<Pair<String, Boolean>>): String? {
+    var at = layers.indexOfFirst { it.first == FIRST_OWN_LAYER }
+    if (at < 0) return null
+    while (at > 0 && layers[at - 1].second) at--
+    return layers[at].first
+}
+
+/** The first layer [install] puts on a base map. */
+internal const val FIRST_OWN_LAYER = "airports-large"
 
 private const val ME_HALO_ID = "me-halo"
 private const val ME_BLUE = "#4C8DF6"
@@ -998,13 +1028,19 @@ private fun warmIcons(context: Context) {
     Thread({ for (kind in Silhouette.entries) iconCache.getOrPut(kind) { aircraftIcon(app, kind) } }, "skytrace-icons").start()
 }
 
-private fun scaledStop(zoom: Double, size: Double): Expression.Stop {
+/** The icon size at [zoom]: [size], by the type's own scale, less for a parked aircraft and by [taxi] for a taxiing one. */
+private fun scaledStop(zoom: Double, size: Double, taxi: Double = 1.0): Expression.Stop {
     val parked = Expression.switchCase(
         Expression.all(Expression.eq(Expression.get("pk"), true), Expression.neq(Expression.get("sel"), true)),
         Expression.literal(PARKED_ICON_SCALE),
         Expression.literal(1.0),
     )
-    return Expression.stop(zoom, Expression.product(Expression.literal(size), iconScaleExpression(), parked))
+    val taxiing = Expression.switchCase(
+        Expression.all(Expression.eq(Expression.get("gnd"), true), Expression.neq(Expression.get("pk"), true), Expression.neq(Expression.get("sel"), true)),
+        Expression.literal(taxi),
+        Expression.literal(1.0),
+    )
+    return Expression.stop(zoom, Expression.product(Expression.literal(size), iconScaleExpression(), parked, taxiing))
 }
 
 private fun airportsJson(airports: List<Airport>): String {

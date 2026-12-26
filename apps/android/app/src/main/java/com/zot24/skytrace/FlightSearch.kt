@@ -8,8 +8,11 @@ import java.util.Locale
 /** Search results the app asks a Skytrace backend for, and shows at most. */
 const val SEARCH_ROWS = 8
 
-/** What a Skytrace backend's `/v1/search` says an aircraft is doing. */
-enum class ResultState { LIVE, PARKED, QUIET }
+/**
+ * What a Skytrace backend's `/v1/search` says an aircraft is doing. [ESTIMATED] is one nobody hears, at the place
+ * the backend reckons: a row of the reply's `estimated`, never of its `results`, with [PlaneRow.estimate] set.
+ */
+enum class ResultState { LIVE, PARKED, QUIET, ESTIMATED }
 
 /** One aircraft from `/v1/search`. [row] is on the phone's clock, ready for the fleet. */
 data class SearchResult(
@@ -33,9 +36,11 @@ data class SearchReply(
     /** The query as the backend matched it, then the callsigns its flight number stands for. */
     val tried: List<String>,
     val airlines: List<AirlineCount>,
-    /** Every match, of which [results] are the first. */
+    /** Every match that is heard or parked, of which [results] are the first. */
     val total: Int,
     val results: List<SearchResult>,
+    /** The matches the backend places by reckoning, apart from [results] and not counted in [total]. See [parseEstimated]. */
+    val estimated: List<SearchResult> = emptyList(),
 )
 
 /** Letters and digits only, as the backend compares them. */
@@ -110,7 +115,16 @@ fun parseSearch(json: String, receivedAt: Long = System.currentTimeMillis()): Se
             )
         }
     }.orEmpty()
-    return SearchReply(tried, airlines, body.optInt("total", results.size), results)
+    // An aircraft heard in the same reply is not estimated. An older backend sends no list.
+    val heard = results.filter { it.state != ResultState.QUIET }.mapTo(HashSet()) { it.row.hex }
+    val vias = HashMap<String, String>()
+    body.optJSONArray("estimated")?.let { a ->
+        for (i in 0 until a.length()) a.optJSONObject(i)?.let { o -> vias[text(o, "icao").lowercase(Locale.US)] = text(o, "via") }
+    }
+    val estimated = parseEstimated(body, receivedAt, serverNow, transitMs)
+        .filter { it.hex !in heard }
+        .map { SearchResult(it, ResultState.ESTIMATED, vias[it.hex]?.ifBlank { null }) }
+    return SearchReply(tried, airlines, body.optInt("total", results.size), results, estimated)
 }
 
 private fun text(o: JSONObject, key: String): String = if (o.isNull(key)) "" else o.optString(key).trim()
@@ -126,6 +140,7 @@ fun resultLine(result: SearchResult, nowMs: Long, near: Airport?): String {
     val altitude = "${NumberFormat.getIntegerInstance(Locale.US).format(row.altFt.toLong())} ft"
     val age = (nowMs - row.fixAtMs).coerceAtLeast(0L)
     val doing = when {
+        row.estimate != null -> "estimated position · last heard ${span(nowMs - row.estimate.lastHeardMs)} ago"
         result.state == ResultState.PARKED && row.parkedSinceMs > 0L -> "parked$at for ${span(nowMs - row.parkedSinceMs)}"
         result.state == ResultState.PARKED -> "parked$at"
         result.state == ResultState.LIVE && age < DROP_MS -> if (onGround) "on the ground$at" else altitude
@@ -178,10 +193,12 @@ fun moreLine(count: Int): String =
     (if (count == 1) "1 more aircraft matches" else "$count more aircraft match") + ". Type more to narrow the list."
 
 /**
- * The rows under the search box for a backend reply: its aircraft in its order, then aircraft in view that only the
- * phone matches, such as by type, then favourites this phone saw, up to [SEARCH_ROWS]. A note follows when the
+ * The rows under the search box for a backend reply: its aircraft in its order, then the ones it places by
+ * reckoning, then aircraft in view that only the phone matches, such as by type, then favourites this phone saw, up to [SEARCH_ROWS]. A note follows when the
  * backend matched more than it sent, and stands alone when nothing matched. [near] names the airport by a position
  * on the ground.
+ *
+ * An estimated aircraft is still a quiet result for its first half hour of silence: it is listed once, as estimated.
  */
 fun searchHits(
     query: String,
@@ -194,11 +211,18 @@ fun searchHits(
     val hits = ArrayList<AircraftHit>(SEARCH_ROWS + 1)
     val listed = HashSet<String>()
     val found = reply.results.take(SEARCH_ROWS)
+    val reckoned = reply.estimated.mapTo(HashSet()) { it.row.hex }
     for (result in found) {
         val row = result.row
+        if (result.state == ResultState.QUIET && row.hex in reckoned) continue
         if (!listed.add(row.hex)) continue
         val airport = if (result.state == ResultState.PARKED || isOnGround(row.altFt, row.gsKt)) near(row.lat, row.lon) else null
         hits.add(AircraftHit.Found(result, row.callsign.ifBlank { row.hex.uppercase(Locale.US) }, resultLine(result, nowMs, airport)))
+    }
+    for (result in reply.estimated) {
+        if (hits.size >= SEARCH_ROWS) break
+        val row = result.row
+        if (listed.add(row.hex)) hits.add(AircraftHit.Found(result, row.callsign.ifBlank { row.hex.uppercase(Locale.US) }, resultLine(result, nowMs, null)))
     }
     for (plane in local) {
         if (hits.size >= SEARCH_ROWS) break

@@ -7,7 +7,7 @@ use serde_json::{Map, Value, json};
 use crate::aim::{ACTIVE_MS, Circle, ViewedCell};
 use crate::airports::{self, Airport, AirportId};
 use crate::feeds;
-use crate::flight::{Basis, Flight, FlightRow, GROUND_AIRPORT_KM, Prediction, RECENT_MS, Status};
+use crate::flight::{self, Basis, Flight, FlightRow, GROUND_AIRPORT_KM, Prediction, RECENT_MS, Status};
 use crate::fuse;
 use crate::model::{Bbox, Class, EARTH_RADIUS_M, Fix, Icao, SourceId, Squawk, Telemetry, distance_m, great_circle_m};
 use crate::motion::Motion;
@@ -496,6 +496,86 @@ impl PredictedRow {
     }
 }
 
+/// An aircraft that went silent at cruise, at the place it is estimated to be now. It is a
+/// row of `estimated`, a list of its own beside the aircraft that were heard, so a client
+/// that does not know the list draws none of them, and none is ever counted as live.
+/// `lat`, `lon` and `track` are worked out, never measured: see `Flight::coast`.
+#[derive(Serialize)]
+pub struct EstimatedRow<'a> {
+    icao: Icao,
+    callsign: Option<&'a str>,
+    reg: Option<&'a str>,
+    #[serde(rename = "type")]
+    type_code: Option<&'a str>,
+    /// Always true: what marks the row wherever it is carried on.
+    estimated: bool,
+    lat: f64,
+    lon: f64,
+    /// Altitude and ground speed as last heard.
+    alt_ft: i32,
+    gs_kt: f64,
+    track: f64,
+    /// How far the aircraft may be from `lat` and `lon`. It grows with the silence.
+    err_m: f64,
+    /// When and where the aircraft was last heard.
+    last: LastHeard,
+    /// The airport the estimate flies towards: the leg's predicted destination.
+    destination: AirportRow,
+    distance_remaining_km: f64,
+}
+
+#[derive(Serialize)]
+struct LastHeard {
+    fix_ms: i64,
+    lat: f64,
+    lon: f64,
+}
+
+/// The aircraft estimated to be at a place `listed` picks, in the order of their addresses.
+/// It reads every aircraft's latest leg once and keeps nothing. A leg whose aircraft is live
+/// is never estimated, and neither is one that began under a feed that is switched off.
+fn estimated_rows<'a>(t: &'a Tracker, now_ms: i64, listed: impl Fn(f64, f64) -> bool) -> Vec<EstimatedRow<'a>> {
+    let mut rows: Vec<EstimatedRow> =
+        estimates(t, now_ms).filter(|(_, c)| listed(c.lat, c.lon)).map(|(f, c)| estimated_row(f, &c)).collect();
+    rows.sort_unstable_by_key(|r| r.icao);
+    rows
+}
+
+/// Every leg that is estimated now, with where, in no order. It reads every aircraft's latest
+/// leg once and keeps nothing.
+fn estimates(t: &Tracker, now_ms: i64) -> impl Iterator<Item = (&Flight, flight::Coast)> {
+    t.flights
+        .latest_legs()
+        .filter_map(move |f| Some((f, f.coast(now_ms)?)))
+        .filter(move |(f, _)| !t.withholds(f.started_ms) && !t.craft(f.icao).is_some_and(|c| is_live(c, now_ms)))
+}
+
+fn estimated_row<'a>(f: &'a Flight, c: &flight::Coast) -> EstimatedRow<'a> {
+    let round6 = |v: f64| (v * 1e6).round() / 1e6;
+    EstimatedRow {
+        icao: f.icao,
+        callsign: f.callsign.as_deref(),
+        reg: f.reg.as_deref(),
+        type_code: f.type_code.as_deref(),
+        estimated: true,
+        lat: round6(c.lat),
+        lon: round6(c.lon),
+        alt_ft: c.alt_ft,
+        gs_kt: round1(c.gs_kt),
+        track: round1(c.track_deg as f32),
+        err_m: c.err_m.round(),
+        last: LastHeard { fix_ms: c.last_ms, lat: c.last_lat, lon: c.last_lon },
+        destination: AirportRow::of(c.dest),
+        distance_remaining_km: c.remaining_km,
+    }
+}
+
+/// The estimate of one aircraft, when it has one.
+fn estimated_one(t: &Tracker, icao: Icao, now_ms: i64) -> Option<EstimatedRow<'_>> {
+    let f = t.leg(icao).filter(|_| !t.craft(icao).is_some_and(|c| is_live(c, now_ms)))?;
+    f.coast(now_ms).map(|c| estimated_row(f, &c))
+}
+
 /// `vehicle` or `obstacle` for a row's `class`. `None`, so no field, for an aircraft.
 fn class_name(c: &Craft) -> Option<&'static str> {
     Some(c.class()).filter(|class| *class != Class::Aircraft).map(Class::name)
@@ -634,6 +714,9 @@ pub struct AircraftList<'a> {
     count: usize,
     aircraft: Vec<LiveRow<'a>>,
     airports: Vec<GroundAirport>,
+    /// Aircraft not heard for `COAST_AFTER_MS` or longer, where they are estimated to be.
+    /// Never among `aircraft` and never in `count`.
+    estimated: Vec<EstimatedRow<'a>>,
 }
 
 pub fn aircraft_list<'a>(t: &'a Tracker, boxes: &[Bbox], now_ms: i64) -> AircraftList<'a> {
@@ -650,7 +733,8 @@ pub fn aircraft_list<'a>(t: &'a Tracker, boxes: &[Bbox], now_ms: i64) -> Aircraf
         }
     }
     rows.sort_unstable_by_key(|r| r.icao);
-    AircraftList { now_ms, count: rows.len(), aircraft: rows, airports: ground.list_near_boxes() }
+    let estimated = estimated_rows(t, now_ms, |lat, lon| inside(boxes, lat, lon));
+    AircraftList { now_ms, count: rows.len(), aircraft: rows, airports: ground.list_near_boxes(), estimated }
 }
 
 /// `aircraft_list` as a `Value`, for what reads the reply and does not send it.
@@ -757,10 +841,12 @@ fn fix_json(f: &Fix, now_ms: i64) -> Value {
     })
 }
 
-/// `None` when the aircraft is unknown in memory and has no stored stays.
+/// `None` when the aircraft is unknown in memory, has no stored stays and is not estimated.
+/// `estimated` is the row of an area reply's `estimated`, or null.
 pub fn one(t: &Tracker, icao: Icao, stays: &[StayRow], now_ms: i64) -> Option<Value> {
     let craft = t.craft(icao);
-    if craft.is_none() && stays.is_empty() {
+    let estimated = estimated_one(t, icao, now_ms);
+    if craft.is_none() && stays.is_empty() && estimated.is_none() {
         return None;
     }
     let live = craft.and_then(|c| live_row(t, c, now_ms));
@@ -794,6 +880,7 @@ pub fn one(t: &Tracker, icao: Icao, stays: &[StayRow], now_ms: i64) -> Option<Va
         "now_ms": now_ms,
         "live": live.as_ref().filter(|_| craft.is_some_and(|c| is_live(c, now_ms))),
         "last": live,
+        "estimated": estimated,
         "motion": motion,
         "sources": sources,
         "stays": stays.iter().filter(|s| !t.withholds(s.started_ms)).map(stay_json).collect::<Vec<_>>(),
@@ -1064,6 +1151,10 @@ pub fn v2_point(t: &Tracker, lat: f64, lon: f64, radius_nm: f64, vehicles: bool,
     let airports = ground.list(|a| range_and_bearing((lat, lon), (a.lat, a.lon)).0 <= reach_nm);
     let mut body = v2_body(rows.into_iter().map(|r| r.1).collect(), now_ms);
     body["airports"] = json!(airports);
+    let near = |at_lat: f64, at_lon: f64| {
+        maybe_near((at_lat, at_lon)) && range_and_bearing((lat, lon), (at_lat, at_lon)).0 <= radius_nm
+    };
+    body["estimated"] = json!(estimated_rows(t, now_ms, near));
     body
 }
 
@@ -1075,8 +1166,15 @@ fn with_point(mut row: Map<String, Value>, nm: f64, bearing: f64) -> Map<String,
 
 /// adsb.lol's `/v2/hex`, in the order asked. An aircraft that is not live is left out, so
 /// a lookup of it has an empty `ac`, as adsb.lol answers.
+///
+/// `estimated` is not adsb.lol's: the rows of an area reply's `estimated` for the addresses
+/// asked, in the order asked. An estimate is never a row of `ac` and is not counted in `total`.
 pub fn v2_hex(t: &Tracker, icaos: &[Icao], now_ms: i64) -> Value {
-    v2_body(icaos.iter().filter_map(|&i| t.craft(i)).filter_map(|c| v2_row(c, now_ms)).collect(), now_ms)
+    let mut body =
+        v2_body(icaos.iter().filter_map(|&i| t.craft(i)).filter_map(|c| v2_row(c, now_ms)).collect(), now_ms);
+    let estimated: Vec<EstimatedRow> = icaos.iter().filter_map(|&i| estimated_one(t, i, now_ms)).collect();
+    body["estimated"] = json!(estimated);
+    body
 }
 
 fn v2_matching(t: &Tracker, now_ms: i64, field: impl Fn(&Craft) -> Option<&str>, want: &str) -> Value {
@@ -1149,6 +1247,43 @@ struct SearchRow<'a> {
     reported: Reported,
 }
 
+/// A row of `/v1/search`'s `estimated`: the row of an area reply's `estimated`, with how the
+/// query matched it. It has no `state`, `fix_ms` or `age_s`: nothing a row of `results` is read by.
+#[derive(Serialize)]
+struct EstimatedHit<'a> {
+    #[serde(flatten)]
+    row: EstimatedRow<'a>,
+    #[serde(rename = "match")]
+    tier: &'static str,
+    field: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    via: Option<&'static str>,
+}
+
+/// The estimated aircraft `query` matches, best match first, `limit` at most. One is matched
+/// by the callsign and registration of the leg it was lost on: the tracker drops the aircraft
+/// itself after `LOST_MS` of silence, long before the estimate ends.
+fn search_estimated<'a>(t: &'a Tracker, query: &Query, limit: usize, now_ms: i64) -> Vec<EstimatedHit<'a>> {
+    let mut hits: Vec<_> = estimates(t, now_ms)
+        .filter_map(|(f, c)| {
+            let names = search::Names::new(f.callsign.as_deref(), f.reg.as_deref(), f.icao);
+            let found = query.find(&names)?;
+            let hit = EstimatedHit {
+                row: estimated_row(f, &c),
+                tier: found.tier.name(),
+                field: found.field.name(),
+                via: found.via.map(|i| query.flights[i].airline.iata),
+            };
+            Some(((found.rank(), names.value(found.field), f.icao), hit))
+        })
+        .collect();
+    hits.sort_unstable_by(|((a_rank, a_value, a_icao), _), ((b_rank, b_value, b_icao), _)| {
+        (a_rank, a_value.len(), a_value.as_bytes(), a_icao).cmp(&(b_rank, b_value.len(), b_value.as_bytes(), b_icao))
+    });
+    hits.truncate(limit);
+    hits.into_iter().map(|h| h.1).collect()
+}
+
 /// A parked aircraft is where it stopped, as of when it was last heard. Any other is at its
 /// served fix, or where a stay put back after a restart stood. `None` without a position.
 fn search_row<'a>(
@@ -1208,6 +1343,11 @@ fn search_row<'a>(
 /// A parked surface vehicle or fixed transmitter is matched only when `vehicles` is true.
 /// `total` counts every match, `results` holds the first `limit`. `airlines` counts, for each
 /// airline the query names, its live aircraft and those that send an alphanumeric callsign.
+///
+/// `estimated` lists apart, as an area reply does, the matching aircraft that went silent at
+/// cruise, at most `limit`. None is a row of `results` or counted in `total`, so a client that
+/// does not know the list shows none of them as heard. For its first 30 minutes of silence such
+/// an aircraft is still held, and is also the `quiet` row of `results` it was before.
 pub fn search(t: &Tracker, query: &Query, limit: usize, vehicles: bool, now_ms: i64) -> Value {
     struct Hit<'a> {
         rank: (search::Tier, bool, search::Field),
@@ -1272,6 +1412,7 @@ pub fn search(t: &Tracker, query: &Query, limit: usize, vehicles: bool, now_ms: 
         "airlines": airlines,
         "total": total,
         "results": hits.into_iter().map(|h| h.row).collect::<Vec<_>>(),
+        "estimated": search_estimated(t, query, limit, now_ms),
     })
 }
 
@@ -1666,6 +1807,7 @@ pub fn stats(t: &Tracker, now_ms: i64) -> Value {
     let since = now_ms - BUSIEST_WINDOW_MS;
     let mut moved: std::collections::HashMap<AirportId, (u32, u32)> = std::collections::HashMap::new();
     let mut in_the_air = 0usize;
+    let estimated = estimated_rows(t, now_ms, |_, _| true).len();
     // The legs in the air with a prediction, by `Basis::ALL`.
     let mut predicted = [0usize; 2];
     for f in t.legs() {
@@ -1700,6 +1842,7 @@ pub fn stats(t: &Tracker, now_ms: i64) -> Value {
         "airborne": airborne,
         "on_ground": live - airborne,
         "parked": parked,
+        "estimated": estimated,
         "flights": {
             "today": t.flights.opened_today(now_ms),
             "day_start_ms": now_ms - now_ms.rem_euclid(DAY_MS),
@@ -1981,7 +2124,7 @@ mod tests {
         assert_eq!(wide["total"], 25, "the whole fixture lies within 100 nm");
         assert_eq!(app_rows(&wide).len(), 25);
         let keys: Vec<&str> = wide.as_object().unwrap().keys().map(String::as_str).collect();
-        assert_eq!(keys, ["ac", "msg", "now", "total", "ctime", "airports"]);
+        assert_eq!(keys, ["ac", "msg", "now", "total", "ctime", "airports", "estimated"]);
         // Heathrow's three aircraft and Gatwick's two, as their boards count them.
         let grounds: Vec<(&str, u64, u64)> = wide["airports"]
             .as_array()
@@ -2381,7 +2524,7 @@ mod tests {
         let (t, now) = london();
         let body = found(&t, "fr 922", 10, now);
         let keys: Vec<&str> = body.as_object().unwrap().keys().map(String::as_str).collect();
-        assert_eq!(keys, ["now_ms", "q", "tried", "airlines", "total", "results"]);
+        assert_eq!(keys, ["now_ms", "q", "tried", "airlines", "total", "results", "estimated"]);
         assert_eq!((body["q"].as_str(), body["tried"].clone()), (Some("FR922"), json!(["FR922", "RYR922"])));
         assert_eq!(
             body["airlines"],
@@ -3155,20 +3298,230 @@ mod tests {
         assert!(flight(&sim.t, ICAO, T0, Some(row.clone()), &segments, later + 2_000).is_some());
 
         // After a restart the tracker knows a feed's last hour, not its last fix: what began
-        // up to the end of that hour is withheld, and never anything later than now.
+        // up to the end of that hour and the minute its last fix could be fused is withheld,
+        // and nothing that began after the start, when memory was empty.
         let hour = parked_at - parked_at.rem_euclid(3_600_000);
         let mut t = Tracker::new();
-        t.restore_feed_last(&[(SourceId::AdsbFi, hour)], later);
+        t.restore_feed_last(&[crate::tracker::FeedLastRow::of_hour(SourceId::AdsbFi, hour)], later);
         t.bar(feeds::switches(None, None).off);
         assert!(t.withholds(parked_at) && t.withholds(hour + 3_600_000) && !t.withholds(hour + 3_661_000));
         let mut t = Tracker::new();
-        t.restore_feed_last(&[(SourceId::AdsbFi, hour)], hour + 60_000);
+        t.restore_feed_last(&[crate::tracker::FeedLastRow::of_hour(SourceId::AdsbFi, hour)], hour + 60_000);
         t.bar(feeds::switches(None, None).off);
-        assert!(t.withholds(hour + 120_000) && !t.withholds(hour + 121_000));
+        assert!(t.withholds(hour + 60_000) && !t.withholds(hour + 60_001));
         // A feed that never gave a fix withholds nothing.
         let mut t = Tracker::new();
         t.bar([true; SourceId::COUNT]);
         assert!(!t.withholds(0));
+    }
+
+    /// What `tests/fixtures/jfk-after-switch-off.json` recorded of the live backend: when it
+    /// started with OpenSky off, the hour OpenSky last gave a fix in, and each aircraft as
+    /// `(icao, airport it landed at, its fixes with when the backend had each)`.
+    struct Recorded {
+        start_ms: i64,
+        opensky_hour_ms: i64,
+        aircraft: Vec<(Icao, AirportId, Heard)>,
+    }
+
+    /// Fixes, each with when the backend had it.
+    type Heard = Vec<(i64, Report)>;
+
+    fn recorded() -> Recorded {
+        let path = format!("{}/tests/fixtures/jfk-after-switch-off.json", env!("CARGO_MANIFEST_DIR"));
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let text = |v: &Value| v.as_str().map(crate::model::Text::new);
+        let aircraft = v["aircraft"].as_array().unwrap().iter().map(|a| {
+            let icao = Icao(u32::from_str_radix(a["icao"].as_str().unwrap(), 16).unwrap());
+            let fixes = a["fixes"].as_array().unwrap().iter().map(|f| {
+                let tele = crate::model::Telemetry {
+                    baro_rate_fpm: f["vert_rate_fpm"].as_i64().map(|r| r as i16),
+                    ..Default::default()
+                };
+                let fix = Fix {
+                    source: SourceId::from_name(f["src"].as_str().unwrap()).unwrap(),
+                    icao,
+                    at_ms: f["at_ms"].as_i64().unwrap(),
+                    lat: f["lat"].as_f64().unwrap(),
+                    lon: f["lon"].as_f64().unwrap(),
+                    alt_ft: f["alt_ft"].as_i64().map(|a| a as i32),
+                    ground: f["ground"].as_bool().unwrap(),
+                    gs_kt: f["gs_kt"].as_f64().map(|g| g as f32),
+                    track_deg: f["track"].as_f64().map(|t| t as f32),
+                    kind: crate::model::FixKind::Adsb,
+                    epu_m: 30.0,
+                    tele,
+                };
+                let report = Report {
+                    fix,
+                    callsign: text(&a["callsign"]),
+                    reg: text(&a["reg"]),
+                    type_code: text(&a["type"]),
+                    category: None,
+                };
+                (f["heard_ms"].as_i64().unwrap(), report)
+            });
+            (icao, airports::find(a["lands"].as_str().unwrap()).unwrap(), fixes.collect())
+        });
+        Recorded {
+            start_ms: v["start_ms"].as_i64().unwrap(),
+            opensky_hour_ms: v["opensky_last_hour_ms"].as_i64().unwrap(),
+            aircraft: aircraft.collect(),
+        }
+    }
+
+    /// A tracker started as the live backend was: OpenSky, which ran in the hour of the start,
+    /// is off, and adsb.fi is permitted.
+    fn started_with_opensky_off(r: &Recorded) -> Tracker {
+        let mut t = Tracker::new();
+        t.restore_feed_last(&[crate::tracker::FeedLastRow::of_hour(SourceId::OpenSky, r.opensky_hour_ms)], r.start_ms);
+        t.bar(feeds::switches(None, Some("adsb.fi")).off);
+        t
+    }
+
+    /// Feeds `fixes` in the order the backend had them, with a sweep a minute between them as
+    /// the ticks make. Returns the writes.
+    fn replay(t: &mut Tracker, mut fixes: Vec<(i64, Report)>) -> Vec<Write> {
+        fixes.sort_by_key(|(heard_ms, _)| *heard_ms);
+        let mut writes = Vec::new();
+        let mut swept = fixes.first().map_or(0, |(heard_ms, _)| *heard_ms);
+        for (heard_ms, report) in fixes {
+            while swept + MIN <= heard_ms {
+                swept += MIN;
+                writes.extend(t.sweep(swept));
+            }
+            t.ingest(vec![report], heard_ms);
+            writes.extend(t.settle(heard_ms));
+        }
+        writes
+    }
+
+    fn flight_rows_of(writes: &[Write], icao: Icao) -> Vec<FlightRow> {
+        let mut rows: Vec<FlightRow> = Vec::new();
+        for w in writes {
+            if let Write::UpsertFlight { row, .. } = w
+                && row.icao == i64::from(icao.0)
+            {
+                rows.retain(|r| r.started_ms != row.started_ms);
+                rows.push((**row).clone());
+            }
+        }
+        rows
+    }
+
+    /// 26 December 2026: the backend started at 00:15:00 UTC with OpenSky switched off for the
+    /// first time. For 45 minutes JFK's board listed no landing and LaGuardia's none, while
+    /// O'Hare's listed 59: `/v1/aircraft/461f08/flights` was empty though FIN15 had been heard
+    /// flying since 3 s after the start, and landed at JFK. Every leg that began in the first
+    /// minute was withheld as if OpenSky could have been in it.
+    #[test]
+    fn a_leg_that_began_after_a_start_with_a_feed_switched_off_is_served_and_lands_on_the_board() {
+        let r = recorded();
+        let mut t = started_with_opensky_off(&r);
+        // What the instance before stored is withheld up to the start, and nothing after it.
+        assert_eq!(t.withheld_to_ms(), Some(r.start_ms));
+        assert!(t.withholds(r.start_ms) && !t.withholds(r.start_ms + 1));
+
+        let fixes: Vec<(i64, Report)> = r.aircraft.iter().flat_map(|(_, _, fixes)| fixes.clone()).collect();
+        let now = fixes.iter().map(|(heard_ms, _)| *heard_ms).max().unwrap() + 1_000;
+        let writes = replay(&mut t, fixes);
+        for (icao, airport, fixes) in &r.aircraft {
+            let first = fixes[0].1.fix.at_ms;
+            let listed = aircraft_flights(&t, *icao, flight_rows_of(&writes, *icao), now);
+            assert_eq!(listed["count"], 1, "{icao}");
+            let leg = &listed["flights"][0];
+            assert_eq!((&leg["first_seen_ms"], &leg["status"]), (&json!(first), &json!("landed")), "{icao}");
+            assert_eq!(leg["destination"]["icao"], airport.get().ident, "{icao}");
+            // First heard in the air, so no origin is claimed, and nothing is predicted once down.
+            assert_eq!((&leg["origin"], &leg["predicted"]), (&Value::Null, &Value::Null), "{icao}");
+            let arrivals = board(&t, *airport, Some(BoardKind::Arrivals), 50, now);
+            let landed: Vec<&str> =
+                arrivals["arrivals"].as_array().unwrap().iter().map(|l| l["icao"].as_str().unwrap()).collect();
+            assert!(landed.contains(&icao.to_string().as_str()), "{icao} {landed:?}");
+        }
+        // FIN15, 3 s after the start: the leg the live backend withheld for its whole flight.
+        let (fin, kjfk, _) = &r.aircraft[0];
+        assert_eq!(t.leg(*fin).unwrap().started_ms, r.start_ms + 2_882);
+        // Its landing was not heard here, 22 minutes after its last fix in the air: observed
+        // and unobserved stay apart. JBU348's and DAL434's were heard to the fix.
+        let observed = |icao: Icao| t.leg(icao).unwrap().landed_ms;
+        assert_eq!(observed(*fin), None);
+        assert_eq!(observed(r.aircraft[1].0), Some(1_798_247_807_170));
+        assert_eq!(observed(r.aircraft[2].0), Some(1_798_248_275_797));
+        assert_eq!(board(&t, *kjfk, None, 50, now)["counts"]["arrivals"], 2);
+        assert_eq!(board(&t, airports::find("KLGA").unwrap(), None, 50, now)["counts"]["arrivals"], 1);
+    }
+
+    /// A fix can be measured before the start and fetched after it. It would begin a leg at a
+    /// time that is withheld, so it begins none, and the next fix does.
+    #[test]
+    fn a_fix_measured_before_the_switch_begins_nothing_and_what_was_stored_before_stays_withheld() {
+        let r = recorded();
+        let mut t = started_with_opensky_off(&r);
+        let (icao, _, fixes) = &r.aircraft[0];
+        let mut stale = fixes[0].1.clone();
+        stale.fix.at_ms = r.start_ms - 4_000;
+        assert_eq!(t.ingest(vec![stale.clone()], r.start_ms + 3_000), 0);
+        assert!(t.settle(r.start_ms + 3_000).is_empty() && t.craft(*icao).is_none());
+        assert_eq!(t.ingest(vec![fixes[0].1.clone()], fixes[0].0), 1);
+        let writes = t.settle(fixes[0].0);
+        assert_eq!(t.leg(*icao).map(|f| f.started_ms), Some(fixes[0].1.fix.at_ms));
+
+        // A leg the instance before stored, in the air since before the start, may hold
+        // OpenSky's positions: it stays withheld, and so does its row.
+        let mut before = flight_rows_of(&writes, *icao).remove(0);
+        before.started_ms = r.start_ms - 20 * MIN;
+        assert_eq!(aircraft_flights(&t, *icao, vec![before], fixes[0].0)["count"], 0);
+
+        // OpenSky last heard in an hour long over: withheld to the end of that hour and the
+        // minute its last fix could still be fused, as before.
+        let mut t = Tracker::new();
+        t.restore_feed_last(
+            &[crate::tracker::FeedLastRow::of_hour(SourceId::OpenSky, r.opensky_hour_ms)],
+            r.start_ms + 5 * 3_600_000,
+        );
+        t.bar(feeds::switches(None, Some("adsb.fi")).off);
+        assert_eq!(t.withheld_to_ms(), Some(r.opensky_hour_ms + 3_660_000));
+    }
+
+    /// The fix makes legs visible. It must not make landings: JBU348's approach to JFK as it
+    /// was heard, down to 125 kt at the threshold, but flown as a go-around, is no arrival.
+    #[test]
+    fn an_approach_that_goes_around_is_not_a_landing() {
+        let r = recorded();
+        let mut t = started_with_opensky_off(&r);
+        let (icao, kjfk, fixes) = &r.aircraft[1];
+        let mut approach: Vec<(i64, Report)> = fixes.iter().filter(|(_, f)| !f.fix.ground).cloned().collect();
+        let (heard_ms, low) = approach.last().unwrap().clone();
+        assert_eq!((low.fix.alt_ft, low.fix.gs_kt), (Some(-200), Some(125.5)));
+        // Not recorded: it climbs straight out along the runway, 25 s a fix.
+        for i in 1..=6 {
+            let mut up = low.clone();
+            up.fix.at_ms += i * 25_000;
+            up.fix.lat += i as f64 * 0.0078;
+            up.fix.lon -= i as f64 * 0.0172;
+            up.fix.alt_ft = Some(-200 + i as i32 * 600);
+            up.fix.gs_kt = Some(150.0);
+            up.fix.tele.baro_rate_fpm = Some(1_800);
+            approach.push((heard_ms + i * 25_000, up));
+        }
+        let end = approach.last().unwrap().0;
+        let mut writes = replay(&mut t, approach);
+        let leg = t.leg(*icao).unwrap();
+        assert_eq!((leg.status.name(), leg.dest, leg.landed_ms), ("airborne", None, None));
+        assert_eq!(board(&t, *kjfk, None, 50, end + 1_000)["counts"]["arrivals"], 0);
+        // Never heard again: lost while climbing, not landed at the airport it flew over.
+        let mut at = end;
+        while at <= end + 31 * MIN {
+            at += MIN;
+            writes.extend(t.sweep(at));
+        }
+        let listed = aircraft_flights(&t, *icao, flight_rows_of(&writes, *icao), at);
+        assert_eq!(
+            (&listed["flights"][0]["status"], &listed["flights"][0]["destination"]),
+            (&json!("lost"), &Value::Null)
+        );
+        assert_eq!(board(&t, *kjfk, None, 50, at)["counts"]["arrivals"], 0);
     }
 
     const JFK: (f64, f64) = (40.6394, -73.7793);
@@ -3183,6 +3536,58 @@ mod tests {
         sim.taxi(HEATHROW, third);
         sim.fly(HEATHROW, JFK, third, JFK_MIN, 1..200);
         (sim, third + 200 * MIN)
+    }
+
+    /// Flights heard on skytrace.skylog.lat on 2026-12-26, each with the airport it was seen
+    /// to leave and the route VRS standing data lists for its number. The origin observed
+    /// decides what the published route is worth: nothing when the route does not leave
+    /// there, and the leg that starts there when it has stops.
+    #[test]
+    fn a_published_route_is_believed_only_from_the_airport_the_flight_was_seen_to_leave() {
+        let at = |code: &str| airports::find(code).map(|a| (a.get().lat, a.get().lon)).unwrap();
+        // The callsign, where it left, the listed route, how long the last listed airport is
+        // away, and where it is expected.
+        type Heard = (&'static str, &'static str, &'static [&'static str], i64, Option<&'static str>);
+        let heard: [Heard; 6] = [
+            // Left Los Angeles; the phone had San Jose to San Diego for it, this table Santa Ana to Boise.
+            ("ASA523", "KLAX", &["KSNA", "KBOI"], 85, None),
+            ("ASA1408", "KATL", &["KSEA", "KBUR"], 240, None),
+            ("DAL1065", "KATL", &["KSEA", "KJFK"], 95, None),
+            // The route ends where this flight began: it is the flight in, not this one.
+            ("DAL279", "KATL", &["LIRN", "KATL"], 600, None),
+            // A route with stops: the leg that starts at the origin, from the middle or the start.
+            ("UAL1398", "KORD", &["KCOS", "KORD", "KATL"], 80, Some("KATL")),
+            ("UAL1170", "KLAX", &["KLAX", "PHNL", "KSFO"], 45, Some("PHNL")),
+        ];
+        for (callsign, from, listed, minutes, want) in heard {
+            let mut steps: Vec<(&str, &str)> =
+                standing::steps(callsign).iter().map(|(a, b)| (a.get().ident, b.get().ident)).collect();
+            let mut pairs: Vec<(&str, &str)> = listed.windows(2).map(|w| (w[0], w[1])).collect();
+            steps.sort_unstable();
+            pairs.sort_unstable();
+            assert_eq!(steps, pairs, "{callsign}: the route as published");
+            // Out of where it was seen to leave, towards the far end of the published route:
+            // nothing but the origin says the route is not this flight's.
+            let (origin, far) = (at(from), at(listed[listed.len() - 1]));
+            let far = if far == origin { at(listed[0]) } else { far };
+            let mut sim = Sim::named(callsign);
+            sim.taxi(origin, T0);
+            sim.fly(origin, far, T0, minutes, 1..20);
+            let now = T0 + 20 * MIN;
+            let leg = flight_json(sim.latest(), now);
+            assert_eq!(leg["origin"]["icao"], from, "{callsign}");
+            let said = &leg["predicted"];
+            assert_eq!(said["destination"]["icao"].as_str(), want, "{callsign}");
+            assert_eq!(aircraft(&sim.t, &[WORLD], now)["aircraft"][0].get("predicted").unwrap_or(&Value::Null), said);
+            // No airport of the route expects it, but the one the leg from its origin goes to.
+            for stop in listed {
+                let inbound = board(&sim.t, airports::find(stop).unwrap(), None, 20, now)["counts"]["inbound"].clone();
+                assert_eq!(inbound, u64::from(want == Some(*stop)), "{callsign} at {stop}");
+            }
+            if want.is_some() {
+                assert_eq!((&said["source"], &said["confidence"]), (&json!("standing"), &Value::Null), "{callsign}");
+            }
+        }
     }
 
     #[test]
@@ -3357,6 +3762,7 @@ mod tests {
                 "airborne",
                 "on_ground",
                 "parked",
+                "estimated",
                 "flights",
                 "predictions",
                 "feeds",
@@ -3416,6 +3822,113 @@ mod tests {
         let s = stats(&sim.t, now + 33 * MIN);
         assert_eq!(s["busiest_airports"][0]["movements"], 2);
         assert_eq!((s["busiest_airports"].as_array().unwrap().len(), &s["flights"]["airborne"]), (1, &json!(1)));
+    }
+}
+
+#[cfg(test)]
+mod estimated {
+    use super::tests::MIN;
+    use super::*;
+    use crate::flight::tests::{BAW176A, heard};
+
+    /// BAW176A from Kennedy to Heathrow as the deployed backend heard it on 26 December 2026,
+    /// last over the Gulf of Saint Lawrence. An estimate is a row of `estimated` and nothing
+    /// else: not an aircraft, not live, not on a board.
+    #[test]
+    fn a_silent_flight_is_listed_as_estimated_and_never_as_an_aircraft() {
+        let (mut sim, last) = heard(&BAW176A);
+        let icao = Icao(BAW176A.0);
+        let world = |sim: &crate::flight::tests::Sim, now: i64| aircraft(&sim.t, &[WORLD], now);
+        // Heard a moment ago: an aircraft, and no estimate.
+        let body = world(&sim, last + MIN);
+        assert_eq!((body["count"].as_u64(), body["estimated"].as_array().map(Vec::len)), (Some(1), Some(0)));
+        // Silent for 9 minutes: neither. The estimate starts at 10.
+        sim.silence(last + MIN, last + 9 * MIN);
+        let body = world(&sim, last + 9 * MIN);
+        assert_eq!((body["count"].as_u64(), body["estimated"].as_array().map(Vec::len)), (Some(0), Some(0)));
+        sim.silence(last + 10 * MIN, last + 72 * MIN);
+        let now = last + 72 * MIN;
+        assert!(sim.t.craft(icao).is_none(), "dropped after 30 minutes");
+        let body = world(&sim, now);
+        assert_eq!((body["count"].as_u64(), body["aircraft"].as_array().map(Vec::len)), (Some(0), Some(0)));
+        let rows = body["estimated"].as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        assert_eq!(
+            (row["icao"].as_str(), row["callsign"].as_str(), row["type"].as_str(), row["estimated"].as_bool()),
+            (Some("400773"), Some("BAW176A"), Some("B772"), Some(true))
+        );
+        // The last fix is said as it was heard, and the place is somewhere else: 1,392 km on.
+        assert_eq!(row["last"], json!({ "fix_ms": last, "lat": 48.38846, "lon": -65.72472 }));
+        assert_eq!((row["alt_ft"].as_i64(), row["gs_kt"].as_f64()), (Some(38_000), Some(626.1)));
+        let (lat, lon) = (row["lat"].as_f64().unwrap(), row["lon"].as_f64().unwrap());
+        let on = great_circle_m(48.38846, -65.72472, lat, lon) / 1000.0;
+        assert!((on - 1_391.5).abs() < 1.0 && lon > -48.0 && lon < -46.0, "{on} km on, at {lat} {lon}");
+        assert_eq!((row["err_m"].as_f64(), row["destination"]["icao"].as_str()), (Some(460_290.0), Some("EGLL")));
+        assert!((row["distance_remaining_km"].as_f64().unwrap() + on - 4_527.2).abs() < 1.0);
+        // A row has no source, no fix time of its own and no state: nothing a measured row has.
+        for key in ["src", "fix_ms", "kind", "sources", "state", "ground"] {
+            assert!(row.get(key).is_none(), "{key}");
+        }
+
+        // Listed where the estimate is, not where the aircraft was heard.
+        let at = |boxes: &str| {
+            aircraft(&sim.t, &parse_bbox(Some(boxes)).unwrap(), now)["estimated"].as_array().unwrap().len()
+        };
+        assert_eq!((at("-50,50,-44,56"), at("-70,45,-60,50")), (1, 0));
+        let point = v2_point(&sim.t, lat, lon, 100.0, false, now);
+        assert_eq!((point["total"].as_u64(), point["ac"].as_array().map(Vec::len)), (Some(0), Some(0)));
+        assert_eq!(point["estimated"], json!([row]));
+        assert_eq!(v2_point(&sim.t, 48.39, -65.72, 250.0, false, now)["estimated"], json!([]));
+        // The lookups by address, callsign and registration answer for aircraft that are heard.
+        // The one by address lists the estimate apart, as the area replies do.
+        let hex = v2_hex(&sim.t, &[icao, Icao(0x4ca6fb)], now);
+        assert_eq!((hex["total"].as_u64(), &hex["ac"], &hex["estimated"]), (Some(0), &json!([]), &json!([row])));
+        assert_eq!(v2_callsign(&sim.t, "BAW176A", now)["total"], 0);
+        // Search finds it by callsign, flight number and address, apart from what is heard.
+        let find = |q: &str| search(&sim.t, &Query::parse(q).unwrap(), 8, false, now);
+        for (q, how, field, via) in [
+            ("baw176a", "exact", "callsign", None),
+            ("BAW17", "prefix", "callsign", None),
+            ("ba 176a", "exact", "callsign", Some("BA")),
+            ("400773", "exact", "icao", None),
+        ] {
+            let body = find(q);
+            assert_eq!((body["total"].as_u64(), &body["results"]), (Some(0), &json!([])), "{q}");
+            let hits = body["estimated"].as_array().unwrap();
+            assert_eq!(hits.len(), 1, "{q}");
+            let hit = hits[0].as_object().unwrap();
+            assert_eq!(
+                (hit["match"].as_str(), hit["field"].as_str(), hit.get("via").and_then(Value::as_str)),
+                (Some(how), Some(field), via),
+                "{q}"
+            );
+            // But for how it matched, the row is the one every other route gives.
+            let mut plain = hit.clone();
+            plain.retain(|k, _| !["match", "field", "via"].contains(&k.as_str()));
+            assert_eq!(&Value::Object(plain), row, "{q}");
+        }
+        assert_eq!(find("RYR922")["estimated"], json!([]));
+        assert_eq!(search(&sim.t, &Query::parse("BAW176A").unwrap(), 0, false, now)["estimated"], json!([]));
+        let one = one(&sim.t, icao, &[], now).unwrap();
+        assert_eq!((&one["live"], &one["last"], &one["estimated"]), (&Value::Null, &Value::Null, row));
+
+        // Counted apart from the live aircraft, and on no board: it has not arrived.
+        let stats = stats(&sim.t, now);
+        assert_eq!(
+            (stats["live"].as_u64(), stats["airborne"].as_u64(), stats["estimated"].as_u64()),
+            (Some(0), Some(0), Some(1))
+        );
+        assert_eq!(stats["flights"]["airborne"], 0, "the leg is lost, as before");
+        let board = board(&sim.t, airports::find("EGLL").unwrap(), None, 20, now + 200 * MIN);
+        assert_eq!(board["counts"], json!({ "arrivals": 0, "inbound": 0, "departures": 0, "ground": 0 }));
+        assert_eq!(emergencies(&sim.t, now)["count"], 0);
+
+        // A leg that began under a feed that is switched off since is not estimated either.
+        let mut barred = [false; SourceId::COUNT];
+        barred[SourceId::AdsbFi.index()] = true;
+        sim.t.bar(barred);
+        assert_eq!(world(&sim, now)["estimated"], json!([]));
     }
 }
 
@@ -3521,6 +4034,16 @@ mod contract {
         let tried = ["BA117".to_string(), "BAW117".to_string(), "SHT117".to_string()];
         fixture("v1_routes", &callsign_routes(&ahead.t, &tried, at));
         fixture("v1_airport_routes", &airport_routes(&ahead.t, airports::find("EGLL").unwrap(), 200, at));
+        // BAW176A as it was heard on 26 December 2026, then silent for 1 h 12 min: where it is
+        // estimated to be, 250 nm around that place and in the whole world.
+        let (mut over, last) = crate::flight::tests::heard(&crate::flight::tests::BAW176A);
+        over.silence(last + MIN, last + 72 * MIN);
+        fixture("v2_point_estimated", &v2_point(&over.t, 54.0, -43.5, 250.0, false, last + 72 * MIN));
+        fixture("v1_aircraft_estimated", &aircraft(&over.t, &[WORLD], last + 72 * MIN));
+        // The same aircraft looked up by its address, and searched for by its flight number.
+        fixture("v2_hex_estimated", &v2_hex(&over.t, &[Icao(crate::flight::tests::BAW176A.0)], last + 72 * MIN));
+        let ba176a = Query::parse("ba 176a").unwrap();
+        fixture("v1_search_estimated", &search(&over.t, &ba176a, 8, false, last + 72 * MIN));
         // Parked at the stand after 3 minutes of silence.
         sim.feed(fix(now, BARCELONA, None, 0.0));
         sim.silence(now, now + 5 * MIN);

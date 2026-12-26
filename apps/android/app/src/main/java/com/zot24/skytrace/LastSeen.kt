@@ -19,6 +19,8 @@ internal const val SIGHTING_PREFIX = "seen_"
 internal const val SIGHTING_EVERY_MS = 5 * 60_000L
 internal const val FAVOURITE_SIGHTING_EVERY_MS = 30_000L
 internal const val FAVOURITE_POLL_MS = 2_000L
+/** The open aircraft's own lookup, when the area replies do not list it, is this far apart. */
+internal const val SELECTED_LOOKUP_MS = 10_000L
 
 fun encodeSighting(s: Sighting): String =
     listOf(s.callsign, s.lat, s.lon, s.altFt, s.onGround, s.atMs, s.dest.orEmpty()).joinToString("|")

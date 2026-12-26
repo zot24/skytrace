@@ -27,8 +27,8 @@ import { groundPoints, parseGround, type GroundAirport } from './ground.ts';
 import { airportsFromRows, type Airport, type AirportRow } from './search.ts';
 import { SearchBox } from './searchbox.ts';
 import { shapePath } from './shapes.ts';
-import { filtersActive, noFilters, parseTraffic, positionAt, synthetic, Traffic, type Craft } from './traffic.ts';
-import { NO_LINES, trailLines, unwrapLons } from './trail.ts';
+import { countText, estimatedText, estimateFact, filtersActive, lookupDue, lookupReplaces, noFilters, parseTraffic, positionAt, synthetic, Traffic, type Craft } from './traffic.ts';
+import { estimateLine, NO_LINES, trailLines, unwrapLons } from './trail.ts';
 
 declare global {
   interface Window {
@@ -385,14 +385,15 @@ window.addEventListener('online', () => {
 function onTraffic() {
   map?.triggerRepaint();
   const craft = selectedCraft();
-  if (craft && !craft.parked) {
+  // An estimated position is not a point of the track.
+  if (craft && !craft.parked && !craft.estimated) {
     const last = crumbs[crumbs.length - 1];
     if (!last || craft.fixAt > last.t + 2000) crumbs.push({ t: craft.fixAt, lat: craft.lat, lon: craft.lon, alt: craft.alt, gs: craft.gs });
     if (crumbs.length > 600) crumbs.shift();
     setData(map, sources, 'trail', trailLines(trackPoints()));
-    // The view moved off the selected aircraft: look it up on its own so its panel stays current.
-    if (Date.now() - (craft.heardAt ?? 0) > LOOKUP_EVERY_MS && Date.now() - lookupAt > LOOKUP_EVERY_MS) void lookup(craft.hex);
   }
+  // The replies stopped listing the selected aircraft: look it up on its own so its panel stays current.
+  if (craft && lookupDue(craft, Date.now(), lookupAt, LOOKUP_EVERY_MS)) void lookup(craft.hex);
   if (open?.kind === 'airport') paintAirport();
   if (open?.kind === 'list') paintList();
   tick();
@@ -404,7 +405,9 @@ async function lookup(hex: string): Promise<Craft | null> {
   try {
     const body = await getJson(api, `/v2/hex/${hex}`);
     const [craft] = parseTraffic(body, Date.now());
-    return craft ? store.upsert(craft, Date.now(), layer.animate) : null;
+    if (!craft) return null;
+    const held = store.get(hex);
+    return held && !lookupReplaces(held, craft, Date.now()) ? held : store.upsert(craft, Date.now(), layer.animate);
   } catch {
     return null;
   }
@@ -487,7 +490,7 @@ async function openLinkedAircraft(hex: string, fly: boolean) {
   selectAircraft(craft.hex, fly);
 }
 
-/** A parked aircraft is not in `/v2/hex`. A newer backend's search finds it by its address. */
+/** A parked aircraft is not in `/v2/hex`, and an older backend lists no estimated one there. A newer backend's search finds both by address. */
 async function lookupParked(hex: string): Promise<Craft | null> {
   if (Date.now() < holdUntil) return null;
   try {
@@ -575,11 +578,14 @@ function paintAircraft() {
   if (!craft) return;
   const now = Date.now();
   const age = now - craft.fixAt;
-  const state = craft.parked ? 'parked' : age > 60_000 ? 'quiet' : age > 12_000 ? 'estimated' : 'live';
+  // Estimated by the backend, and still listed: a pinned one the replies dropped is only quiet.
+  const estimate = craft.estimated && now - (craft.heardAt ?? 0) < 60_000 ? craft.estimated : null;
+  const heardAge = craft.estimated ? now - craft.estimated.lastAt : age;
+  const state = craft.parked ? 'parked' : estimate ? 'estimated' : craft.estimated || age > 60_000 ? 'quiet' : age > 12_000 ? 'estimated' : 'live';
   const badge = $('#p-badge');
   badge.textContent = state === 'estimated' ? 'Estimated' : state[0]!.toUpperCase() + state.slice(1);
   badge.dataset.state = state;
-  $('#p-seen').textContent = craft.parked ? `last heard ${ageText(age)}` : `position from ${ageText(age)}`;
+  $('#p-seen').textContent = estimate ? estimatedText(estimate, now) : craft.parked || craft.estimated ? `last heard ${ageText(heardAge)}` : `position from ${ageText(age)}`;
   $('#p-title').textContent = title(craft);
   $('#p-sub').textContent = [craft.reg && craft.reg !== title(craft) ? craft.reg : '', craft.type, KIND_LABEL[craft.kind]].filter(Boolean).join(' · ');
   $('#p-strip').style.setProperty('--edge', craft.parked ? '#93a0b2' : altitudeCss(craft.alt));
@@ -617,6 +623,7 @@ function paintAircraft() {
 
   const facts: Fact[] = [];
   if (craft.parked && craft.parkedSince !== null) facts.push({ label: 'Parked since', value: parkedFact(craft.parkedSince, now) });
+  if (estimate) facts.push({ label: 'Estimate', value: estimateFact(estimate) });
   // The backend's own leg names the airports and the take-off. Without one, the times are read from the track.
   const leg = currentLeg(craft);
   if (leg) facts.push(...legFacts(leg, now, placeName));
@@ -674,14 +681,18 @@ function paintExpect(host: HTMLElement, leg: Leg | null, remainingKm: number, no
 function paintTail() {
   const craft = selectedCraft();
   const points = trackPoints();
-  const last = points[points.length - 1];
-  if (!craft || craft.parked || !last || flight?.times.ended) {
+  // With no track to hand, the line to an estimated position starts where the aircraft was last heard.
+  const heard = craft?.estimated ? { t: craft.estimated.lastAt, lat: craft.estimated.lastLat, lon: craft.estimated.lastLon, alt: craft.alt, gs: craft.gs } : undefined;
+  const last = points[points.length - 1] ?? heard;
+  if (!craft || craft.parked || !last || (flight?.times.ended && !craft.estimated)) {
     if (sources.tail.features.length) setData(map, sources, 'tail', NO_LINES);
     return;
   }
   const now = Date.now();
   const p = positionAt(craft, now, layer.animate);
-  setData(map, sources, 'tail', trailLines([last, { t: last.t + 1, lat: p.lat, lon: p.lon, alt: craft.alt, gs: craft.gs }]));
+  // Nobody heard the way to an estimated position: it is dashed, like a silence in the track.
+  if (craft.estimated) setData(map, sources, 'tail', estimateLine(last, { lat: p.lat, lon: p.lon, alt: craft.alt }));
+  else setData(map, sources, 'tail', trailLines([last, { t: last.t + 1, lat: p.lat, lon: p.lon, alt: craft.alt, gs: craft.gs }]));
 }
 
 // ---------- flights the backend recorded
@@ -723,6 +734,8 @@ function legClock(leg: Leg, now: number): string {
 function currentLeg(craft: Craft): Leg | null {
   const leg = legs?.[0];
   if (!leg || leg.hex !== craft.hex) return null;
+  // An estimated aircraft is on the leg it was lost on, which the backend closes after half an hour.
+  if (craft.estimated) return leg.status === 'landed' ? null : leg;
   const flying = !craft.parked && !craft.ground;
   return flying === (leg.status === 'airborne') ? leg : null;
 }
@@ -1489,10 +1502,12 @@ function paintList() {
   const rows = layer.drawn.filter((d) => !d.craft.parked).map((d) => d.craft);
   rows.sort((a, b) => title(a).localeCompare(title(b)));
   const parked = layer.drawn.length - rows.length;
-  $('#l-count').textContent = `${rows.length.toLocaleString('en-US')} flying or taxiing${parked ? `, ${parked.toLocaleString('en-US')} parked` : ''}`;
+  const estimated = rows.filter((c) => c.estimated).length;
+  const heard = rows.length - estimated;
+  $('#l-count').textContent = `${heard.toLocaleString('en-US')} flying or taxiing${estimated ? `, ${estimated.toLocaleString('en-US')} estimated` : ''}${parked ? `, ${parked.toLocaleString('en-US')} parked` : ''}`;
   fillRows($('#l-rows'), [{
     heading: '',
-    rows: rows.slice(0, 150).map((c) => rowFor({ craft: c, distNm: 0, etaMin: null }, `${altText(c)} · ${speedText(c)}`)),
+    rows: rows.slice(0, 150).map((c) => rowFor({ craft: c, distNm: 0, etaMin: null }, c.estimated ? 'estimated position' : `${altText(c)} · ${speedText(c)}`)),
     more: Math.max(0, rows.length - 150),
     empty: 'No aircraft in this view. Move the map or clear the filters.',
   }]);
@@ -1564,7 +1579,7 @@ function paintStatus() {
   } else if (!lastOk) text = 'Listening for aircraft';
   else {
     const hidden = store.list.length - shown;
-    text = `${shown.toLocaleString('en-US')} aircraft in view`;
+    text = countText(layer.drawn.map((d) => d.craft));
     if (filtersActive(filters) && hidden > 0) text += ' · filtered';
     if (store.wide) text += ' · zoom in for parked aircraft';
   }
@@ -1618,7 +1633,7 @@ function onMapHover(event: MapMouseEvent) {
     const craft = pick(event.point.x, event.point.y, 16);
     const airport = craft ? null : airportAt(event);
     map.getCanvas().style.cursor = craft || airport ? 'pointer' : '';
-    const text = craft ? [title(craft), craft.type, craft.parked ? 'parked' : altText(craft), !craft.parked && craft.emergency ? emergencyLabel(craft.emergency) : ''].filter(Boolean).join(' · ') : airport ? `${airport.iata || airport.icao} · ${airport.name}` : '';
+    const text = craft ? [title(craft), craft.type, craft.parked ? 'parked' : craft.estimated ? 'estimated position' : altText(craft), !craft.parked && craft.emergency ? emergencyLabel(craft.emergency) : ''].filter(Boolean).join(' · ') : airport ? `${airport.iata || airport.icao} · ${airport.name}` : '';
     el.tip.hidden = !text;
     if (text) {
       el.tip.textContent = text;

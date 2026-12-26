@@ -626,6 +626,21 @@ pub fn bearing_deg(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
     y.atan2(x).to_degrees().rem_euclid(360.0)
 }
 
+/// The place a share of the way along the great circle from the first place to the second.
+/// The first place when they are the same.
+pub fn along_great_circle(lat1: f64, lon1: f64, lat2: f64, lon2: f64, share: f64) -> (f64, f64) {
+    let d = great_circle_m(lat1, lon1, lat2, lon2) / EARTH_RADIUS_M;
+    if d < 1e-9 {
+        return (lat1, lon1);
+    }
+    let (a, b) = (((1.0 - share) * d).sin() / d.sin(), (share * d).sin() / d.sin());
+    let (p1, l1, p2, l2) = (lat1.to_radians(), lon1.to_radians(), lat2.to_radians(), lon2.to_radians());
+    let x = a * p1.cos() * l1.cos() + b * p2.cos() * l2.cos();
+    let y = a * p1.cos() * l1.sin() + b * p2.cos() * l2.sin();
+    let z = a * p1.sin() + b * p2.sin();
+    (z.atan2(x.hypot(y)).to_degrees(), y.atan2(x).to_degrees())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

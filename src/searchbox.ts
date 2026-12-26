@@ -110,7 +110,7 @@ export class SearchBox {
     };
     if (this.hits.length || this.pending) rows.push(h('li', { role: 'presentation', class: 'group', text: 'Aircraft' }));
     for (const { craft, state, ageS, via } of this.hits) {
-      const where = state === 'parked' ? 'parked' : state === 'quiet' ? `last heard ${ageText(ageS * 1000)}` : altText(craft);
+      const where = state === 'parked' ? 'parked' : state === 'estimated' ? `estimated position · last heard ${ageText(ageS * 1000)}` : state === 'quiet' ? `last heard ${ageText(ageS * 1000)}` : altText(craft);
       option(title(craft), [craft.reg !== title(craft) ? craft.reg : '', craft.type, where, via ? `flight ${via}` : ''].filter(Boolean).join(' · '), state);
     }
     if (this.pending) rows.push(h('li', { role: 'presentation', class: 'hint', text: 'Searching…' }));

@@ -28,3 +28,7 @@ port = 8789
 # [vars]
 # PERMITTED_FEEDS = "adsb.fi,opensky"
 # DISABLED_FEEDS = "flyitaly"
+# Only for the first start on a database from before the `feed_last` table, when a feed is
+# off: when that feed last gave a fix, so the start need not withhold its whole last hour.
+# See "Switching a feed off" in README.md.
+# FEED_LAST_FIX_MS = "opensky=1798244100061"

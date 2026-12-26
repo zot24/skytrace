@@ -21,6 +21,15 @@ export function unwrapLons(lons: number[]): number[] {
   return out;
 }
 
+/** The line from the last point of a track to an estimated position: always a gap, drawn dashed. */
+export function estimateLine(from: { lat: number; lon: number; alt: number }, to: { lat: number; lon: number; alt: number }): Lines {
+  const [a, b] = unwrapLons([from.lon, to.lon]);
+  return {
+    type: 'FeatureCollection',
+    features: [{ type: 'Feature', properties: { c: altitudeCss((from.alt + to.alt) / 2), gap: 1 }, geometry: { type: 'LineString', coordinates: [[a!, from.lat], [b!, to.lat]] } }],
+  };
+}
+
 const STEP_FT = 500;
 
 /**

@@ -40,8 +40,11 @@ class FakeBackend(private val photoPng: ByteArray, private val now: () -> Long =
             url.host == "api.planespotters.net" -> json(photoReply())
             url.host == "t.plnspttrs.net" -> Triple(200, "image/png", photoPng)
             url.host == "aviationweather.gov" -> Triple(200, "text/plain", metar().toByteArray())
-            path.startsWith("/v2/point/") -> json(feed(AIRCRAFT))
-            path.startsWith("/v2/hex/") -> json(feed(AIRCRAFT.filter { it.hex in path.substringAfterLast('/').split(',') }))
+            // The estimated flight is listed where it is reckoned to be, over the ocean, and to a lookup of its address.
+            path.startsWith("/v2/point/") -> json(feed(AIRCRAFT).put("estimated", estimated(skytraceRoutes && path.split('/')[4].toDouble() < -30.0)))
+            path.startsWith("/v2/hex/") -> path.substringAfterLast('/').split(',').let { asked ->
+                json(feed(AIRCRAFT.filter { it.hex in asked }).put("estimated", estimated(skytraceRoutes && OCEANIC in asked)))
+            }
             !path.startsWith("/v1/") || !skytraceRoutes -> notFound()
             path == "/v1/emergencies" -> json(emergencies())
             path == "/v1/stats" -> json(stats())
@@ -316,7 +319,27 @@ class FakeBackend(private val photoPng: ByteArray, private val now: () -> Long =
             .put("busiest_window_ms", 3_600_000L).put("busiest_airports", JSONArray())
     }
 
+    /**
+     * BAW176A as `contract/fixtures/v1_search_estimated.json` has it: silent for 72 minutes over the ocean, at the
+     * place the backend reckons. The list is empty unless [listed].
+     */
+    private fun estimated(listed: Boolean): JSONArray {
+        if (!listed) return JSONArray()
+        return JSONArray().put(
+            JSONObject().put("icao", OCEANIC).put("callsign", "BAW176A").put("reg", JSONObject.NULL).put("type", "B772")
+                .put("estimated", true).put("lat", 53.274772).put("lon", -47.407494).put("alt_ft", 38_000).put("gs_kt", 626.1)
+                .put("track", 74.4).put("err_m", 460_290.0)
+                .put("last", JSONObject().put("fix_ms", now() - min(72) - 20_000L).put("lat", 48.38846).put("lon", -65.72472))
+                .put("destination", airport("EGLL")).put("distance_remaining_km", 3_135.7),
+        )
+    }
+
     private fun search(q: String): JSONObject {
+        if (q.uppercase(Locale.US).filter { it.isLetterOrDigit() } == "BA176A") {
+            val hit = estimated(true).getJSONObject(0).put("match", "exact").put("field", "callsign").put("via", "BA")
+            return JSONObject().put("now_ms", now()).put("q", "BA176A").put("tried", JSONArray(listOf("BA176A", "BAW176A", "SHT176A")))
+                .put("airlines", JSONArray()).put("total", 0).put("results", JSONArray()).put("estimated", JSONArray().put(hit))
+        }
         fun hit(hex: String, callsign: String, reg: String, type: String, state: String, alt: Int?, gs: Double?, age: Double, via: String?) =
             JSONObject().put("icao", hex).put("callsign", callsign).put("reg", reg).put("type", type).put("category", "A5")
                 .put("state", state).put("lat", 51.2).put("lon", -9.8).put("alt_ft", alt ?: JSONObject.NULL)
@@ -337,7 +360,7 @@ class FakeBackend(private val photoPng: ByteArray, private val now: () -> Long =
                         .put("alphanumeric", 61).put("example", "BAW12KP"),
                 ),
             )
-            .put("total", 11).put("results", results)
+            .put("total", 11).put("results", results).put("estimated", JSONArray())
     }
 
     private fun photoReply() = JSONObject().put(
@@ -360,6 +383,9 @@ class FakeBackend(private val photoPng: ByteArray, private val now: () -> Long =
     companion object {
         /** Aer Lingus EIN154, Dublin to Heathrow, squawking 7700 over Wales. */
         const val HERO = "4ca7b5"
+
+        /** BAW176A, which no feed hears: the backend lists it as estimated, never as an aircraft. */
+        const val OCEANIC = "400773"
 
         /** British Airways BAW117, Heathrow to New York, out over the Atlantic. Nothing is wrong with it. */
         const val LONG_HAUL = "406d8a"

@@ -1,7 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { parseTraffic } from '../src/traffic.ts';
+import { countText, estimatedText, estimateFact, ESTIMATED_ALPHA, fade, parseTraffic, positionAt, Traffic } from '../src/traffic.ts';
+import { airportBoard } from '../src/board.ts';
 import { queryPath } from '../src/geo.ts';
 import { groundPoints, parseGround } from '../src/ground.ts';
 import { fallbackPaths, hitsFromLookups, hitsFromSearch, searchPath } from '../src/search.ts';
@@ -11,7 +12,7 @@ import {
   parseCallsignRoutes, parseEmergencies, parseLegs, parseLegTrack, parsePredicted, parseStats, routeText, STATS_PATH,
 } from '../src/legs.ts';
 import { airportRouteMap, callsignRouteMap, expectFacts, progress, publishedOnly } from '../src/expect.ts';
-import { trailLines } from '../src/trail.ts';
+import { estimateLine, trailLines } from '../src/trail.ts';
 import { replayAt } from '../src/replay.ts';
 import { formatLink, parseLink, type Link } from '../src/link.ts';
 
@@ -235,6 +236,37 @@ test('contract: /v1/search gives a live aircraft and a parked one', () => {
   assert.deepEqual([c.hex, c.reg, c.type, c.category, c.lat, c.lon, c.alt, c.ground, c.parked, c.parkedSince], ['40649f', 'G-EUYK', 'A320', 'A3', 51.472914, -0.480347, 0, true, true, 1_795_826_475_371]);
 });
 
+test('contract: search and the lookup by address give an estimated aircraft, marked as one', () => {
+  // BAW176A again, searched for as BA 176A and looked up as 400773, 1 h 12 min after it was last heard.
+  const body = fixture('v1_search_estimated') as { now_ms: number; results: unknown[]; estimated: Record<string, unknown>[] };
+  const now = body.now_ms;
+  assert.deepEqual(body.results, []);
+  const hits = hitsFromSearch(body, now);
+  assert.deepEqual(hits.map((h) => [h.state, h.craft.hex, h.craft.callsign, h.via, h.ageS]), [['estimated', '400773', 'BAW176A', 'BA', 72 * 60]]);
+  const [area] = parseTraffic(fixture('v1_aircraft_estimated'), now);
+  assert.deepEqual(hits[0]!.craft, area);
+  assert.deepEqual(hits[0]!.craft.estimated, { lastAt: now - 72 * 60_000, lastLat: 48.38846, lastLon: -65.72472, errM: 460290, to: 'LHR' });
+  // Opened from the list it goes into the store as the area reply's row does: estimated, not a fix.
+  const store = new Traffic();
+  assert.ok(store.upsert(hits[0]!.craft, now).estimated);
+  // While the backend still holds the aircraft it is also a quiet row: it is listed once, as estimated.
+  const quiet = { icao: '400773', callsign: 'BAW176A', state: 'quiet', lat: 48.38846, lon: -65.72472, alt_ft: 38000, ground: false, gs_kt: 626.1, track: 74.4, age_s: 900 };
+  assert.deepEqual(hitsFromSearch({ ...body, results: [quiet] }, now).map((h) => h.state), ['estimated']);
+  // Heard again in the same reply, it is the heard one. A row that does not say it is an estimate is no hit.
+  assert.deepEqual(hitsFromSearch({ ...body, results: [{ ...quiet, state: 'live', age_s: 1 }] }, now).map((h) => h.state), ['live']);
+  assert.deepEqual(hitsFromSearch({ ...body, estimated: [{ ...body.estimated[0], estimated: undefined }, 7, null] }, now), []);
+  // An older backend sends no list.
+  assert.deepEqual(hitsFromSearch({ now_ms: now, results: [quiet] }, now).map((h) => h.state), ['quiet']);
+
+  const hex = fixture('v2_hex_estimated') as { ac: unknown[]; total: number };
+  assert.deepEqual([hex.ac, hex.total], [[], 0]);
+  const looked = parseTraffic(hex, now);
+  assert.deepEqual(looked, [area]);
+  assert.deepEqual(hitsFromLookups([hex, null, { ac: [] }], now).map((h) => [h.state, h.craft.hex, !!h.craft.estimated]), [['estimated', '400773', true]]);
+  assert.deepEqual((fixture('v2_hex') as { estimated: unknown[] }).estimated, []);
+  assert.deepEqual((fixture('v1_search') as { estimated: unknown[] }).estimated, []);
+});
+
 test('contract: /v1/aircraft/{icao}/history gives the stays and the flight', () => {
   const history = parseHistory(fixture('v1_history'))!;
   assert.deepEqual(history.stays, [{ started: 1_799_982_000_000, ended: 1_799_999_940_000, ground: true }]);
@@ -281,4 +313,61 @@ test('contract: the paths the app builds are the ones the backend routes', () =>
     STATS_PATH,
   ];
   assert.deepEqual(built, listed);
+});
+
+test('contract: an estimated aircraft is listed apart, marked, and never read as a fix', () => {
+  // BAW176A, last heard over the Gulf of Saint Lawrence 1 h 12 min before the reply.
+  for (const name of ['v2_point_estimated', 'v1_aircraft_estimated']) {
+    const body = fixture(name) as { now?: number; now_ms?: number };
+    const serverNow = (body.now ?? body.now_ms)!;
+    const now = serverNow + 3_000; // this device's clock runs 3 s ahead of the backend's
+    const crafts = parseTraffic(body, now);
+    assert.equal(crafts.length, 1, name);
+    const c = crafts[0]!;
+    assert.deepEqual([c.hex, c.callsign, c.type, c.kind, c.alt, c.gs, c.track, c.ground, c.parked, c.vrate], ['400773', 'BAW176A', 'B772', 'wide', 38000, 626.1, 74.4, false, false, null]);
+    assert.deepEqual([c.lat, c.lon], [53.274772, -47.407494]);
+    assert.deepEqual(c.estimated, { lastAt: now - 72 * 60_000, lastLat: 48.38846, lastLon: -65.72472, errM: 460290, to: 'LHR' });
+    assert.equal(estimatedText(c.estimated!, now), 'Estimated position · last heard 1 h 12 min ago');
+    assert.equal(estimateFact(c.estimated!), 'towards LHR, within about 460 km');
+    // Drawn for as long as the replies list it, dimmer than a live aircraft can be while it is fresh.
+    assert.equal(fade(now - c.fixAt, false), 1);
+    assert.ok(ESTIMATED_ALPHA < 0.5);
+    // The way from the last point of its track is a gap, dashed, never a flown line.
+    const line = estimateLine({ lat: 48.38846, lon: -65.72472, alt: 38000 }, positionAt(c, now) && { lat: c.lat, lon: c.lon, alt: c.alt });
+    assert.deepEqual(line.features.map((f) => f.properties.gap), [1]);
+    // It is on no board: an estimate over an airport is neither arriving nor departing.
+    const low = { ...c, alt: 3000, track: 180 };
+    assert.deepEqual(airportBoard(c.lat - 0.2, c.lon, [low]), { ground: [], arriving: [], departing: [] });
+    assert.equal(airportBoard(c.lat - 0.2, c.lon, [{ ...low, estimated: undefined }]).arriving.length, 1);
+  }
+  assert.equal(estimatedText({ lastAt: 0, lastLat: 0, lastLon: 0, errM: 0, to: '' }, 14 * 60_000), 'Estimated position · last heard 14 min ago');
+  assert.equal(estimateFact({ lastAt: 0, lastLat: 0, lastLon: 0, errM: 64_100, to: '' }), 'within about 64 km');
+
+  // Heard again: the live row replaces the estimate, and nothing of it is kept.
+  const body = fixture('v2_point_estimated') as { now: number };
+  const store = new Traffic();
+  store.replace(parseTraffic(body, body.now), body.now, false);
+  assert.ok(store.get('400773')!.estimated);
+  const heard = { now: body.now + 60_000, ac: [{ hex: '400773', flight: 'BAW176A', lat: 53.2, lon: -9.5, seen_pos: 1, alt_baro: 38000, gs: 600, track: 100 }], estimated: [] };
+  store.replace(parseTraffic(heard, heard.now), heard.now, false);
+  assert.equal(store.get('400773')!.estimated, undefined);
+  // A row heard and estimated in one reply is the heard one, and a row that does not say it is an estimate is skipped.
+  const both = { ...heard, estimated: (fixture('v2_point_estimated') as { estimated: unknown[] }).estimated };
+  assert.deepEqual(parseTraffic(both, heard.now).map((c) => [c.hex, c.lat, !!c.estimated]), [['400773', 53.2, false]]);
+  assert.deepEqual(parseTraffic({ now: 1, ac: [], estimated: [{ icao: '400773', lat: 1, lon: 1 }, 7, null] }, 1), []);
+  // A backend from before estimates, and the fixtures with an empty list, give what they gave.
+  assert.equal(parseTraffic(fixture('v2_point'), 1_795_826_476_001).filter((c) => c.estimated).length, 0);
+});
+
+test('contract: the status line counts an estimated aircraft apart from those in view', () => {
+  const now = Date.now();
+  const heard = parseTraffic(fixture('v2_point'), now).filter((c) => !c.estimated);
+  const estimated = parseTraffic(fixture('v1_aircraft_estimated'), now);
+  assert.ok(heard.length >= 2 && estimated.length === 1 && estimated[0]!.estimated);
+  // It read "3 aircraft in view" with two heard and one estimated.
+  assert.equal(countText([...heard.slice(0, 2), ...estimated]), '2 in view · 1 estimated');
+  assert.equal(countText(heard.slice(0, 2)), '2 aircraft in view');
+  assert.equal(countText(estimated), '0 in view · 1 estimated');
+  assert.equal(countText([]), '0 aircraft in view');
+  assert.equal(countText(Array.from({ length: 1200 }, () => heard[0]!)), '1,200 aircraft in view');
 });

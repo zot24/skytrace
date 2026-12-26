@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { fade, keeps, noFilters, parseTraffic, positionAt, SLIP_MS, Traffic } from '../src/traffic.ts';
+import { fade, keeps, lookupDue, lookupReplaces, noFilters, parseTraffic, positionAt, SLIP_MS, Traffic } from '../src/traffic.ts';
 import { airportBoard } from '../src/board.ts';
 import { airportsFromRows, fallbackPaths, hitsFromLookups, hitsFromSearch, searchable, searchAirports, searchKey } from '../src/search.ts';
 
@@ -203,4 +203,29 @@ test('fallback lookups for a backend without /v1/search', () => {
   const hits = hitsFromLookups([{ now: NOW, ac: [point.ac[1]] }, { now: NOW, ac: [point.ac[1]] }, { ac: [] }, null], NOW);
   assert.equal(hits.length, 1);
   assert.equal(hits[0]!.state, 'live');
+});
+
+test('an open parked aircraft the replies stop listing is looked up, and flies once the lookup hears it', () => {
+  const store = new Traffic();
+  const [parked] = parseTraffic(point, NOW);
+  store.replace([parked!], NOW, false);
+  store.pin(parked!.hex);
+  // The view moves away: the reply leaves the open aircraft out, and it is kept as it was.
+  store.replace([], NOW + 5_000, false);
+  const held = store.get('3420cc')!;
+  assert.equal(held.parked, true);
+  assert.equal(lookupDue(held, NOW + 10_000, 0, 15_000), false);
+  assert.equal(lookupDue(held, NOW + 16_000, 0, 15_000), true);
+  assert.equal(lookupDue(held, NOW + 16_000, NOW + 10_000, 15_000), false);
+  // /v2/hex two minutes after it was heard a moment at its stand: still parked.
+  const [old] = parseTraffic({ now: NOW + 16_000, ac: [{ hex: '3420cc', flight: 'IBE04FR', alt_baro: 'ground', gs: 0, lastPosition: { lat: 41.289768, lon: 2.069153, seen_pos: 120 } }] }, NOW + 16_000);
+  assert.equal(lookupReplaces(held, old!, NOW + 16_000), false);
+  // /v2/hex once it has taken off: the panel must not go on saying parked.
+  const [flying] = parseTraffic({ now: NOW + 16_000, ac: [{ hex: '3420cc', flight: 'IBE04FR', alt_baro: 2650, gs: 205.4, track: 190.4, lat: 41.25, lon: 2.1, seen_pos: 3 }] }, NOW + 16_000);
+  assert.equal(lookupReplaces(held, flying!, NOW + 16_000), true);
+  const now = store.upsert(flying!, NOW + 16_000);
+  assert.equal(now.parked, false);
+  assert.equal(now.alt, 2650);
+  assert.equal(now.pinned, true);
+  assert.equal(lookupReplaces(undefined, old!, NOW + 16_000), true);
 });

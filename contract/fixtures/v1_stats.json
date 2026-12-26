@@ -5,6 +5,7 @@
   "airborne": 0,
   "on_ground": 1,
   "parked": 0,
+  "estimated": 0,
   "flights": {
     "today": 1,
     "day_start_ms": 1799971200000,

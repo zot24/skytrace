@@ -9,6 +9,11 @@ data class FeedBody(
     val rows: List<PlaneRow>,
     /** Each airport's ground as the backend counts it, or null when the reply does not say: see [parseGroundAirports]. */
     val ground: List<GroundAirport>? = null,
+    /**
+     * Aircraft the backend no longer hears and places by reckoning: see [parseEstimated]. Kept apart from [rows], so
+     * nothing that takes a row as a measurement meets one. Empty from adsb.lol or an older backend.
+     */
+    val estimated: List<PlaneRow> = emptyList(),
 )
 
 /**
@@ -57,6 +62,7 @@ fun parseGroundAirports(body: JSONObject): List<GroundAirport>? {
  * `baro_rate` (ft/min), `squawk` and `emergency` are read when a row has them; adsb.lol sends them, and a row without them
  * simply shows no vertical rate or squawk.
  * A Skytrace backend also counts each airport's ground, in `airports`: see [parseGroundAirports].
+ * It lists the aircraft it lost over an ocean in `estimated`: see [parseEstimated].
  */
 fun parseFeed(json: String, receivedAt: Long = System.currentTimeMillis()): FeedBody? {
     val body = try {
@@ -105,7 +111,57 @@ fun parseFeed(json: String, receivedAt: Long = System.currentTimeMillis()): Feed
             ),
         )
     }
-    return FeedBody(src = "adsb.lol", stale = false, retryAfterMs = 0L, rows = rows, ground = parseGroundAirports(body))
+    val heard = rows.mapTo(HashSet(rows.size * 2)) { it.hex }
+    val estimated = parseEstimated(body, receivedAt, serverNow, transitMs).filter { it.hex !in heard }
+    return FeedBody(src = "adsb.lol", stale = false, retryAfterMs = 0L, rows = rows, ground = parseGroundAirports(body), estimated = estimated)
+}
+
+/**
+ * The `estimated` of an area reply: aircraft not heard for 10 minutes to 8 hours that were at cruise towards a
+ * predicted destination. Their position is the backend's reckoning along the great circle, never a measurement,
+ * and the altitude and speed are the last ones heard. `last.fix_ms` is in the server's clock and is read as a time
+ * before `now`, as `parked_since` is. A row without an address, a position or a last fix is left out.
+ */
+internal fun parseEstimated(body: JSONObject, receivedAt: Long, serverNow: Long, transitMs: Long): List<PlaneRow> {
+    val list = body.optJSONArray("estimated") ?: return emptyList()
+    fun text(o: JSONObject, key: String): String = if (o.isNull(key)) "" else o.optString(key).trim()
+    val out = ArrayList<PlaneRow>(list.length())
+    for (i in 0 until list.length()) {
+        val row = list.optJSONObject(i) ?: continue
+        val hex = text(row, "icao").lowercase()
+        val lat = row.optDouble("lat")
+        val lon = row.optDouble("lon")
+        val last = row.optJSONObject("last") ?: continue
+        val fixMs = last.optLong("fix_ms", 0L)
+        val lastLat = last.optDouble("lat")
+        val lastLon = last.optDouble("lon")
+        if (hex.isEmpty() || !lat.isFinite() || !lon.isFinite() || fixMs <= 0L || !lastLat.isFinite() || !lastLon.isFinite()) continue
+        val heardMs = if (serverNow > 0L) receivedAt - transitMs - (serverNow - fixMs).coerceAtLeast(0L) else fixMs
+        val destination = row.optJSONObject("destination")?.let { d -> text(d, "iata").ifEmpty { text(d, "icao") } }.orEmpty()
+        out.add(
+            PlaneRow(
+                hex = hex,
+                callsign = cleanCallsign(text(row, "callsign")),
+                lat = lat,
+                lon = lon,
+                altFt = row.optDouble("alt_ft", 0.0).takeIf { it.isFinite() } ?: 0.0,
+                gsKt = row.optDouble("gs_kt", 0.0).takeIf { it.isFinite() } ?: 0.0,
+                trackDeg = row.optDouble("track", 0.0).takeIf { it.isFinite() } ?: 0.0,
+                typeCode = text(row, "type"),
+                reg = text(row, "reg"),
+                category = "",
+                fixAtMs = heardMs,
+                estimate = Estimate(
+                    lastHeardMs = heardMs,
+                    lastLat = lastLat,
+                    lastLon = lastLon,
+                    errM = row.optDouble("err_m", 0.0).takeIf { it.isFinite() && it > 0.0 } ?: 0.0,
+                    destination = destination,
+                ),
+            ),
+        )
+    }
+    return out
 }
 
 internal const val MAX_TRANSIT_MS = 10_000L

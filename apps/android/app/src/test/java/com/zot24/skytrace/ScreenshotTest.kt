@@ -20,10 +20,10 @@ import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.swipeDown
-import androidx.datastore.preferences.core.edit
+import androidx.lifecycle.viewModelScope
 import androidx.work.testing.WorkManagerTestInitHelper
 import com.github.takahirom.roborazzi.captureRoboImage
-import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.cancel
 import okhttp3.OkHttpClient
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -63,8 +63,12 @@ import java.util.TimeZone
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 @Config(sdk = [35], qualifiers = "w360dp-h640dp-xhdpi")
 class ScreenshotTest {
-    /** The compose rule draws in a bare ComponentActivity, which no manifest of the app declares: it is declared here, for every build type. */
+    /** Outermost, so it also times the other rules and `tearDown`. A test here takes a few seconds, and waits 30 s at most for any one thing. */
     @get:Rule(order = 0)
+    val guard = StallGuard()
+
+    /** The compose rule draws in a bare ComponentActivity, which no manifest of the app declares: it is declared here, for every build type. */
+    @get:Rule(order = 1)
     val host = object : ExternalResource() {
         override fun before() {
             val app = RuntimeEnvironment.getApplication()
@@ -72,7 +76,7 @@ class ScreenshotTest {
         }
     }
 
-    @get:Rule(order = 1)
+    @get:Rule(order = 2)
     val compose = createComposeRule()
 
     private lateinit var vm: SkyViewModel
@@ -91,8 +95,11 @@ class ScreenshotTest {
     @After
     fun tearDown() {
         TimeZone.setDefault(zone)
+        // Nothing else ends the view model: its polls and its writes of settings would go on into the next test.
+        vm.viewModelScope.cancel()
         // Favourites and switches are saved on the device: left behind, they would show up in the next test's pictures.
-        runBlocking { RuntimeEnvironment.getApplication().skyStore.edit { it.clear() } }
+        // A write the view model asked for may still be on its way, and it needs this thread: see [clearStore].
+        clearStore(RuntimeEnvironment.getApplication().skyStore)
     }
 
     /** What the photo host serves: a grey card that says what it is, so no real photograph is in the repository. */
@@ -136,6 +143,9 @@ class ScreenshotTest {
             Thread.sleep(5L)
         }
     }
+
+    /** What [RouteStrip] says for the flight of [FakeBackend.HERO]. */
+    private val routeStripText = "DUB  ✈  LHR"
 
     private fun shot(name: String) {
         compose.waitForIdle()
@@ -192,6 +202,8 @@ class ScreenshotTest {
         // The folded sheet already fills its room here, so expanding has to bring what it adds into view.
         await("the expanded part") { bodyScroll() > folded }
         compose.onNode(hasContentDescription("Photo of this aircraft", substring = true)).assertIsDisplayed()
+        // The route card has scrolled away to make room: its airports stay, on a strip under the banner.
+        compose.onNodeWithText(routeStripText).assertIsDisplayed()
         shot("flight_expanded")
         assertSheetFits()
         compose.onNode(hasContentDescription("Photo of this aircraft", substring = true)).performScrollTo()
@@ -207,6 +219,34 @@ class ScreenshotTest {
         shot("flight_expanded_scrolled")
         compose.runOnIdle { vm.toggleFollow() }
         shot("flight_expanded_following")
+        assertSheetFits()
+    }
+
+    /**
+     * On a small phone the expanded sheet's body is a few lines tall. Wherever it is scrolled to, the sheet still
+     * says which flight this is and where it is going; back at the top the route card says it and the strip is gone.
+     */
+    @Test
+    @Config(sdk = [35], qualifiers = "w320dp-h568dp-xhdpi")
+    fun aSmallPhoneKeepsTheRouteInSightWhenExpanded() {
+        start()
+        open(FakeBackend.HERO)
+        shot("small_flight_collapsed")
+        compose.onAllNodes(hasText(routeStripText)).assertCountEquals(0)
+        expand()
+        await("the route strip") { compose.onAllNodes(hasText(routeStripText)).fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithText("EIN154").assertIsDisplayed()
+        compose.onNodeWithText(routeStripText).assertIsDisplayed()
+        compose.onNodeWithText("14,200 ft").assertIsDisplayed()
+        shot("small_flight_expanded")
+        compose.onNodeWithText("Registration").performScrollTo()
+        compose.onNodeWithText(routeStripText).assertIsDisplayed()
+        shot("small_flight_expanded_scrolled")
+        // A tap on the strip goes back to the whole card, which says the same and more.
+        compose.onNodeWithText(routeStripText).performClick()
+        await("the route card") { compose.onAllNodes(hasText(routeStripText)).fetchSemanticsNodes().isEmpty() }
+        compose.onNodeWithText("DUB").assertIsDisplayed()
+        shot("small_flight_expanded_top")
         assertSheetFits()
     }
 
@@ -369,7 +409,7 @@ class ScreenshotTest {
         val route = vm.route!!
         assertTrue(route.expected)
         assertEquals("LHR → DUB (expected)", route.label)
-        assertEquals("Expected · usually flies to DUB · 86% confidence · 12 flights heard · scheduled STN → DUB", route.basis)
+        assertEquals("Expected · usually flies to DUB · 86% confidence · 12 flights heard", route.basis)
         compose.onNodeWithText("expected · Dublin").assertIsDisplayed()
         shot("flight_expected")
         assertSheetFits()
@@ -458,7 +498,9 @@ class ScreenshotTest {
         shot("airport_arrivals")
         // The lists scroll with the weather: the end of the list is where the note says what "expected" means.
         compose.onNodeWithText("A prediction, not a schedule", substring = true).performScrollTo()
-        compose.onNodeWithText("Landed · 312").assertIsDisplayed()
+        // The board is a list of its own inside the sheet, and the expected flights come first in it.
+        compose.onNodeWithText("usual route · 50%").assertExists()
+        compose.onNodeWithText("Landed · 312").performScrollTo().assertIsDisplayed()
         shot("airport_arrivals_landed")
         compose.onNodeWithText("Ground 87").performClick()
         shot("airport_ground")
@@ -475,6 +517,30 @@ class ScreenshotTest {
         compose.onNode(hasSetTextAction()).performTextInput("london")
         await("no flight for a place name") { vm.aircraftHits.none { it is AircraftHit.Found } }
         shot("search_airport")
+    }
+
+    /** A flight nobody hears over the ocean is found by its number, and opens where the backend reckons it is, saying so. */
+    @Test
+    fun anEstimatedFlightOpensFromSearch() {
+        start()
+        compose.onNode(hasSetTextAction()).performTextInput("ba 176a")
+        await("the search reply") { vm.aircraftHits.isNotEmpty() }
+        val hit = vm.aircraftHits.single() as AircraftHit.Found
+        assertEquals(ResultState.ESTIMATED, hit.result.state)
+        assertEquals("British Airways · B772 · estimated position · last heard 1 h 12 min ago", hit.line)
+        shot("search_estimated")
+        compose.onNodeWithText("BAW176A").performClick()
+        await("the sheet") { vm.detail?.hex == FakeBackend.OCEANIC }
+        assertEquals(true, vm.detail?.estimated)
+        compose.onNodeWithText("Estimated position · last heard 1 h 12 min ago").assertIsDisplayed()
+        compose.onNodeWithText("within about 460 km · towards LHR").assertIsDisplayed()
+        compose.onNodeWithText("Altitude · as last heard").assertIsDisplayed()
+        // The map has gone to it, and the replies around it go on listing it as estimated: it stays one.
+        await("the replies around it") { backend.asked.any { "/v2/point/" in it && "/-4" in it } }
+        compose.waitForIdle()
+        assertEquals(true, vm.detail?.estimated)
+        assertEquals(53.274772, vm.detail!!.lat, 1e-6)
+        shot("flight_estimated_from_search")
     }
 
     @Test

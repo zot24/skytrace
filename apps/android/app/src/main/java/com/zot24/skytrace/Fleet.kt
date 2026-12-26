@@ -32,7 +32,16 @@ data class PlaneRow(
     val airborneNoAlt: Boolean = false,
     /** The feed's own word that the aircraft is on the ground: adsb.lol's `alt_baro` of "ground". */
     val ground: Boolean = false,
+    /** Set when the position is the backend's reckoning and not a fix; [fixAtMs] is then when it was last heard. */
+    val estimate: Estimate? = null,
 )
+
+/**
+ * What the backend says of an aircraft it no longer hears and places by reckoning towards [destination], an
+ * airport's code or blank. [lastHeardMs] is in the phone's clock. [errM] is how far off the position may be, in
+ * metres; 0 when the backend does not say.
+ */
+data class Estimate(val lastHeardMs: Long, val lastLat: Double, val lastLon: Double, val errM: Double, val destination: String)
 
 /** On the ground as far as the row says: [isOnGround], except for a row the feed holds in the air without an altitude. */
 fun rowOnGround(row: PlaneRow): Boolean = !row.airborneNoAlt && isOnGround(row.altFt, row.gsKt)
@@ -60,6 +69,8 @@ data class VisiblePlane(
     val emergency: String = "",
     /** The feed's own word that it is on the ground; see [PlaneRow.ground]. */
     val ground: Boolean = false,
+    /** Set when [lat] and [lon] are the backend's reckoning, not a fix: drawn dim, and never taken as a measurement. */
+    val estimate: Estimate? = null,
 )
 
 fun project(lat0: Double, lon0: Double, gsKt: Double, trackDeg: Double, dtSec: Double): Pair<Double, Double> {
@@ -90,6 +101,17 @@ internal data class Craft(
 internal const val REST_OPACITY = 0.55f
 internal const val REST_KEEP_MS = 18L * 60L * 60L * 1000L
 internal const val REST_CAP = 400
+/**
+ * How long an aircraft that went quiet on the ground rests on the app's own word when the backend lists the parked
+ * aircraft itself. A Skytrace backend parks one after 3 minutes of silence on the ground, or 5 minutes standing, and
+ * its next reply then lists it. One it still does not list after this long is not known to be there: it took off or
+ * taxied on while this app was not looking.
+ */
+internal const val REST_BRIDGE_MS = 6L * 60L * 1000L
+/** An estimated aircraft is as dim as a fix past [FRESH_MS], so it is not taken for one being heard. */
+internal const val ESTIMATE_OPACITY = FADED_FROM
+/** The backend stops estimating 8 hours after the last fix. One held past that, as a favourite is, has no reply behind it. */
+internal const val ESTIMATE_KEEP_MS = 8L * 60L * 60L * 1000L + 10L * 60L * 1000L
 
 class Fleet {
     private var craft = LinkedHashMap<String, Craft>()
@@ -103,25 +125,38 @@ class Fleet {
         kept = ids
     }
 
-    fun accept(rows: List<PlaneRow>, now: Long, fresh: Boolean) {
+    /** [listsParked]: the reply is from a backend that lists the parked aircraft itself; see [merge]. */
+    fun accept(rows: List<PlaneRow>, now: Long, fresh: Boolean, listsParked: Boolean = false) {
         if (!fresh) {
             if (craft.isEmpty()) {
                 for (row in rows) putNew(row, now)
             }
             return
         }
-        val next = merge(craft, rows, now, kept, resting)
+        val next = merge(craft, rows, now, kept, resting, listsParked)
         install(next.live, next.resting)
     }
 
     /**
      * Updates only [rows], and parks [missing] at their last fix.
      * An area poll must not use this: it would leave the rest of the sky in place, which is the point for favourites.
+     *
+     * A row with an [Estimate], from a search or a lookup, is held among the resting as [merge] holds one, unless
+     * the aircraft is being heard: a fix new enough to draw wins over its estimate.
      */
     fun upsert(rows: List<PlaneRow>, now: Long, missing: Set<String>): Set<String> {
         val parked = LinkedHashSet<String>()
         for (row in rows) {
             if (row.hex.isEmpty()) continue
+            // A lookup's old fix says nothing newer than the estimate the area replies give.
+            if (row.estimate == null && resting[row.hex]?.row?.estimate != null && now - fixOf(row, now) >= DROP_MS) continue
+            if (row.estimate != null) {
+                val heard = craft[row.hex]
+                if (heard != null && freshness(now - heard.fixAtMs) != null) continue
+                craft.remove(row.hex)
+                resting[row.hex] = absorb(heard ?: resting[row.hex], row, now)
+                continue
+            }
             val prior = craft[row.hex] ?: resting.remove(row.hex)
             resting.remove(row.hex)
             craft[row.hex] = absorb(prior, row, now)
@@ -139,6 +174,11 @@ class Fleet {
     /** Drops [hex] when it rests at a last fix, such as a quiet flight a search put on the map. A live one stays. */
     fun forgetResting(hex: String) {
         resting.remove(hex)
+    }
+
+    /** An area reply that lists nobody lists no estimated aircraft either: they go, but for [except]. */
+    fun forgetEstimates(except: Set<String>) {
+        resting.entries.removeAll { (hex, item) -> item.row.estimate != null && hex !in except }
     }
 
     /** Main thread. A shallow copy, so a background merge never reads a map the frame loop is pruning. */
@@ -161,6 +201,15 @@ class Fleet {
     fun freshness(hex: String, now: Long): Freshness? = craft[hex]?.let { freshness(now - it.fixAtMs) }
 
     fun fixAt(hex: String): Long? = craft[hex]?.fixAtMs ?: resting[hex]?.fixAtMs
+
+    /**
+     * True when what is held of [hex] is no longer the feed's word: the area replies stopped listing it, or it
+     * rests where this app last heard it and no backend said it is parked there. Its own lookup settles it.
+     */
+    fun unconfirmed(hex: String, now: Long): Boolean {
+        craft[hex]?.let { return now - it.fixAtMs > FRESH_MS }
+        return resting[hex]?.let { it.row.parkedSinceMs == 0L && it.row.estimate == null } ?: false
+    }
 
     fun freshCount(now: Long): Int {
         prune(now)
@@ -273,7 +322,8 @@ class Fleet {
                 tail.add(point)
             }
         }
-        val parked = if (live == null) resting[hex] else null
+        // An estimated position is no point of the track: the line ends at the last fix. See [estimateGap].
+        val parked = if (live == null) resting[hex]?.takeIf { it.row.estimate == null } else null
         val pose = live?.let { pose(it, now) } ?: parked?.let { pose(it, now, resting = true) }
         if (pose != null) {
             val tip = TrailPoint(pose.lon, pose.lat, pose.altFt)
@@ -304,6 +354,24 @@ class Fleet {
 }
 
 private fun pose(item: Craft, now: Long, resting: Boolean = false): VisiblePlane? {
+    val estimate = item.row.estimate
+    if (estimate != null) {
+        // Where the backend put it, as it is: the backend already reckoned it forward, and the next reply moves it.
+        return VisiblePlane(
+            hex = item.row.hex,
+            callsign = item.row.callsign,
+            typeCode = item.row.typeCode,
+            reg = item.row.reg,
+            altFt = item.row.altFt,
+            gsKt = item.row.gsKt,
+            trackDeg = item.row.trackDeg,
+            lat = item.row.lat,
+            lon = item.row.lon,
+            opacity = ESTIMATE_OPACITY,
+            silhouette = silhouetteFor(item.row.typeCode, item.row.category),
+            estimate = estimate,
+        )
+    }
     if (resting) {
         return VisiblePlane(
             hex = item.row.hex,
@@ -407,6 +475,15 @@ internal data class Merged(val live: LinkedHashMap<String, Craft>, val resting: 
  * A row the backend marks parked rests at once, however old its last signal. It stays while the area polls list it,
  * since the backend lists every parked aircraft near the view, nearest first. One it stops listing has left, or is
  * out of view, so it goes unless it is a favourite.
+ *
+ * An aircraft that drops out of the replies while on the ground rests where it was last heard, on the app's own
+ * word. With [listsParked], a reply from a backend that lists the parked aircraft itself, that word holds for
+ * [REST_BRIDGE_MS] only: by then the backend lists it parked, or it is not known to be there. Without this an
+ * aircraft that taxied out and took off while the app was in the background rested at the airport for 18 hours.
+ *
+ * A row with an [Estimate] is held the way a parked one is, among the resting: drawn where the backend put it for
+ * as long as the replies list it, however long ago it was heard, and gone with the first reply that does not. A
+ * row that hears the same aircraft wins over its estimate.
  */
 internal fun merge(
     base: Map<String, Craft>,
@@ -414,15 +491,20 @@ internal fun merge(
     now: Long,
     keep: Set<String> = emptySet(),
     resting: Map<String, Craft> = emptyMap(),
+    listsParked: Boolean = false,
 ): Merged {
     val live = LinkedHashMap<String, Craft>(rows.size * 2)
     val rest = LinkedHashMap(resting)
     val parked = HashSet<String>()
     for (row in rows) {
         if (row.hex.isEmpty()) continue
+        if (row.estimate != null && row.hex in live) continue
         val existing = base[row.hex] ?: rest[row.hex]
         rest.remove(row.hex)
-        if (row.parkedSinceMs > 0L) {
+        if (row.estimate != null) {
+            parked.add(row.hex)
+            rest[row.hex] = absorb(existing, row, now)
+        } else if (row.parkedSinceMs > 0L) {
             parked.add(row.hex)
             rest[row.hex] = freeze(absorb(existing, row, now))
         } else {
@@ -437,7 +519,10 @@ internal fun merge(
         }
         if (isOnGround(item.row.altFt, item.row.gsKt)) rest[hex] = freeze(item)
     }
-    rest.entries.removeAll { (hex, item) -> item.row.parkedSinceMs > 0L && hex !in parked && hex !in keep }
+    rest.entries.removeAll { (hex, item) -> (item.row.parkedSinceMs > 0L || item.row.estimate != null) && hex !in parked && hex !in keep }
+    if (listsParked) {
+        rest.entries.removeAll { (hex, item) -> item.row.parkedSinceMs == 0L && item.row.estimate == null && hex !in keep && now - item.fixAtMs >= REST_BRIDGE_MS }
+    }
     trimRestingMap(rest, now, keep)
     return Merged(live, rest)
 }
@@ -458,6 +543,7 @@ private fun absorb(existing: Craft?, row: PlaneRow, now: Long): Craft {
         vertRateFpm = row.vertRateFpm,
         squawk = row.squawk,
         emergency = row.emergency,
+        estimate = row.estimate,
         // Only a fix new enough to draw says a parked aircraft was heard again, such as a lookup's old row.
         parkedSinceMs = when {
             row.parkedSinceMs > 0L -> row.parkedSinceMs
@@ -479,6 +565,10 @@ private fun trimRestingMap(rest: LinkedHashMap<String, Craft>, now: Long, keep: 
     val it = rest.entries.iterator()
     while (it.hasNext()) {
         val entry = it.next()
+        if (entry.value.row.estimate != null) {
+            if (now - entry.value.fixAtMs >= ESTIMATE_KEEP_MS) it.remove()
+            continue
+        }
         if (entry.key in keep || entry.value.row.parkedSinceMs > 0L) continue
         if (now - entry.value.fixAtMs >= REST_KEEP_MS) it.remove()
     }

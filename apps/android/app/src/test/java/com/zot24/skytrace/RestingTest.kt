@@ -23,6 +23,67 @@ class RestingTest {
         assertFalse(fleet.one("bbb222", 1_000L)!!.resting)
     }
 
+    /**
+     * AAL94 at JFK on 26 December 2026: last heard taxiing at 00:44 UTC, took off at 00:47 while the app was not
+     * polling, and 16 minutes later still rested at the airport under "Took off 00:47 · flying 13 min". The backend
+     * listed it neither live there nor parked: `/v2/hex/aa4548` had it at 27,675 ft.
+     */
+    @Test
+    fun aGroundAircraftTheBackendNeverListsParkedDoesNotRestForLong() {
+        val t0 = 1_798_245_840_000L
+        val minute = 60_000L
+        val taxiing = PlaneRow("aa4548", "AAL94", 40.6452, -73.7858, 0.0, 14.0, 222.0, "B772", "N761AJ", "A5", fixAtMs = t0, ground = true)
+        val parkedNear = PlaneRow("a8de33", "DAL1883", 40.6403, -73.7742, 0.0, 0.0, 90.0, "B752", "N6710E", "A4", fixAtMs = t0, parkedSinceMs = t0 - minute)
+        fun fleetAt(listsParked: Boolean): Fleet {
+            val fleet = Fleet()
+            fleet.accept(listOf(taxiing, parkedNear), t0, fresh = true, listsParked = listsParked)
+            // The next reply leaves it out: it rests where it was, for the minutes a backend takes to park it.
+            fleet.accept(listOf(parkedNear), t0 + minute, fresh = true, listsParked = listsParked)
+            return fleet
+        }
+        val fleet = fleetAt(listsParked = true)
+        assertTrue(fleet.one("aa4548", t0 + minute)!!.resting)
+        assertTrue(fleet.unconfirmed("aa4548", t0 + minute))
+        fleet.accept(listOf(parkedNear), t0 + REST_BRIDGE_MS - 1_000L, fresh = true, listsParked = true)
+        assertTrue(fleet.one("aa4548", t0 + REST_BRIDGE_MS - 1_000L)!!.resting)
+        // Sixteen minutes on the backend still lists it neither live nor parked: it is not there.
+        fleet.accept(listOf(parkedNear), t0 + 16 * minute, fresh = true, listsParked = true)
+        assertNull(fleet.one("aa4548", t0 + 16 * minute))
+        // The one the backend parked stays, and needs no lookup.
+        assertTrue(fleet.one("a8de33", t0 + 16 * minute)!!.resting)
+        assertFalse(fleet.unconfirmed("a8de33", t0 + 16 * minute))
+
+        // adsb.lol lists no parked aircraft, so there the last fix on the ground is all there is, as before.
+        val plain = fleetAt(listsParked = false)
+        plain.accept(listOf(parkedNear), t0 + 16 * minute, fresh = true)
+        assertTrue(plain.one("aa4548", t0 + 16 * minute)!!.resting)
+    }
+
+    @Test
+    fun aRestingAircraftKeptOpenIsLiveAgainOnceItsOwnLookupHearsItFlying() {
+        val t0 = 1_798_245_840_000L
+        val minute = 60_000L
+        val taxiing = PlaneRow("aa4548", "AAL94", 40.6452, -73.7858, 0.0, 14.0, 222.0, "B772", "N761AJ", "A5", fixAtMs = t0, ground = true)
+        val base = merge(emptyMap(), listOf(taxiing), t0)
+        // Open in the sheet, it is kept through the replies that leave it out, however long.
+        val kept = merge(base.live, emptyList(), t0 + 16 * minute, keep = setOf("aa4548"), resting = base.resting, listsParked = true)
+        val fleet = Fleet()
+        fleet.install(kept.live, kept.resting)
+        val stale = fleet.one("aa4548", t0 + 16 * minute)!!
+        assertTrue(stale.resting)
+        assertTrue(fleet.unconfirmed("aa4548", t0 + 16 * minute))
+        // `/v2/hex/aa4548` as the backend answered: climbing through 27,675 ft, 13 minutes after take-off.
+        val flying = PlaneRow("aa4548", "AAL94", 41.482, -71.911, 27_675.0, 498.0, 52.0, "B772", "N761AJ", "A5", fixAtMs = t0 + 16 * minute - 4_000L, vertRateFpm = 1_600.0)
+        fleet.upsert(listOf(flying), t0 + 16 * minute, emptySet())
+        val now = fleet.one("aa4548", t0 + 16 * minute)!!
+        assertFalse(now.resting)
+        assertEquals(27_675.0, now.altFt, 0.0)
+        assertEquals(498.0, now.gsKt, 0.0)
+        assertFalse(fleet.unconfirmed("aa4548", t0 + 16 * minute))
+        // Once the area replies have not listed it for a while, it is asked for again.
+        assertTrue(fleet.unconfirmed("aa4548", t0 + 16 * minute + FRESH_MS + 1_000L))
+    }
+
     @Test
     fun anAreaUpdateKeepsAFavouriteUntilItsOwnPollSaysItWentQuiet() {
         val fleet = Fleet()

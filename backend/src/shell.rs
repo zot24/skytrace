@@ -22,7 +22,7 @@ use crate::flight::{self, FlightRow};
 use crate::model::{Icao, Report, SourceId};
 use crate::routes::{self, RouteRow};
 use crate::store::{self, FLIGHT_RETAIN_MS, HOUR_COLUMNS, SEGMENT_RETAIN_MS, STAY_COLUMNS, STAY_RETAIN_MS};
-use crate::tracker::{SourceHourRow, StandRow, StayRow, Tracker, Write};
+use crate::tracker::{self, FeedLastRow, FeedMark, SourceHourRow, StandRow, StayRow, Tracker, Write};
 use crate::web;
 
 /// Counts what the Worker holds, for `/replay/stats`. See `mem`.
@@ -33,6 +33,10 @@ static ALLOCATOR: crate::mem::Counting = crate::mem::Counting;
 const DAY_MS: i64 = 24 * 3_600_000;
 /// No call starts later than this into a tick. A call may take `FETCH_TIMEOUT_MS` more.
 const TICK_BUDGET_MS: i64 = 53_000;
+/// Before a tick takes in a feed's fixes it stores that the feed may give fixes for this
+/// long: the longest a tick takes from its first reply to its last, and a call more. A
+/// reply that comes later still stores it again. See `Tracker::feed_ahead`.
+const FEED_AHEAD_MS: i64 = TICK_BUDGET_MS + 2 * FETCH_TIMEOUT_MS;
 
 /// One row of `store::Table::info`.
 #[derive(serde::Deserialize)]
@@ -191,6 +195,16 @@ fn env_switches(env: &Env) -> feeds::Switches {
 struct FeedHour {
     source: String,
     hour_ms: i64,
+    fixes: i64,
+}
+
+/// A row of `store::FEED_LAST`.
+#[derive(serde::Deserialize)]
+struct FeedLast {
+    source: String,
+    last_ms: i64,
+    hour_ms: i64,
+    fixes: i64,
 }
 
 impl DurableObject for Hub {
@@ -214,9 +228,19 @@ impl DurableObject for Hub {
             let hour_count = hours.len();
             tracker.restore_source_hours(hours, now);
             // What a feed gave is withheld while it is switched off, so when each last ran.
-            let last: Vec<FeedHour> = sql.exec(store::FEED_LAST_HOURS, None)?.to_array()?;
-            let last: Vec<(SourceId, i64)> =
-                last.iter().filter_map(|r| Some((SourceId::from_name(&r.source)?, r.hour_ms))).collect();
+            let hours: Vec<FeedHour> = sql.exec(store::FEED_LAST_HOURS, None)?.to_array()?;
+            let stored: Vec<FeedLast> = sql.exec(store::FEED_LAST, None)?.to_array()?;
+            let told = env_text(&env, "FEED_LAST_FIX_MS").map(|v| tracker::told_feed_last(&v)).unwrap_or_default();
+            let last = SourceId::ALL.map(|source| FeedLastRow {
+                source,
+                hour: hours.iter().find(|r| r.source == source.name()).map(|r| (r.hour_ms, r.fixes)),
+                stored: stored.iter().find(|r| r.source == source.name()).map(|r| FeedMark {
+                    last_ms: r.last_ms,
+                    hour_ms: r.hour_ms,
+                    fixes: r.fixes,
+                }),
+                told_ms: told.iter().find(|(s, _)| *s == source).map(|(_, ms)| *ms),
+            });
             tracker.restore_feed_last(&last, now);
             tracker.bar(env_switches(&env).off);
             // The learned routes, before the legs, which are predicted from them: a page at a
@@ -267,6 +291,7 @@ impl DurableObject for Hub {
                     "flights_landed_parked": landed,
                     "restored_routes": routes,
                     "routes_full": routes >= routes::MAX_ROUTES,
+                    "withheld_to_ms": tracker.withheld_to_ms(),
                 });
                 console_log!("{}", log)
             }
@@ -493,6 +518,12 @@ impl Hub {
             counts[i].0 += 1;
             counts[i].1 += batch.len();
             let t = now_ms();
+            // Stored before the fixes are taken in, and so before any row that holds one.
+            let ahead = match batch.is_empty() {
+                true => None,
+                false => self.tracker.borrow_mut().feed_ahead(source, t, FEED_AHEAD_MS),
+            };
+            rows_written += apply(&self.state.storage().sql(), ahead.as_slice())?;
             let (writes, spent) = {
                 let mut tracker = self.tracker.borrow_mut();
                 let spent = tracker.note_usage(source, t, &usage);
@@ -794,6 +825,10 @@ fn apply(sql: &SqlStorage, writes: &[Write]) -> Result<usize> {
             Write::DeleteRoute { callsign, origin, dest } => sql.exec(
                 store::DELETE_ROUTE,
                 vec![callsign.as_str().into(), origin.as_str().into(), dest.as_str().into()],
+            )?,
+            Write::UpsertFeedLast { source, mark } => sql.exec(
+                store::UPSERT_FEED_LAST,
+                vec![source.name().into(), mark.last_ms.into(), mark.hour_ms.into(), mark.fixes.into()],
             )?,
             Write::UpsertSourceHour {
                 hour_ms,
