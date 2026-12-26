@@ -3395,6 +3395,58 @@ mod tests {
         (sim, third + 200 * MIN)
     }
 
+    /// Flights heard on skytrace.skylog.lat on 2026-12-26, each with the airport it was seen
+    /// to leave and the route VRS standing data lists for its number. The origin observed
+    /// decides what the published route is worth: nothing when the route does not leave
+    /// there, and the leg that starts there when it has stops.
+    #[test]
+    fn a_published_route_is_believed_only_from_the_airport_the_flight_was_seen_to_leave() {
+        let at = |code: &str| airports::find(code).map(|a| (a.get().lat, a.get().lon)).unwrap();
+        // The callsign, where it left, the listed route, how long the last listed airport is
+        // away, and where it is expected.
+        type Heard = (&'static str, &'static str, &'static [&'static str], i64, Option<&'static str>);
+        let heard: [Heard; 6] = [
+            // Left Los Angeles; the phone had San Jose to San Diego for it, this table Santa Ana to Boise.
+            ("ASA523", "KLAX", &["KSNA", "KBOI"], 85, None),
+            ("ASA1408", "KATL", &["KSEA", "KBUR"], 240, None),
+            ("DAL1065", "KATL", &["KSEA", "KJFK"], 95, None),
+            // The route ends where this flight began: it is the flight in, not this one.
+            ("DAL279", "KATL", &["LIRN", "KATL"], 600, None),
+            // A route with stops: the leg that starts at the origin, from the middle or the start.
+            ("UAL1398", "KORD", &["KCOS", "KORD", "KATL"], 80, Some("KATL")),
+            ("UAL1170", "KLAX", &["KLAX", "PHNL", "KSFO"], 45, Some("PHNL")),
+        ];
+        for (callsign, from, listed, minutes, want) in heard {
+            let mut steps: Vec<(&str, &str)> =
+                standing::steps(callsign).iter().map(|(a, b)| (a.get().ident, b.get().ident)).collect();
+            let mut pairs: Vec<(&str, &str)> = listed.windows(2).map(|w| (w[0], w[1])).collect();
+            steps.sort_unstable();
+            pairs.sort_unstable();
+            assert_eq!(steps, pairs, "{callsign}: the route as published");
+            // Out of where it was seen to leave, towards the far end of the published route:
+            // nothing but the origin says the route is not this flight's.
+            let (origin, far) = (at(from), at(listed[listed.len() - 1]));
+            let far = if far == origin { at(listed[0]) } else { far };
+            let mut sim = Sim::named(callsign);
+            sim.taxi(origin, T0);
+            sim.fly(origin, far, T0, minutes, 1..20);
+            let now = T0 + 20 * MIN;
+            let leg = flight_json(sim.latest(), now);
+            assert_eq!(leg["origin"]["icao"], from, "{callsign}");
+            let said = &leg["predicted"];
+            assert_eq!(said["destination"]["icao"].as_str(), want, "{callsign}");
+            assert_eq!(aircraft(&sim.t, &[WORLD], now)["aircraft"][0].get("predicted").unwrap_or(&Value::Null), said);
+            // No airport of the route expects it, but the one the leg from its origin goes to.
+            for stop in listed {
+                let inbound = board(&sim.t, airports::find(stop).unwrap(), None, 20, now)["counts"]["inbound"].clone();
+                assert_eq!(inbound, u64::from(want == Some(*stop)), "{callsign} at {stop}");
+            }
+            if want.is_some() {
+                assert_eq!((&said["source"], &said["confidence"]), (&json!("standing"), &Value::Null), "{callsign}");
+            }
+        }
+    }
+
     #[test]
     fn a_prediction_shows_on_the_leg_the_aircraft_row_and_the_boards_apart_from_what_was_observed() {
         let (sim, now) = predicted();
