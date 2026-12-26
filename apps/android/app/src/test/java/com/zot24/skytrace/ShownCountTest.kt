@@ -61,5 +61,8 @@ class ShownCountTest {
         // A feed that has failed outright already says so.
         assertEquals("12 flying · skytrace · stale", headerLine(ShownCount(12, 0), "skytrace · stale", late = true))
         assertEquals("No aircraft in view · connecting", headerLine(ShownCount(0, 0), "connecting", late = true))
+        // A replay is named: the counts are of the live map, not of the flight being replayed.
+        assertEquals("Replaying AAL94 · skytrace", headerLine(ShownCount(0, 38), "skytrace", late = false, replaying = "AAL94"))
+        assertEquals("Replaying a flight · updating…", headerLine(ShownCount(3, 38), "skytrace", late = true, replaying = ""))
     }
 }

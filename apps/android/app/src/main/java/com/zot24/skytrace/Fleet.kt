@@ -90,6 +90,13 @@ internal data class Craft(
 internal const val REST_OPACITY = 0.55f
 internal const val REST_KEEP_MS = 18L * 60L * 60L * 1000L
 internal const val REST_CAP = 400
+/**
+ * How long an aircraft that went quiet on the ground rests on the app's own word when the backend lists the parked
+ * aircraft itself. A Skytrace backend parks one after 3 minutes of silence on the ground, or 5 minutes standing, and
+ * its next reply then lists it. One it still does not list after this long is not known to be there: it took off or
+ * taxied on while this app was not looking.
+ */
+internal const val REST_BRIDGE_MS = 6L * 60L * 1000L
 
 class Fleet {
     private var craft = LinkedHashMap<String, Craft>()
@@ -103,14 +110,15 @@ class Fleet {
         kept = ids
     }
 
-    fun accept(rows: List<PlaneRow>, now: Long, fresh: Boolean) {
+    /** [listsParked]: the reply is from a backend that lists the parked aircraft itself; see [merge]. */
+    fun accept(rows: List<PlaneRow>, now: Long, fresh: Boolean, listsParked: Boolean = false) {
         if (!fresh) {
             if (craft.isEmpty()) {
                 for (row in rows) putNew(row, now)
             }
             return
         }
-        val next = merge(craft, rows, now, kept, resting)
+        val next = merge(craft, rows, now, kept, resting, listsParked)
         install(next.live, next.resting)
     }
 
@@ -161,6 +169,15 @@ class Fleet {
     fun freshness(hex: String, now: Long): Freshness? = craft[hex]?.let { freshness(now - it.fixAtMs) }
 
     fun fixAt(hex: String): Long? = craft[hex]?.fixAtMs ?: resting[hex]?.fixAtMs
+
+    /**
+     * True when what is held of [hex] is no longer the feed's word: the area replies stopped listing it, or it
+     * rests where this app last heard it and no backend said it is parked there. Its own lookup settles it.
+     */
+    fun unconfirmed(hex: String, now: Long): Boolean {
+        craft[hex]?.let { return now - it.fixAtMs > FRESH_MS }
+        return resting[hex]?.let { it.row.parkedSinceMs == 0L } ?: false
+    }
 
     fun freshCount(now: Long): Int {
         prune(now)
@@ -407,6 +424,11 @@ internal data class Merged(val live: LinkedHashMap<String, Craft>, val resting: 
  * A row the backend marks parked rests at once, however old its last signal. It stays while the area polls list it,
  * since the backend lists every parked aircraft near the view, nearest first. One it stops listing has left, or is
  * out of view, so it goes unless it is a favourite.
+ *
+ * An aircraft that drops out of the replies while on the ground rests where it was last heard, on the app's own
+ * word. With [listsParked], a reply from a backend that lists the parked aircraft itself, that word holds for
+ * [REST_BRIDGE_MS] only: by then the backend lists it parked, or it is not known to be there. Without this an
+ * aircraft that taxied out and took off while the app was in the background rested at the airport for 18 hours.
  */
 internal fun merge(
     base: Map<String, Craft>,
@@ -414,6 +436,7 @@ internal fun merge(
     now: Long,
     keep: Set<String> = emptySet(),
     resting: Map<String, Craft> = emptyMap(),
+    listsParked: Boolean = false,
 ): Merged {
     val live = LinkedHashMap<String, Craft>(rows.size * 2)
     val rest = LinkedHashMap(resting)
@@ -438,6 +461,9 @@ internal fun merge(
         if (isOnGround(item.row.altFt, item.row.gsKt)) rest[hex] = freeze(item)
     }
     rest.entries.removeAll { (hex, item) -> item.row.parkedSinceMs > 0L && hex !in parked && hex !in keep }
+    if (listsParked) {
+        rest.entries.removeAll { (hex, item) -> item.row.parkedSinceMs == 0L && hex !in keep && now - item.fixAtMs >= REST_BRIDGE_MS }
+    }
     trimRestingMap(rest, now, keep)
     return Merged(live, rest)
 }

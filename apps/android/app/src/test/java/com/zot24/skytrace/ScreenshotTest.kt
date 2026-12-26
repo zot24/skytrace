@@ -458,7 +458,9 @@ class ScreenshotTest {
         shot("airport_arrivals")
         // The lists scroll with the weather: the end of the list is where the note says what "expected" means.
         compose.onNodeWithText("A prediction, not a schedule", substring = true).performScrollTo()
-        compose.onNodeWithText("Landed · 312").assertIsDisplayed()
+        // The board is a list of its own inside the sheet, and the expected flights come first in it.
+        compose.onNodeWithText("usual route · 50%").assertExists()
+        compose.onNodeWithText("Landed · 312").performScrollTo().assertIsDisplayed()
         shot("airport_arrivals_landed")
         compose.onNodeWithText("Ground 87").performClick()
         shot("airport_ground")

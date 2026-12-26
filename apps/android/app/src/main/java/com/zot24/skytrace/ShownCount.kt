@@ -55,10 +55,14 @@ fun replyIsLate(lastAnswerMs: Long, now: Long): Boolean = lastAnswerMs > 0L && n
 /**
  * The line under the app's name: "128 flying · 64 on ground · skytrace". While a reply is [late] the counts stay,
  * and "updating…" stands where the feed's name was; a feed already marked stale keeps saying so.
+ *
+ * While a flight is replayed the line names it, as [replaying], in place of the counts: the map then shows a past
+ * flight, and "38 on ground" alone read as if that were all there was to it.
  */
-fun headerLine(shown: ShownCount, source: String, late: Boolean): String {
+fun headerLine(shown: ShownCount, source: String, late: Boolean, replaying: String? = null): String {
     val n = NumberFormat.getIntegerInstance(Locale.US)
     val counts = when {
+        replaying != null -> if (replaying.isBlank()) "Replaying a flight" else "Replaying $replaying"
         shown.flying == 0 && shown.ground == 0 -> "No aircraft in view"
         shown.ground == 0 -> "${n.format(shown.flying)} flying"
         shown.flying == 0 -> "${n.format(shown.ground)} on ground"

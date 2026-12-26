@@ -88,7 +88,8 @@ class BoardTest {
         assertEquals(BoardRow("4ca6fb", "RYR922", "B738", "from LHR", "Landed 10:05"), arrivalRow(leg(), utc))
         // The landing was not heard: the last fix in the air is all there is.
         assertEquals("After 09:30", arrivalRow(leg(landed = null), utc).time)
-        assertEquals("from ?", arrivalRow(leg(origin = null), utc).line)
+        // A leg first heard in the air has no origin. The row says so, not "from ?".
+        assertEquals("origin not heard", arrivalRow(leg(origin = null), utc).line)
     }
 
     @Test
@@ -135,6 +136,10 @@ class BoardTest {
         val published = inboundRow(inbound(PredictedSource.STANDING, null, null), utc)!!
         assertEquals("from LHR · published route", published.line)
         assertEquals("412 km out", published.time)
+        // A leg first heard in the air has no origin: the row says what it knows, not "from ?".
+        assertEquals("published route", inboundRow(inbound(PredictedSource.STANDING, null, null).copy(origin = null), utc)!!.line)
+        assertEquals("usual route · 86%", inboundRow(inbound(PredictedSource.LEARNED, 0.86, null).copy(origin = null), utc)!!.line)
+        assertEquals("usual route", inboundRow(inbound(PredictedSource.LEARNED, null, null).copy(origin = null), utc)!!.line)
         assertNull(inboundRow(leg(status = LegStatus.AIRBORNE, landed = null, destination = null), utc))
         // An expected landing whose time has passed is not shown as a time still to come.
         assertEquals("due now", inboundRow(inbound(PredictedSource.LEARNED, 0.86, t0 + 95 * minute), utc, t0 + 96 * minute)!!.time)
