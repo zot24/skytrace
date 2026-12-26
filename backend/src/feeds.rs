@@ -162,8 +162,8 @@ pub static SOURCES: [SourceSpec; SourceId::COUNT] = [
         follows: Some(SourceId::AdsbFi),
         view_every: 2,
     },
-    // The Free plan allows 30 calls a minute, 300,000 a month, and 500 km. 6 calls a tick are
-    // 267,840 in a 31-day month. Only enabled when FLYITALY_API_KEY is set. Each call goes to
+    // The Free plan allows 30 calls a minute, 300,000 a month, and 500 km. 5 calls a tick are
+    // 223,200 in a 31-day month, which leaves room under the quota for restarts and tests. Only enabled when FLYITALY_API_KEY is set. Each call goes to
     // a watched place that is due, if there is one, and follows adsb.fi otherwise.
     SourceSpec {
         id: SourceId::FlyItaly,
@@ -176,7 +176,7 @@ pub static SOURCES: [SourceSpec; SourceId::COUNT] = [
         coverage: Coverage::Circles { radius_km: 500.0 },
         every_ms: 0,
         gap_ms: 2_000,
-        calls: 6,
+        calls: 5,
         follows: Some(SourceId::AdsbFi),
         view_every: 1,
     },
@@ -1793,7 +1793,7 @@ mod tests {
         assert_eq!(off(None, Some("all")), ("opensky+adsb.fi".into(), "all".into(), 2));
         // The default takes both out of a tick.
         let cfg = Config { disabled: switches(None, None).off, flyitaly_key: true, ..Config::default() };
-        assert_eq!(plan(&Scheduler::default().claim(1_000_000_000, &cfg)), "lyyyyyy");
+        assert_eq!(plan(&Scheduler::default().claim(1_000_000_000, &cfg)), "lyyyyy");
     }
 
     #[test]
@@ -1806,18 +1806,18 @@ mod tests {
         assert_eq!(plan(&s.claim(t0, &keyed)).matches('f').count(), 44);
         assert!(s.sources.iter().all(|st| !st.off));
 
-        // adsb.fi off: OpenSky, then adsb.lol's call among FlyItalyADSB's six.
+        // adsb.fi off: OpenSky, then adsb.lol's call among FlyItalyADSB's five.
         let no_fi = Config { disabled: disabled_feeds("adsb.fi").0, ..keyed };
         let mut s = Scheduler::default();
-        assert_eq!(plan(&s.claim(t0, &no_fi)), "Olyyyyyy");
-        assert_eq!(plan(&s.claim(t0 + 60_000, &no_fi)), "yyyyyy");
-        assert_eq!(plan(&s.claim(t0 + 120_000, &no_fi)), "Oyyyyyy");
+        assert_eq!(plan(&s.claim(t0, &no_fi)), "Olyyyyy");
+        assert_eq!(plan(&s.claim(t0 + 60_000, &no_fi)), "yyyyy");
+        assert_eq!(plan(&s.claim(t0 + 120_000, &no_fi)), "Oyyyyy");
         assert!(s.sources[SourceId::AdsbFi.index()].off);
         assert_eq!(s.sources[SourceId::AdsbFi.index()].next_due_ms, 0, "never claimed");
         // adsb.fi and OpenSky off, and a feeder's quota at adsb.lol: its 4 calls take turns
-        // with FlyItalyADSB's 6.
+        // with FlyItalyADSB's 5.
         let clean = Config { disabled: disabled_feeds("adsb.fi,opensky").0, adsblol_daily: Some(7_200), ..keyed };
-        assert_eq!(plan(&s.claim(t0 + 180_000, &clean)), "lyylylyyly");
+        assert_eq!(plan(&s.claim(t0 + 180_000, &clean)), "lyylylyly");
         // Switched on again, adsb.fi leads at once.
         assert_eq!(plan(&s.claim(t0 + 240_000, &keyed)).matches('f').count(), 44);
         assert!(!s.sources[SourceId::AdsbFi.index()].off);
@@ -1941,19 +1941,19 @@ mod tests {
     }
 
     #[test]
-    fn flyitaly_spreads_six_calls_between_adsb_fi_calls_only_with_a_key() {
+    fn flyitaly_spreads_five_calls_between_adsb_fi_calls_only_with_a_key() {
         let keyed = Config { flyitaly_key: true, ..Config::default() };
         let mut s = Scheduler::default();
         let t0 = 1_000_000_000;
-        // After adsb.fi calls 4, 11, 18, 26, 33 and 40, and adsb.lol after call 22.
+        // After adsb.fi calls 4, 13, 22, 31 and 40, and adsb.lol after call 22, before FlyItalyADSB's.
         let f = |n: usize| "f".repeat(n);
-        let spread = format!("{}y{}y{}y{}l{}y{}y{}y{}", f(4), f(7), f(7), f(4), f(4), f(7), f(7), f(4));
+        let spread = format!("{}y{}y{}ly{}y{}y{}", f(4), f(9), f(9), f(9), f(9), f(4));
         assert_eq!(plan(&s.claim(t0, &keyed)), format!("O{spread}"));
         assert_eq!(plan(&s.claim(t0 + 60_000, &keyed)), spread.replace('l', ""));
         assert_eq!(plan(&s.claim(t0 + 120_000, &Config::default())), f(44));
-        // Without adsb.fi, FlyItalyADSB makes its six calls on its own.
+        // Without adsb.fi, FlyItalyADSB makes its five calls on its own.
         s.sources[SourceId::AdsbFi.index()].next_due_ms = t0 + 3_600_000;
-        assert_eq!(plan(&s.claim(t0 + 180_000, &keyed)), "lyyyyyy");
+        assert_eq!(plan(&s.claim(t0 + 180_000, &keyed)), "lyyyyy");
     }
 
     #[test]

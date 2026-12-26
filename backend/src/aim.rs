@@ -799,10 +799,12 @@ mod tests {
                 quantile(b, 1.0)
             );
             assert!(quantile(b, 0.5) < 8.0, "{name} p50 {}", quantile(b, 0.5));
-            assert!(quantile(b, 1.0) < 20.0, "{name} max {}", quantile(b, 1.0));
+            // Delhi's oldest was 18.9 s with 6 FlyItalyADSB calls a tick and is 21.1 s with 5:
+            // none of them is aimed at it, but adsb.fi's calls start at other times.
+            assert!(quantile(b, 1.0) < 22.0, "{name} max {}", quantile(b, 1.0));
         }
         // Watching moves calls, never adds any: the same calls per feed in every tick, each
-        // feed's calls at least its gap apart, and FlyItalyADSB at most 6 a tick.
+        // feed's calls at least its gap apart, and FlyItalyADSB at most 5 a tick.
         let per_tick = |sim: &Sim, from: i64| {
             let mut counts: Vec<[usize; SourceId::COUNT]> = Vec::new();
             for (t, call) in sim.calls.iter().filter(|(t, _)| *t >= from) {
@@ -814,7 +816,7 @@ mod tests {
         };
         let counts = per_tick(&busy, busy_from);
         assert_eq!(counts, per_tick(&idle, idle_from));
-        assert!(counts.iter().all(|c| c[SourceId::AdsbFi.index()] == 44 && c[SourceId::FlyItaly.index()] == 6));
+        assert!(counts.iter().all(|c| c[SourceId::AdsbFi.index()] == 44 && c[SourceId::FlyItaly.index()] == 5));
         for source in SourceId::ALL {
             let starts: Vec<i64> = busy.calls.iter().filter(|(_, c)| c.source == source).map(|(t, _)| *t).collect();
             assert!(starts.windows(2).all(|w| w[1] - w[0] >= feeds::spec(source).gap_ms), "{source:?}");
@@ -830,7 +832,7 @@ mod tests {
             fly_at(places[0]),
             fly_at(places[1]),
             fly_at(places[2]),
-            counts.len() * 6
+            counts.len() * 5
         );
     }
 
@@ -1139,7 +1141,7 @@ mod tests {
                 followed += 1;
             }
         }
-        assert_eq!(followed, 7, "adsb.lol's call and FlyItalyADSB's six");
+        assert_eq!(followed, 6, "adsb.lol's call and FlyItalyADSB's five");
 
         // adsb.fi fails and backs off for an hour. The followers aim by their own demand: each
         // call goes to a different place with traffic. Every fifth explores a seed instead, as
@@ -1151,7 +1153,7 @@ mod tests {
         }
         let alone = &sim.calls[before..];
         let count = |source| alone.iter().filter(|(_, c)| c.source == source).count();
-        assert_eq!((count(SourceId::AdsbFi), count(SourceId::AdsbLol), count(SourceId::FlyItaly)), (0, 1, 18));
+        assert_eq!((count(SourceId::AdsbFi), count(SourceId::AdsbLol), count(SourceId::FlyItaly)), (0, 1, 15));
         let mut places = lattice();
         places.push(busiest);
         for tick in alone.chunk_by(|(a, _), (b, _)| (a - T0) / MIN == (b - T0) / MIN) {

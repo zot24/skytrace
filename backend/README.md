@@ -663,7 +663,7 @@ In `source_hours`, `fixes` counts fixes newer than the one already held. `compar
 | OpenSky Network | `/api/states/all`, the whole world in one 1 MB call | every 120 s with `OPENSKY_CLIENT_ID` and `OPENSKY_CLIENT_SECRET`, every 900 s without. `OPENSKY_EVERY_S` overrides both. | A world call costs 4 credits. Anonymous use gets 400 credits a day per IP, a free account 4,000, an active feeder 8,000. Timestamps are whole seconds. |
 | adsb.fi | `opendata.adsb.fi/api/v3/lat/{lat}/lon/{lon}/dist/250`, in nautical miles, so 463 km | 44 calls every tick, at least 1.1 s apart. Every second call after the first may serve a watched place. | 1 request per second, and 4xx responses count. |
 | adsb.lol | `api.adsb.lol/v2/point/{lat}/{lon}/250`, in nautical miles, with `ADSBLOL_API_KEY` in `x-api-key` when it is set | Without a key, one call every 180 s, after adsb.fi's 22nd call. With a larger daily quota, more: see [adsb.lol with a key](#adsblol-with-a-key). | 500 requests a day per IP without a key. No calls for the rest of a rate window once 2% of it is left. |
-| FlyItalyADSB | `api.flyitalyadsb.com/v2/lat/{lat}/lon/{lon}/dist/500`, in km, with the key in `X-Api-Key` | 6 calls every tick, after adsb.fi's calls 4, 11, 18, 26, 33, and 40, and at least 2 s apart. Each goes to a watched place that is due, or follows adsb.fi. Only when `FLYITALY_API_KEY` is set. No calls for the rest of the month once the month's use reaches 95% of the quota. | The Free plan allows 30 requests a minute, 300,000 a month, 100 a minute per IP, and a radius of 500 km. 6 calls a minute are 267,840 in a 31-day month. |
+| FlyItalyADSB | `api.flyitalyadsb.com/v2/lat/{lat}/lon/{lon}/dist/500`, in km, with the key in `X-Api-Key` | 5 calls every tick, after adsb.fi's calls 4, 13, 22, 31, and 40, and at least 2 s apart. Each goes to a watched place that is due, or follows adsb.fi. Only when `FLYITALY_API_KEY` is set. No calls for the rest of the month once the month's use reaches 95% of the quota. | The Free plan allows 30 requests a minute, 300,000 a month, 100 a minute per IP, and a radius of 500 km. 5 calls a minute are 223,200 in a 31-day month. |
 
 This is the schedule with every feed on. OpenSky and adsb.fi are off until `PERMITTED_FEEDS` names them, and `DISABLED_FEEDS` takes any feed out. See [Switching a feed off](#switching-a-feed-off).
 
@@ -738,12 +738,12 @@ What is lost with adsb.fi off is mostly the number of calls, not the aircraft a 
 
 | Setup | Circle calls a minute | Circles |
 |---|---|---|
-| `PERMITTED_FEEDS=adsb.fi,opensky`, with a FlyItalyADSB key | 44 adsb.fi + 6 FlyItalyADSB + 0.33 adsb.lol | 50.3 |
+| `PERMITTED_FEEDS=adsb.fi,opensky`, with a FlyItalyADSB key | 44 adsb.fi + 5 FlyItalyADSB + 0.33 adsb.lol | 49.3 |
 | Unset, no keys | 0.33 adsb.lol | 0.33 |
-| Unset, with a FlyItalyADSB key | 6 + 0.33 | 6.3 |
-| Unset, with an adsb.lol feeder key too | 6 + 4 | 10 |
+| Unset, with a FlyItalyADSB key | 5 + 0.33 | 5.3 |
+| Unset, with an adsb.lol feeder key too | 5 + 4 | 9 |
 
-So with no keys the map is almost empty, and a watched place would get a fresh circle every 3 minutes. With both free keys one watched place still gets a FlyItalyADSB call about every 10 s, and the whole world shares 10 calls a minute where it now has 50, so positions away from watched places are several times older. In the probes above adsb.lol returned 507 of the 603 aircraft adsb.fi did, 84%, and 98% outside Delhi. What FlyItalyADSB hears was not probed, since no key is on this machine. No tick was run with the switch on against the real feeds: the schedule and the aiming are tested in `src/feeds.rs` and `src/aim.rs`, the rest is arithmetic from the probes.
+So with no keys the map is almost empty, and a watched place would get a fresh circle every 3 minutes. With both free keys one watched place still gets a FlyItalyADSB call about every 12 s, and the whole world shares 9 calls a minute where it now has 49, so positions away from watched places are several times older. In the probes above adsb.lol returned 507 of the 603 aircraft adsb.fi did, 84%, and 98% outside Delhi. What FlyItalyADSB hears was not probed, since no key is on this machine. No tick was run with the switch on against the real feeds: the schedule and the aiming are tested in `src/feeds.rs` and `src/aim.rs`, the rest is arithmetic from the probes.
 
 ### adsb.lol with a key
 
