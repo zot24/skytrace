@@ -67,10 +67,10 @@ Every response of the API is JSON with `access-control-allow-origin: *` and `cac
 
 | Route | Returns |
 |---|---|
-| `GET /v1/aircraft?bbox=` | Aircraft whose served fix is at most 180 s old. Each row has `icao`, `callsign`, `reg`, `type`, `lat`, `lon`, `alt_ft`, `ground`, `gs_kt`, `track`, `fix_ms`, `src`, `kind`, `err_m`, `sources`, `agree`, `conflict`, `state`, and `since_ms` when the state is not `moving`. Then, each only when it applies, `class`, the [reported fields](#reported-fields-emergencies-and-class), and `predicted`, where its leg is [expected to land](#predicted-destinations). The body is `{"now_ms", "count", "aircraft", "airports"}`, with [each airport's ground](#airports-ground-in-an-area-reply) in `airports`. |
+| `GET /v1/aircraft?bbox=` | Aircraft whose served fix is at most 180 s old. Each row has `icao`, `callsign`, `reg`, `type`, `lat`, `lon`, `alt_ft`, `ground`, `gs_kt`, `track`, `fix_ms`, `src`, `kind`, `err_m`, `sources`, `agree`, `conflict`, `state`, and `since_ms` when the state is not `moving`. Then, each only when it applies, `class`, the [reported fields](#reported-fields-emergencies-and-class), and `predicted`, where its leg is [expected to land](#predicted-destinations). The body is `{"now_ms", "count", "aircraft", "airports", "estimated"}`, with [each airport's ground](#airports-ground-in-an-area-reply) in `airports` and the aircraft nobody hears, where they should be by now, in [`estimated`](#estimated-positions). |
 | `GET /v1/emergencies` | The aircraft of `/v1/aircraft`, anywhere in the world, that declare an emergency now. See [Reported fields, emergencies and class](#reported-fields-emergencies-and-class). |
 | `GET /v1/stationary?bbox=&vehicles=` | Open stays, including aircraft that went silent while parked, until they have been silent for 7 days: `icao`, `callsign`, `reg`, `type`, `category`, `lat`, `lon`, `ground`, `since_ms`, `last_seen_ms`, and `class` for a vehicle or obstacle, which is listed only with `vehicles=1`. See [Parked aircraft](#parked-aircraft). |
-| `GET /v1/aircraft/{icao}` | `live` (the row above, or `null` when the fix is older than 180 s), `last` (the last served row at any age), `motion`, each feed's latest fix with its `deviation_m` from the served fix and whether it was an `outlier`, and the last 10 `stays`, each as in [Parked aircraft](#parked-aircraft). `404` when the aircraft is unknown. |
+| `GET /v1/aircraft/{icao}` | `live` (the row above, or `null` when the fix is older than 180 s), `last` (the last served row at any age), `estimated` (its row of [`estimated`](#estimated-positions), or `null`), `motion`, each feed's latest fix with its `deviation_m` from the served fix and whether it was an `outlier`, and the last 10 `stays`, each as in [Parked aircraft](#parked-aircraft). `404` when the aircraft is unknown. |
 | `GET /v1/aircraft/{icao}/history?from=&to=` | `stays` and `segments` that overlap the window, the open in-memory segment included. `from` and `to` are Unix milliseconds. The default window is the last 24 hours, and the longest is 7 days. A segment is `{"started_ms", "ended_ms", "open", "points", "bridged"}`. See [Simplified or silent](#simplified-or-silent) for `bridged`. |
 | `GET /v1/sources` | For each feed: `next_due_ms`, `failures`, `last_error`, `used_month` and `quota_month`, or `quota_day` and `quota_left`, when the feed reports them, `bytes_day`, the bytes of its replies in the last 24 hours, `off` when it is switched off, lacks permission or its key is missing, and this hour's counters. Then `hours`, the stored `source_hours` rows of the last 24 hours. |
 | `GET /v1/search?q=&limit=&vehicles=` | Aircraft whose callsign, registration or ICAO address matches `q`, live, parked or quiet, with what a result row and a map need. A flight number such as `FR1234` also finds `RYR1234`. See [Search](#search). |
@@ -164,12 +164,12 @@ The app calls adsb.lol. These routes answer the same URLs in adsb.lol's shape, s
 
 | Route | Returns |
 |---|---|
-| `GET /v2/point/{lat}/{lon}/{radius}?vehicles=` | Aircraft within `radius` nautical miles of the point, sorted by `hex`, up to 200 aircraft parked there, and [each airport's ground](#airports-ground-in-an-area-reply) counted whole. The radius must be above 0 and at most 250, as on adsb.lol. `vehicles=1` adds parked vehicles and obstacles. |
+| `GET /v2/point/{lat}/{lon}/{radius}?vehicles=` | Aircraft within `radius` nautical miles of the point, sorted by `hex`, up to 200 aircraft parked there, [each airport's ground](#airports-ground-in-an-area-reply) counted whole, and in `estimated` the aircraft [estimated to be there](#estimated-positions). The radius must be above 0 and at most 250, as on adsb.lol. `vehicles=1` adds parked vehicles and obstacles. |
 | `GET /v2/hex/{hex,hex,...}` | The aircraft asked for, in the order asked. An address that is not 6 hex digits is skipped. |
 | `GET /v2/callsign/{callsign}` | Aircraft with that callsign, ignoring case. |
 | `GET /v2/reg/{reg}` | Aircraft with that registration, ignoring case. |
 
-The body is `{"ac": [...], "msg": "No error", "now", "total", "ctime"}`, with `now` and `ctime` in Unix milliseconds, and a point query adds `airports`. Each row comes from the aircraft's served fix: `hex`, `flight`, `r`, `t`, `category`, `alt_baro` in feet or `"ground"`, `gs` in knots, `track` in degrees, `lat`, `lon`, and `seen_pos`, the fix's age in seconds. `category` is the ADS-B emitter category, such as `A3` or `A7` for a rotorcraft. It is the first one any readsb feed gave for the aircraft, and a later fix without one does not clear it. The app draws an aircraft by its category when its type code is missing or unknown. OpenSky sends a category only with `extended=1`, and over Frankfurt on 6 December 2026 it was 0 or 1, no information, for all 30 aircraft, so the backend does not ask for it. A point query adds `dst` in nautical miles and `dir` in degrees from the point. A field the backend does not hold is left out, never guessed: `seen`, `type`, `nac_p`, and the rest of readsb's fields. `alt_baro` falls back to the geometric altitude when a feed gave no barometric one. adsb.lol's `ptime` is left out too.
+The body is `{"ac": [...], "msg": "No error", "now", "total", "ctime"}`, with `now` and `ctime` in Unix milliseconds, and a point query adds `airports` and `estimated`. Each row comes from the aircraft's served fix: `hex`, `flight`, `r`, `t`, `category`, `alt_baro` in feet or `"ground"`, `gs` in knots, `track` in degrees, `lat`, `lon`, and `seen_pos`, the fix's age in seconds. `category` is the ADS-B emitter category, such as `A3` or `A7` for a rotorcraft. It is the first one any readsb feed gave for the aircraft, and a later fix without one does not clear it. The app draws an aircraft by its category when its type code is missing or unknown. OpenSky sends a category only with `extended=1`, and over Frankfurt on 6 December 2026 it was 0 or 1, no information, for all 30 aircraft, so the backend does not ask for it. A point query adds `dst` in nautical miles and `dir` in degrees from the point. A field the backend does not hold is left out, never guessed: `seen`, `type`, `nac_p`, and the rest of readsb's fields. `alt_baro` falls back to the geometric altitude when a feed gave no barometric one. adsb.lol's `ptime` is left out too.
 
 A row also carries what the aircraft reports besides its position, under readsb's names and in its units, each only when a feed gave it, merged as in [Reported fields, emergencies and class](#reported-fields-emergencies-and-class). They come after `track` and before `lat`:
 
@@ -368,7 +368,7 @@ A `ground` row's `state` is `parked`, in an open stay as in [Parked aircraft](#p
 {"now_ms":1800007740000,"tracked":30781,"live":7314,"airborne":6064,"on_ground":1250,"parked":17530,"flights":{"today":41250,"day_start_ms":1799971200000,"airborne":6040},"predictions":{"routes":61200,"airborne":{"learned":2950,"standing":2100,"none":990},"since_start":{"learned":{"right":8120,"wrong":310,"dropped":95},"standing":{"right":5210,"wrong":940,"dropped":410}}},"feeds":[{"src":"adsb.fi","ok":true,"last_ok_ms":1800007731000,"failures":0,"last_error":null,"last_error_ms":null,"next_due_ms":1800007740000,"live":6419,"hour":{"hour_ms":1800007200000,"polls":88,"errors":0,"fixes":13120}}],"busiest_window_ms":3600000,"busiest_airports":[{"icao":"EGLL","iata":"LHR","lat":51.4707,"lon":-0.4599,"departures":38,"arrivals":41,"movements":79}]}
 ```
 
-The numbers in this example are made up. `tracked` counts every aircraft held, `live` those whose served fix is at most 180 s old, `airborne` and `on_ground` split the live ones, and `parked` counts aircraft in an open ground stay heard in the last 7 days. `flights.today` counts the legs that started since `day_start_ms`, 00:00 UTC, and `flights.airborne` the legs in the air. `predictions` is described under [Predicted destinations](#predicted-destinations). `feeds` has one entry per feed, in the order `opensky`, `adsb.fi`, `adsb.lol`, `flyitaly`: `ok` is true when its last poll succeeded, `live` counts the live aircraft whose served fix is its own, and `hour` holds this hour's counters. A feed that was never polled, such as FlyItalyADSB without a key, has `ok` false and a null `last_ok_ms`. `busiest_airports` are the 10 airports with the most take-offs and landings in the last hour, by the legs' origins and destinations.
+The numbers in this example are made up. `tracked` counts every aircraft held, `live` those whose served fix is at most 180 s old, `airborne` and `on_ground` split the live ones, and `parked` counts aircraft in an open ground stay heard in the last 7 days. `estimated`, a key after `parked` that the example lacks, counts the aircraft at an [estimated position](#estimated-positions): none of them is in `live` or `airborne`. `flights.today` counts the legs that started since `day_start_ms`, 00:00 UTC, and `flights.airborne` the legs in the air. `predictions` is described under [Predicted destinations](#predicted-destinations). `feeds` has one entry per feed, in the order `opensky`, `adsb.fi`, `adsb.lol`, `flyitaly`: `ok` is true when its last poll succeeded, `live` counts the live aircraft whose served fix is its own, and `hour` holds this hour's counters. A feed that was never polled, such as FlyItalyADSB without a key, has `ok` false and a null `last_ok_ms`. `busiest_airports` are the 10 airports with the most take-offs and landings in the last hour, by the legs' origins and destinations.
 
 ### Predicted destinations
 
@@ -441,6 +441,49 @@ On a leg, `predicted` is null when there is none. On an aircraft's row the key i
 `callsigns` is how many flight numbers flew there. Both routes are answered from memory.
 
 In `/v1/stats`, `predictions.routes` is how many routes are held, `airborne` splits the legs in the air by what predicts them, and `since_start` counts, since the process started, the legs that landed at a listed airport with a prediction still standing as `right` or `wrong`, and those whose prediction the geometry took away as `dropped`. These are the only measure of how good the predictions are. Read them on the deployed backend before trusting either source.
+
+### Estimated positions
+
+No feed hears an aircraft over an ocean. Both free feeds stop about 250 nm off Ireland, so a flight from New York to London is silent for three to four hours, and it used to leave the map for that long. The backend now says where such a flight should be, in a list of its own, `estimated`, in `/v1/aircraft`, `/v2/point` and `/v1/aircraft/{icao}`. An estimate is never a row of `aircraft` or `ac`, never in `count` or `total`, and never live. A client that does not read the list shows none of them.
+
+```json
+{"icao":"400773","callsign":"BAW176A","reg":null,"type":"B772","estimated":true,"lat":53.274772,"lon":-47.407494,"alt_ft":38000,"gs_kt":626.1,"track":74.4,"err_m":460290.0,"last":{"fix_ms":1800000211000,"lat":48.38846,"lon":-65.72472},"destination":{"icao":"EGLL","iata":"LHR","lat":51.4707,"lon":-0.4599},"distance_remaining_km":3135.7}
+```
+
+| Key | Type | Meaning |
+|---|---|---|
+| `icao`, `callsign`, `reg`, `type` | string or null | as the leg holds them |
+| `estimated` | `true` | always. It marks the row wherever a client carries it. |
+| `lat`, `lon`, `track` | numbers | worked out, never measured: the place on the great circle from the last fix to `destination` that the last ground speed reaches in the silence, and the bearing of that circle there |
+| `alt_ft`, `gs_kt` | integer, number | as last heard |
+| `err_m` | number | how far from `lat` and `lon` the aircraft may be, in metres. It grows with the silence. |
+| `last` | object | `{"fix_ms", "lat", "lon"}`: when and where the aircraft was last heard |
+| `destination` | object | the leg's [predicted destination](#predicted-destinations), which the estimate flies towards |
+| `distance_remaining_km` | number | from the estimate to `destination` |
+
+A row has no `src`, `fix_ms`, `state`, squawk or rate: nothing a measured row has that the estimate cannot know.
+
+**When a flight is estimated.** All of these hold, by the constants `COAST_*` in `src/flight.rs`:
+
+| Rule | Value | Why |
+|---|---|---|
+| Its last fix is this old | 10 minutes to 8 hours | On 26 December 2026 the fixes of one aircraft came 3 to 5 minutes apart inside coverage, and once 13, so a shorter silence is the polling. 10 minutes is also the silence the apps draw as a gap. From 3 to 10 minutes an aircraft is listed nowhere, as before. |
+| That fix was at cruise | 25,000 ft or above, 300 kt or more, not descending at 300 ft a minute or more | Never an aircraft that is low, slow or coming down: it may land anywhere near. |
+| The leg had a predicted destination | learned or published | Without one nothing says which way it went on. |
+| That destination was far | 800 km or more from the last fix | |
+| Its track pointed there | within 20° of the bearing to it | Of 7 legs with a destination that went silent at cruise that night, five were 2° to 20° off, AAL5 was 28° off, and ANA211, from Tokyo to London by the Pacific, 94°. |
+| The estimate has not come near | more than 400 km from the destination | Receivers around an airport hear an aircraft from farther out. One still silent there is not where it is estimated to be. |
+| The aircraft is not heard | no served fix in the last 180 s | The first fix ends the estimate, and the leg goes on as [before](#flights). |
+
+The leg must be in the air, or `lost` and still able to go on. One that began under a feed that is switched off is not estimated.
+
+**The error radius** is the distance between the estimate and where the aircraft would be had it kept its last track, plus a tenth of the way estimated for a ground speed that does not hold. AAL5 was heard again after 12.8 minutes and 167 km, 71 km from where the great circle put it: this radius is 100 km there. BAW176A, 13° off, has 64 km after 10 minutes and 460 km after 72. The tenth is a guess. No estimate was checked against a flight heard again after an ocean, because the deployed backend had no such flight yet.
+
+**What an estimate does not do.** It is worked out when a reply asks for it, from the leg's last fix, and nothing is kept: a tick does no work for it and writes no row. So it adds no point to a track, opens, closes or changes no leg or stay, counts as no fix of any feed, and puts no leg on a board: `inbound` lists a leg while it is `airborne`, as before, and `arrivals` only one that was found on the ground. A leg holds 16 bytes more for it: the speed and track of its last fix, and the airport it was predicted to when it was closed as `lost`.
+
+**After a restart** a leg has no speed, track or prediction until it is heard again, so nothing is estimated: every deployment takes the estimated aircraft off the map until they are next heard. `/v1/search` and the `/v2` lookups by address, callsign and registration do not find an estimated aircraft either.
+
+`contract/fixtures/v2_point_estimated.json` and `v1_aircraft_estimated.json` are the replies for BAW176A, and `e2e/test/coast.test.mjs` replays a crossing.
 
 ### What the legs cost and where they are kept
 
