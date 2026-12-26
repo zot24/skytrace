@@ -27,7 +27,7 @@ import { groundPoints, parseGround, type GroundAirport } from './ground.ts';
 import { airportsFromRows, type Airport, type AirportRow } from './search.ts';
 import { SearchBox } from './searchbox.ts';
 import { shapePath } from './shapes.ts';
-import { filtersActive, noFilters, parseTraffic, positionAt, synthetic, Traffic, type Craft } from './traffic.ts';
+import { filtersActive, lookupDue, lookupReplaces, noFilters, parseTraffic, positionAt, synthetic, Traffic, type Craft } from './traffic.ts';
 import { NO_LINES, trailLines, unwrapLons } from './trail.ts';
 
 declare global {
@@ -390,9 +390,9 @@ function onTraffic() {
     if (!last || craft.fixAt > last.t + 2000) crumbs.push({ t: craft.fixAt, lat: craft.lat, lon: craft.lon, alt: craft.alt, gs: craft.gs });
     if (crumbs.length > 600) crumbs.shift();
     setData(map, sources, 'trail', trailLines(trackPoints()));
-    // The view moved off the selected aircraft: look it up on its own so its panel stays current.
-    if (Date.now() - (craft.heardAt ?? 0) > LOOKUP_EVERY_MS && Date.now() - lookupAt > LOOKUP_EVERY_MS) void lookup(craft.hex);
   }
+  // The replies stopped listing the selected aircraft: look it up on its own so its panel stays current.
+  if (craft && lookupDue(craft, Date.now(), lookupAt, LOOKUP_EVERY_MS)) void lookup(craft.hex);
   if (open?.kind === 'airport') paintAirport();
   if (open?.kind === 'list') paintList();
   tick();
@@ -404,7 +404,9 @@ async function lookup(hex: string): Promise<Craft | null> {
   try {
     const body = await getJson(api, `/v2/hex/${hex}`);
     const [craft] = parseTraffic(body, Date.now());
-    return craft ? store.upsert(craft, Date.now(), layer.animate) : null;
+    if (!craft) return null;
+    const held = store.get(hex);
+    return held && !lookupReplaces(held, craft, Date.now()) ? held : store.upsert(craft, Date.now(), layer.animate);
   } catch {
     return null;
   }

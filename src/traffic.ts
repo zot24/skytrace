@@ -166,6 +166,23 @@ export function fade(ageMs: number, wide: boolean): number | null {
   return 0.5 - (0.3 * (age - fresh)) / (drop - fresh);
 }
 
+/**
+ * True when the open aircraft is due a lookup of its own: no reply has listed it for `every` ms. A parked one
+ * too. The area reply keeps the open aircraft when it leaves it out, so one that was parked when the view moved
+ * away stayed "parked" in its panel after it took off.
+ */
+export function lookupDue(craft: Craft, now: number, lookupAt: number, every: number): boolean {
+  return now - (craft.heardAt ?? 0) > every && now - lookupAt > every;
+}
+
+/**
+ * Whether a lookup's row replaces what is held. A parked aircraft gives way only to a fix new enough to draw:
+ * `/v2/hex` lists a fix up to 180 s old, and one heard a moment at its stand two minutes ago is still parked.
+ */
+export function lookupReplaces(held: Craft | undefined, row: Craft, now: number): boolean {
+  return !held?.parked || row.parked || now - row.fixAt < 60_000;
+}
+
 export class Traffic {
   private byHex = new Map<string, Craft>();
   list: Craft[] = [];
