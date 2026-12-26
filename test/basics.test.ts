@@ -4,7 +4,7 @@ import { apiBase, cleanBase, DEFAULT_API, isLocal } from '../src/config.ts';
 import { angleBetween, bearing, deadReckon, distanceNm, queryPath, viewQuery } from '../src/geo.ts';
 import { categoryKind, groupOf, kindFor } from '../src/kinds.ts';
 import { altitudeRgb, bandOf } from '../src/altitude.ts';
-import { cellFor, declutter } from '../src/declutter.ts';
+import { cellFor, declutter, GROUND_FULL_ZOOM, groundScale, thinGround } from '../src/declutter.ts';
 import { heldUntil, nextDelay, retryAfterSeconds, waitBefore } from '../src/poll.ts';
 import { formatLink, parseLink } from '../src/link.ts';
 import { ageText, compass, rateText } from '../src/format.ts';
@@ -118,6 +118,27 @@ test('declutter keeps one icon per cell, in priority order', () => {
   assert.equal(cellFor(8, 5000), 0);
   assert.equal(cellFor(2, 100), 0);
   assert.ok(cellFor(2, 5000) > cellFor(5.5, 5000));
+});
+
+test('an apron keeps the icons that fit, the first in line first, and shrinks them until the stands are apart', () => {
+  // A queue on a taxiway 10 px apart, then one alone, then one a hair inside the gap of a kept icon.
+  const xy = [100, 100, 110, 100, 120, 100, 130, 100, 300, 100, 100, 119];
+  const out = new Uint8Array(6);
+  assert.equal(thinGround(xy, 6, 20, out), 3);
+  assert.deepEqual(Array.from(out), [1, 0, 1, 0, 1, 0]);
+  // No two kept icons are closer than the gap, across cell borders too.
+  const many = Array.from({ length: 400 }, (_, i) => (i * (i % 2 ? 7919 : 104729)) % 211);
+  const kept = new Uint8Array(200);
+  thinGround(many, 200, 17, kept);
+  for (let a = 0; a < 200; a++) for (let b = a + 1; b < 200; b++) {
+    if (kept[a] && kept[b]) assert.ok(Math.hypot(many[a * 2]! - many[b * 2]!, many[a * 2 + 1]! - many[b * 2 + 1]!) >= 17, `${a} and ${b}`);
+  }
+  assert.ok(kept.reduce((n, v) => n + v, 0) >= 10);
+  assert.equal(groundScale(9), 0.6);
+  assert.equal(groundScale(11), 0.6);
+  assert.ok(groundScale(12) > groundScale(11) && groundScale(13) > groundScale(12));
+  assert.equal(groundScale(GROUND_FULL_ZOOM), 1);
+  assert.equal(groundScale(18), 1);
 });
 
 test('poll backs off, caps, and honours Retry-After', () => {
