@@ -137,6 +137,9 @@ class ScreenshotTest {
         }
     }
 
+    /** What [RouteStrip] says for the flight of [FakeBackend.HERO]. */
+    private val routeStripText = "DUB  ✈  LHR"
+
     private fun shot(name: String) {
         compose.waitForIdle()
         compose.onRoot().captureRoboImage("build/screenshots/$name.png")
@@ -192,6 +195,8 @@ class ScreenshotTest {
         // The folded sheet already fills its room here, so expanding has to bring what it adds into view.
         await("the expanded part") { bodyScroll() > folded }
         compose.onNode(hasContentDescription("Photo of this aircraft", substring = true)).assertIsDisplayed()
+        // The route card has scrolled away to make room: its airports stay, on a strip under the banner.
+        compose.onNodeWithText(routeStripText).assertIsDisplayed()
         shot("flight_expanded")
         assertSheetFits()
         compose.onNode(hasContentDescription("Photo of this aircraft", substring = true)).performScrollTo()
@@ -207,6 +212,34 @@ class ScreenshotTest {
         shot("flight_expanded_scrolled")
         compose.runOnIdle { vm.toggleFollow() }
         shot("flight_expanded_following")
+        assertSheetFits()
+    }
+
+    /**
+     * On a small phone the expanded sheet's body is a few lines tall. Wherever it is scrolled to, the sheet still
+     * says which flight this is and where it is going; back at the top the route card says it and the strip is gone.
+     */
+    @Test
+    @Config(sdk = [35], qualifiers = "w320dp-h568dp-xhdpi")
+    fun aSmallPhoneKeepsTheRouteInSightWhenExpanded() {
+        start()
+        open(FakeBackend.HERO)
+        shot("small_flight_collapsed")
+        compose.onAllNodes(hasText(routeStripText)).assertCountEquals(0)
+        expand()
+        await("the route strip") { compose.onAllNodes(hasText(routeStripText)).fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithText("EIN154").assertIsDisplayed()
+        compose.onNodeWithText(routeStripText).assertIsDisplayed()
+        compose.onNodeWithText("14,200 ft").assertIsDisplayed()
+        shot("small_flight_expanded")
+        compose.onNodeWithText("Registration").performScrollTo()
+        compose.onNodeWithText(routeStripText).assertIsDisplayed()
+        shot("small_flight_expanded_scrolled")
+        // A tap on the strip goes back to the whole card, which says the same and more.
+        compose.onNodeWithText(routeStripText).performClick()
+        await("the route card") { compose.onAllNodes(hasText(routeStripText)).fetchSemanticsNodes().isEmpty() }
+        compose.onNodeWithText("DUB").assertIsDisplayed()
+        shot("small_flight_expanded_top")
         assertSheetFits()
     }
 

@@ -1,6 +1,6 @@
 import type { CustomLayerInterface, CustomRenderMethodInput, Map as MapLibreMap } from 'maplibre-gl';
 import { altitudeRgb } from './altitude.ts';
-import { cellFor, declutter } from './declutter.ts';
+import { cellFor, declutter, GROUND_FULL_ZOOM, groundScale, thinGround } from './declutter.ts';
 import { mercY } from './geo.ts';
 import { kindScale } from './kinds.ts';
 import { SHAPES, shapeTriangles, type Shape } from './shapes.ts';
@@ -40,7 +40,7 @@ void main() {
 
 const DEG = Math.PI / 180;
 const STRIDE = 8;
-const GROUPS = 3; // parked and dots, live, selected
+const GROUPS = 4; // parked and dots, live on the ground, in the air, selected: each drawn over the one before
 /** Below this zoom an airport's aircraft sit on top of each other, so those on the ground are dots. */
 const GROUND_ICONS_FROM = 9.5;
 const DOT = SHAPES.indexOf('dot');
@@ -76,6 +76,8 @@ export class PlaneLayer implements CustomLayerInterface {
   private bucket = new Uint16Array(0);
   private xy = new Float32Array(0);
   private flags = new Uint8Array(0);
+  private order: number[] = [];
+  private crowded = new Uint8Array(0);
   private capacity = 0;
   private matrix = new Float32Array(16);
   private locs: Record<string, WebGLUniformLocation | null> = {};
@@ -217,6 +219,7 @@ export class PlaneLayer implements CustomLayerInterface {
     this.bucket = new Uint16Array(this.capacity);
     this.xy = new Float32Array(this.capacity * 2);
     this.flags = new Uint8Array(this.capacity);
+    this.crowded = new Uint8Array(this.capacity);
     gl.bindBuffer(gl.ARRAY_BUFFER, this.instances);
     gl.bufferData(gl.ARRAY_BUFFER, this.capacity * STRIDE * 4, gl.DYNAMIC_DRAW);
   }
@@ -266,6 +269,32 @@ export class PlaneLayer implements CustomLayerInterface {
     }
 
     const base = Math.max(13, Math.min(28, 10 + zoom * 1.7)) / 24;
+    // An apron in view: its aircraft are drawn smaller, and one that would lie on another is a dot. The
+    // selected aircraft keeps its icon, then those taxiing, then those standing, then the parked; the
+    // address settles the rest, so the same ones stay from frame to frame.
+    const apron = zoom >= GROUND_ICONS_FROM && zoom < GROUND_FULL_ZOOM;
+    const small = apron ? groundScale(zoom) : 1;
+    if (apron) {
+      const order = this.order;
+      order.length = 0;
+      for (let i = 0; i < drawn.length; i++) {
+        const craft = drawn[i]!.craft;
+        if (craft.parked || craft.ground) order.push(i);
+      }
+      const rank = (craft: Craft) => (craft.hex === this.selected ? 0 : craft.parked ? 3 : craft.gs >= 3 ? 1 : 2);
+      order.sort((a, b) => {
+        const [x, y] = [drawn[a]!.craft, drawn[b]!.craft];
+        return rank(x) - rank(y) || (x.hex < y.hex ? -1 : x.hex > y.hex ? 1 : 0);
+      });
+      for (let k = 0; k < order.length; k++) {
+        const d = drawn[order[k]!]!;
+        this.xy[k * 2] = ((d.lon + 180) / 360) * world;
+        this.xy[k * 2 + 1] = mercY(d.lat) * world;
+      }
+      // A narrow-body's icon is 24 units across: kept icons stand a little further apart than that.
+      thinGround(this.xy, order.length, 24 * base * small * 1.1, this.flags);
+      for (let k = 0; k < order.length; k++) this.crowded[order[k]!] = this.flags[k] === 0 ? 1 : 0;
+    }
     const tmp = this.scratch;
     const counts = this.starts;
     counts.fill(0);
@@ -279,7 +308,9 @@ export class PlaneLayer implements CustomLayerInterface {
       let rgb: [number, number, number];
       let scale = base * kindScale(craft.kind);
       let shape = SHAPE_OF[craft.kind];
-      let group = 1;
+      const grounded = craft.parked || craft.ground;
+      let group = grounded ? 1 : 2;
+      if (grounded) scale *= small;
       if (craft.parked) {
         alpha = 0.78;
         rgb = PARKED_RGB;
@@ -294,9 +325,9 @@ export class PlaneLayer implements CustomLayerInterface {
         rgb = SELECTED_RGB;
         alpha = craft.estimated ? alpha : Math.max(alpha, 0.55);
         scale = base * kindScale(craft.kind) * 1.2;
-        group = 2;
+        group = 3;
         ringAt = d;
-      } else if ((cell > 0 && this.flags[i] === 0) || (zoom < GROUND_ICONS_FROM && (craft.parked || craft.ground))) {
+      } else if ((cell > 0 && this.flags[i] === 0) || (grounded && (zoom < GROUND_ICONS_FROM || (apron && this.crowded[i] === 1)))) {
         d.icon = false;
         shape = DOT;
         scale = base * (craft.parked ? 0.7 : 0.85);
@@ -318,7 +349,7 @@ export class PlaneLayer implements CustomLayerInterface {
       n++;
     }
     if (ringAt) {
-      const b = 2 * SHAPES.length + RING;
+      const b = 3 * SHAPES.length + RING;
       this.bucket[n] = b;
       counts[b + 1]!++;
       const j = n * STRIDE;

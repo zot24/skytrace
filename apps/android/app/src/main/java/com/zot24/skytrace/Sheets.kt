@@ -4,6 +4,8 @@ import android.content.Intent
 import android.net.Uri
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
@@ -33,11 +35,13 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -60,12 +64,16 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 internal val SheetInk = Color(0xFF07090C)
 internal val SheetPaper = Color(0xFFE8EEF6)
@@ -216,6 +224,13 @@ fun FlightSheet(vm: SkyViewModel, detail: PlaneDetail, favourite: Boolean, modif
         var numbersAt by remember { mutableIntStateOf(0) }
         val want = with(LocalDensity.current) { 200.dp.roundToPx() }
         val fade = with(LocalDensity.current) { SHEET_TOP_FADE.roundToPx() }
+        // Where the route card begins in the body, in pixels.
+        var routeAt by remember { mutableIntStateOf(0) }
+        // Once the route card starts to leave, its airports and progress stay on a strip under the title.
+        val ends = routeEnds(vm.route).takeIf { expanded }
+        val strip = if (ends != null) with(LocalDensity.current) { ROUTE_STRIP.roundToPx() } else 0
+        val pinned by remember(ends != null) { derivedStateOf { ends != null && scroll.value > routeAt } }
+        val scope = rememberCoroutineScope()
         // On a short screen the collapsed body already fills its room, and what expanding adds lies below the fold:
         // the body moves up to show it, or expanding would change nothing. It moves to one place, the altitude and
         // speed, so no line is left cut in half under the title. Folded, it starts from the top again.
@@ -223,53 +238,60 @@ fun FlightSheet(vm: SkyViewModel, detail: PlaneDetail, favourite: Boolean, modif
             scroll.scrollTo(0)
             if (!expanded) return@LaunchedEffect
             withFrameNanos { }
-            expandScroll(numbersAt - fade, moreAt, scroll.viewportSize, want, scroll.value, scroll.maxValue)?.let { scroll.animateScrollTo(it) }
+            expandScroll(numbersAt - fade - strip, moreAt, scroll.viewportSize, want, scroll.value, scroll.maxValue)?.let { scroll.animateScrollTo(it) }
         }
         // Everything between the title and the buttons gives way on a short screen. It scrolls once expanded: folded,
         // a swipe up on it expands the sheet and a swipe down puts it away.
-        SheetScroll(state = scroll, scrollable = expanded) {
-            flightSubtitle(detail.title, detail.type, detail.reg)?.let { line ->
-                Text(line, color = SheetPaper, fontSize = 13.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
-            }
-            Spacer(Modifier.height(8.dp))
-            RouteCard(vm.route, !vm.routePending, detail.title)
-            vm.trackLine?.let { Text(it, color = SheetMuted, fontSize = 12.sp, modifier = Modifier.padding(top = 4.dp)) }
-            // This gap is what the top fade covers after [expandScroll], so it is as tall as the fade.
-            Spacer(Modifier.height(SHEET_TOP_FADE))
-            Box(Modifier.onGloballyPositioned { numbersAt = it.positionInParent().y.toInt() }) { FlightNumbers(detail) }
-            if (detail.seen.isNotEmpty()) {
-                Text(detail.seen, color = SheetMuted, fontSize = 12.sp, modifier = Modifier.padding(top = 6.dp))
-            }
-            detail.estimateNote?.let { Text(it, color = SheetMuted, fontSize = 12.sp, modifier = Modifier.padding(top = 2.dp)) }
-            if (expanded) {
-                Spacer(Modifier.onGloballyPositioned { moreAt = it.positionInParent().y.toInt() })
-                // Looked up only now, so a tap on an aircraft that is never expanded asks the photo API nothing.
-                LaunchedEffect(detail.hex) { vm.loadPhoto(detail.hex) }
-                // The same goes for the callsign's history: one request, when the sheet is expanded. A callsign heard late asks then.
-                LaunchedEffect(detail.hex, detail.title) { vm.loadCallsignFlights(detail.hex) }
-                Spacer(Modifier.height(8.dp))
-                vm.photo?.takeIf { vm.photoHex == detail.hex }?.let { photo ->
-                    PhotoBlock(vm, photo)
+        Box(Modifier.weight(1f, fill = false)) {
+            Column {
+                SheetScroll(state = scroll, scrollable = expanded) {
+                    flightSubtitle(detail.title, detail.type, detail.reg)?.let { line ->
+                        Text(line, color = SheetPaper, fontSize = 13.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    }
                     Spacer(Modifier.height(8.dp))
+                    Column(Modifier.onGloballyPositioned { routeAt = it.positionInParent().y.toInt() }) { RouteCard(vm.route, !vm.routePending, detail.title) }
+                    vm.trackLine?.let { Text(it, color = SheetMuted, fontSize = 12.sp, modifier = Modifier.padding(top = 4.dp)) }
+                    // This gap is what the top fade covers after [expandScroll], so it is as tall as the fade.
+                    Spacer(Modifier.height(SHEET_TOP_FADE))
+                    Box(Modifier.onGloballyPositioned { numbersAt = it.positionInParent().y.toInt() }) { FlightNumbers(detail) }
+                    if (detail.seen.isNotEmpty()) {
+                        Text(detail.seen, color = SheetMuted, fontSize = 12.sp, modifier = Modifier.padding(top = 6.dp))
+                    }
+                    detail.estimateNote?.let { Text(it, color = SheetMuted, fontSize = 12.sp, modifier = Modifier.padding(top = 2.dp)) }
+                    if (expanded) {
+                        Spacer(Modifier.onGloballyPositioned { moreAt = it.positionInParent().y.toInt() })
+                        // Looked up only now, so a tap on an aircraft that is never expanded asks the photo API nothing.
+                        LaunchedEffect(detail.hex) { vm.loadPhoto(detail.hex) }
+                        // The same goes for the callsign's history: one request, when the sheet is expanded. A callsign heard late asks then.
+                        LaunchedEffect(detail.hex, detail.title) { vm.loadCallsignFlights(detail.hex) }
+                        Spacer(Modifier.height(8.dp))
+                        vm.photo?.takeIf { vm.photoHex == detail.hex }?.let { photo ->
+                            PhotoBlock(vm, photo)
+                            Spacer(Modifier.height(8.dp))
+                        }
+                        vm.profile?.let { profile ->
+                            ProfileChart(profile)
+                            Spacer(Modifier.height(8.dp))
+                        }
+                        val recent = vm.flights?.takeIf { vm.flightsHex == detail.hex && it.isNotEmpty() }
+                        recent?.let { RecentFlights(vm, it) }
+                        SheetFact("Type", detail.type)
+                        SheetFact("Registration", detail.reg)
+                        SheetFact("Heading", detail.heading)
+                        detail.vertical?.let { SheetFact("Vertical rate", it) }
+                        detail.squawk?.let { SheetFact("Squawk", it, if (detail.emergency != null) SheetAlert else SheetPaper) }
+                        // Last of the lists, under the aircraft's own facts: it is about the flight number, not this airframe.
+                        pastCallsignFlights(vm.callsignFlights, detail.hex)?.let { CallsignFlights(vm, vm.callsignFlightsOf ?: detail.title, it) }
+                        vm.route?.let { route ->
+                            if (route.label.count { it == '→' } > 1) SheetFact("Stops", route.label)
+                            route.note?.let { Text(it, color = SheetMuted, fontSize = 11.sp) }
+                            Text(route.credit.line, color = SheetMuted, fontSize = 10.sp, modifier = Modifier.padding(top = 2.dp))
+                        }
+                    }
                 }
-                vm.profile?.let { profile ->
-                    ProfileChart(profile)
-                    Spacer(Modifier.height(8.dp))
-                }
-                val recent = vm.flights?.takeIf { vm.flightsHex == detail.hex && it.isNotEmpty() }
-                recent?.let { RecentFlights(vm, it) }
-                SheetFact("Type", detail.type)
-                SheetFact("Registration", detail.reg)
-                SheetFact("Heading", detail.heading)
-                detail.vertical?.let { SheetFact("Vertical rate", it) }
-                detail.squawk?.let { SheetFact("Squawk", it, if (detail.emergency != null) SheetAlert else SheetPaper) }
-                // Last of the lists, under the aircraft's own facts: it is about the flight number, not this airframe.
-                pastCallsignFlights(vm.callsignFlights, detail.hex)?.let { CallsignFlights(vm, vm.callsignFlightsOf ?: detail.title, it) }
-                vm.route?.let { route ->
-                    if (route.label.count { it == '→' } > 1) SheetFact("Stops", route.label)
-                    route.note?.let { Text(it, color = SheetMuted, fontSize = 11.sp) }
-                    Text(route.credit.line, color = SheetMuted, fontSize = 10.sp, modifier = Modifier.padding(top = 2.dp))
-                }
+            }
+            androidx.compose.animation.AnimatedVisibility(pinned, enter = fadeIn(), exit = fadeOut()) {
+                vm.route?.let { route -> ends?.let { RouteStrip(route, it) { scope.launch { scroll.animateScrollTo(0) } } } }
             }
         }
         Spacer(Modifier.height(10.dp))
@@ -403,13 +425,64 @@ fun SelectedPill(title: String, onOpen: () -> Unit, onClose: () -> Unit) {
     }
 }
 
+/**
+ * The two airports the route card shows, or null when it shows none. An observed route can have one end nobody saw,
+ * and so can an expected one. It is drawn as unknown, not left to the schedule.
+ */
+fun routeEnds(route: FlightRoute?): Pair<RouteEnd, RouteEnd>? {
+    val unknown = RouteEnd("?", "not observed").takeIf { route?.observed == true || route?.expected == true }
+    val from = route?.from ?: unknown ?: return null
+    val to = route?.to ?: unknown ?: return null
+    return from to to
+}
+
+/** How tall [RouteStrip] is, the fade under it left out. */
+val ROUTE_STRIP = 40.dp
+
+/**
+ * The route card in one line, laid over the top of the expanded flight sheet's body once the card itself has
+ * scrolled away: the two airports, how far along the flight is, and when it is expected. On a short screen the body
+ * is only a few lines tall, and without this the sheet showed altitude, speed and a photo with no word of where
+ * the flight is going. A tap goes back to the whole card. An expected airport is in gold here too.
+ */
+@Composable
+private fun RouteStrip(route: FlightRoute, ends: Pair<RouteEnd, RouteEnd>, onTap: () -> Unit) {
+    Column(Modifier.fillMaxWidth().clickable(onClickLabel = "Show the route", onClick = onTap)) {
+        Column(Modifier.fillMaxWidth().height(ROUTE_STRIP).background(SheetPanel)) {
+            Row(Modifier.fillMaxWidth().height(26.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    buildAnnotatedString {
+                        append(ends.first.code)
+                        withStyle(SpanStyle(color = SheetGold, fontWeight = FontWeight.Normal)) { append("  ✈  ") }
+                        withStyle(SpanStyle(color = if (route.expected) SheetGold else SheetPaper)) { append(ends.second.code) }
+                    },
+                    color = SheetPaper,
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                )
+                (route.eta ?: route.progress)?.let {
+                    Text(it, color = if (route.eta != null) SheetGold else SheetMuted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, textAlign = TextAlign.End, modifier = Modifier.weight(1f).padding(start = 12.dp))
+                }
+            }
+            route.progressPct?.let { pct ->
+                Spacer(Modifier.height(5.dp))
+                Box(Modifier.fillMaxWidth().height(3.dp).clip(RoundedCornerShape(2.dp)).background(Color(0x33FFFFFF))) {
+                    Box(Modifier.fillMaxWidth((pct / 100f).coerceIn(0f, 1f)).height(3.dp).background(SheetGold))
+                }
+            }
+        }
+        // What scrolls under the strip fades into it, as it does under the title.
+        Box(Modifier.fillMaxWidth().height(SHEET_TOP_FADE).background(Brush.verticalGradient(listOf(SheetPanel, Color.Transparent))))
+    }
+}
+
 @Composable
 private fun RouteCard(route: FlightRoute?, lookedUp: Boolean, callsign: String) {
-    // An observed route can have one end nobody saw, and so can an expected one. It is drawn as unknown, not left to the schedule.
-    val unknown = RouteEnd("?", "not observed").takeIf { route?.observed == true || route?.expected == true }
+    val ends = routeEnds(route)
     val expected = route?.expected == true
-    val from = route?.from ?: unknown
-    val to = route?.to ?: unknown
+    val from = ends?.first
+    val to = ends?.second
     if (route == null || from == null || to == null) {
         if (route != null && route.label.isNotBlank()) {
             Text(route.label, color = SheetPaper, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)

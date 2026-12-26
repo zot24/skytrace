@@ -25,6 +25,19 @@ fun groundReachNm(counted: Map<String, GroundAirport>?): Double = if (counted !=
 /** Between [GROUND_ZOOM] and [PARKED_EXPAND_ZOOM], parked icons are kept at least this far apart on screen. */
 const val PARKED_GAP_DP = 26.0
 
+/**
+ * A parked icon is kept at least this far from a taxiing aircraft: about half an icon of each, so the one that
+ * moves is never drawn on one that stands. Less than [PARKED_GAP_DP], so a taxiway beside an apron does not empty it.
+ */
+const val TAXI_GAP_DP = 16.0
+
+/**
+ * How large a taxiing aircraft's icon is at [GROUND_ZOOM] against one in the air. A busy airport is some 90 dp
+ * across there and a dozen aircraft taxi on it, so full-size icons were one blob. They grow back as the map
+ * zooms in, to full size at [PARKED_EXPAND_ZOOM].
+ */
+const val TAXI_ICON_SCALE = 0.65
+
 /** Parked aircraft away from any airport are gathered by screen cells of this size. */
 const val PARKED_CELL_DP = 32.0
 
@@ -42,7 +55,8 @@ internal fun metresPerDp(lat: Double, zoom: Double): Double = 40_075_016.686 * c
  * Below [GROUND_ZOOM] a busy airport is a few pixels across, so the aircraft on its ground, parked or taxiing,
  * become one marker with their count, and a lone one a dot. From [GROUND_ZOOM] to [PARKED_EXPAND_ZOOM] they are icons again, thinned so that
  * no two stand closer than [PARKED_GAP_DP]: of two that would overlap, the lower address stays, the same one every
- * frame. From [PARKED_EXPAND_ZOOM] every one is drawn.
+ * frame. A parked icon also gives way to a taxiing aircraft or a pinned one within [TAXI_GAP_DP], which is always
+ * drawn. From [PARKED_EXPAND_ZOOM] every one is drawn.
  *
  * Aircraft in [pins] (the open one, a followed one, favourites) are always icons. Flying aircraft are never touched, nor
  * taxiing ones from [GROUND_ZOOM] in.
@@ -72,13 +86,27 @@ fun collapseParked(
     val mPerLon = 111_320.0 * cos(Math.toRadians(lat0)).coerceAtLeast(0.05)
     if (!low) {
         val gap = PARKED_GAP_DP * metresPerDp(lat0, zoom)
+        val taxiGap = TAXI_GAP_DP * metresPerDp(lat0, zoom)
+        fun rowOf(plane: VisiblePlane) = floor(plane.lat * mPerLat / gap).toLong()
+        fun colOf(plane: VisiblePlane) = floor(plane.lon * mPerLon / gap).toLong()
+        // Whoever is on the ground and always drawn: taxiing, or pinned.
+        val moving = HashMap<Long, MutableList<VisiblePlane>>()
+        for (plane in planes) {
+            if (isGrounded(plane) && (plane.hex in pins || !isParked(plane))) moving.getOrPut(cellKey(rowOf(plane), colOf(plane))) { ArrayList(2) }.add(plane)
+        }
         val kept = HashMap<Long, MutableList<VisiblePlane>>()
         val hidden = HashSet<String>()
         for (plane in parked) {
-            val row = floor(plane.lat * mPerLat / gap).toLong()
-            val col = floor(plane.lon * mPerLon / gap).toLong()
+            val row = rowOf(plane)
+            val col = colOf(plane)
             var crowded = false
             for (dr in -1L..1L) for (dc in -1L..1L) {
+                if (moving[cellKey(row + dr, col + dc)]?.any { it2 ->
+                        val dy = (it2.lat - plane.lat) * mPerLat
+                        val dx = (it2.lon - plane.lon) * mPerLon
+                        dx * dx + dy * dy < taxiGap * taxiGap
+                    } == true
+                ) crowded = true
                 val near = kept[cellKey(row + dr, col + dc)] ?: continue
                 if (near.any { it2 ->
                         val dy = (it2.lat - plane.lat) * mPerLat
