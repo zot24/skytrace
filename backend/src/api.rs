@@ -3155,7 +3155,8 @@ mod tests {
         assert!(flight(&sim.t, ICAO, T0, Some(row.clone()), &segments, later + 2_000).is_some());
 
         // After a restart the tracker knows a feed's last hour, not its last fix: what began
-        // up to the end of that hour is withheld, and never anything later than now.
+        // up to the end of that hour and the minute its last fix could be fused is withheld,
+        // and nothing that began after the start, when memory was empty.
         let hour = parked_at - parked_at.rem_euclid(3_600_000);
         let mut t = Tracker::new();
         t.restore_feed_last(&[(SourceId::AdsbFi, hour)], later);
@@ -3164,11 +3165,217 @@ mod tests {
         let mut t = Tracker::new();
         t.restore_feed_last(&[(SourceId::AdsbFi, hour)], hour + 60_000);
         t.bar(feeds::switches(None, None).off);
-        assert!(t.withholds(hour + 120_000) && !t.withholds(hour + 121_000));
+        assert!(t.withholds(hour + 60_000) && !t.withholds(hour + 60_001));
         // A feed that never gave a fix withholds nothing.
         let mut t = Tracker::new();
         t.bar([true; SourceId::COUNT]);
         assert!(!t.withholds(0));
+    }
+
+    /// What `tests/fixtures/jfk-after-switch-off.json` recorded of the live backend: when it
+    /// started with OpenSky off, the hour OpenSky last gave a fix in, and each aircraft as
+    /// `(icao, airport it landed at, its fixes with when the backend had each)`.
+    struct Recorded {
+        start_ms: i64,
+        opensky_hour_ms: i64,
+        aircraft: Vec<(Icao, AirportId, Heard)>,
+    }
+
+    /// Fixes, each with when the backend had it.
+    type Heard = Vec<(i64, Report)>;
+
+    fn recorded() -> Recorded {
+        let path = format!("{}/tests/fixtures/jfk-after-switch-off.json", env!("CARGO_MANIFEST_DIR"));
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let text = |v: &Value| v.as_str().map(crate::model::Text::new);
+        let aircraft = v["aircraft"].as_array().unwrap().iter().map(|a| {
+            let icao = Icao(u32::from_str_radix(a["icao"].as_str().unwrap(), 16).unwrap());
+            let fixes = a["fixes"].as_array().unwrap().iter().map(|f| {
+                let tele = crate::model::Telemetry {
+                    baro_rate_fpm: f["vert_rate_fpm"].as_i64().map(|r| r as i16),
+                    ..Default::default()
+                };
+                let fix = Fix {
+                    source: SourceId::from_name(f["src"].as_str().unwrap()).unwrap(),
+                    icao,
+                    at_ms: f["at_ms"].as_i64().unwrap(),
+                    lat: f["lat"].as_f64().unwrap(),
+                    lon: f["lon"].as_f64().unwrap(),
+                    alt_ft: f["alt_ft"].as_i64().map(|a| a as i32),
+                    ground: f["ground"].as_bool().unwrap(),
+                    gs_kt: f["gs_kt"].as_f64().map(|g| g as f32),
+                    track_deg: f["track"].as_f64().map(|t| t as f32),
+                    kind: crate::model::FixKind::Adsb,
+                    epu_m: 30.0,
+                    tele,
+                };
+                let report = Report {
+                    fix,
+                    callsign: text(&a["callsign"]),
+                    reg: text(&a["reg"]),
+                    type_code: text(&a["type"]),
+                    category: None,
+                };
+                (f["heard_ms"].as_i64().unwrap(), report)
+            });
+            (icao, airports::find(a["lands"].as_str().unwrap()).unwrap(), fixes.collect())
+        });
+        Recorded {
+            start_ms: v["start_ms"].as_i64().unwrap(),
+            opensky_hour_ms: v["opensky_last_hour_ms"].as_i64().unwrap(),
+            aircraft: aircraft.collect(),
+        }
+    }
+
+    /// A tracker started as the live backend was: OpenSky, which ran in the hour of the start,
+    /// is off, and adsb.fi is permitted.
+    fn started_with_opensky_off(r: &Recorded) -> Tracker {
+        let mut t = Tracker::new();
+        t.restore_feed_last(&[(SourceId::OpenSky, r.opensky_hour_ms)], r.start_ms);
+        t.bar(feeds::switches(None, Some("adsb.fi")).off);
+        t
+    }
+
+    /// Feeds `fixes` in the order the backend had them, with a sweep a minute between them as
+    /// the ticks make. Returns the writes.
+    fn replay(t: &mut Tracker, mut fixes: Vec<(i64, Report)>) -> Vec<Write> {
+        fixes.sort_by_key(|(heard_ms, _)| *heard_ms);
+        let mut writes = Vec::new();
+        let mut swept = fixes.first().map_or(0, |(heard_ms, _)| *heard_ms);
+        for (heard_ms, report) in fixes {
+            while swept + MIN <= heard_ms {
+                swept += MIN;
+                writes.extend(t.sweep(swept));
+            }
+            t.ingest(vec![report], heard_ms);
+            writes.extend(t.settle(heard_ms));
+        }
+        writes
+    }
+
+    fn flight_rows_of(writes: &[Write], icao: Icao) -> Vec<FlightRow> {
+        let mut rows: Vec<FlightRow> = Vec::new();
+        for w in writes {
+            if let Write::UpsertFlight { row, .. } = w
+                && row.icao == i64::from(icao.0)
+            {
+                rows.retain(|r| r.started_ms != row.started_ms);
+                rows.push((**row).clone());
+            }
+        }
+        rows
+    }
+
+    /// 26 December 2026: the backend started at 00:15:00 UTC with OpenSky switched off for the
+    /// first time. For 45 minutes JFK's board listed no landing and LaGuardia's none, while
+    /// O'Hare's listed 59: `/v1/aircraft/461f08/flights` was empty though FIN15 had been heard
+    /// flying since 3 s after the start, and landed at JFK. Every leg that began in the first
+    /// minute was withheld as if OpenSky could have been in it.
+    #[test]
+    fn a_leg_that_began_after_a_start_with_a_feed_switched_off_is_served_and_lands_on_the_board() {
+        let r = recorded();
+        let mut t = started_with_opensky_off(&r);
+        // What the instance before stored is withheld up to the start, and nothing after it.
+        assert_eq!(t.withheld_to_ms(), Some(r.start_ms));
+        assert!(t.withholds(r.start_ms) && !t.withholds(r.start_ms + 1));
+
+        let fixes: Vec<(i64, Report)> = r.aircraft.iter().flat_map(|(_, _, fixes)| fixes.clone()).collect();
+        let now = fixes.iter().map(|(heard_ms, _)| *heard_ms).max().unwrap() + 1_000;
+        let writes = replay(&mut t, fixes);
+        for (icao, airport, fixes) in &r.aircraft {
+            let first = fixes[0].1.fix.at_ms;
+            let listed = aircraft_flights(&t, *icao, flight_rows_of(&writes, *icao), now);
+            assert_eq!(listed["count"], 1, "{icao}");
+            let leg = &listed["flights"][0];
+            assert_eq!((&leg["first_seen_ms"], &leg["status"]), (&json!(first), &json!("landed")), "{icao}");
+            assert_eq!(leg["destination"]["icao"], airport.get().ident, "{icao}");
+            // First heard in the air, so no origin is claimed, and nothing is predicted once down.
+            assert_eq!((&leg["origin"], &leg["predicted"]), (&Value::Null, &Value::Null), "{icao}");
+            let arrivals = board(&t, *airport, Some(BoardKind::Arrivals), 50, now);
+            let landed: Vec<&str> =
+                arrivals["arrivals"].as_array().unwrap().iter().map(|l| l["icao"].as_str().unwrap()).collect();
+            assert!(landed.contains(&icao.to_string().as_str()), "{icao} {landed:?}");
+        }
+        // FIN15, 3 s after the start: the leg the live backend withheld for its whole flight.
+        let (fin, kjfk, _) = &r.aircraft[0];
+        assert_eq!(t.leg(*fin).unwrap().started_ms, r.start_ms + 2_882);
+        // Its landing was not heard here, 22 minutes after its last fix in the air: observed
+        // and unobserved stay apart. JBU348's and DAL434's were heard to the fix.
+        let observed = |icao: Icao| t.leg(icao).unwrap().landed_ms;
+        assert_eq!(observed(*fin), None);
+        assert_eq!(observed(r.aircraft[1].0), Some(1_798_247_807_170));
+        assert_eq!(observed(r.aircraft[2].0), Some(1_798_248_275_797));
+        assert_eq!(board(&t, *kjfk, None, 50, now)["counts"]["arrivals"], 2);
+        assert_eq!(board(&t, airports::find("KLGA").unwrap(), None, 50, now)["counts"]["arrivals"], 1);
+    }
+
+    /// A fix can be measured before the start and fetched after it. It would begin a leg at a
+    /// time that is withheld, so it begins none, and the next fix does.
+    #[test]
+    fn a_fix_measured_before_the_switch_begins_nothing_and_what_was_stored_before_stays_withheld() {
+        let r = recorded();
+        let mut t = started_with_opensky_off(&r);
+        let (icao, _, fixes) = &r.aircraft[0];
+        let mut stale = fixes[0].1.clone();
+        stale.fix.at_ms = r.start_ms - 4_000;
+        assert_eq!(t.ingest(vec![stale.clone()], r.start_ms + 3_000), 0);
+        assert!(t.settle(r.start_ms + 3_000).is_empty() && t.craft(*icao).is_none());
+        assert_eq!(t.ingest(vec![fixes[0].1.clone()], fixes[0].0), 1);
+        let writes = t.settle(fixes[0].0);
+        assert_eq!(t.leg(*icao).map(|f| f.started_ms), Some(fixes[0].1.fix.at_ms));
+
+        // A leg the instance before stored, in the air since before the start, may hold
+        // OpenSky's positions: it stays withheld, and so does its row.
+        let mut before = flight_rows_of(&writes, *icao).remove(0);
+        before.started_ms = r.start_ms - 20 * MIN;
+        assert_eq!(aircraft_flights(&t, *icao, vec![before], fixes[0].0)["count"], 0);
+
+        // OpenSky last heard in an hour long over: withheld to the end of that hour and the
+        // minute its last fix could still be fused, as before.
+        let mut t = Tracker::new();
+        t.restore_feed_last(&[(SourceId::OpenSky, r.opensky_hour_ms)], r.start_ms + 5 * 3_600_000);
+        t.bar(feeds::switches(None, Some("adsb.fi")).off);
+        assert_eq!(t.withheld_to_ms(), Some(r.opensky_hour_ms + 3_660_000));
+    }
+
+    /// The fix makes legs visible. It must not make landings: JBU348's approach to JFK as it
+    /// was heard, down to 125 kt at the threshold, but flown as a go-around, is no arrival.
+    #[test]
+    fn an_approach_that_goes_around_is_not_a_landing() {
+        let r = recorded();
+        let mut t = started_with_opensky_off(&r);
+        let (icao, kjfk, fixes) = &r.aircraft[1];
+        let mut approach: Vec<(i64, Report)> = fixes.iter().filter(|(_, f)| !f.fix.ground).cloned().collect();
+        let (heard_ms, low) = approach.last().unwrap().clone();
+        assert_eq!((low.fix.alt_ft, low.fix.gs_kt), (Some(-200), Some(125.5)));
+        // Not recorded: it climbs straight out along the runway, 25 s a fix.
+        for i in 1..=6 {
+            let mut up = low.clone();
+            up.fix.at_ms += i * 25_000;
+            up.fix.lat += i as f64 * 0.0078;
+            up.fix.lon -= i as f64 * 0.0172;
+            up.fix.alt_ft = Some(-200 + i as i32 * 600);
+            up.fix.gs_kt = Some(150.0);
+            up.fix.tele.baro_rate_fpm = Some(1_800);
+            approach.push((heard_ms + i * 25_000, up));
+        }
+        let end = approach.last().unwrap().0;
+        let mut writes = replay(&mut t, approach);
+        let leg = t.leg(*icao).unwrap();
+        assert_eq!((leg.status.name(), leg.dest, leg.landed_ms), ("airborne", None, None));
+        assert_eq!(board(&t, *kjfk, None, 50, end + 1_000)["counts"]["arrivals"], 0);
+        // Never heard again: lost while climbing, not landed at the airport it flew over.
+        let mut at = end;
+        while at <= end + 31 * MIN {
+            at += MIN;
+            writes.extend(t.sweep(at));
+        }
+        let listed = aircraft_flights(&t, *icao, flight_rows_of(&writes, *icao), at);
+        assert_eq!(
+            (&listed["flights"][0]["status"], &listed["flights"][0]["destination"]),
+            (&json!("lost"), &Value::Null)
+        );
+        assert_eq!(board(&t, *kjfk, None, 50, at)["counts"]["arrivals"], 0);
     }
 
     const JFK: (f64, f64) = (40.6394, -73.7793);

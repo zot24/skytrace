@@ -532,10 +532,17 @@ impl Tracker {
     }
 
     /// Puts back when each feed last gave a fix: `rows` are `(source, hour_ms)`, the last
-    /// hour `source_hours` counted a fix of that feed in.
+    /// hour `source_hours` counted a fix of that feed in. Call it at a start, at `now_ms`.
+    ///
+    /// The fix may have come at the end of that hour and been fused for `fuse::MAX_AGE_MS`
+    /// more, but never after this start: memory began empty here. So what a feed that is off
+    /// gave is withheld up to the start and no further. A minute more would hide the leg of
+    /// every aircraft heard in the first minute after a deployment that switches a feed off,
+    /// for as long as it flies: on 26 December 2026 that was every arrival at JFK for 45
+    /// minutes, though only permitted feeds had been polled since the start.
     pub fn restore_feed_last(&mut self, rows: &[(SourceId, i64)], now_ms: i64) {
         for &(source, hour_ms) in rows {
-            let last = (hour_ms + HOUR_MS).min(now_ms);
+            let last = (hour_ms + HOUR_MS).min(now_ms - fuse::MAX_AGE_MS);
             self.feed_last_ms[source.index()] = self.feed_last_ms[source.index()].max(last);
         }
     }
@@ -653,6 +660,13 @@ impl Tracker {
             }
             // A feed that is switched off gets no calls, so this is a reply that was on its way.
             if self.barred[fix.source.index()] {
+                continue;
+            }
+            // A fix measured before the switch would begin a leg, a stay or a track segment at
+            // a time that is withheld, and they would stay hidden as long as they last. Only
+            // the fixes of the first minute after the switch can be that old, and the aircraft
+            // is heard again within the tick.
+            if self.withholds(fix.at_ms) {
                 continue;
             }
             let craft = self.crafts.entry(fix.icao).or_insert_with(|| Box::new(Craft::new(fix.icao)));
