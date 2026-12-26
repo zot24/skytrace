@@ -188,13 +188,16 @@ export function installLayers(map: MlMap, layer: PlaneLayer, id: StyleId, data: 
       paint: { 'line-color': ['get', 'c'], 'line-width': ['interpolate', ['linear'], ['zoom'], 2, 2.2, 8, 3.4, 13, 5] },
     });
   }
-  map.addLayer({
-    id: 'trail-gap',
-    type: 'line',
-    source: 'trail',
-    filter: ['==', ['get', 'gap'], 1],
-    paint: { 'line-color': ['get', 'c'], 'line-width': 2, 'line-dasharray': [1, 2.5], 'line-opacity': 0.8 },
-  });
+  // What nobody heard is dashed: a silence in the track, and the way from it to an estimated position.
+  for (const source of ['trail', 'tail']) {
+    map.addLayer({
+      id: `${source}-gap`,
+      type: 'line',
+      source,
+      filter: ['==', ['get', 'gap'], 1],
+      paint: { 'line-color': ['get', 'c'], 'line-width': 2, 'line-dasharray': [1, 2.5], 'line-opacity': 0.8 },
+    });
+  }
   map.addLayer({
     id: 'probe',
     type: 'circle',
