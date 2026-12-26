@@ -535,16 +535,19 @@ struct LastHeard {
 /// It reads every aircraft's latest leg once and keeps nothing. A leg whose aircraft is live
 /// is never estimated, and neither is one that began under a feed that is switched off.
 fn estimated_rows<'a>(t: &'a Tracker, now_ms: i64, listed: impl Fn(f64, f64) -> bool) -> Vec<EstimatedRow<'a>> {
-    let mut rows: Vec<EstimatedRow> = t
-        .flights
-        .latest_legs()
-        .filter_map(|f| Some((f, f.coast(now_ms)?)))
-        .filter(|(f, c)| listed(c.lat, c.lon) && !t.withholds(f.started_ms))
-        .filter(|(f, _)| !t.craft(f.icao).is_some_and(|c| is_live(c, now_ms)))
-        .map(|(f, c)| estimated_row(f, &c))
-        .collect();
+    let mut rows: Vec<EstimatedRow> =
+        estimates(t, now_ms).filter(|(_, c)| listed(c.lat, c.lon)).map(|(f, c)| estimated_row(f, &c)).collect();
     rows.sort_unstable_by_key(|r| r.icao);
     rows
+}
+
+/// Every leg that is estimated now, with where, in no order. It reads every aircraft's latest
+/// leg once and keeps nothing.
+fn estimates(t: &Tracker, now_ms: i64) -> impl Iterator<Item = (&Flight, flight::Coast)> {
+    t.flights
+        .latest_legs()
+        .filter_map(move |f| Some((f, f.coast(now_ms)?)))
+        .filter(move |(f, _)| !t.withholds(f.started_ms) && !t.craft(f.icao).is_some_and(|c| is_live(c, now_ms)))
 }
 
 fn estimated_row<'a>(f: &'a Flight, c: &flight::Coast) -> EstimatedRow<'a> {
@@ -1163,8 +1166,15 @@ fn with_point(mut row: Map<String, Value>, nm: f64, bearing: f64) -> Map<String,
 
 /// adsb.lol's `/v2/hex`, in the order asked. An aircraft that is not live is left out, so
 /// a lookup of it has an empty `ac`, as adsb.lol answers.
+///
+/// `estimated` is not adsb.lol's: the rows of an area reply's `estimated` for the addresses
+/// asked, in the order asked. An estimate is never a row of `ac` and is not counted in `total`.
 pub fn v2_hex(t: &Tracker, icaos: &[Icao], now_ms: i64) -> Value {
-    v2_body(icaos.iter().filter_map(|&i| t.craft(i)).filter_map(|c| v2_row(c, now_ms)).collect(), now_ms)
+    let mut body =
+        v2_body(icaos.iter().filter_map(|&i| t.craft(i)).filter_map(|c| v2_row(c, now_ms)).collect(), now_ms);
+    let estimated: Vec<EstimatedRow> = icaos.iter().filter_map(|&i| estimated_one(t, i, now_ms)).collect();
+    body["estimated"] = json!(estimated);
+    body
 }
 
 fn v2_matching(t: &Tracker, now_ms: i64, field: impl Fn(&Craft) -> Option<&str>, want: &str) -> Value {
@@ -1237,6 +1247,43 @@ struct SearchRow<'a> {
     reported: Reported,
 }
 
+/// A row of `/v1/search`'s `estimated`: the row of an area reply's `estimated`, with how the
+/// query matched it. It has no `state`, `fix_ms` or `age_s`: nothing a row of `results` is read by.
+#[derive(Serialize)]
+struct EstimatedHit<'a> {
+    #[serde(flatten)]
+    row: EstimatedRow<'a>,
+    #[serde(rename = "match")]
+    tier: &'static str,
+    field: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    via: Option<&'static str>,
+}
+
+/// The estimated aircraft `query` matches, best match first, `limit` at most. One is matched
+/// by the callsign and registration of the leg it was lost on: the tracker drops the aircraft
+/// itself after `LOST_MS` of silence, long before the estimate ends.
+fn search_estimated<'a>(t: &'a Tracker, query: &Query, limit: usize, now_ms: i64) -> Vec<EstimatedHit<'a>> {
+    let mut hits: Vec<_> = estimates(t, now_ms)
+        .filter_map(|(f, c)| {
+            let names = search::Names::new(f.callsign.as_deref(), f.reg.as_deref(), f.icao);
+            let found = query.find(&names)?;
+            let hit = EstimatedHit {
+                row: estimated_row(f, &c),
+                tier: found.tier.name(),
+                field: found.field.name(),
+                via: found.via.map(|i| query.flights[i].airline.iata),
+            };
+            Some(((found.rank(), names.value(found.field), f.icao), hit))
+        })
+        .collect();
+    hits.sort_unstable_by(|((a_rank, a_value, a_icao), _), ((b_rank, b_value, b_icao), _)| {
+        (a_rank, a_value.len(), a_value.as_bytes(), a_icao).cmp(&(b_rank, b_value.len(), b_value.as_bytes(), b_icao))
+    });
+    hits.truncate(limit);
+    hits.into_iter().map(|h| h.1).collect()
+}
+
 /// A parked aircraft is where it stopped, as of when it was last heard. Any other is at its
 /// served fix, or where a stay put back after a restart stood. `None` without a position.
 fn search_row<'a>(
@@ -1296,6 +1343,11 @@ fn search_row<'a>(
 /// A parked surface vehicle or fixed transmitter is matched only when `vehicles` is true.
 /// `total` counts every match, `results` holds the first `limit`. `airlines` counts, for each
 /// airline the query names, its live aircraft and those that send an alphanumeric callsign.
+///
+/// `estimated` lists apart, as an area reply does, the matching aircraft that went silent at
+/// cruise, at most `limit`. None is a row of `results` or counted in `total`, so a client that
+/// does not know the list shows none of them as heard. For its first 30 minutes of silence such
+/// an aircraft is still held, and is also the `quiet` row of `results` it was before.
 pub fn search(t: &Tracker, query: &Query, limit: usize, vehicles: bool, now_ms: i64) -> Value {
     struct Hit<'a> {
         rank: (search::Tier, bool, search::Field),
@@ -1360,6 +1412,7 @@ pub fn search(t: &Tracker, query: &Query, limit: usize, vehicles: bool, now_ms: 
         "airlines": airlines,
         "total": total,
         "results": hits.into_iter().map(|h| h.row).collect::<Vec<_>>(),
+        "estimated": search_estimated(t, query, limit, now_ms),
     })
 }
 
@@ -2471,7 +2524,7 @@ mod tests {
         let (t, now) = london();
         let body = found(&t, "fr 922", 10, now);
         let keys: Vec<&str> = body.as_object().unwrap().keys().map(String::as_str).collect();
-        assert_eq!(keys, ["now_ms", "q", "tried", "airlines", "total", "results"]);
+        assert_eq!(keys, ["now_ms", "q", "tried", "airlines", "total", "results", "estimated"]);
         assert_eq!((body["q"].as_str(), body["tried"].clone()), (Some("FR922"), json!(["FR922", "RYR922"])));
         assert_eq!(
             body["airlines"],
@@ -3828,8 +3881,35 @@ mod estimated {
         assert_eq!(point["estimated"], json!([row]));
         assert_eq!(v2_point(&sim.t, 48.39, -65.72, 250.0, false, now)["estimated"], json!([]));
         // The lookups by address, callsign and registration answer for aircraft that are heard.
-        assert_eq!(v2_hex(&sim.t, &[icao], now)["total"], 0);
+        // The one by address lists the estimate apart, as the area replies do.
+        let hex = v2_hex(&sim.t, &[icao, Icao(0x4ca6fb)], now);
+        assert_eq!((hex["total"].as_u64(), &hex["ac"], &hex["estimated"]), (Some(0), &json!([]), &json!([row])));
         assert_eq!(v2_callsign(&sim.t, "BAW176A", now)["total"], 0);
+        // Search finds it by callsign, flight number and address, apart from what is heard.
+        let find = |q: &str| search(&sim.t, &Query::parse(q).unwrap(), 8, false, now);
+        for (q, how, field, via) in [
+            ("baw176a", "exact", "callsign", None),
+            ("BAW17", "prefix", "callsign", None),
+            ("ba 176a", "exact", "callsign", Some("BA")),
+            ("400773", "exact", "icao", None),
+        ] {
+            let body = find(q);
+            assert_eq!((body["total"].as_u64(), &body["results"]), (Some(0), &json!([])), "{q}");
+            let hits = body["estimated"].as_array().unwrap();
+            assert_eq!(hits.len(), 1, "{q}");
+            let hit = hits[0].as_object().unwrap();
+            assert_eq!(
+                (hit["match"].as_str(), hit["field"].as_str(), hit.get("via").and_then(Value::as_str)),
+                (Some(how), Some(field), via),
+                "{q}"
+            );
+            // But for how it matched, the row is the one every other route gives.
+            let mut plain = hit.clone();
+            plain.retain(|k, _| !["match", "field", "via"].contains(&k.as_str()));
+            assert_eq!(&Value::Object(plain), row, "{q}");
+        }
+        assert_eq!(find("RYR922")["estimated"], json!([]));
+        assert_eq!(search(&sim.t, &Query::parse("BAW176A").unwrap(), 0, false, now)["estimated"], json!([]));
         let one = one(&sim.t, icao, &[], now).unwrap();
         assert_eq!((&one["live"], &one["last"], &one["estimated"]), (&Value::Null, &Value::Null, row));
 
@@ -3960,6 +4040,10 @@ mod contract {
         over.silence(last + MIN, last + 72 * MIN);
         fixture("v2_point_estimated", &v2_point(&over.t, 54.0, -43.5, 250.0, false, last + 72 * MIN));
         fixture("v1_aircraft_estimated", &aircraft(&over.t, &[WORLD], last + 72 * MIN));
+        // The same aircraft looked up by its address, and searched for by its flight number.
+        fixture("v2_hex_estimated", &v2_hex(&over.t, &[Icao(crate::flight::tests::BAW176A.0)], last + 72 * MIN));
+        let ba176a = Query::parse("ba 176a").unwrap();
+        fixture("v1_search_estimated", &search(&over.t, &ba176a, 8, false, last + 72 * MIN));
         // Parked at the stand after 3 minutes of silence.
         sim.feed(fix(now, BARCELONA, None, 0.0));
         sim.silence(now, now + 5 * MIN);

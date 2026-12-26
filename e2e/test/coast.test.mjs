@@ -45,6 +45,8 @@ async function run(from, to) {
 
 const lastFix = T0 + SILENT_FROM * MIN + 600;
 const world = () => backend.get('/v1/aircraft');
+/** An estimated row without what moves on between two requests: the place, its radius and the way left. */
+const steady = ({ lat, lon, err_m, distance_remaining_km, ...rest }) => rest;
 const leg = async () => (await backend.get(`/v1/aircraft/${HEX}/flights`)).flights[0];
 
 describe('a flight that goes silent at cruise is estimated, and labelled as that', () => {
@@ -83,7 +85,15 @@ describe('a flight that goes silent at cruise is estimated, and labelled as that
     assert.deepEqual((await backend.get('/v2/point/51.47/-0.45/250')).estimated, [], 'not where it was heard');
     const stats = await backend.get('/v1/stats');
     assert.deepEqual([stats.live, stats.airborne, stats.estimated], [0, 0, 1]);
-    assert.equal((await backend.get(`/v2/hex/${HEX}`)).total, 0);
+    // Looked up by its address and searched for by its flight number, it is found as estimated and as nothing else.
+    const hex = await backend.get(`/v2/hex/${HEX}`);
+    sameShape(hex, fixture('v2_hex_estimated'), 'a lookup of an estimated aircraft');
+    assert.deepEqual([hex.total, hex.ac, hex.estimated.map(steady)], [0, [], [steady(row)]]);
+    const found = await backend.get('/v1/search?q=ba+117&limit=8');
+    sameShape(found, fixture('v1_search_estimated'), 'a search that finds an estimated aircraft');
+    assert.deepEqual(found.estimated.map(steady), [{ ...steady(row), match: 'exact', field: 'callsign', via: 'BA' }]);
+    // Silent for 12 minutes, the aircraft is still held: the quiet row an older client reads, at its last fix.
+    assert.deepEqual(found.results.map((r) => [r.icao, r.state, r.fix_ms]), [[HEX, 'quiet', lastFix]]);
   });
 
   it('goes on being estimated after the leg is lost, and writes nothing for it', async () => {
@@ -100,6 +110,12 @@ describe('a flight that goes silent at cruise is estimated, and labelled as that
     const { segments } = await backend.get(`/v1/aircraft/${HEX}/history?from=${T0}&to=${nowMs}`);
     assert.equal(Math.max(...segments.flatMap((s) => s.points.map((p) => p[0]))), lastFix);
     assert.deepEqual(await leg(), lost);
+    // The aircraft itself is dropped by now: search still finds the flight, by callsign and by registration.
+    for (const q of ['BAW117', 'g-viiv', HEX]) {
+      const found = await backend.get(`/v1/search?q=${q}`);
+      assert.deepEqual([found.total, found.results, found.estimated.map((r) => [r.icao, r.estimated])], [0, [], [[HEX, true]]], q);
+    }
+    assert.deepEqual((await backend.get(`/v2/hex/${HEX}`)).estimated.map((r) => r.icao), [HEX]);
     const board = await backend.get('/v1/airports/JFK/board');
     assert.deepEqual([board.counts.arrivals, board.counts.inbound], [0, 0]);
     // Each tick writes adsb.fi's own counters, three rows, and nothing for the aircraft.
@@ -112,6 +128,9 @@ describe('a flight that goes silent at cruise is estimated, and labelled as that
     await run(HEARD_AGAIN, HEARD_AGAIN + 2);
     const body = await world();
     assert.deepEqual([body.count, body.estimated], [1, []]);
+    const found = await backend.get('/v1/search?q=BAW117');
+    assert.deepEqual([found.results.map((r) => r.state), found.estimated], [['live'], []]);
+    assert.deepEqual((await backend.get(`/v2/hex/${HEX}`)).estimated, []);
     const now = await leg();
     assert.deepEqual([now.status, now.first_seen_ms, now.predicted.destination.icao], ['airborne', T0 + (OFF - 1) * MIN + 600, 'KJFK']);
   });

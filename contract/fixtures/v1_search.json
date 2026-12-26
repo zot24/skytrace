@@ -53,5 +53,6 @@
       "match": "exact",
       "field": "callsign"
     }
-  ]
+  ],
+  "estimated": []
 }
