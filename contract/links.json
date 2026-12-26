@@ -1,0 +1,33 @@
+{
+  "host": "skytrace.skylog.lat",
+  "shared": [
+    { "hex": "4ca7b5", "lat": 51.23456, "lon": -0.12344, "zoom": 7, "hash": "#7.00/51.2346/-0.1234/ac/4ca7b5" },
+    { "hex": "3420cc", "lat": 41.2971, "lon": 2.0785, "zoom": 11, "hash": "#11.00/41.2971/2.0785/ac/3420cc" },
+    { "hex": "~2a91c3", "lat": -33.94611, "lon": 151.17722, "zoom": 7, "hash": "#7.00/-33.9461/151.1772/ac/~2a91c3" },
+    { "hex": "7c6b2d", "lat": 0.00002, "lon": -179.99996, "zoom": 11, "hash": "#11.00/0.0000/-180.0000/ac/7c6b2d" }
+  ],
+  "opens": [
+    { "hash": "#7.00/51.2346/-0.1234/ac/4ca7b5", "link": { "zoom": 7, "lat": 51.2346, "lon": -0.1234, "aircraft": "4ca7b5" } },
+    { "hash": "#11.00/0.0000/-180.0000/ac/7c6b2d", "link": { "zoom": 11, "lat": 0, "lon": -180, "aircraft": "7c6b2d" } },
+    { "hash": "#/ac/3420CC", "link": { "aircraft": "3420cc" } },
+    { "hash": "#ac/~2a91c3", "link": { "aircraft": "~2a91c3" } },
+    { "hash": "#5.20/46.5000/1.0000/flight/4CA6FB-1800000000000", "link": { "zoom": 5.2, "lat": 46.5, "lon": 1, "flight": "4ca6fb-1800000000000" } },
+    { "hash": "#/flight/~2a91c3-1800000000000", "link": { "flight": "~2a91c3-1800000000000" } },
+    { "hash": "#9.00/51.5000/-0.6000/apt/egll", "link": { "zoom": 9, "lat": 51.5, "lon": -0.6, "airport": "EGLL" } },
+    { "hash": "#/apt/LGW", "link": { "airport": "LGW" } },
+    { "hash": "#/apt/US-0571", "link": { "airport": "US-0571" } },
+    { "hash": "#11.00/41.3000/2.0800/cs/ba117", "link": { "zoom": 11, "lat": 41.3, "lon": 2.08, "callsign": "BA117" } },
+    { "hash": "#4.20/47.0000/8.0000/stats", "link": { "zoom": 4.2, "lat": 47, "lon": 8, "view": "stats" } },
+    { "hash": "#/alerts", "link": { "view": "alerts" } },
+    { "hash": "#4.20/47.0000/8.0000", "link": { "zoom": 4.2, "lat": 47, "lon": 8 } },
+    { "hash": "#99.00/200.0000/300.0000/ac/4ca7b5", "link": {} },
+    { "hash": "#7.00/51.2346/ac/4ca7b5", "link": {} },
+    { "hash": "#/ac/xyz123", "link": {} },
+    { "hash": "#/ac/4ca7b5a", "link": {} },
+    { "hash": "#/flight/4ca6fb", "link": {} },
+    { "hash": "#/flight/4ca6fb-1234567890123456", "link": {} },
+    { "hash": "#/apt/E", "link": {} },
+    { "hash": "#/settings/x", "link": {} },
+    { "hash": "#", "link": {} }
+  ]
+}

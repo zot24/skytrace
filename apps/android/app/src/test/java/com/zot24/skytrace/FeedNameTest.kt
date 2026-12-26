@@ -21,4 +21,21 @@ class FeedNameTest {
         assertEquals(true, feedLicences("skytrace").contains("FlyItalyADSB (CC BY-SA 4.0)"))
         assertEquals("ADS-B: © adsb.lol contributors (ODbL)", feedLicences("adsb.lol · stale"))
     }
+
+    @Test
+    fun theCreditsLinkEveryFeedAndTheLicenceItsDataIsUnder() {
+        val backend = feedLinks("skytrace · stale").map { it.url }
+        assertEquals(
+            listOf(
+                "https://adsb.fi",
+                "https://adsb.lol",
+                "https://opendatacommons.org/licenses/odbl/1-0/",
+                "https://flyitalyadsb.com",
+                "https://creativecommons.org/licenses/by-sa/4.0/",
+                "https://opensky-network.org",
+            ),
+            backend,
+        )
+        assertEquals(listOf("https://adsb.lol", "https://opendatacommons.org/licenses/odbl/1-0/"), feedLinks("adsb.lol").map { it.url })
+    }
 }

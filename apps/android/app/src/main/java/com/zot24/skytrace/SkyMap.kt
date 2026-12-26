@@ -35,9 +35,13 @@ import org.maplibre.android.style.layers.CircleLayer
 import org.maplibre.android.style.layers.LineLayer
 import org.maplibre.android.style.layers.Property
 import org.maplibre.android.style.layers.PropertyFactory
+import org.maplibre.android.style.layers.RasterLayer
 import org.maplibre.android.style.layers.SymbolLayer
 import org.maplibre.android.style.sources.GeoJsonSource
+import org.maplibre.android.style.sources.RasterSource
+import org.maplibre.android.style.sources.TileSet
 import java.util.Locale
+import kotlin.math.pow
 
 private const val EMPTY = """{"type":"FeatureCollection","features":[]}"""
 private const val FPS_TAG = "skytrace-fps"
@@ -136,9 +140,18 @@ fun SkyMap(
     }
 
     LaunchedEffect(mapView) {
+        snapshotFlow { vm.myFix }.collect { fix -> holder.style?.let { showMe(it, fix) } }
+    }
+
+    LaunchedEffect(mapView) {
+        snapshotFlow { vm.radarFrame }.collect { frame -> holder.style?.let { showRadar(it, holder, frame) } }
+    }
+
+    LaunchedEffect(mapView) {
         snapshotFlow { vm.selected to vm.detailExpanded }.collect { (hex, _) ->
             val map = holder.map
-            if (hex != null && map != null && vm.followHex == null) fitPlaneAndTrail(map, vm, hex, 48 * context.resources.displayMetrics.density)
+            // A replay has moved the camera to its own track, which the live aircraft may be far from.
+            if (hex != null && map != null && vm.followHex == null && vm.replay == null) fitPlaneAndTrail(map, vm, hex, 48 * context.resources.displayMetrics.density)
         }
     }
 
@@ -163,6 +176,7 @@ fun SkyMap(
                 holder.map = map
                 padTo(map, vm.mapInsets)
                 map.addOnCameraMoveStartedListener { reason ->
+                    vm.cameraMoving(byUser = reason == MapLibreMap.OnCameraMoveStartedListener.REASON_API_GESTURE)
                     if (reason == MapLibreMap.OnCameraMoveStartedListener.REASON_API_GESTURE) {
                         holder.userMoved = true
                         vm.stopFollow()
@@ -177,6 +191,12 @@ fun SkyMap(
                     if (!holder.appliedOpening) return@addOnCameraIdleListener
                     if (holder.loadedStyle == MapStyle.SATELLITE) SatellitePrefetch.maybePrefetch(mapView.context, map)
                     val target = map.cameraPosition.target ?: return@addOnCameraIdleListener
+                    val bounds = map.projection.visibleRegion.latLngBounds
+                    vm.cameraIdle(
+                        ViewBox(bounds.latitudeSouth, bounds.latitudeNorth, bounds.longitudeWest, bounds.longitudeEast),
+                        target.latitude,
+                        target.longitude,
+                    )
                     vm.rememberView(
                         target.latitude,
                         target.longitude,
@@ -209,6 +229,8 @@ fun SkyMap(
                 val trailJson = StringBuilder(4 * 1024)
                 val routeJson = StringBuilder(4 * 1024)
                 val gapJson = StringBuilder(1024)
+                val parkedJson = StringBuilder(1024)
+                val labelMetrics = LabelMetrics.forDensity(mapView.resources.displayMetrics.density)
                 holder.onStyleReady = {
                     if (holder.loadedStyle == MapStyle.SATELLITE) SatellitePrefetch.maybePrefetch(mapView.context, map)
                     if (holder.callback == null) {
@@ -255,18 +277,28 @@ fun SkyMap(
                             val held = HashSet<String>(2)
                             selected?.let { held += it }
                             vm.followHex?.let { held += it }
+                            // The replayed aircraft is pinned like the open one, so no type filter hides it.
+                            if (vm.replay != null) held += GHOST_HEX
                             val pins = HashSet<String>(favourites.size + held.size)
                             pins.addAll(favourites)
                             pins.addAll(held)
                             // Chip and type-search changes have to rebuild the source even when nothing has moved.
-                            val signature = trailSignature(picture.trails) * 31 +
+                            val baseSignature = trailSignature(picture.trails) * 31 +
                                 routeSignature(picture.route) +
                                 routeSignature(picture.gaps) * 17 +
                                 picture.trackStamp +
                                 pins.hashCode() +
                                 vm.typeChips.value.hashCode() +
-                                (vm.typeFocusLabel?.hashCode() ?: 0)
+                                (vm.typeFocusLabel?.hashCode() ?: 0) +
+                                picture.parked.hashCode() * 13
                             projectPlanes(map, picture.planes, holder)
+                            val labels = if (zoom >= LABEL_ZOOM && vm.labelsOn.value) {
+                                placeLabels(labelSpots(picture.planes, holder.sx, holder.sy, selected, pins), labelMetrics)
+                            } else {
+                                emptySet()
+                            }
+                            // A label that comes or goes redraws the source even when no aircraft moved a pixel.
+                            val signature = baseSignature * 31 + labels.hashCode()
                             if (holder.drawn.unchanged(picture.planes, holder.sx, holder.sy, selected, signature)) {
                                 val maintained = SystemClock.elapsedRealtime()
                                 if (maintained - holder.lastMaintainMs >= 1_000L) {
@@ -282,12 +314,18 @@ fun SkyMap(
                             try {
                                 geoExecutor.execute {
                                     val built = try {
-                                        appendPlaneJson(planeJson, picture.planes, selected, held, favourites)
+                                        appendPlaneJson(planeJson, picture.planes, selected, held, favourites, labels)
                                         val planeBody = planeJson.toString()
                                         appendTrailJson(trailJson, picture.trails)
                                         appendRouteJson(routeJson, picture.route)
                                         appendRouteJson(gapJson, picture.gaps)
-                                        FrameJson(planeBody, trailJson.toString(), routeJson.toString(), gapJson.toString())
+                                        val parkedBody = if (picture.parked == holder.parkedSent) {
+                                            null
+                                        } else {
+                                            appendParkedJson(parkedJson, picture.parked)
+                                            parkedJson.toString()
+                                        }
+                                        FrameJson(planeBody, trailJson.toString(), routeJson.toString(), gapJson.toString(), parkedBody)
                                     } catch (error: Exception) {
                                         Log.e("skytrace-geo", "plane frame failed", error)
                                         null
@@ -297,6 +335,10 @@ fun SkyMap(
                                             if (holder.alive && built != null) {
                                                 // GeoJsonSource.setGeoJson requires the UI thread. The string was built on skytrace-geo.
                                                 holder.planesSource?.setGeoJson(built.planes)
+                                                if (built.parked != null) {
+                                                    holder.parkedSource?.setGeoJson(built.parked)
+                                                    holder.parkedSent = picture.parked
+                                                }
                                                 if (picture.trails.isNotEmpty() || !holder.trailClear) {
                                                     holder.trailSource?.setGeoJson(built.trail)
                                                     holder.trailClear = picture.trails.isEmpty()
@@ -370,13 +412,30 @@ fun SkyMap(
                         val screen = map.projection.toScreenLocation(LatLng(latitude, longitude))
                         rendered.add(PlaneHit(hex, screen.x, screen.y))
                     }
-                    val hits = planesInHitBox(tapX, tapY, half, rendered, queried)
-                    if (hits.isNotEmpty()) {
-                        vm.onPlaneHit(hits.map { it.hex }, System.currentTimeMillis())
-                    } else {
-                        val airport = map.queryRenderedFeatures(box, "airports-large", "airports-medium")
-                            .firstNotNullOfOrNull { it.getStringProperty("icao")?.takeIf { icao -> icao.isNotEmpty() } }
-                        if (airport != null) vm.openAirport(airport)
+                    val hits = planesInHitBox(tapX, tapY, half, HIT_ON_ICON_DP * mapView.resources.displayMetrics.density, rendered, queried)
+                    // An airport's dot and a parked marker's badge are targets too, and the nearest to the finger wins.
+                    val marks = ArrayList<TapMark>(4)
+                    for (feature in map.queryRenderedFeatures(box, "airports-large", "airports-medium")) {
+                        val icao = feature.getStringProperty("icao")?.takeIf { it.isNotEmpty() } ?: continue
+                        val at = feature.geometry() as? Point ?: continue
+                        val screen = map.projection.toScreenLocation(LatLng(at.latitude(), at.longitude()))
+                        marks.add(TapMark(screen.x, screen.y, icao, at.latitude(), at.longitude(), airport = true))
+                    }
+                    val badge = PARKED_BADGE_DP * mapView.resources.displayMetrics.density
+                    for (feature in map.queryRenderedFeatures(box, PARKED_GROUPS_ID, PARKED_SINGLES_ID)) {
+                        val at = feature.geometry() as? Point ?: continue
+                        val screen = map.projection.toScreenLocation(LatLng(at.latitude(), at.longitude()))
+                        // Several aircraft are a badge beside the place, one is a dot on it: see addParkedLayers.
+                        val shift = if ((feature.getNumberProperty("n")?.toInt() ?: 1) > 1) badge else 0f
+                        marks.add(TapMark(screen.x + shift, screen.y - shift, feature.getStringProperty("icao").orEmpty(), at.latitude(), at.longitude(), airport = false))
+                    }
+                    when (val pick = pickTap(tapX, tapY, hits, marks)) {
+                        is TapPick.Aircraft -> vm.onPlaneHit(pick.hexes, System.currentTimeMillis())
+                        is TapPick.Mark -> {
+                            val mark = pick.mark
+                            if (mark.airport) vm.openAirport(mark.icao) else vm.openParked(mark.lat, mark.lon, mark.icao)
+                        }
+                        TapPick.Nothing -> Unit
                     }
                     onUserGestureState.value.invoke()
                     true
@@ -411,7 +470,7 @@ private fun fitPlaneAndTrail(map: MapLibreMap, vm: SkyViewModel, hex: String, ma
 }
 
 /** GeoJSON bodies built on skytrace-geo for one frame. */
-private class FrameJson(val planes: String, val trail: String, val route: String, val gaps: String)
+private class FrameJson(val planes: String, val trail: String, val route: String, val gaps: String, val parked: String?)
 
 private class MapHolder {
     var map: MapLibreMap? = null
@@ -420,6 +479,11 @@ private class MapHolder {
     var trailSource: GeoJsonSource? = null
     var routeSource: GeoJsonSource? = null
     var gapSource: GeoJsonSource? = null
+    var parkedSource: GeoJsonSource? = null
+    /** The markers last sent to [parkedSource], so an unchanged apron is not sent again. */
+    var parkedSent: List<ParkedMarker>? = null
+    /** The radar source and layer on the loaded style, named after their frame. Null when none is drawn. */
+    var radarId: String? = null
     var loadedStyle: MapStyle? = null
     var wantedStyle: MapStyle = MapStyle.DARK
     var onStyleReady: (() -> Unit)? = null
@@ -499,11 +563,16 @@ private fun applyStyle(map: MapLibreMap, holder: MapHolder, vm: SkyViewModel, ma
         if (holder.loadedStyle != wanted || !holder.alive) return@setStyle
         if (wanted == MapStyle.TERRAIN) addTerrain(style)
         vm.planeSymbols = install(style, vm.airports, mapView.context)
+        holder.radarId = null
+        showRadar(style, holder, vm.radarFrame)
+        showMe(style, vm.myFix)
         holder.airportsSent = vm.airports.isNotEmpty()
         holder.planesSource = style.getSourceAs("planes")
         holder.trailSource = style.getSourceAs("trail")
         holder.routeSource = style.getSourceAs("route")
         holder.gapSource = style.getSourceAs("trail-gap")
+        holder.parkedSource = style.getSourceAs("parked")
+        holder.parkedSent = null
         holder.trailClear = false
         holder.routeClear = false
         holder.gapClear = false
@@ -589,7 +658,9 @@ private fun install(style: Style, airports: List<Airport>, context: Context): Pl
     style.addSource(GeoJsonSource("route", EMPTY))
     style.addSource(GeoJsonSource("trail-gap", EMPTY))
     style.addSource(GeoJsonSource("trail", EMPTY))
+    style.addSource(GeoJsonSource("me", EMPTY))
     style.addSource(GeoJsonSource("planes", EMPTY))
+    style.addSource(GeoJsonSource("parked", EMPTY))
 
     val large = CircleLayer("airports-large", "airports").withFilter(
         Expression.eq(Expression.get("k"), Expression.literal("L")),
@@ -672,6 +743,9 @@ private fun install(style: Style, airports: List<Airport>, context: Context): Pl
             Expression.switchCase(
                 Expression.eq(Expression.get("sel"), true),
                 Expression.color(SELECTED_AMBER),
+                // A parked aircraft is part of the airport, not of the traffic: muted, and smaller below.
+                Expression.eq(Expression.get("pk"), true),
+                Expression.color(PARKED_GREY),
                 altitudeColor(),
             ),
         ),
@@ -743,9 +817,94 @@ private fun install(style: Style, airports: List<Airport>, context: Context): Pl
         PropertyFactory.textOptional(true),
     )
     groundLabels.minZoom = GROUND_ZOOM.toFloat()
+    // Airborne callsigns. [placeLabels] picks which, so the selected aircraft and favourites win a crowded spot and no
+    // label lands on another aircraft; the map's own collision check stays on behind it.
+    val airLabels = SymbolLayer("air-labels", "planes").withFilter(Expression.eq(Expression.get("lbl"), true)).withProperties(
+        PropertyFactory.textField(Expression.get("cs")),
+        PropertyFactory.textFont(arrayOf("Noto Sans Regular")),
+        PropertyFactory.textSize(10f),
+        PropertyFactory.textColor("#E8ECF2"),
+        PropertyFactory.textHaloColor("rgba(4,6,10,0.9)"),
+        PropertyFactory.textHaloWidth(1.4f),
+        PropertyFactory.textAnchor(Property.TEXT_ANCHOR_TOP),
+        PropertyFactory.textOffset(arrayOf(0f, 1.2f)),
+        PropertyFactory.textAllowOverlap(false),
+        PropertyFactory.textOptional(true),
+    )
+    airLabels.minZoom = LABEL_ZOOM.toFloat()
+    // The phone's position under the aircraft: a blue dot in a white ring, in a halo as wide as the fix is uncertain.
+    style.addLayer(
+        CircleLayer(ME_HALO_ID, "me").withProperties(
+            PropertyFactory.circleColor(ME_BLUE),
+            PropertyFactory.circleOpacity(0.14f),
+            PropertyFactory.circleStrokeColor(ME_BLUE),
+            PropertyFactory.circleStrokeOpacity(0.45f),
+            PropertyFactory.circleStrokeWidth(1f),
+            PropertyFactory.circlePitchAlignment(Property.CIRCLE_PITCH_ALIGNMENT_MAP),
+        ),
+    )
+    style.addLayer(
+        CircleLayer("me-dot", "me").withProperties(
+            PropertyFactory.circleColor(ME_BLUE),
+            PropertyFactory.circleRadius(6f),
+            PropertyFactory.circleStrokeColor("#FFFFFF"),
+            PropertyFactory.circleStrokeWidth(2f),
+        ),
+    )
+    addParkedLayers(style)
     style.addLayer(planes)
     style.addLayer(groundLabels)
+    style.addLayer(airLabels)
     return PlaneSymbols(planes)
+}
+
+/**
+ * Draws [frame] as a raster layer over the base map and under the airports, trails and aircraft, or clears it.
+ * Each frame gets its own source, since a source's tiles cannot be changed in place.
+ */
+private fun showRadar(style: Style, holder: MapHolder, frame: RadarFrame?) {
+    val wanted = frame?.let { "radar-${it.timeS}" }
+    if (wanted == holder.radarId) return
+    holder.radarId?.let { old ->
+        style.removeLayer(old)
+        style.removeSource(old)
+    }
+    holder.radarId = null
+    if (frame == null || wanted == null) return
+    val tiles = TileSet("2.2.0", frame.tiles)
+    tiles.minZoom = 0f
+    tiles.maxZoom = RADAR_MAX_ZOOM.toFloat()
+    style.addSource(RasterSource(wanted, tiles, 256))
+    val layer = RasterLayer(wanted, wanted).withProperties(PropertyFactory.rasterOpacity(RADAR_OPACITY))
+    if (style.getLayer("airports-large") != null) style.addLayerBelow(layer, "airports-large") else style.addLayer(layer)
+    holder.radarId = wanted
+}
+
+private const val ME_HALO_ID = "me-halo"
+private const val ME_BLUE = "#4C8DF6"
+
+/** Draws [fix] on [style], or clears it. The halo's radius follows the zoom, so it covers the same ground. */
+private fun showMe(style: Style, fix: DeviceFix?) {
+    val source = style.getSourceAs<GeoJsonSource>("me") ?: return
+    if (fix == null) {
+        source.setGeoJson(EMPTY)
+        return
+    }
+    source.setGeoJson(
+        "{\"type\":\"FeatureCollection\",\"features\":[{\"type\":\"Feature\",\"properties\":{}," +
+            "\"geometry\":{\"type\":\"Point\",\"coordinates\":[${fix.lon},${fix.lat}]}}]}",
+    )
+    val r0 = haloRadiusAtZoom0(fix.accuracyM, fix.lat)
+    style.getLayerAs<CircleLayer>(ME_HALO_ID)?.setProperties(
+        PropertyFactory.circleRadius(
+            Expression.interpolate(
+                Expression.exponential(2),
+                Expression.zoom(),
+                Expression.stop(0, r0),
+                Expression.stop(22, r0 * 2.0.pow(22)),
+            ),
+        ),
+    )
 }
 
 class PlaneSymbols(private val layer: SymbolLayer) {
@@ -776,6 +935,61 @@ private fun altitudeColor(): Expression = Expression.interpolate(
 )
 
 private const val SELECTED_AMBER = 0xFFFFB020.toInt()
+private const val PARKED_GREY = 0xFF7F9A8B.toInt()
+/** A parked icon against a flying one of the same type. */
+private const val PARKED_ICON_SCALE = 0.7
+const val PARKED_GROUPS_ID = "parked-groups"
+const val PARKED_SINGLES_ID = "parked-singles"
+
+/**
+ * The markers of [collapseParked], under the aircraft. One parked aircraft is a dim dot where it stands. Several are
+ * a small dark badge with their count, set up and to the right so it sits beside the airport's own dot and not on it.
+ * Both are quieter than any aircraft icon.
+ */
+private fun addParkedLayers(style: Style) {
+    val several = Expression.gt(Expression.get("n"), Expression.literal(1))
+    style.addLayer(
+        CircleLayer(PARKED_SINGLES_ID, "parked").withFilter(Expression.not(several)).withProperties(
+            PropertyFactory.circleColor(PARKED_GREY),
+            PropertyFactory.circleOpacity(0.7f),
+            PropertyFactory.circleRadius(2.2f),
+            PropertyFactory.circleStrokeWidth(0.6f),
+            PropertyFactory.circleStrokeColor("rgba(4,6,10,0.8)"),
+        ),
+    )
+    val badge = arrayOf(PARKED_BADGE_DP, -PARKED_BADGE_DP)
+    style.addLayer(
+        CircleLayer(PARKED_GROUPS_ID, "parked").withFilter(several).withProperties(
+            PropertyFactory.circleColor("#0E141B"),
+            PropertyFactory.circleOpacity(0.9f),
+            PropertyFactory.circleStrokeColor(PARKED_GREY),
+            PropertyFactory.circleStrokeOpacity(0.8f),
+            PropertyFactory.circleStrokeWidth(1f),
+            PropertyFactory.circleTranslate(badge),
+            PropertyFactory.circleRadius(
+                Expression.step(
+                    Expression.zoom(),
+                    Expression.literal(3f),
+                    Expression.stop(
+                        PARKED_COUNT_ZOOM,
+                        Expression.step(Expression.get("n"), Expression.literal(7f), Expression.stop(10, 8.5f), Expression.stop(100, 10.5f)),
+                    ),
+                ),
+            ),
+        ),
+    )
+    val counts = SymbolLayer("parked-counts", "parked").withFilter(several).withProperties(
+        PropertyFactory.textField(Expression.toString(Expression.get("n"))),
+        PropertyFactory.textFont(arrayOf("Noto Sans Regular")),
+        PropertyFactory.textSize(9.5f),
+        PropertyFactory.textColor("#B4CCBE"),
+        PropertyFactory.textTranslate(badge),
+        PropertyFactory.textAllowOverlap(true),
+        PropertyFactory.textIgnorePlacement(true),
+    )
+    counts.minZoom = PARKED_COUNT_ZOOM.toFloat()
+    style.addLayer(counts)
+}
 private val iconCache = java.util.concurrent.ConcurrentHashMap<Silhouette, android.graphics.Bitmap>()
 
 /** Builds the icon SDFs off the main thread, so the first style load only has to add them. */
@@ -785,7 +999,12 @@ private fun warmIcons(context: Context) {
 }
 
 private fun scaledStop(zoom: Double, size: Double): Expression.Stop {
-    return Expression.stop(zoom, Expression.product(Expression.literal(size), iconScaleExpression()))
+    val parked = Expression.switchCase(
+        Expression.all(Expression.eq(Expression.get("pk"), true), Expression.neq(Expression.get("sel"), true)),
+        Expression.literal(PARKED_ICON_SCALE),
+        Expression.literal(1.0),
+    )
+    return Expression.stop(zoom, Expression.product(Expression.literal(size), iconScaleExpression(), parked))
 }
 
 private fun airportsJson(airports: List<Airport>): String {

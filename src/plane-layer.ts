@@ -1,86 +1,110 @@
 import type { CustomLayerInterface, CustomRenderMethodInput, Map as MapLibreMap } from 'maplibre-gl';
-import { positionAt, type Craft } from './traffic';
-
-const MESH = new Float32Array([
-  0, -13, -3.5, -2, 3.5, -2,
-  -3.5, -2, -11, 1, -3, 3,
-  3.5, -2, 3, 3, 11, 1,
-  -3.5, -2, -3, 3, 3, 3,
-  -3.5, -2, 3, 3, 3.5, -2,
-  -3, 3, -5, 10, 0, 6,
-  3, 3, 0, 6, 5, 10,
-  -3, 3, 0, 6, 3, 3,
-]);
+import { altitudeRgb } from './altitude.ts';
+import { cellFor, declutter } from './declutter.ts';
+import { mercY } from './geo.ts';
+import { kindScale } from './kinds.ts';
+import { SHAPES, shapeTriangles, type Shape } from './shapes.ts';
+import { fade, keeps, positionAt, type Craft, type Filters, type Traffic } from './traffic.ts';
 
 const VERT = `#version 300 es
 uniform mat4 u_matrix;
 uniform float u_mpp;
-uniform float u_scale;
+uniform float u_grow;
 in vec2 a_local;
 in vec2 a_merc;
 in float a_heading;
-in float a_sel;
-out float v_sel;
+in float a_scale;
+in vec4 a_color;
+out vec4 v_color;
 void main() {
   float c = cos(a_heading);
   float s = sin(a_heading);
-  vec2 p = a_local * u_scale;
+  vec2 p = a_local * a_scale * u_grow;
   vec2 r = vec2(p.x * c - p.y * s, p.x * s + p.y * c);
   gl_Position = u_matrix * vec4(a_merc + r * u_mpp, 0.0, 1.0);
-  v_sel = a_sel;
+  v_color = a_color;
 }`;
 
 const FRAG = `#version 300 es
 precision highp float;
-in float v_sel;
-uniform vec4 u_color;
-uniform float u_tint;
+in vec4 v_color;
+uniform vec3 u_ink;
+uniform float u_outline;
+uniform float u_shade;
 out vec4 fragColor;
 void main() {
-  vec3 base = mix(vec3(0.93, 0.96, 1.0), vec3(1.0, 0.67, 0.22), v_sel);
-  fragColor = vec4(mix(u_color.rgb, base, u_tint), 1.0);
+  vec3 rgb = mix(v_color.rgb * u_shade, u_ink, u_outline);
+  float a = v_color.a * mix(1.0, 0.9, u_outline);
+  fragColor = vec4(rgb * a, a);
 }`;
 
 const DEG = Math.PI / 180;
+const STRIDE = 8;
+const GROUPS = 3; // parked and dots, live, selected
+/** Below this zoom an airport's aircraft sit on top of each other, so those on the ground are dots. */
+const GROUND_ICONS_FROM = 9.5;
+const DOT = SHAPES.indexOf('dot');
+const RING = SHAPES.indexOf('ring');
+const SHAPE_OF = Object.fromEntries(SHAPES.map((shape, i) => [shape, i])) as Record<Shape, number>;
+const PARKED_RGB: [number, number, number] = [0x93, 0xa0, 0xb2];
+const SELECTED_RGB: [number, number, number] = [0xff, 0xb0, 0x20];
 
+/** One visible aircraft of the last frame, for picking and labels. */
+export type Drawn = { craft: Craft; lat: number; lon: number; icon: boolean };
+
+/** Draws every aircraft as an instanced glyph, moved along its track each frame. */
 export class PlaneLayer implements CustomLayerInterface {
   id = 'planes';
   type = 'custom' as const;
   renderingMode = '2d' as const;
-  crafts: Craft[] = [];
   selected: string | null = null;
+  filters: Filters | null = null;
+  /** False under prefers-reduced-motion: aircraft sit on their fix and the map repaints only on change. */
+  animate = true;
+  /** A light basemap needs darker fills. */
+  shade = 1;
   onFrame: () => void = () => {};
+  drawn: Drawn[] = [];
 
   private map!: MapLibreMap;
   private program: WebGLProgram | null = null;
   private mesh: WebGLBuffer | null = null;
   private instances: WebGLBuffer | null = null;
+  private ranges: { first: number; count: number }[] = [];
   private data = new Float32Array(0);
+  private scratch = new Float32Array(0);
+  private bucket = new Uint16Array(0);
+  private xy = new Float32Array(0);
+  private flags = new Uint8Array(0);
   private capacity = 0;
   private matrix = new Float32Array(16);
-  private locs = {
-    matrix: null as WebGLUniformLocation | null,
-    mpp: null as WebGLUniformLocation | null,
-    scale: null as WebGLUniformLocation | null,
-    color: null as WebGLUniformLocation | null,
-    tint: null as WebGLUniformLocation | null,
-  };
+  private locs: Record<string, WebGLUniformLocation | null> = {};
+  private starts = new Int32Array(GROUPS * SHAPES.length + 1);
+  private wake = 0;
+
+  private traffic: Traffic;
+
+  constructor(traffic: Traffic) {
+    this.traffic = traffic;
+  }
 
   onAdd(map: MapLibreMap, gl: WebGL2RenderingContext) {
     this.map = map;
     const program = link(gl, VERT, FRAG);
     this.program = program;
-    this.locs = {
-      matrix: gl.getUniformLocation(program, 'u_matrix'),
-      mpp: gl.getUniformLocation(program, 'u_mpp'),
-      scale: gl.getUniformLocation(program, 'u_scale'),
-      color: gl.getUniformLocation(program, 'u_color'),
-      tint: gl.getUniformLocation(program, 'u_tint'),
-    };
+    for (const name of ['u_matrix', 'u_mpp', 'u_grow', 'u_ink', 'u_outline', 'u_shade']) this.locs[name] = gl.getUniformLocation(program, name);
+    const verts: number[] = [];
+    this.ranges = SHAPES.map((shape: Shape) => {
+      const tris = shapeTriangles(shape);
+      const first = verts.length / 2;
+      verts.push(...tris);
+      return { first, count: tris.length / 2 };
+    });
     this.mesh = gl.createBuffer();
     gl.bindBuffer(gl.ARRAY_BUFFER, this.mesh);
-    gl.bufferData(gl.ARRAY_BUFFER, MESH, gl.STATIC_DRAW);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(verts), gl.STATIC_DRAW);
     this.instances = gl.createBuffer();
+    this.capacity = 0;
     this.ensure(gl, 1024);
   }
 
@@ -88,6 +112,7 @@ export class PlaneLayer implements CustomLayerInterface {
     if (this.mesh) gl.deleteBuffer(this.mesh);
     if (this.instances) gl.deleteBuffer(this.instances);
     if (this.program) gl.deleteProgram(this.program);
+    this.program = this.mesh = this.instances = null;
   }
 
   render(gl: WebGL2RenderingContext, options: CustomRenderMethodInput) {
@@ -96,9 +121,6 @@ export class PlaneLayer implements CustomLayerInterface {
       // mainMatrix takes 0–1 mercator into clip space. modelViewProjectionMatrix does not.
       const src = (options.defaultProjectionData?.mainMatrix ?? options.modelViewProjectionMatrix) as ArrayLike<number>;
       for (let i = 0; i < 16; i++) this.matrix[i] = src[i] ?? 0;
-      const zoom = this.map.getZoom();
-      const px = Math.max(13, Math.min(28, 10 + zoom * 1.7));
-      const scale = px / 26;
       const vao = gl.getParameter(gl.VERTEX_ARRAY_BINDING) as WebGLVertexArrayObject | null;
       const depthTest = gl.isEnabled(gl.DEPTH_TEST);
       const depthMask = gl.getParameter(gl.DEPTH_WRITEMASK) as boolean;
@@ -111,44 +133,53 @@ export class PlaneLayer implements CustomLayerInterface {
 
       gl.bindVertexArray(null);
       gl.useProgram(this.program);
-      gl.uniformMatrix4fv(this.locs.matrix, false, this.matrix);
-      gl.uniform1f(this.locs.mpp, mercPerCssPixel(this.map));
+      gl.uniformMatrix4fv(this.locs.u_matrix!, false, this.matrix);
+      gl.uniform1f(this.locs.u_mpp!, mercPerCssPixel(this.map));
+      gl.uniform3f(this.locs.u_ink!, 0.03, 0.04, 0.06);
+      gl.uniform1f(this.locs.u_shade!, this.shade);
       gl.bindBuffer(gl.ARRAY_BUFFER, this.mesh);
       gl.enableVertexAttribArray(0);
-      gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
       gl.vertexAttribDivisor(0, 0);
       gl.bindBuffer(gl.ARRAY_BUFFER, this.instances);
-      gl.enableVertexAttribArray(1);
-      gl.vertexAttribPointer(1, 2, gl.FLOAT, false, 16, 0);
-      gl.vertexAttribDivisor(1, 1);
-      gl.enableVertexAttribArray(2);
-      gl.vertexAttribPointer(2, 1, gl.FLOAT, false, 16, 8);
-      gl.vertexAttribDivisor(2, 1);
-      gl.enableVertexAttribArray(3);
-      gl.vertexAttribPointer(3, 1, gl.FLOAT, false, 16, 12);
-      gl.vertexAttribDivisor(3, 1);
+      for (let a = 1; a <= 4; a++) {
+        gl.enableVertexAttribArray(a);
+        gl.vertexAttribDivisor(a, 1);
+      }
       gl.disable(gl.DEPTH_TEST);
       gl.depthMask(false);
       gl.disable(gl.CULL_FACE);
       gl.enable(gl.BLEND);
       gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
 
-      const verts = MESH.length / 2;
-      gl.uniform1f(this.locs.scale, scale * 1.28);
-      gl.uniform4f(this.locs.color, 0.02, 0.03, 0.05, 1);
-      gl.uniform1f(this.locs.tint, 0);
-      gl.drawArraysInstanced(gl.TRIANGLES, 0, verts, count);
+      const bytes = STRIDE * 4;
+      for (let b = 0; b < GROUPS * SHAPES.length; b++) {
+        const first = this.starts[b]!;
+        const n = this.starts[b + 1]! - first;
+        if (n <= 0) continue;
+        const shape = b % SHAPES.length;
+        const range = this.ranges[shape]!;
+        gl.bindBuffer(gl.ARRAY_BUFFER, this.mesh);
+        gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, range.first * 8);
+        gl.bindBuffer(gl.ARRAY_BUFFER, this.instances);
+        const at = first * bytes;
+        gl.vertexAttribPointer(1, 2, gl.FLOAT, false, bytes, at);
+        gl.vertexAttribPointer(2, 1, gl.FLOAT, false, bytes, at + 8);
+        gl.vertexAttribPointer(3, 1, gl.FLOAT, false, bytes, at + 12);
+        gl.vertexAttribPointer(4, 4, gl.FLOAT, false, bytes, at + 16);
+        if (shape !== DOT && shape !== RING) {
+          gl.uniform1f(this.locs.u_grow!, 1.3);
+          gl.uniform1f(this.locs.u_outline!, 1);
+          gl.drawArraysInstanced(gl.TRIANGLES, 0, range.count, n);
+        }
+        gl.uniform1f(this.locs.u_grow!, 1);
+        gl.uniform1f(this.locs.u_outline!, 0);
+        gl.drawArraysInstanced(gl.TRIANGLES, 0, range.count, n);
+      }
 
-      gl.uniform1f(this.locs.scale, scale);
-      gl.uniform1f(this.locs.tint, 1);
-      gl.drawArraysInstanced(gl.TRIANGLES, 0, verts, count);
-
-      gl.vertexAttribDivisor(1, 0);
-      gl.vertexAttribDivisor(2, 0);
-      gl.vertexAttribDivisor(3, 0);
-      gl.disableVertexAttribArray(1);
-      gl.disableVertexAttribArray(2);
-      gl.disableVertexAttribArray(3);
+      for (let a = 1; a <= 4; a++) {
+        gl.vertexAttribDivisor(a, 0);
+        gl.disableVertexAttribArray(a);
+      }
       gl.depthMask(depthMask);
       if (depthTest) gl.enable(gl.DEPTH_TEST);
       if (cull) gl.enable(gl.CULL_FACE);
@@ -157,77 +188,164 @@ export class PlaneLayer implements CustomLayerInterface {
       gl.blendFuncSeparate(blendSrcRgb, blendDstRgb, blendSrcA, blendDstA);
       gl.bindVertexArray(vao);
     }
-    this.map?.triggerRepaint();
+    if (this.animate) this.keepMoving();
     this.onFrame();
+  }
+
+  /**
+   * Zoomed in, aircraft move every frame. Zoomed out they cross a pixel in seconds, so a few frames a
+   * second look the same and leave the processor and the battery alone.
+   */
+  private keepMoving() {
+    const zoom = this.map.getZoom();
+    if (zoom >= 7.5) {
+      this.map.triggerRepaint();
+      return;
+    }
+    if (this.wake) return;
+    this.wake = window.setTimeout(() => {
+      this.wake = 0;
+      this.map?.triggerRepaint();
+    }, zoom >= 5.5 ? 66 : zoom >= 4 ? 200 : 500);
   }
 
   private ensure(gl: WebGL2RenderingContext, count: number) {
     if (count <= this.capacity) return;
     this.capacity = Math.max(count, Math.ceil(this.capacity * 1.5));
-    this.data = new Float32Array(this.capacity * 4);
+    this.data = new Float32Array(this.capacity * STRIDE);
+    this.scratch = new Float32Array(this.capacity * STRIDE);
+    this.bucket = new Uint16Array(this.capacity);
+    this.xy = new Float32Array(this.capacity * 2);
+    this.flags = new Uint8Array(this.capacity);
     gl.bindBuffer(gl.ARRAY_BUFFER, this.instances);
-    gl.bufferData(gl.ARRAY_BUFFER, this.capacity * 16, gl.DYNAMIC_DRAW);
+    gl.bufferData(gl.ARRAY_BUFFER, this.capacity * STRIDE * 4, gl.DYNAMIC_DRAW);
   }
 
+  /** Fills the instance buffer, grouped by draw order and shape. Returns how many instances it holds. */
   private upload(gl: WebGL2RenderingContext): number {
-    const crafts = this.crafts;
-    const total = crafts.length;
-    if (!total || !this.instances) return 0;
-    this.ensure(gl, total);
+    const crafts = this.traffic.list;
+    const drawn: Drawn[] = [];
+    this.drawn = drawn;
+    if (!crafts.length || !this.instances) return 0;
+    this.ensure(gl, crafts.length + 1);
+    const zoom = this.map.getZoom();
     const bounds = this.map.getBounds();
-    const pad = (56 * 360) / (512 * 2 ** this.map.getZoom());
+    const pad = (40 * 360) / (512 * 2 ** zoom);
     const south = bounds.getSouth() - pad;
     const north = bounds.getNorth() + pad;
-    const west = bounds.getWest() - pad;
-    const east = bounds.getEast() + pad;
-    const wraps = bounds.getEast() < bounds.getWest();
-    const selected = this.selected;
-    const now = performance.now();
+    let west = bounds.getWest() - pad;
+    let east = bounds.getEast() + pad;
+    const all = east - west >= 360;
+    west = ((((west + 180) % 360) + 360) % 360) - 180;
+    east = ((((east + 180) % 360) + 360) % 360) - 180;
+    const now = Date.now();
+    const wide = this.traffic.wide;
+    const filters = this.filters;
+    const world = 512 * 2 ** zoom;
+
+    for (const craft of crafts) {
+      const picked = craft.hex === this.selected;
+      if (filters && !picked && !keeps(craft, filters)) continue;
+      const p = positionAt(craft, now, this.animate);
+      if (!picked) {
+        if (p.lat < south || p.lat > north) continue;
+        if (!all && (west <= east ? p.lon < west || p.lon > east : p.lon < west && p.lon > east)) continue;
+      }
+      if (!picked && !craft.parked && fade(now - craft.fixAt, wide) === null) continue;
+      drawn.push({ craft, lat: p.lat, lon: p.lon, icon: true });
+    }
+
+    const cell = cellFor(zoom, drawn.length);
+    if (cell > 0) {
+      for (let i = 0; i < drawn.length; i++) {
+        const d = drawn[i]!;
+        this.xy[i * 2] = ((d.lon + 180) / 360) * world;
+        this.xy[i * 2 + 1] = mercY(d.lat) * world;
+      }
+      declutter(this.xy, drawn.length, cell, this.flags);
+    }
+
+    const base = Math.max(13, Math.min(28, 10 + zoom * 1.7)) / 24;
+    const tmp = this.scratch;
+    const counts = this.starts;
+    counts.fill(0);
+    let n = 0;
+    let ringAt: Drawn | null = null;
+    for (let i = 0; i < drawn.length; i++) {
+      const d = drawn[i]!;
+      const craft = d.craft;
+      const picked = craft.hex === this.selected;
+      let alpha: number;
+      let rgb: [number, number, number];
+      let scale = base * kindScale(craft.kind);
+      let shape = SHAPE_OF[craft.kind];
+      let group = 1;
+      if (craft.parked) {
+        alpha = 0.78;
+        rgb = PARKED_RGB;
+        scale *= 0.8;
+        group = 0;
+      } else {
+        alpha = fade(now - craft.fixAt, wide) ?? 0.3;
+        rgb = altitudeRgb(craft.alt);
+      }
+      if (picked) {
+        rgb = SELECTED_RGB;
+        alpha = Math.max(alpha, 0.55);
+        scale = base * kindScale(craft.kind) * 1.2;
+        group = 2;
+        ringAt = d;
+      } else if ((cell > 0 && this.flags[i] === 0) || (zoom < GROUND_ICONS_FROM && (craft.parked || craft.ground))) {
+        d.icon = false;
+        shape = DOT;
+        scale = base * (craft.parked ? 0.7 : 0.85);
+        alpha *= 0.8;
+        group = 0;
+      }
+      const b = group * SHAPES.length + shape;
+      this.bucket[n] = b;
+      counts[b + 1]!++;
+      const j = n * STRIDE;
+      tmp[j] = (d.lon + 180) / 360;
+      tmp[j + 1] = mercY(d.lat);
+      tmp[j + 2] = craft.track * DEG;
+      tmp[j + 3] = scale;
+      tmp[j + 4] = rgb[0] / 255;
+      tmp[j + 5] = rgb[1] / 255;
+      tmp[j + 6] = rgb[2] / 255;
+      tmp[j + 7] = alpha;
+      n++;
+    }
+    if (ringAt) {
+      const b = 2 * SHAPES.length + RING;
+      this.bucket[n] = b;
+      counts[b + 1]!++;
+      const j = n * STRIDE;
+      tmp[j] = (ringAt.lon + 180) / 360;
+      tmp[j + 1] = mercY(ringAt.lat);
+      tmp[j + 2] = 0;
+      tmp[j + 3] = base;
+      tmp[j + 4] = SELECTED_RGB[0] / 255;
+      tmp[j + 5] = SELECTED_RGB[1] / 255;
+      tmp[j + 6] = SELECTED_RGB[2] / 255;
+      tmp[j + 7] = 0.9;
+      n++;
+    }
+    if (!n) return 0;
+
+    // Counting sort into draw order.
+    for (let b = 0; b < GROUPS * SHAPES.length; b++) counts[b + 1]! += counts[b]!;
+    const next = counts.slice();
     const data = this.data;
-    let j = 0;
-    let count = 0;
-    for (let i = 0; i < total; i++) {
-      const craft = crafts[i]!;
-      const p = positionAt(craft, now);
-      if (craft.hex !== selected && !inView(p.lat, p.lon, south, north, west, east, wraps)) continue;
-      data[j++] = (p.lon + 180) / 360;
-      data[j++] = mercY(p.lat);
-      data[j++] = craft.track * DEG;
-      data[j++] = craft.hex === selected ? 1 : 0;
-      count++;
+    for (let i = 0; i < n; i++) {
+      const to = next[this.bucket[i]!]!++ * STRIDE;
+      const from = i * STRIDE;
+      for (let k = 0; k < STRIDE; k++) data[to + k] = tmp[from + k]!;
     }
-    if (count > 0) {
-      gl.bindBuffer(gl.ARRAY_BUFFER, this.instances);
-      gl.bufferSubData(gl.ARRAY_BUFFER, 0, data.subarray(0, count * 4));
-    }
-    return count;
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.instances);
+    gl.bufferSubData(gl.ARRAY_BUFFER, 0, data.subarray(0, n * STRIDE));
+    return n;
   }
-}
-
-function inView(
-  lat: number,
-  lon: number,
-  south: number,
-  north: number,
-  west: number,
-  east: number,
-  wraps: boolean,
-): boolean {
-  if (lat < south || lat > north) return false;
-  let span = east - west;
-  if (span < 0) span += 360;
-  if (span >= 360) return true;
-  if (!wraps && west <= east) {
-    if (west < -180) return lon >= west + 360 || lon <= east;
-    if (east > 180) return lon >= west || lon <= east - 360;
-    return lon >= west && lon <= east;
-  }
-  return lon >= west || lon <= east;
-}
-
-function mercY(lat: number): number {
-  const s = Math.sin(Math.max(-85, Math.min(85, lat)) * DEG);
-  return 0.5 - Math.log((1 + s) / (1 - s)) / (4 * Math.PI);
 }
 
 function mercPerCssPixel(map: MapLibreMap): number {
@@ -246,10 +364,7 @@ function link(gl: WebGL2RenderingContext, vert: string, frag: string): WebGLProg
   const fs = shader(gl, gl.FRAGMENT_SHADER, frag);
   gl.attachShader(program, vs);
   gl.attachShader(program, fs);
-  gl.bindAttribLocation(program, 0, 'a_local');
-  gl.bindAttribLocation(program, 1, 'a_merc');
-  gl.bindAttribLocation(program, 2, 'a_heading');
-  gl.bindAttribLocation(program, 3, 'a_sel');
+  ['a_local', 'a_merc', 'a_heading', 'a_scale', 'a_color'].forEach((name, i) => gl.bindAttribLocation(program, i, name));
   gl.linkProgram(program);
   gl.deleteShader(vs);
   gl.deleteShader(fs);

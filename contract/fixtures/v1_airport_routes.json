@@ -1,0 +1,26 @@
+{
+  "now_ms": 1800184800000,
+  "airport": {
+    "icao": "EGLL",
+    "iata": "LHR",
+    "lat": 51.4707,
+    "lon": -0.4599
+  },
+  "window_ms": 2592000000,
+  "count": 1,
+  "observations": 2,
+  "routes": [
+    {
+      "destination": {
+        "icao": "KJFK",
+        "iata": "JFK",
+        "lat": 40.6394,
+        "lon": -73.7793
+      },
+      "observations": 2,
+      "callsigns": 1,
+      "last_seen_ms": 1800086460000,
+      "distance_km": 5539.8
+    }
+  ]
+}

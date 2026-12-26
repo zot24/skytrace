@@ -8,6 +8,11 @@ license = "MIT"
 [lib]
 crate-type = ["cdylib", "rlib"]
 
+[features]
+# Test only, never deployed: every feed fetch is replaced by bodies posted to /replay/tick, on
+# a clock the test sets. See ../e2e/README.md.
+replay = []
+
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
@@ -15,6 +20,10 @@ serde_json = { version = "1", features = ["preserve_order"] }
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 worker = "0.9"
 futures-util = { version = "0.3", default-features = false }
+
+# Runs the SQL of `src/store.rs` on a real SQLite in the tests. Not part of the Worker.
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+rusqlite = { version = "0.42", features = ["bundled"] }
 
 [profile.release]
 opt-level = "s"

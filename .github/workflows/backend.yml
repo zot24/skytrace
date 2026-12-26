@@ -1,0 +1,87 @@
+name: Backend
+
+on:
+  pull_request:
+    paths:
+      - "backend/**"
+      - "contract/**"
+      - "e2e/**"
+      - ".github/workflows/backend.yml"
+  push:
+    branches: [main]
+    paths:
+      - "backend/**"
+      - "contract/**"
+      - "e2e/**"
+      - ".github/workflows/backend.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: backend-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # The upgrade test builds the deployed commit from history, which a shallow clone lacks.
+          fetch-depth: 0
+
+      - name: Install Rust with the wasm target
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt,clippy --target wasm32-unknown-unknown
+          rustup default stable
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ~/.cargo/bin/worker-build
+            backend/target
+          key: backend-${{ runner.os }}-${{ hashFiles('backend/Cargo.lock') }}
+
+      - name: Test
+        run: cargo test
+
+      - name: Format
+        run: cargo fmt --check
+
+      - name: Lint for the host
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Lint for the Worker
+        run: cargo clippy --target wasm32-unknown-unknown -- -D warnings
+
+      - name: Lint the replay build
+        run: cargo clippy --target wasm32-unknown-unknown --features replay -- -D warnings
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            e2e/package-lock.json
+
+      # The web app is part of the build a deployment runs, and wrangler and workerd run it here.
+      - name: Install the web app's and the test's packages
+        working-directory: .
+        run: npm ci && npm ci --prefix e2e
+
+      # Builds what a deployment builds, from wrangler.toml, and runs it in a local workerd on
+      # replayed feed replies. No feed is polled and nothing is deployed.
+      - name: End-to-end test
+        working-directory: .
+        run: |
+          command -v worker-build >/dev/null || cargo install worker-build --version 0.9.0 --locked
+          node e2e/run.mjs
+          ls -l backend/build/index_bg.wasm

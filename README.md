@@ -1,25 +1,111 @@
 # skytrace
 
-Every live plane in the world, moving smoothly on a dark vector map.
+Live aircraft on a map: a Rust backend that fuses four community feeds, an Android app, and a web app.
 
-## Run
+## Web app
 
-```bash
-npm i
-npm run dev
-```
-
-That starts Vite at http://127.0.0.1:5173 and the API worker with `wrangler dev` on port 8787. Vite proxies `/api` to the worker. This repo does not deploy anything.
-
-`http://127.0.0.1:5173/?synthetic=10000` draws 10,000 simulated aircraft in the browser for performance checks. No feed is called.
+The web app is a static site (Vite, TypeScript, MapLibre GL) that reads the Skytrace backend straight from the browser. There is no server of its own.
 
 ```bash
-npm run check
+npm ci
+npm run dev        # http://127.0.0.1:5173, reading the default backend
 ```
 
-Typechecks, builds, and runs a headless Playwright smoke test (synthetic traffic, a plane click, and a JFK search). It prints first-load milliseconds and fps measured over 5 seconds.
+It reads `https://skytrace.skylog.lat` unless told otherwise:
 
-`npm run airports` rebuilds `public/airports.json` from the OurAirports CSV.
+- At build time, set `VITE_SKYTRACE_API`, for example `VITE_SKYTRACE_API=http://127.0.0.1:8789 npm run build`. The value `self` means the origin the page is served from. The backend's own build sets it, so the site a backend serves reads that backend, whatever its host.
+- For one page load, add `?api=`, for example `http://127.0.0.1:5173/?api=http://127.0.0.1:8789`. Only an http or https URL is taken. A built site takes it only for a backend on the same machine: `localhost`, a loopback address, or a name under `.localhost` or `.test`. The app sends the backend the map's centre every few seconds, so a link must not be able to point it at someone else's server. `npm run dev` takes any.
+
+`npm run build` writes the site to `dist/`. Its URLs are relative, so it can be served from any path. This repo does not deploy it.
+
+### What it does
+
+- **Live map.** Aircraft are drawn by kind (wide-body, narrow-body, regional, business jet, turboprop, light, helicopter, glider, balloon) from the type code or, without one, the ADS-B emitter category. They are coloured by altitude, turned to their track, and moved along it between replies. A position over 30 s old is faded. Parked aircraft are grey. Zoomed out, aircraft on the ground and aircraft in a crowd become dots.
+- **Aircraft panel.** Callsign, registration, type, altitude, speed, heading, the track flown since take-off coloured by altitude, an altitude and speed profile, and "parked since" for a parked aircraft. The airports and the take-off time come from the backend's own flight when it has one; otherwise the times are read from the track. The vertical rate, the squawk and a declared emergency are shown when the row carries them. Only without a reported rate is one worked out from the last two points of the track, and marked "est.".
+- **Recent flights and replay.** The panel lists the aircraft's last flights. Picking one draws that flight alone, with its two airports, times, distance and profile, and replays it: play and pause, a scrubber, three speeds, and a ghost aircraft on the map labelled with the time, altitude and speed at that moment. Between two recorded fixes the ghost moves in a straight line. Across a silence of over 10 minutes it says "not heard here".
+- **Flight numbers.** A callsign or flight number such as `BA117` lists the flights heard under it over the last 30 days, grouped by day. It is offered in the search box, on the aircraft panel and on a flight.
+- **Search.** Flights, registrations, hex codes and airports, with the keyboard or a pointer. `/` focuses the box.
+- **Airports.** Click one for its board: the flights heard landing and leaving in the last 12 hours and the aircraft on the ground, as the backend recorded them. The backend has no schedules and cannot say where a flight in the air is going, so "likely on approach" is read from position, height and heading, and the panel says so.
+- **Emergencies and statistics.** A mark appears on the map while any aircraft squawks 7500, 7600 or 7700 or sends an emergency status, and opens the list. The statistics view shows aircraft tracked now, flights today, each feed's health and the busiest airports of the last hour.
+- **Controls.** Dark, light and satellite maps, my location, filters by kind and altitude band, a legend, and a list of the aircraft in view for people who do not use a pointer.
+- **Links.** The address holds the map position and what is open, so a link reopens the same view. See [Links](#links).
+- **Install.** A manifest and a service worker make it installable. The worker keeps the page, its scripts, the icons and the airport list, and nothing else served from the same origin. It never stores aircraft data or map tiles. Each build has its own cache, and the one before is deleted when the new worker takes over.
+
+### How it asks the backend
+
+A view that fits in a 250 nm circle asks `/v2/point/{lat}/{lon}/{nm}` every 5 s, which also lists parked aircraft. A wider view asks `/v1/aircraft?bbox=` every 30 s, without parked aircraft: that reply can hold thousands of aircraft, and the backend refreshes most of the world once a minute. A new place is asked for 350 ms after the map stops moving. After an error the wait doubles from 3 s up to 60 s, and `Retry-After` is honoured: until the time it names, moving the map asks for nothing, and neither do the once-a-minute track and the lookup of the selected aircraft. Nothing is asked while the tab is hidden. Selecting an aircraft reads `/v1/aircraft/{icao}/history` once a minute.
+
+Search uses `/v1/search`. A backend without that route answers 404; the app then asks `/v2/callsign`, `/v2/reg` and `/v2/hex`, which find only a whole callsign, registration or address of an aircraft flying now, and it says so under the results.
+
+The flight routes are read only for what is open:
+
+| Route | When | What a 404 does |
+|---|---|---|
+| `/v1/emergencies` | at start, then once a minute | the mark and the list are never shown, and it is not asked again |
+| `/v1/aircraft/{icao}/flights?limit=8` | when an aircraft is selected, then every 5 minutes | "Recent flights" is hidden, the panel's times are read from the track, and it is not asked again |
+| `/v1/flights/{id}` | when a flight is opened, then once a minute while it is in the air | the panel closes and says the flight is not on the server |
+| `/v1/callsign/{callsign}/flights?limit=40` | when a flight number is opened | the panel closes, and flight numbers are no longer offered |
+| `/v1/airports/{code}/board?limit=50` | when an airport is opened, then once a minute | that airport shows the lists read from positions, as before. It is not asked at all once `/v1/emergencies` has answered 404 |
+| `/v1/stats` | when the statistics are opened, then once a minute | the panel closes and the button is hidden |
+
+The backend deployed today is older than these routes, so each of them answers 404 there. The statistics button and the flight number entries are shown only once one of the routes has answered, so on that backend they never appear. A reply that is not the expected JSON counts as a 404.
+
+### Links
+
+The whole state of a link is in the URL fragment. Nothing in it is sent to any server by the page load.
+
+```
+#[{zoom}/{lat}/{lon}][/{what}]
+```
+
+Both parts are optional, and the position always comes first. `{zoom}` is 0 to 22, `{lat}` is -90 to 90 and `{lon}` is -180 to 180, as decimal numbers. The app writes them with 2 and 4 decimals. `{what}` is one of:
+
+| `{what}` | Opens | Value |
+|---|---|---|
+| `ac/{hex}` | an aircraft | its ICAO 24-bit address, 6 hex digits, with a leading `~` for a non-ICAO address |
+| `flight/{id}` | one flight with its replay | the backend's flight id, `{hex}-{first_seen_ms}`, such as `4ca6fb-1800000000000` |
+| `apt/{code}` | an airport | its ICAO code, or OurAirports' ident, as in `public/airports.json`. An IATA code is taken too |
+| `cs/{callsign}` | the flights under a callsign or flight number | 2 to 8 letters and digits, such as `RYR922` or `BA117` |
+| `stats` | the statistics | none |
+| `alerts` | the aircraft declaring an emergency | none |
+
+```
+https://example.org/#11.00/41.3000/2.0800/ac/3420cc
+https://example.org/#/ac/3420cc
+https://example.org/#5.20/46.5000/1.0000/flight/4ca6fb-1800000000000
+https://example.org/#/flight/4ca6fb-1800000000000
+https://example.org/#10.00/41.2971/2.0785/apt/LEBL
+https://example.org/#/cs/BA117
+https://example.org/#/stats
+https://example.org/#3.50/47.0000/8.0000/alerts
+```
+
+- Case does not matter on the way in. The app writes hex digits in lower case and airport codes and callsigns in upper case.
+- Everything but letters and digits is dropped from a callsign, so `cs/ba%20117` opens `BA117`.
+- The slash after `#` is optional: `#ac/3420cc` and `#/ac/3420cc` are the same link.
+- With a position, the map opens there and stays there. Without one, the map moves to what the link names: to the aircraft, to the airport, or to show the whole track of a flight. A callsign, the statistics and the emergencies do not move the map.
+- One thing is open at a time. Only the first `{what}` is read, and anything after it is ignored.
+- A value that does not fit is ignored, and the map opens alone: at the position when the link has a valid one, otherwise at the start view. A position out of range is dropped with everything after it.
+- A link to an aircraft that is not heard now and not parked, to a flight the backend no longer keeps, or to something the backend has no route for, opens the map and says so in a message.
+
+The app keeps the address current as the map moves and as things open and close, with `history.replaceState`, so it adds no history entries. "Copy link" on a panel copies it. `src/link.ts` parses and writes the fragment, and `test/basics.test.ts` holds the cases above.
+
+### Weather is left out
+
+The airport panel links to the METAR page on aviationweather.gov but does not show the report. Its data API sends no `Access-Control-Allow-Origin` header (checked on 24 December 2026), so a browser on another site cannot read it, and this app has no server to fetch it through.
+
+### Checks
+
+```bash
+npm run check      # typecheck, unit tests, build, then the browser test
+```
+
+- `npm test` runs the unit tests in `test/` with Node's own runner. The logic (parsing, dead reckoning, the latest flight, flight legs, replay interpolation, airport lists, search ranking, links, backoff) lives in plain TypeScript modules without the DOM. `test/contract.test.ts` runs the parsers on the replies in `contract/fixtures`, which the backend's own test writes.
+- `npm run smoke` drives the built app in headless Chromium (`npx playwright install chromium` first). It answers the backend, the map styles and the tiles itself, so it never calls the live backend or the feeds. It pretends to be two backends, one without the flight routes and one with them. It prints first-load milliseconds and frames per second with 10,000 simulated aircraft. `SKYTRACE_SMOKE_PORT` moves it off port 4173, and `SKYTRACE_SMOKE_SHOTS` names the folder for its screenshots.
+- `http://127.0.0.1:5173/?synthetic=10000` draws simulated aircraft for performance checks. No backend is called.
+- `npm run airports` rebuilds `public/airports.json` from the OurAirports CSV. `npm run icons` renders the app icons from `public/icon.svg`.
+
+The old proxy Worker in `worker/` is gone. It fanned out to adsb.lol for `/api/planes`, which the backend now does better, with four feeds, parked aircraft and history.
 
 ## Android
 
@@ -27,19 +113,19 @@ Typechecks, builds, and runs a headless Playwright smoke test (synthetic traffic
 
 ## Backend
 
-`backend/` is a Rust Worker that polls OpenSky, adsb.fi, adsb.lol, and, when its key is set, FlyItalyADSB each minute. It aims each regional call where the served positions are stalest, serves one fused fix per aircraft, and records where aircraft park and where they flew. How to run it, its endpoints, and its cost estimates are in `backend/README.md`. It is not wired to the map yet.
+`backend/` is a Rust Worker that polls OpenSky, adsb.fi, adsb.lol, and, when its key is set, FlyItalyADSB each minute. It aims each regional call where the served positions are stalest, serves one fused fix per aircraft, and records where aircraft park and where they flew. How to run it, its endpoints, and its cost estimates are in `backend/README.md`. The web app and the Android app both read it.
 
 ## Data and licences
 
 The code is MIT. The data is not, and it is not all licensed the same way.
 
-- **adsb.lol** is the primary feed. The API and the data it publishes are ODbL. If you build a derived database from it, that database stays share-alike. There is no world snapshot (`/v2/all` is gone). `/api/planes` walks `https://api.adsb.lol/v2/point/{lat}/{lon}/250` — 250 nautical miles is the maximum radius — a few tiles per refresh, and keeps a short-lived tile cache. Upstream answers 429 if you request faster than that. Ask them before production use; an API key may be required later.
+- **adsb.lol** feeds the backend. The API and the data it publishes are ODbL. If you build a derived database from it, that database stays share-alike. Ask them before production use; an API key may be required later.
 - **adsb.fi** feeds most of the backend's regional calls. Its open data API is for personal, non-commercial use only, at 1 request per second.
 - **FlyItalyADSB** feeds the backend when `FLYITALY_API_KEY` is set. Commercial use is allowed on every plan, the Free plan included. The data is CC BY-SA 4.0, and the app must show "Flight data: FlyItalyADSB (flyitalyadsb.com), CC BY-SA 4.0", with a link, wherever users see it.
 - **OpenSky Network** gives the backend a world snapshot every 2 to 15 minutes. Read OpenSky's terms of use before any commercial use.
 - **OurAirports** supplies the large and medium airports. The dataset is public domain, with no warranty.
-- The basemap is **OpenFreeMap**’s dark style, © **OpenStreetMap** contributors. Those credits, plus the feed credits, stay visible in the map.
-- **Satellite imagery (Android)** is EOxCloudless 2025 (Sentinel-2 cloudless) from EOX, licensed **CC BY-NC-SA 4.0: non-commercial use only**. The app shows EOX's required attribution while satellite is on. A paid or freemium tier would need a different imagery source or a commercial EOX licence.
+- The dark and light basemaps are **OpenFreeMap** styles. Its public instance is free without limits, and asks for the credit "OpenFreeMap © OpenMapTiles Data from OpenStreetMap". That credit and the feed credits stay visible under the map, and "All credits" lists every source with its licence.
+- **Satellite imagery (Android and web)** is EOxCloudless 2025 (Sentinel-2 cloudless) from EOX, licensed **CC BY-NC-SA 4.0: non-commercial use only**. The app shows EOX's required attribution while satellite is on. A paid or freemium tier would need a different imagery source or a commercial EOX licence.
 - **Routes (Android)** come from VRS standing data (CC0), bundled as a snapshot and refreshed from GitHub.
 
-`/api/planes` is cached for about 5 seconds with the Cache API. The browser dead-reckons between those updates from ground speed and heading.
+The web app's aircraft symbols were drawn for Skytrace (`src/shapes.ts`) and are MIT like the code.

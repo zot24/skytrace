@@ -9,6 +9,12 @@ const val HIGH_ZOOM_PUSH_MS = 50L
 const val PLANE_LAYER_ID = "plane-symbols"
 const val HIT_HALF_DP = 32f
 const val GROUND_SPREAD_DP = 40.0
+/** The furthest a fanned-out parked aircraft is drawn from where it stands, in metres: about the width of an apron. */
+const val GROUND_SPREAD_MAX_M = 250.0
+/** How far up and to the right of its place a parked marker's count badge is drawn, so it sits beside the airport's dot. */
+const val PARKED_BADGE_DP = 9f
+/** How near the finger an icon's centre has to be for the tap to be on that icon: about half a drawn aircraft. */
+const val HIT_ON_ICON_DP = 14f
 
 data class PlaneHit(val hex: String, val x: Float, val y: Float)
 
@@ -98,10 +104,18 @@ class DrawnIndex {
     }
 }
 
+/**
+ * The aircraft a tap at [tapX], [tapY] means, nearest first. A finger is wider than an icon, so anything drawn within
+ * [halfPx] either way is a candidate, and so is what the map itself found there, [queried]. They are not all meant:
+ * the nearest one is, and with it only those whose centres lie within [onIconPx] of the finger or of that nearest
+ * one, which are drawn on top of each other and cannot be told apart by a tap. An icon standing clear beside the
+ * tapped one is left out, however near.
+ */
 fun planesInHitBox(
     tapX: Float,
     tapY: Float,
     halfPx: Float,
+    onIconPx: Float,
     rendered: List<PlaneHit>,
     queried: List<PlaneHit>,
 ): List<PlaneHit> {
@@ -125,7 +139,49 @@ fun planesInHitBox(
         val dy = hit.y - tapY
         dx * dx + dy * dy
     }
-    return hits
+    val nearest = hits.firstOrNull() ?: return hits
+    val reach = onIconPx * onIconPx
+    return hits.filter { hit ->
+        val fx = hit.x - tapX
+        val fy = hit.y - tapY
+        val nx = hit.x - nearest.x
+        val ny = hit.y - nearest.y
+        fx * fx + fy * fy <= reach || nx * nx + ny * ny <= reach
+    }
+}
+
+/**
+ * Something a tap can open that is not an aircraft, drawn at [x], [y] on screen: an [airport]'s own dot, or else a
+ * parked marker, whose badge stands for the aircraft on the ground at [icao], or away from any airport when blank.
+ */
+data class TapMark(val x: Float, val y: Float, val icao: String, val lat: Double, val lon: Double, val airport: Boolean)
+
+/** What a tap is taken to mean. */
+sealed interface TapPick {
+    /** The aircraft under the finger, nearest first. */
+    data class Aircraft(val hexes: List<String>) : TapPick
+
+    data class Mark(val mark: TapMark) : TapPick
+
+    data object Nothing : TapPick
+}
+
+/**
+ * Which of the things near a tap at [tapX], [tapY] it means: the aircraft in [planes], nearest first as
+ * [planesInHitBox] gives them, or one of [marks]. Whatever is drawn nearest the finger wins. An aircraft is a
+ * candidate from [HIT_HALF_DP] away, far more than a marker is wide, so an aircraft flying past an airport used to
+ * take every tap on that airport's ground badge. An aircraft and a mark equally near go to the aircraft.
+ */
+fun pickTap(tapX: Float, tapY: Float, planes: List<PlaneHit>, marks: List<TapMark>): TapPick {
+    fun squared(x: Float, y: Float): Float = (x - tapX) * (x - tapX) + (y - tapY) * (y - tapY)
+    val mark = marks.minByOrNull { squared(it.x, it.y) }
+    val plane = planes.firstOrNull()
+    return when {
+        plane == null && mark == null -> TapPick.Nothing
+        mark == null -> TapPick.Aircraft(planes.map { it.hex })
+        plane == null || squared(mark.x, mark.y) < squared(plane.x, plane.y) -> TapPick.Mark(mark)
+        else -> TapPick.Aircraft(planes.map { it.hex })
+    }
 }
 
 fun routeSignature(route: List<List<Pair<Double, Double>>>): Int {
@@ -169,7 +225,15 @@ fun trailSignature(trails: List<List<TrailPoint>>): Int {
     return signature
 }
 
-fun appendPlaneJson(out: StringBuilder, planes: List<VisiblePlane>, selected: String?, held: Set<String>, favourites: Set<String>) {
+/** [labels] are the airborne aircraft whose callsign the map draws; see [placeLabels]. */
+fun appendPlaneJson(
+    out: StringBuilder,
+    planes: List<VisiblePlane>,
+    selected: String?,
+    held: Set<String>,
+    favourites: Set<String>,
+    labels: Set<String> = emptySet(),
+) {
     out.setLength(0)
     out.append("{\"type\":\"FeatureCollection\",\"features\":[")
     for (i in planes.indices) {
@@ -195,7 +259,11 @@ fun appendPlaneJson(out: StringBuilder, planes: List<VisiblePlane>, selected: St
         out.append(",\"fav\":")
         out.append(plane.hex in favourites)
         out.append(",\"gnd\":")
-        out.append(isParked(plane.altFt, plane.gsKt))
+        out.append(isGrounded(plane))
+        out.append(",\"pk\":")
+        out.append(isParked(plane))
+        out.append(",\"lbl\":")
+        out.append(plane.hex in labels)
         out.append(",\"cs\":\"")
         appendJsonString(out, plane.callsign.ifBlank { plane.reg })
         out.append('"')

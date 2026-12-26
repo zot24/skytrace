@@ -1,0 +1,49 @@
+name: Android tests
+
+# The APK workflow tests only what is pushed to main under apps/android. This one also runs on pull
+# requests, and when the backend's replies in contract/ change.
+on:
+  pull_request:
+    paths:
+      - "apps/android/**"
+      - "contract/**"
+      - "public/airports.json"
+      - ".github/workflows/android-tests.yml"
+  push:
+    branches: [main]
+    paths:
+      - "contract/**"
+      - ".github/workflows/android-tests.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  unit-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
+      ANDROID_HOME: /usr/local/lib/android/sdk
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: gradle
+          cache-dependency-path: apps/android/**/*.gradle*
+
+      - name: Install Android 35
+        run: |
+          yes | "$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null
+          "$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --install "platforms;android-35" "build-tools;35.0.0"
+
+      - name: Run unit tests
+        working-directory: apps/android
+        run: ./gradlew testDebugUnitTest --stacktrace --no-daemon

@@ -47,6 +47,25 @@ class AirportGrid(airports: List<Airport>) {
         return false
     }
 
+    /** The closest airport within [nm], or null. */
+    fun nearest(lat: Double, lon: Double, nm: Double): Airport? {
+        val lat0 = floor(lat).toInt()
+        val lon0 = floor(lon).toInt()
+        var best: Airport? = null
+        var bestNm = nm
+        for (dLat in -1..1) for (dLon in -1..1) {
+            val bucket = cells[key(lat0 + dLat, wrapDegree(lon0 + dLon))] ?: continue
+            for (airport in bucket) {
+                val d = distanceNm(lat, lon, airport.lat, airport.lon)
+                if (d <= bestNm) {
+                    bestNm = d
+                    best = airport
+                }
+            }
+        }
+        return best
+    }
+
     private fun cell(lat: Double, lon: Double) = key(floor(lat).toInt(), floor(lon).toInt())
 
     private fun key(lat: Int, lon: Int) = lat * 1000 + lon

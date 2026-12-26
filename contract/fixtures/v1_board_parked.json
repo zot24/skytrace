@@ -1,0 +1,104 @@
+{
+  "now_ms": 1800008040000,
+  "airport": {
+    "icao": "LEBL",
+    "iata": "BCN",
+    "lat": 41.2971,
+    "lon": 2.0785
+  },
+  "window_ms": 43200000,
+  "counts": {
+    "arrivals": 1,
+    "inbound": 0,
+    "departures": 0,
+    "ground": 1
+  },
+  "arrivals": [
+    {
+      "id": "4ca6fb-1800000000000",
+      "icao": "4ca6fb",
+      "callsign": "RYR922",
+      "reg": "EI-DYX",
+      "type": "B738",
+      "status": "landed",
+      "first_seen_ms": 1800000000000,
+      "takeoff_ms": 1800000060000,
+      "takeoff_observed": true,
+      "landed_ms": 1800007500000,
+      "landing_observed": true,
+      "last_seen_ms": 1800007500000,
+      "origin": {
+        "icao": "EGLL",
+        "iata": "LHR",
+        "lat": 51.4707,
+        "lon": -0.4599
+      },
+      "destination": {
+        "icao": "LEBL",
+        "iata": "BCN",
+        "lat": 41.2971,
+        "lon": 2.0785
+      },
+      "predicted": null,
+      "max_alt_ft": 36000,
+      "distance_km": 1147.9,
+      "touch_and_goes": 0,
+      "last": {
+        "lat": 41.2971,
+        "lon": 2.0785,
+        "alt_ft": 0
+      }
+    }
+  ],
+  "inbound": [],
+  "departures": [],
+  "ground": [
+    {
+      "icao": "4ca6fb",
+      "callsign": "RYR922",
+      "reg": "EI-DYX",
+      "type": "B738",
+      "category": "A3",
+      "state": "parked",
+      "lat": 41.2971,
+      "lon": 2.0785,
+      "since_ms": 1800007740000,
+      "last_seen_ms": 1800007740000,
+      "flight": {
+        "id": "4ca6fb-1800000000000",
+        "icao": "4ca6fb",
+        "callsign": "RYR922",
+        "reg": "EI-DYX",
+        "type": "B738",
+        "status": "landed",
+        "first_seen_ms": 1800000000000,
+        "takeoff_ms": 1800000060000,
+        "takeoff_observed": true,
+        "landed_ms": 1800007500000,
+        "landing_observed": true,
+        "last_seen_ms": 1800007500000,
+        "origin": {
+          "icao": "EGLL",
+          "iata": "LHR",
+          "lat": 51.4707,
+          "lon": -0.4599
+        },
+        "destination": {
+          "icao": "LEBL",
+          "iata": "BCN",
+          "lat": 41.2971,
+          "lon": 2.0785
+        },
+        "predicted": null,
+        "max_alt_ft": 36000,
+        "distance_km": 1147.9,
+        "touch_and_goes": 0,
+        "last": {
+          "lat": 41.2971,
+          "lon": 2.0785,
+          "alt_ft": 0
+        }
+      }
+    }
+  ]
+}

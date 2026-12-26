@@ -149,10 +149,7 @@ mod tests {
             track_deg: None,
             kind: FixKind::Adsb,
             epu_m: 10.0,
-            callsign: None,
-            reg: None,
-            type_code: None,
-            category: None,
+            tele: crate::model::Telemetry::default(),
         }
     }
 

@@ -15,11 +15,54 @@ cd apps/android
 
 The debug APK is `app/build/outputs/apk/debug/app-debug.apk`.
 
-The app talks to the Skytrace backend (`https://skytrace.skylog.lat/v2/point/{lat}/{lon}/{nm}` around the view, about every 5 s, backing off on errors). The backend answers in adsb.lol's shape, so `https://api.adsb.lol` also works as the feed URL, without flight tracks or take-off times. An address saved earlier in About is kept. Tap the credit line to open About and change the feed URL. Cleartext HTTP is allowed only for `10.0.2.2`, `localhost`, and `127.0.0.1`.
+The app talks to the Skytrace backend (`https://skytrace.skylog.lat/v2/point/{lat}/{lon}/{nm}` around the view, about every 5 s, backing off on errors and honouring `Retry-After`). It also asks at once when the map settles somewhere new (more than 15% of the area it would ask for was not in the last request), when a search or the location button moves the camera, and when the refresh button is tapped. Those early requests keep 1 s apart, wait out the backoff while the server is failing, and reach a failing server at most every 5 s from the refresh button. The backend only starts watching a place when someone asks for it, so a first reply that is empty, or whose flying aircraft have a median position age over 15 s, is asked again after 2 s and 3 s. Parked aircraft are left out of that median: their positions can be hours old and still right. The backend answers in adsb.lol's shape, so `https://api.adsb.lol` also works as the feed URL, without flight tracks or take-off times. An address saved earlier in About is kept. Tap the credit line to open About and change the feed URL. Cleartext HTTP is allowed only for `10.0.2.2`, `localhost`, and `127.0.0.1`.
+
+The location button asks for coarse location on its first tap. It takes one fix from Android's `LocationManager`, centres the map there and marks it with a dot. Nothing listens afterwards, the fix is kept in memory only, and it reaches the network only as the centre of the usual area request.
 
 Airport search reads `public/airports.json`. The Gradle build copies that file into the app assets.
 
+Aircraft search asks the Skytrace backend's `/v1/search` once the box has been still for 250 ms. It finds an aircraft anywhere the backend holds it, flying, parked, or no longer heard, by callsign, registration, or hex, ignoring case, spaces, and hyphens. A flight number with the airline's IATA code, such as `FR 1234`, finds the ICAO callsign `RYR1234`. The list shows up to 8 aircraft from the backend, then aircraft in view that only the phone matches, such as by type, then favourites this phone saw, and says how many more the backend matched. Picking an aircraft selects it and moves the map there. A parked aircraft rests at its stand, and one no feed has heard for over a minute rests at its last fix until something else is selected. When a flight number matches nothing, the list says no aircraft is transmitting that callsign right now. If at least a fifth of the airline's callsigns on the air end in letters, such as `RYR10KN`, it says how many, since such a callsign differs from the ticket's flight number. The backend counts them as it searches. A type such as 737 filters the map instead. With `https://api.adsb.lol` as the feed URL, or a backend without `/v1/search`, a flight, registration, or hex is one exact lookup, and a flight number with an IATA code finds nothing.
+
 Favourites for airports and aircraft stay on the device in DataStore. There is no account.
+
+Share, on the flight sheet, sends the flight in plain words and a link to the web app, such as `https://skytrace.skylog.lat/#7.00/51.2346/-0.1234/ac/4ca7b5`: the zoom, the aircraft's position, and its address, in the scheme of the web app's `src/link.ts`. Anyone can open it in a browser. The app opens such links too, `ac/{hex}` and `apt/{code}` as the web app does and `flight/{id}` as the aircraft that flew it; the map position in the link is not used. The filter cannot see what follows the `#`, so the app is also handed links to views it lacks: a flight number, the statistics, the emergencies, a bare map position, an airport its list leaves out. It passes those on to the phone's browser, asked for by category so the link does not come straight back. That hand-over was checked on the JVM only, not on a phone. The widget's `skytrace://aircraft/{hex}` and `skytrace://airport/{icao}` links still work.
+
+The https filter in the manifest is a plain one, for `https://skytrace.skylog.lat/` only, not the API paths on the same host. It is not a verified app link, so on Android 12 and later a tapped link goes to the browser unless the phone's owner turns on "Open supported links" for Skytrace in its app settings. Verified links would need three things: `android:autoVerify="true"` on that filter, a release signing key that is kept private (the debug keystore in this repository has a public password, so anyone could sign an app that passes), and `https://skytrace.skylog.lat/.well-known/assetlinks.json` served by the site, naming `com.zot24.skytrace` and that key's SHA-256 fingerprint.
+
+Six things use routes that only a newer Skytrace backend has. Each is left out, with no error, when the route answers 404, and none is asked of `https://api.adsb.lol`.
+
+| What | Route | When it is asked |
+|---|---|---|
+| Recent flights in the expanded flight sheet, the take-off line, and whether the route shown is scheduled or observed | `/v1/aircraft/{icao}/flights` | every minute while an aircraft is open |
+| "Past flights of EIN154" in the expanded flight sheet: the legs flown under the open aircraft's callsign in the last 30 days, by any aircraft, each replayable | `/v1/callsign/{callsign}/flights` | once per callsign, when the sheet is expanded |
+| Replay of one flight: its track on the map, a scrubber, play, pause and speed | `/v1/flights/{id}` | once, on a tap on a recent flight |
+| The airport sheet's Departures, Arrivals and Ground, with times | `/v1/airports/{icao}/board` | every minute while an airport is open |
+| The mark beside Layers while an aircraft declares an emergency, and its list | `/v1/emergencies` | every minute while the app is open |
+| The statistics card in About | `/v1/stats` | once each time About is opened |
+
+A newer backend's area reply also carries `airports`: for each airport in the area, how many aircraft are parked and how many are moving on its ground, counted over every aircraft the backend holds. Below zoom 11, where an airport's ground is one marker, the marker shows that count and sits on the airport, and the header's ground count adds the airports in view. Without the key, from an older backend or adsb.lol, the app counts the rows it was sent, as before; a point reply lists only the 200 parked aircraft nearest its centre, so those counts fall short at a busy airport and change as the map moves. Under a type filter the rows are counted too, since the backend's count is of every type.
+
+A callsign with no letter and no digit other than 0, such as `00000000` or `@@@@@@@@`, is filler from a transponder with none set, and is read as no callsign in every reply.
+
+A tap opens whatever is drawn nearest the finger: an aircraft, an airport's dot, or a ground marker's badge.
+
+### Expected destinations
+
+A newer backend says where it expects a flight in the air to land, with a landing time. That is a prediction, and the app never shows it as fact: the airport is in gold with "expected" under it, the progress line ends "if it lands at DUB", and the line below says what it rests on, such as "usually flies to DUB · 86% confidence · 12 flights in 30 days" or "published route, confidence not measured". The sources for the route card win in this order, in `flightRoute`:
+
+1. Airports the backend observed this flight use. A landing somewhere else than planned is shown where it happened.
+2. The backend's learned destination, from earlier flights of the same flight number. It replaces the phone's schedule only where the two name different airports. Where they agree the schedule stays and adds "usually flown, 86%".
+3. The phone's own copy of the VRS schedule, when it fits what was observed.
+4. The backend's published route, which is the same VRS data, only when the phone has no schedule that fits.
+
+The airport sheet's Arrivals list starts with the flights expected there, soonest first, under "Expected · predictions, not a schedule", each with its basis and a time written "~08:31". A departure still in the air says "expected BCN · 90%". An older backend sends none of this, and nothing is then called expected.
+
+A long step in a track that the backend marks as simplified (`bridged`) is drawn solid in the trail, the replay and the profile, and does not split a flight. Unmarked steps of over 10 minutes stay dashed silences.
+
+
+Without them the app does what it did before: the take-off time comes from the track on the phone (`FlightTrace.kt`), the route from VRS standing data, and the airport lists from live positions near the field.
+
+Favourite alerts, a switch in About that is off by default, notify when a starred aircraft takes off or lands. WorkManager asks `/v1/aircraft/{icao}/flights` for each starred aircraft, 20 at most, about every 15 minutes, the shortest period Android allows, and only with a network connection. An alert is therefore up to 15 minutes late, and Android can hold a check back for hours in Doze or battery saver. The first check of an aircraft says nothing, an event over 3 hours old is dropped, and a flight that takes off and lands between two checks gives one alert, for the landing. The notification permission of Android 13 and later is asked for when the switch is turned on. No work is scheduled while the switch is off, nothing is starred, or the feed is not a Skytrace backend.
 
 ## Aircraft icons
 
@@ -49,3 +92,15 @@ Category A7 is drawn as a medium helicopter. The category does not carry a weigh
 ## Motion
 
 Every frame dead-reckons from the last fresh ground speed and track. A new fix eases in over 1 second, so the icon does not jump. A stale payload or HTTP 429 does not refresh that fix and does not remove aircraft. Full opacity lasts 60 seconds from the last fresh fix. The icon then fades over 10 seconds and is removed. A fresh snapshot removes aircraft that are no longer in the feed.
+
+## Screenshots without a device
+
+`ScreenshotTest` draws the real screen on the JVM with Robolectric and Roborazzi, on a 360 x 640 dp phone and, for a few sheets, a 360 x 800 dp one. MapLibre cannot run there, so a plain colour stands where the map would be, one for each map style. `FakeBackend` answers every request from memory with a made-up afternoon around London, in the backend's own reply formats, so the tests never touch the network.
+
+```sh
+./gradlew recordRoborazziDebug --tests '*ScreenshotTest*'
+```
+
+This writes 46 PNGs, about 4 MB, to `app/build/screenshots`. They are not committed: they show clock times, so they differ from one run to the next, and they would nearly double the repository. A plain `./gradlew testDebugUnitTest` runs the same steps without writing images, and still checks that the header and the bottom sheet never overlap, that a swipe down folds the expanded flight sheet before it hides it, and that `api.adsb.lol` is asked for none of a Skytrace backend's own routes.
+
+The app has one colour scheme, dark, over all three map styles. The pictures cover the flight sheet folded and expanded, the replay, the airport board, search, the layers and aircraft lists, the emergencies list, credits, About, and the selected pill. What they cannot show: the map itself, the status and navigation bar insets, which are zero here, and fonts other than the ones Robolectric ships.

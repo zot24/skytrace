@@ -16,6 +16,9 @@ import kotlin.math.sqrt
 /** Where a route came from, with the licence line the sheet shows under it. */
 enum class RouteCredit(val line: String) {
     VRS("Route: VRS standing data (CC0)"),
+    OBSERVED("Route: take-off and landing observed by the Skytrace backend"),
+    EXPECTED("Expected destination: a prediction by the Skytrace backend from earlier flights of this flight number. Not a schedule"),
+    PUBLISHED("Expected destination: the route VRS standing data (CC0) publishes for this flight number, as the Skytrace backend read it. Not a schedule"),
 }
 
 data class RouteResult(val airports: List<String>, val credit: RouteCredit)
@@ -33,6 +36,17 @@ data class FlightRoute(
     val eta: String?,
     val credit: RouteCredit,
     val note: String?,
+    /** Whether the route is the schedule's or what was observed, in words for the sheet. Null when there is nothing to say. */
+    val basis: String? = null,
+    /** True when the ends are the airports the flight was seen to use, not the schedule's. An unknown end is then null. */
+    val observed: Boolean = false,
+    /** ICAO codes of the airports to join on the map. */
+    val stops: List<String> = emptyList(),
+    /**
+     * True when [to] is where the backend expects the flight to land, not where a schedule or an observation puts it.
+     * The card then says "expected", and [basis] says what the expectation rests on and how sure it is.
+     */
+    val expected: Boolean = false,
 )
 
 /**
@@ -190,6 +204,154 @@ fun describeRoute(route: RouteResult, airports: Map<String, Airport>, plane: Vis
     return FlightRoute(label, from, to, "$pct% · ${left.toInt()} nm to go", pct, eta, route.credit, null)
 }
 
+/**
+ * The route the sheet shows, from three sources that can disagree. In the order they win:
+ *
+ * 1. **Observed.** [leg] says where this flight really took off and, once it is down, landed. An observed airport is
+ *    never replaced: a landing somewhere else than planned is shown where it happened.
+ * 2. **Learned.** While the flight is in the air, the backend may expect it where the same flight number landed
+ *    before from the same origin ([Predicted], source LEARNED: at least two flights heard, and at least half of
+ *    what it flew). That is evidence about this flight number now, so it wins over the phone's schedule where the
+ *    two name different airports. Where they name the same one, the schedule is shown and says it is usually flown.
+ * 3. **Scheduled.** [scheduled] is the route VRS standing data lists for the callsign, from the phone's own copy.
+ *    It is shown when it fits what was observed, with progress and an arrival estimate from the aircraft's position.
+ * 4. **Published.** The backend's prediction from the same VRS data (source STANDING) says nothing the phone's
+ *    schedule does not, so it is used only when the phone has no schedule that fits: the lookup found none, or
+ *    the flight left from somewhere else.
+ *
+ * A destination from 2 or 4 is a prediction: [FlightRoute.expected] is set, the label says "expected", and
+ * [FlightRoute.basis] says what it rests on and how sure it is. With none of the four, an end nobody observed
+ * stays unknown.
+ *
+ * A leg flown under another callsign is the aircraft's previous flight, not the one the schedule names, so it is
+ * left out, and its prediction with it.
+ */
+fun flightRoute(
+    scheduled: RouteResult?,
+    leg: FlightLeg?,
+    airports: Map<String, Airport>,
+    plane: VisiblePlane,
+    onGround: Boolean,
+    now: Long,
+    zone: java.util.TimeZone = java.util.TimeZone.getDefault(),
+): FlightRoute? {
+    val same = leg != null && (leg.callsign.isBlank() || plane.callsign.isBlank() || leg.callsign.equals(plane.callsign.trim(), ignoreCase = true))
+    val from = leg?.origin?.takeIf { same }
+    val to = leg?.destination?.takeIf { same }
+    val stops = scheduled?.airports.orEmpty()
+    // A prediction is for a flight in the air, under the callsign it was made for, and only until it lands.
+    val predicted = leg?.predicted?.takeIf { same && leg.status == LegStatus.AIRBORNE && to == null && !onGround }
+    val fits = stops.size >= 2 && (from == null || from.icao == stops.first()) && (to == null || to.icao == stops.last())
+    val agrees = predicted != null && fits && predicted.destination.icao == stops.last()
+    // What the flight number was heard to do lately wins over a schedule that names another airport.
+    val learnedElsewhere = predicted != null && predicted.source == PredictedSource.LEARNED && !agrees
+    if (predicted != null && (learnedElsewhere || !fits)) return expectedRoute(leg!!, from, predicted, stops, airports, plane, now, zone)
+    val usual = if (agrees && predicted?.source == PredictedSource.LEARNED) " · usually flown, ${confidenceLabel(predicted)}" else ""
+    if (from == null && to == null) {
+        if (scheduled == null) return null
+        return describeRoute(scheduled, airports, plane, onGround, now).copy(basis = ("Scheduled route$usual").takeIf { stops.size >= 2 }, stops = stops)
+    }
+    if (scheduled != null && fits) {
+        val seen = when {
+            from != null && to != null -> "departure and arrival observed"
+            from != null -> "departure observed"
+            else -> "arrival observed"
+        }
+        return describeRoute(scheduled, airports, plane, onGround, now).copy(basis = "Scheduled route · $seen$usual", stops = stops)
+    }
+    val what = when {
+        from != null && to != null -> "Observed route"
+        from != null -> "Observed departure"
+        else -> "Observed arrival"
+    }
+    val schedule = if (stops.size >= 2) " · scheduled ${stops.joinToString(" → ") { code -> airports[code]?.iata?.ifBlank { null } ?: code }}" else ""
+    fun end(airport: LegAirport) = airports[airport.icao]?.let(::routeEnd) ?: RouteEnd(airport.code, "")
+    return FlightRoute(
+        label = "${from?.code ?: "?"} → ${to?.code ?: "?"}",
+        from = from?.let(::end),
+        to = to?.let(::end),
+        progress = null,
+        progressPct = null,
+        eta = null,
+        credit = RouteCredit.OBSERVED,
+        note = "The destination is known once the flight has landed.".takeIf { to == null && leg?.status == LegStatus.AIRBORNE },
+        basis = what + schedule,
+        observed = true,
+        stops = listOfNotNull(from?.icao, to?.icao),
+    )
+}
+
+/**
+ * The card of a flight whose destination is the backend's prediction: the observed origin, when there is one, and
+ * the expected airport. How far along it is comes from where the aircraft is now, and the landing time from the
+ * backend, which gives none for an aircraft that reports no speed. Every line says expected.
+ */
+private fun expectedRoute(
+    leg: FlightLeg,
+    from: LegAirport?,
+    predicted: Predicted,
+    scheduledStops: List<String>,
+    airports: Map<String, Airport>,
+    plane: VisiblePlane,
+    now: Long,
+    zone: java.util.TimeZone,
+): FlightRoute {
+    fun end(airport: LegAirport) = airports[airport.icao]?.let(::routeEnd) ?: RouteEnd(airport.code, "")
+    val to = predicted.destination
+    val leftNm = distanceNm(plane.lat, plane.lon, to.lat, to.lon)
+    val pct = expectedProgressPct(from, leg.distanceKm, to, leftNm)
+    val eta = predicted.etaMs?.let { at ->
+        val clock = java.text.SimpleDateFormat("HH:mm", java.util.Locale.US).apply { timeZone = zone }.format(java.util.Date(at))
+        when {
+            // The estimate's time has passed and the flight is still in the air.
+            at < now -> "due now"
+            at - now >= 60_000L -> "~$clock expected (in ${span(at - now)})"
+            else -> "~$clock expected"
+        }
+    }
+    val why = when (predicted.source) {
+        PredictedSource.LEARNED -> {
+            val sure = predicted.confidence?.let { " · ${confidenceLabel(predicted)} confidence" }.orEmpty()
+            // Every flight since the route was first heard, not those of the last 30 days.
+            "Expected · usually flies to ${to.code}$sure · ${predicted.observations} ${if (predicted.observations == 1) "flight" else "flights"} heard"
+        }
+        PredictedSource.STANDING -> "Expected · published route, confidence not measured"
+    }
+    val schedule = if (scheduledStops.size >= 2) " · scheduled ${scheduledStops.joinToString(" → ") { code -> airports[code]?.iata?.ifBlank { null } ?: code }}" else ""
+    return FlightRoute(
+        label = "${from?.code ?: "?"} → ${to.code} (expected)",
+        from = from?.let(::end),
+        to = end(to),
+        progress = (pct?.let { "$it% · " }.orEmpty()) + "${leftNm.toInt()} nm to go, if it lands at ${to.code}",
+        progressPct = pct,
+        eta = eta,
+        credit = if (predicted.source == PredictedSource.LEARNED) RouteCredit.EXPECTED else RouteCredit.PUBLISHED,
+        note = "Expected, not observed: the destination is known once the flight has landed.",
+        basis = why + schedule,
+        observed = false,
+        stops = listOfNotNull(from?.icao, to.icao),
+        expected = true,
+    )
+}
+
+/**
+ * How much of the way to the expected airport is behind the aircraft, 0 to 100. From the origin when it was
+ * observed: the great circle between the two airports, less what is left. Without one, what the flight has flown
+ * against what is left. Null when neither can be said.
+ */
+fun expectedProgressPct(from: LegAirport?, flownKm: Double, to: LegAirport, leftNm: Double): Int? {
+    if (!leftNm.isFinite() || leftNm < 0.0) return null
+    if (from != null) {
+        val whole = distanceNm(from.lat, from.lon, to.lat, to.lon)
+        if (whole < 1.0) return null
+        // A departure that heads away first is farther than the whole route: nothing done yet.
+        return Math.round(100.0 * (1.0 - leftNm / whole)).toInt().coerceIn(0, 100)
+    }
+    val flownNm = flownKm / 1.852
+    val whole = flownNm + leftNm
+    return if (whole < 1.0) null else Math.round(100.0 * flownNm / whole).toInt().coerceIn(0, 100)
+}
+
 private fun routeEnd(airport: Airport) = RouteEnd(airport.iata.ifBlank { airport.icao }, airport.city.ifBlank { airport.name })
 
 /**
@@ -211,7 +373,7 @@ fun routeLine(stops: List<Pair<Double, Double>>): List<List<Pair<Double, Double>
     return splitDateLine(points)
 }
 
-private fun geodesic(lat1: Double, lon1: Double, lat2: Double, lon2: Double, fraction: Double): Pair<Double, Double> {
+internal fun geodesic(lat1: Double, lon1: Double, lat2: Double, lon2: Double, fraction: Double): Pair<Double, Double> {
     val p1 = Math.toRadians(lat1)
     val l1 = Math.toRadians(lon1)
     val p2 = Math.toRadians(lat2)

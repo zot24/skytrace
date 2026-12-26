@@ -19,9 +19,30 @@ const val HISTORY_POLL_MS = 60_000L
  */
 private const val STOP_SPEED_SHARE = 0.5
 
-/** One point of a flown track. The backend stores 0 ft for a fix on the ground. */
-data class TimedPoint(val tMs: Long, val lat: Double, val lon: Double, val altFt: Double, val gsKt: Double) {
+/**
+ * One point of a flown track. The backend stores 0 ft for a fix on the ground. [bridged] marks a point that starts
+ * a step the older backend simplified away: however long it is, the aircraft was heard along it, so the step is
+ * drawn as flown and not as a silence.
+ */
+data class TimedPoint(val tMs: Long, val lat: Double, val lon: Double, val altFt: Double, val gsKt: Double, val bridged: Boolean = false) {
     val onGround: Boolean get() = altFt == 0.0
+}
+
+/** True when the step from [a] to [b] is a time the aircraft was not heard: longer than [maxGapMs], and not bridged. */
+fun isSilence(a: TimedPoint, b: TimedPoint, maxGapMs: Long = TRACE_GAP_MS): Boolean = b.tMs - a.tMs > maxGapMs && !a.bridged
+
+/**
+ * [sorted] points with each time once. Two segments share the point one ends and the next starts on, and the
+ * mark is on the copy that starts a step, so it is kept whichever copy stays.
+ */
+internal fun onePerTime(sorted: List<TimedPoint>): List<TimedPoint> {
+    val out = ArrayList<TimedPoint>(sorted.size)
+    for (point in sorted) {
+        val last = out.lastOrNull()
+        if (last == null || last.tMs != point.tMs) out.add(point)
+        else if (point.bridged && !last.bridged) out[out.lastIndex] = last.copy(bridged = true)
+    }
+    return out
 }
 
 /** A parked stop. [endedMs] is null while the aircraft is still there. */
@@ -30,12 +51,7 @@ data class Stay(val startedMs: Long, val endedMs: Long?, val ground: Boolean)
 /** The reply of `/v1/aircraft/{icao}/history`: parked stops and flown segments, the open one last. */
 data class History(val stays: List<Stay>, val segments: List<List<TimedPoint>>) {
     /** Every point once, oldest first. A segment starts on the point the one before it ended on. */
-    val points: List<TimedPoint> by lazy {
-        val sorted = segments.flatten().sortedBy { it.tMs }
-        val out = ArrayList<TimedPoint>(sorted.size)
-        for (point in sorted) if (out.isEmpty() || out.last().tMs != point.tMs) out.add(point)
-        out
-    }
+    val points: List<TimedPoint> by lazy { onePerTime(segments.flatten().sortedBy { it.tMs }) }
 }
 
 /** Null when the body is not a history reply, for example a server without the route. */
@@ -63,14 +79,20 @@ fun parseHistory(json: String): History? {
     }
     val segments = ArrayList<List<TimedPoint>>(segmentList.length())
     for (i in 0 until segmentList.length()) {
-        val points = segmentList.optJSONObject(i)?.optJSONArray("points") ?: continue
-        segments.add(parsePoints(points))
+        val segment = segmentList.optJSONObject(i) ?: continue
+        val points = segment.optJSONArray("points") ?: continue
+        segments.add(parsePoints(points, segment.optJSONArray("bridged")))
     }
     return History(stays, segments)
 }
 
-/** `[t_ms, lat, lon, alt_ft, gs_kt, track]` rows. */
-private fun parsePoints(rows: JSONArray): List<TimedPoint> {
+/**
+ * `[t_ms, lat, lon, alt_ft, gs_kt, track]` rows. [bridged] is the reply's list of the times of the points that
+ * start a step to draw as flown. A backend from before the list sends none, and every long step is then a silence.
+ */
+internal fun parsePoints(rows: JSONArray, bridged: JSONArray? = null): List<TimedPoint> {
+    val marked = HashSet<Long>()
+    if (bridged != null) for (i in 0 until bridged.length()) marked.add(bridged.optLong(i, -1L))
     val out = ArrayList<TimedPoint>(rows.length())
     for (i in 0 until rows.length()) {
         val row = rows.optJSONArray(i) ?: continue
@@ -78,7 +100,8 @@ private fun parsePoints(rows: JSONArray): List<TimedPoint> {
         val lat = row.optDouble(1)
         val lon = row.optDouble(2)
         if (!lat.isFinite() || !lon.isFinite()) continue
-        out.add(TimedPoint(row.optLong(0), lat, lon, row.optDouble(3, 0.0), row.optDouble(4, 0.0)))
+        val t = row.optLong(0)
+        out.add(TimedPoint(t, lat, lon, row.optDouble(3, 0.0), row.optDouble(4, 0.0), t in marked))
     }
     return out
 }
@@ -156,7 +179,7 @@ private fun locate(history: History): Leg? {
 /** A silence the aircraft could not have spent flying at the speed it showed on either side. */
 private fun stopped(a: TimedPoint, b: TimedPoint): Boolean {
     val gapMs = b.tMs - a.tMs
-    if (gapMs <= TRACE_GAP_MS) return false
+    if (!isSilence(a, b)) return false
     val impliedKt = distanceNm(a.lat, a.lon, b.lat, b.lon) / (gapMs / 3_600_000.0)
     return impliedKt < STOP_SPEED_SHARE * (a.gsKt + b.gsKt) / 2.0
 }
@@ -179,7 +202,7 @@ fun flightTimes(history: History): FlightTimes? {
     )
 }
 
-/** Solid runs, and the pairs of points either side of each silence longer than [maxGapMs]. */
+/** Solid runs, and the pairs of points either side of each silence longer than [maxGapMs]. A bridged step stays in its run. */
 data class TraceSplit(val runs: List<List<TimedPoint>>, val gaps: List<Pair<TimedPoint, TimedPoint>>)
 
 fun splitAtGaps(points: List<TimedPoint>, maxGapMs: Long = TRACE_GAP_MS): TraceSplit {
@@ -188,7 +211,7 @@ fun splitAtGaps(points: List<TimedPoint>, maxGapMs: Long = TRACE_GAP_MS): TraceS
     var run = ArrayList<TimedPoint>()
     for (point in points) {
         val prev = run.lastOrNull()
-        if (prev != null && point.tMs - prev.tMs > maxGapMs) {
+        if (prev != null && isSilence(prev, point, maxGapMs)) {
             runs.add(run)
             gaps.add(prev to point)
             run = ArrayList()
@@ -209,6 +232,8 @@ class FlightTrack(
     val times: FlightTimes?,
     /** Changes when a refetch brings new points. */
     val stamp: Int,
+    /** The same flight as altitude and speed over time, for the sheet's chart. Null for a single fix. */
+    val profile: FlightProfile? = null,
 )
 
 /** Null when the reply holds no flight. */
@@ -223,6 +248,7 @@ fun flightTrack(hex: String, history: History): FlightTrack? {
         lastMs = points.last().tMs,
         times = flightTimes(history),
         stamp = points.size * 31 + points.last().tMs.hashCode(),
+        profile = flightProfile(points),
     )
 }
 
@@ -261,7 +287,7 @@ fun restingLine(parkedSinceMs: Long, lastSignalMs: Long?, nowMs: Long, zone: Tim
         "last signal ${agoLabel((nowMs - (lastSignalMs ?: nowMs)).coerceAtLeast(0L))}"
     }
 
-private fun span(ms: Long): String {
+internal fun span(ms: Long): String {
     val minutes = (ms / 60_000L).coerceAtLeast(0L)
     return when {
         minutes >= 48 * 60 -> "${minutes / (24 * 60)} d ${minutes % (24 * 60) / 60} h"

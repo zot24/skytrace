@@ -1,0 +1,746 @@
+//! The SQL that `shell` runs on the Durable Object's SQLite. It lives here, apart from the
+//! Workers runtime, so the tests run it on a real SQLite: the migration on a database made
+//! by the schema before it, and every write and delete.
+
+const DAY_MS: i64 = 24 * 3_600_000;
+/// Track segments are deleted this long after they ended.
+pub const SEGMENT_RETAIN_MS: i64 = 30 * DAY_MS;
+/// A closed stay is deleted this long after it ended: the same 30 days as the tracks, so a
+/// stay is there for as long as the flights before and after it. Open stays are never
+/// deleted.
+pub const STAY_RETAIN_MS: i64 = SEGMENT_RETAIN_MS;
+/// A flight leg is deleted this long after its last fix: as long as its track is kept.
+pub const FLIGHT_RETAIN_MS: i64 = SEGMENT_RETAIN_MS;
+
+/// Creates the tables of a new database. An existing table keeps the columns it was made
+/// with, and `migrations` adds the rest.
+pub const SCHEMA: [&str; 6] = [
+    "CREATE TABLE IF NOT EXISTS stays (
+        icao INTEGER NOT NULL, started_ms INTEGER NOT NULL, lat REAL NOT NULL, lon REAL NOT NULL,
+        ground INTEGER NOT NULL, last_seen_ms INTEGER NOT NULL, ended_ms INTEGER, callsign TEXT,
+        reg TEXT, type_code TEXT, category TEXT, expired INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (icao, started_ms)) WITHOUT ROWID",
+    "CREATE TABLE IF NOT EXISTS segments (
+        icao INTEGER NOT NULL, started_ms INTEGER NOT NULL, ended_ms INTEGER NOT NULL, points TEXT NOT NULL,
+        simplifier INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (icao, started_ms)) WITHOUT ROWID",
+    "CREATE TABLE IF NOT EXISTS source_hours (
+        hour_ms INTEGER NOT NULL, source TEXT NOT NULL, polls INTEGER NOT NULL, errors INTEGER NOT NULL,
+        fixes INTEGER NOT NULL, compared INTEGER NOT NULL, outliers INTEGER NOT NULL,
+        dev_p50_m REAL, dev_p90_m REAL, age_p50_s REAL,
+        PRIMARY KEY (hour_ms, source)) WITHOUT ROWID",
+    "CREATE TABLE IF NOT EXISTS flights (
+        icao INTEGER NOT NULL, started_ms INTEGER NOT NULL, callsign TEXT, reg TEXT, type_code TEXT,
+        takeoff_ms INTEGER, landed_ms INTEGER, status INTEGER NOT NULL, origin TEXT, dest TEXT,
+        max_alt_ft INTEGER, dist_km REAL NOT NULL, last_ms INTEGER NOT NULL, last_lat REAL NOT NULL,
+        last_lon REAL NOT NULL, last_alt_ft INTEGER, touch_and_goes INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (icao, started_ms)) WITHOUT ROWID",
+    // The one index: a flight number's history is asked by callsign, and a scan would read
+    // every leg of 30 days. It costs one more row written per leg. The boards and the
+    // statistics are answered from memory instead, and a start scans the table once.
+    "CREATE INDEX IF NOT EXISTS flights_callsign ON flights (callsign, started_ms) WHERE callsign IS NOT NULL",
+    // What the legs that ended taught: one row per callsign, origin and destination, with no
+    // index. Memory answers every question about it, and a start reads it whole. Code from
+    // before it never reads it, so a rollback needs nothing.
+    "CREATE TABLE IF NOT EXISTS routes (
+        callsign TEXT NOT NULL, origin TEXT NOT NULL, dest TEXT NOT NULL, seen INTEGER NOT NULL,
+        weight REAL NOT NULL, last_ms INTEGER NOT NULL, prev_ms INTEGER, dur_s REAL,
+        dur_n INTEGER NOT NULL DEFAULT 0, dep_min REAL NOT NULL, days INTEGER NOT NULL,
+        PRIMARY KEY (callsign, origin, dest)) WITHOUT ROWID",
+];
+
+/// A table that gained columns after its first schema.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Table {
+    Stays,
+    Segments,
+}
+
+impl Table {
+    pub const ALL: [Table; 2] = [Table::Stays, Table::Segments];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Table::Stays => "stays",
+            Table::Segments => "segments",
+        }
+    }
+
+    /// Lists the table's columns, one row each, with the column's name under `name`.
+    pub fn info(self) -> &'static str {
+        match self {
+            Table::Stays => "PRAGMA table_info(stays)",
+            Table::Segments => "PRAGMA table_info(segments)",
+        }
+    }
+
+    /// The columns added after the first schema, with their definitions. Each is nullable
+    /// or has a default, which is what lets SQLite add it to a table that holds rows, and
+    /// what lets the code from before the column go on writing rows without it: a rollback
+    /// needs no migration back.
+    fn added(self) -> &'static [(&'static str, &'static str)] {
+        match self {
+            Table::Stays => &[
+                ("reg", "TEXT"),
+                ("type_code", "TEXT"),
+                ("category", "TEXT"),
+                ("expired", "INTEGER NOT NULL DEFAULT 0"),
+            ],
+            // 0 in every row the code before the column wrote, then and after a rollback:
+            // that code's simplifier is the first one. See `track::SIMPLIFIER`.
+            Table::Segments => &[("simplifier", "INTEGER NOT NULL DEFAULT 0")],
+        }
+    }
+}
+
+/// The statements that bring `table` with the columns `existing` up to `SCHEMA`. Adding a
+/// column keeps every row: the new column reads null, or its default, and SQLite rewrites
+/// no row for it. Run again, it returns nothing.
+pub fn migrations<S: AsRef<str>>(table: Table, existing: &[S]) -> Vec<String> {
+    table
+        .added()
+        .iter()
+        .filter(|(name, _)| !existing.iter().any(|have| have.as_ref() == *name))
+        .map(|(name, definition)| format!("ALTER TABLE {} ADD COLUMN {name} {definition}", table.name()))
+        .collect()
+}
+
+/// True for the error SQLite gives when `ADD COLUMN` names a column the table has. The
+/// shell treats it as done, in case `Table::info` could not be read.
+pub fn is_duplicate_column(error: &str) -> bool {
+    error.to_ascii_lowercase().contains("duplicate column name")
+}
+
+pub const STAY_COLUMNS: &str =
+    "icao, started_ms, lat, lon, ground, last_seen_ms, ended_ms, callsign, reg, type_code, category, expired";
+pub const HOUR_COLUMNS: &str =
+    "hour_ms, source, polls, errors, fixes, compared, outliers, dev_p50_m, dev_p90_m, age_p50_s";
+
+pub const FLIGHT_COLUMNS: &str = "icao, started_ms, callsign, reg, type_code, takeoff_ms, landed_ms, status, \
+    origin, dest, max_alt_ft, dist_km, last_ms, last_lat, last_lon, last_alt_ft, touch_and_goes";
+
+const INSERT_FLIGHT: &str = "INSERT INTO flights \
+    (icao, started_ms, callsign, reg, type_code, takeoff_ms, landed_ms, status, origin, dest, max_alt_ft, \
+    dist_km, last_ms, last_lat, last_lon, last_alt_ft, touch_and_goes) \
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (icao, started_ms) DO UPDATE SET \
+    reg = excluded.reg, type_code = excluded.type_code, takeoff_ms = excluded.takeoff_ms, \
+    landed_ms = excluded.landed_ms, status = excluded.status, origin = excluded.origin, dest = excluded.dest, \
+    max_alt_ft = excluded.max_alt_ft, dist_km = excluded.dist_km, last_ms = excluded.last_ms, \
+    last_lat = excluded.last_lat, last_lon = excluded.last_lon, last_alt_ft = excluded.last_alt_ft, \
+    touch_and_goes = excluded.touch_and_goes";
+
+/// The statement that writes a flight leg. Binds `FLIGHT_COLUMNS` in order. A new row takes
+/// every column. An existing row keeps its callsign unless `renamed`, because SQLite rewrites
+/// an index entry whenever its column is in the `SET` list, changed or not, and each index
+/// entry written counts as a row.
+pub fn upsert_flight(renamed: bool) -> String {
+    if renamed { format!("{INSERT_FLIGHT}, callsign = excluded.callsign") } else { INSERT_FLIGHT.to_string() }
+}
+
+/// An aircraft's legs, newest first. Binds the address and how many.
+pub const FLIGHTS_OF_AIRCRAFT: &str = "SELECT icao, started_ms, callsign, reg, type_code, takeoff_ms, landed_ms, \
+    status, origin, dest, max_alt_ft, dist_km, last_ms, last_lat, last_lon, last_alt_ft, touch_and_goes \
+    FROM flights WHERE icao = ? ORDER BY started_ms DESC LIMIT ?";
+
+/// One leg. Binds the address and `started_ms`.
+pub const FLIGHT_BY_KEY: &str = "SELECT icao, started_ms, callsign, reg, type_code, takeoff_ms, landed_ms, \
+    status, origin, dest, max_alt_ft, dist_km, last_ms, last_lat, last_lon, last_alt_ft, touch_and_goes \
+    FROM flights WHERE icao = ? AND started_ms = ?";
+
+/// The legs flown under any of `callsigns` callsigns, newest first, through the callsign
+/// index. Binds each callsign, then how many.
+pub fn flights_of_callsigns(callsigns: usize) -> String {
+    let marks = vec!["?"; callsigns.max(1)].join(", ");
+    format!("SELECT {FLIGHT_COLUMNS} FROM flights WHERE callsign IN ({marks}) ORDER BY started_ms DESC, icao LIMIT ?")
+}
+
+/// The legs to put back in memory at a start: those in the air, and those whose last fix
+/// is not older than the time bound. It reads the whole table.
+pub const RESTORE_FLIGHTS: &str = "SELECT icao, started_ms, callsign, reg, type_code, takeoff_ms, landed_ms, \
+    status, origin, dest, max_alt_ft, dist_km, last_ms, last_lat, last_lon, last_alt_ft, touch_and_goes \
+    FROM flights WHERE status = 0 OR last_ms >= ?";
+
+/// For each leg not seen to land, the first stay on the ground that began after the leg's
+/// last fix, open or closed: where the aircraft came down, if a start finds the leg still in
+/// the air. Binds the time bound of `RESTORE_FLIGHTS`, so it covers the legs put back. It
+/// reads the whole `flights` table and looks each such leg's aircraft up in `stays` by key.
+pub const FIRST_STANDS: &str = "SELECT s.icao AS icao, s.started_ms AS started_ms, s.lat AS lat, s.lon AS lon \
+    FROM flights f JOIN stays s ON s.icao = f.icao AND s.started_ms = \
+    (SELECT min(x.started_ms) FROM stays x WHERE x.icao = f.icao AND x.started_ms > f.last_ms AND x.ground = 1) \
+    WHERE f.status = 0 OR (f.status = 2 AND f.last_ms >= ?)";
+
+/// How many legs started at or after the time bound, under `n`. It reads the whole table.
+pub const COUNT_FLIGHTS_SINCE: &str = "SELECT count(*) AS n FROM flights WHERE started_ms >= ?";
+
+pub const ROUTE_COLUMNS: &str = "callsign, origin, dest, seen, weight, last_ms, prev_ms, dur_s, dur_n, dep_min, days";
+
+/// Writes a learned route as memory holds it. Binds `ROUTE_COLUMNS` in order.
+pub const UPSERT_ROUTE: &str = "INSERT INTO routes \
+    (callsign, origin, dest, seen, weight, last_ms, prev_ms, dur_s, dur_n, dep_min, days) \
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (callsign, origin, dest) DO UPDATE SET \
+    seen = excluded.seen, weight = excluded.weight, last_ms = excluded.last_ms, prev_ms = excluded.prev_ms, \
+    dur_s = excluded.dur_s, dur_n = excluded.dur_n, dep_min = excluded.dep_min, days = excluded.days";
+
+/// Binds the callsign, the origin and the destination.
+pub const DELETE_ROUTE: &str = "DELETE FROM routes WHERE callsign = ? AND origin = ? AND dest = ?";
+
+/// How many routes a start reads at a time. A page is some 2 MB while it is held: a row is
+/// three strings and a JavaScript object before it becomes the 32 bytes memory keeps.
+pub const ROUTES_PAGE: usize = 5_000;
+
+/// One page of the routes to put back in memory at a start, in key order. Binds the key of
+/// the last row of the page before, or three empty strings, then the time bound, now less
+/// `routes::EXPIRE_MS`, then `ROUTES_PAGE`. The pages together read the whole table once.
+pub const RESTORE_ROUTES_PAGE: &str = "SELECT callsign, origin, dest, seen, weight, last_ms, prev_ms, dur_s, dur_n, \
+    dep_min, days FROM routes WHERE (callsign, origin, dest) > (?, ?, ?) AND last_ms >= ? \
+    ORDER BY callsign, origin, dest LIMIT ?";
+
+/// Binds the time before which a route's last leg makes it old: now less `routes::EXPIRE_MS`.
+pub const PURGE_ROUTES: &str = "DELETE FROM routes WHERE last_ms < ?";
+
+/// The stored track of an aircraft between two times. Binds the address, the end and the start.
+pub const SEGMENTS_BETWEEN: &str = "SELECT started_ms, ended_ms, points, simplifier FROM segments \
+    WHERE icao = ? AND started_ms <= ? AND ended_ms >= ? ORDER BY started_ms";
+
+/// Binds `STAY_COLUMNS` in order. A name the write does not have keeps the stored one.
+pub const UPSERT_STAY: &str = "INSERT INTO stays \
+    (icao, started_ms, lat, lon, ground, last_seen_ms, ended_ms, callsign, reg, type_code, category, expired) \
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (icao, started_ms) DO UPDATE SET \
+    lat = excluded.lat, lon = excluded.lon, ground = excluded.ground, \
+    last_seen_ms = excluded.last_seen_ms, ended_ms = excluded.ended_ms, \
+    callsign = COALESCE(excluded.callsign, stays.callsign), reg = COALESCE(excluded.reg, stays.reg), \
+    type_code = COALESCE(excluded.type_code, stays.type_code), \
+    category = COALESCE(excluded.category, stays.category), expired = excluded.expired";
+
+/// Binds the address, the start, the end and the points. The row says which simplifier cut
+/// the points: the `1` is `track::SIMPLIFIER`, and a test holds the two together.
+pub const UPSERT_SEGMENT: &str = "INSERT INTO segments (icao, started_ms, ended_ms, points, simplifier) \
+    VALUES (?, ?, ?, ?, 1) ON CONFLICT (icao, started_ms) DO UPDATE SET \
+    ended_ms = excluded.ended_ms, points = excluded.points, simplifier = excluded.simplifier";
+
+/// Binds `HOUR_COLUMNS` in order.
+pub const UPSERT_SOURCE_HOUR: &str = "INSERT INTO source_hours \
+    (hour_ms, source, polls, errors, fixes, compared, outliers, dev_p50_m, dev_p90_m, age_p50_s) \
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+    ON CONFLICT (hour_ms, source) DO UPDATE SET polls = excluded.polls, \
+    errors = excluded.errors, fixes = excluded.fixes, compared = excluded.compared, \
+    outliers = excluded.outliers, dev_p50_m = excluded.dev_p50_m, \
+    dev_p90_m = excluded.dev_p90_m, age_p50_s = excluded.age_p50_s";
+
+/// For each feed, the last hour it gave a fix in: what a start knows of when a feed that is
+/// switched off now last ran. It reads the whole table, 96 small rows a day.
+pub const FEED_LAST_HOURS: &str =
+    "SELECT source, max(hour_ms) AS hour_ms FROM source_hours WHERE fixes > 0 GROUP BY source";
+
+/// Binds the time before which a segment's end makes it old: now less `SEGMENT_RETAIN_MS`.
+pub const PURGE_SEGMENTS: &str = "DELETE FROM segments WHERE ended_ms < ?";
+/// Binds the time before which a stay's end makes it old: now less `STAY_RETAIN_MS`. An
+/// open stay has no end and stays.
+pub const PURGE_STAYS: &str = "DELETE FROM stays WHERE ended_ms IS NOT NULL AND ended_ms < ?";
+
+/// Binds the time before which a leg's last fix makes it old: now less `FLIGHT_RETAIN_MS`.
+pub const PURGE_FLIGHTS: &str = "DELETE FROM flights WHERE last_ms < ?";
+
+/// A real SQLite for tests, with the flight statements run as the shell runs them.
+#[cfg(test)]
+pub mod testing {
+    use rusqlite::{Connection, Row, ToSql, params, params_from_iter};
+
+    use super::*;
+    use crate::flight::FlightRow;
+    use crate::routes::RouteRow;
+    use crate::tracker::{StandRow, Write};
+
+    pub fn open() -> Connection {
+        let db = Connection::open_in_memory().unwrap();
+        for ddl in SCHEMA {
+            db.execute(ddl, []).unwrap();
+        }
+        db
+    }
+
+    /// Runs the flight, route and segment writes, as `shell::apply` does, and skips the rest.
+    pub fn apply(db: &Connection, writes: &[Write]) {
+        for w in writes {
+            match w {
+                Write::UpsertFlight { row: r, renamed } => {
+                    let sql = upsert_flight(*renamed);
+                    db.execute(
+                        &sql,
+                        params![
+                            r.icao,
+                            r.started_ms,
+                            r.callsign,
+                            r.reg,
+                            r.type_code,
+                            r.takeoff_ms,
+                            r.landed_ms,
+                            r.status,
+                            r.origin,
+                            r.dest,
+                            r.max_alt_ft,
+                            r.dist_km,
+                            r.last_ms,
+                            r.last_lat,
+                            r.last_lon,
+                            r.last_alt_ft,
+                            r.touch_and_goes
+                        ],
+                    )
+                    .unwrap();
+                }
+                Write::UpsertSegment { icao, started_ms, ended_ms, points_json } => {
+                    db.execute(UPSERT_SEGMENT, params![icao.0, started_ms, ended_ms, points_json]).unwrap();
+                }
+                Write::UpsertRoute { row: r } => {
+                    db.execute(
+                        UPSERT_ROUTE,
+                        params![
+                            r.callsign, r.origin, r.dest, r.seen, r.weight, r.last_ms, r.prev_ms, r.dur_s, r.dur_n,
+                            r.dep_min, r.days
+                        ],
+                    )
+                    .unwrap();
+                }
+                Write::DeleteRoute { callsign, origin, dest } => {
+                    db.execute(DELETE_ROUTE, params![callsign, origin, dest]).unwrap();
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// The stored routes flown since `since_ms`, as a start reads them: page by page.
+    pub fn routes(db: &Connection, since_ms: i64) -> Vec<RouteRow> {
+        route_pages(db, since_ms, ROUTES_PAGE).into_iter().flatten().collect()
+    }
+
+    /// The pages a start reads, each of at most `page` routes.
+    pub fn route_pages(db: &Connection, since_ms: i64, page: usize) -> Vec<Vec<RouteRow>> {
+        let mut q = db.prepare(RESTORE_ROUTES_PAGE).unwrap();
+        let row = |r: &Row| {
+            Ok(RouteRow {
+                callsign: r.get("callsign")?,
+                origin: r.get("origin")?,
+                dest: r.get("dest")?,
+                seen: r.get("seen")?,
+                weight: r.get("weight")?,
+                last_ms: r.get("last_ms")?,
+                prev_ms: r.get("prev_ms")?,
+                dur_s: r.get("dur_s")?,
+                dur_n: r.get("dur_n")?,
+                dep_min: r.get("dep_min")?,
+                days: r.get("days")?,
+            })
+        };
+        let mut pages: Vec<Vec<RouteRow>> = Vec::new();
+        loop {
+            let after =
+                pages.last().and_then(|p| p.last()).map(|r| (r.callsign.clone(), r.origin.clone(), r.dest.clone()));
+            let (callsign, origin, dest) = after.unwrap_or_default();
+            let rows: Vec<RouteRow> = q
+                .query_map(params![callsign, origin, dest, since_ms, page as i64], row)
+                .unwrap()
+                .map(Result::unwrap)
+                .collect();
+            let last = rows.len() < page;
+            if !rows.is_empty() {
+                pages.push(rows);
+            }
+            if last {
+                return pages;
+            }
+        }
+    }
+
+    fn flight(r: &Row) -> rusqlite::Result<FlightRow> {
+        Ok(FlightRow {
+            icao: r.get("icao")?,
+            started_ms: r.get("started_ms")?,
+            callsign: r.get("callsign")?,
+            reg: r.get("reg")?,
+            type_code: r.get("type_code")?,
+            takeoff_ms: r.get("takeoff_ms")?,
+            landed_ms: r.get("landed_ms")?,
+            status: r.get("status")?,
+            origin: r.get("origin")?,
+            dest: r.get("dest")?,
+            max_alt_ft: r.get("max_alt_ft")?,
+            dist_km: r.get("dist_km")?,
+            last_ms: r.get("last_ms")?,
+            last_lat: r.get("last_lat")?,
+            last_lon: r.get("last_lon")?,
+            last_alt_ft: r.get("last_alt_ft")?,
+            touch_and_goes: r.get("touch_and_goes")?,
+        })
+    }
+
+    /// Stores a stay at `at`, as `UPSERT_STAY` does, open when `ended_ms` is `None`.
+    pub fn stay(db: &Connection, icao: i64, started_ms: i64, at: (f64, f64), ground: bool, ended_ms: Option<i64>) {
+        let none = None::<String>;
+        db.execute(
+            UPSERT_STAY,
+            params![icao, started_ms, at.0, at.1, ground, started_ms, ended_ms, none, none, none, none, 0],
+        )
+        .unwrap();
+    }
+
+    /// `FIRST_STANDS`, as a start reads it.
+    pub fn stands(db: &Connection, since_ms: i64) -> Vec<StandRow> {
+        let mut q = db.prepare(FIRST_STANDS).unwrap();
+        let row = |r: &Row| {
+            Ok(StandRow {
+                icao: r.get("icao")?,
+                started_ms: r.get("started_ms")?,
+                lat: r.get("lat")?,
+                lon: r.get("lon")?,
+            })
+        };
+        q.query_map([since_ms], row).unwrap().map(Result::unwrap).collect()
+    }
+
+    pub fn flights(db: &Connection, sql: &str, binds: &[&dyn ToSql]) -> Vec<FlightRow> {
+        let mut q = db.prepare(sql).unwrap();
+        q.query_map(params_from_iter(binds), flight).unwrap().map(Result::unwrap).collect()
+    }
+
+    /// SQLite's plan for a statement, one line per step.
+    pub fn plan(db: &Connection, sql: &str, binds: &[&dyn ToSql]) -> String {
+        let mut q = db.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+        let steps: Vec<String> =
+            q.query_map(params_from_iter(binds), |r| r.get::<_, String>(3)).unwrap().map(Result::unwrap).collect();
+        steps.join("\n")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rusqlite::{Connection, params};
+
+    use super::*;
+
+    /// The `stays` table as every database made before `reg` was stored has it.
+    const FIRST_STAYS: &str = "CREATE TABLE IF NOT EXISTS stays (
+        icao INTEGER NOT NULL, started_ms INTEGER NOT NULL, lat REAL NOT NULL, lon REAL NOT NULL,
+        ground INTEGER NOT NULL, last_seen_ms INTEGER NOT NULL, ended_ms INTEGER, callsign TEXT,
+        PRIMARY KEY (icao, started_ms)) WITHOUT ROWID";
+
+    /// The `segments` table as every database made before `simplifier` has it.
+    const FIRST_SEGMENTS: &str = "CREATE TABLE IF NOT EXISTS segments (
+        icao INTEGER NOT NULL, started_ms INTEGER NOT NULL, ended_ms INTEGER NOT NULL, points TEXT NOT NULL,
+        PRIMARY KEY (icao, started_ms)) WITHOUT ROWID";
+    /// The write of the code that made such a table, which a rollback runs again.
+    const FIRST_UPSERT_SEGMENT: &str = "INSERT INTO segments (icao, started_ms, ended_ms, points) VALUES (?, ?, ?, ?) \
+        ON CONFLICT (icao, started_ms) DO UPDATE SET ended_ms = excluded.ended_ms, points = excluded.points";
+
+    fn columns(db: &Connection, table: Table) -> Vec<String> {
+        let mut q = db.prepare(table.info()).unwrap();
+        q.query_map([], |r| r.get::<_, String>("name")).unwrap().map(Result::unwrap).collect()
+    }
+
+    /// What `Hub::new` does: create, read the columns, add the missing ones. Returns how
+    /// many it added to `stays`.
+    fn open(db: &Connection) -> usize {
+        for ddl in SCHEMA {
+            db.execute(ddl, []).unwrap();
+        }
+        let mut added = [0, 0];
+        for (i, table) in Table::ALL.into_iter().enumerate() {
+            let steps = migrations(table, &columns(db, table));
+            for step in &steps {
+                db.execute(step, []).unwrap();
+            }
+            added[i] = steps.len();
+        }
+        added[0]
+    }
+
+    fn simplifiers(db: &Connection) -> Vec<(i64, i64)> {
+        let mut q = db.prepare("SELECT started_ms, simplifier FROM segments ORDER BY started_ms").unwrap();
+        q.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(Result::unwrap).collect()
+    }
+
+    #[test]
+    fn a_segment_says_which_simplifier_cut_it_and_an_older_one_reads_as_the_first() {
+        assert!(UPSERT_SEGMENT.contains(&format!("VALUES (?, ?, ?, ?, {})", crate::track::SIMPLIFIER)));
+        let db = Connection::open_in_memory().unwrap();
+        db.execute(FIRST_SEGMENTS, []).unwrap();
+        db.execute(FIRST_UPSERT_SEGMENT, params![0x4ca6fb, 1_000, 2_000, "[]"]).unwrap();
+        assert!(db.prepare(SEGMENTS_BETWEEN).is_err(), "the old table lacks the column");
+        open(&db);
+        assert_eq!(columns(&db, Table::Segments).last().map(String::as_str), Some("simplifier"));
+        assert_eq!(migrations(Table::Segments, &columns(&db, Table::Segments)), [""; 0]);
+        db.execute(UPSERT_SEGMENT, params![0x4ca6fb, 3_000, 4_000, "[]"]).unwrap();
+        // After a rollback the code before the column writes on: its rows are the first
+        // simplifier's, and one it writes over a newer row is its own again.
+        db.execute(FIRST_UPSERT_SEGMENT, params![0x4ca6fb, 5_000, 6_000, "[]"]).unwrap();
+        assert_eq!(simplifiers(&db), [(1_000, 0), (3_000, 1), (5_000, 0)]);
+        db.execute(UPSERT_SEGMENT, params![0x4ca6fb, 5_000, 6_500, "[]"]).unwrap();
+        assert_eq!(simplifiers(&db), [(1_000, 0), (3_000, 1), (5_000, 1)]);
+    }
+
+    type Stay = (i64, i64, Option<i64>, Option<String>, Option<String>, Option<String>, Option<String>, i64);
+
+    fn stays(db: &Connection) -> Vec<Stay> {
+        let sql = format!("SELECT {STAY_COLUMNS} FROM stays ORDER BY icao, started_ms");
+        let mut q = db.prepare(&sql).unwrap();
+        q.query_map([], |r| {
+            Ok((
+                r.get("icao")?,
+                r.get("last_seen_ms")?,
+                r.get("ended_ms")?,
+                r.get("callsign")?,
+                r.get("reg")?,
+                r.get("type_code")?,
+                r.get("category")?,
+                r.get("expired")?,
+            ))
+        })
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+    }
+
+    fn text(s: &str) -> Option<String> {
+        Some(s.to_string())
+    }
+
+    #[test]
+    fn the_migration_keeps_the_rows_of_a_database_made_before_it() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute(FIRST_STAYS, []).unwrap();
+        let insert = "INSERT INTO stays (icao, started_ms, lat, lon, ground, last_seen_ms, ended_ms, callsign) \
+                      VALUES (?, ?, ?, ?, ?, ?, ?, ?)";
+        db.execute(insert, params![0x40649f, 1_000, 51.47, -0.48, 1, 2_000, None::<i64>, "BAW5GU"]).unwrap();
+        db.execute(insert, params![0x4ca6fb, 1_500, 53.42, -6.27, 1, 2_500, 3_000, None::<String>]).unwrap();
+        assert!(db.prepare(&format!("SELECT {STAY_COLUMNS} FROM stays")).is_err(), "the old table lacks the columns");
+
+        assert_eq!(open(&db), 4);
+        assert_eq!(
+            stays(&db),
+            [
+                (0x40649f, 2_000, None, text("BAW5GU"), None, None, None, 0),
+                (0x4ca6fb, 2_500, Some(3_000), None, None, None, None, 0),
+            ]
+        );
+        // A second start, and a start after only some columns were added, change nothing more.
+        assert_eq!(open(&db), 0);
+        assert_eq!(migrations(Table::Stays, &["icao", "reg", "category"]).len(), 2);
+        assert_eq!(stays(&db).len(), 2);
+        let again = db.execute("ALTER TABLE stays ADD COLUMN reg TEXT", []).unwrap_err().to_string();
+        assert!(is_duplicate_column(&again), "{again}");
+        assert!(!is_duplicate_column("no such table: stays"));
+
+        // The aircraft is heard again at its stand: the refresh fills in what it now sends
+        // and keeps the callsign that this write lacks.
+        let none = None::<String>;
+        db.execute(
+            UPSERT_STAY,
+            params![0x40649f, 1_000, 51.47, -0.48, 1, 9_000, None::<i64>, none, "G-EUYK", "A320", "A3", 0],
+        )
+        .unwrap();
+        assert_eq!(stays(&db)[0], (0x40649f, 9_000, None, text("BAW5GU"), text("G-EUYK"), text("A320"), text("A3"), 0));
+    }
+
+    #[test]
+    fn a_new_database_has_every_column_and_takes_every_write() {
+        let db = Connection::open_in_memory().unwrap();
+        assert_eq!(open(&db), 0);
+        assert_eq!(columns(&db, Table::Stays).join(", "), STAY_COLUMNS);
+        let none = None::<String>;
+        db.execute(UPSERT_STAY, params![1, 10, 1.0, 2.0, 1, 20, None::<i64>, "ABC1", "N1", "C172", "A1", 0]).unwrap();
+        // Closing by expiry keeps the names.
+        db.execute(UPSERT_STAY, params![1, 10, 1.0, 2.0, 1, 20, 900, none, none, none, none, 1]).unwrap();
+        assert_eq!(stays(&db), [(1, 20, Some(900), text("ABC1"), text("N1"), text("C172"), text("A1"), 1)]);
+        db.execute(UPSERT_SEGMENT, params![1, 10, 20, "[]"]).unwrap();
+        db.execute(UPSERT_SEGMENT, params![1, 10, 30, "[[1]]"]).unwrap();
+        db.execute(UPSERT_SOURCE_HOUR, params![0, "adsb.fi", 1, 0, 5, 2, 0, 1.5, 2.5, None::<f64>]).unwrap();
+        db.execute(UPSERT_SOURCE_HOUR, params![0, "adsb.fi", 2, 1, 9, 3, 1, 1.5, 2.5, 4.0]).unwrap();
+        let count = |table: &str| db.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get::<_, i64>(0));
+        assert_eq!((count("segments"), count("source_hours")), (Ok(1), Ok(1)));
+        let hour: (i64, i64) = db
+            .query_row(&format!("SELECT {HOUR_COLUMNS} FROM source_hours"), [], |r| Ok((r.get(2)?, r.get(4)?)))
+            .unwrap();
+        assert_eq!(hour, (2, 9));
+    }
+
+    fn leg(icao: i64, started_ms: i64, callsign: Option<&str>, status: i64, last_ms: i64) -> crate::flight::FlightRow {
+        crate::flight::FlightRow {
+            icao,
+            started_ms,
+            callsign: callsign.map(str::to_string),
+            reg: Some("EI-DYX".into()),
+            type_code: Some("B738".into()),
+            takeoff_ms: Some(started_ms + 20_000),
+            landed_ms: None,
+            status,
+            origin: Some("EGLL".into()),
+            dest: None,
+            max_alt_ft: Some(36_000),
+            dist_km: 812.4,
+            last_ms,
+            last_lat: 48.1,
+            last_lon: 2.5,
+            last_alt_ft: Some(12_000),
+            touch_and_goes: 0,
+        }
+    }
+
+    #[test]
+    fn flight_rows_round_trip_and_a_plain_write_keeps_the_callsign() {
+        use crate::tracker::Write;
+        let db = testing::open();
+        let write = |row: &crate::flight::FlightRow, renamed: bool| {
+            testing::apply(&db, &[Write::UpsertFlight { row: Box::new(row.clone()), renamed }]);
+        };
+        let opened = leg(0x4ca6fb, 1_000, Some("RYR922"), 0, 21_000);
+        write(&opened, false);
+        let all = format!("SELECT {FLIGHT_COLUMNS} FROM flights ORDER BY icao, started_ms");
+        assert_eq!(testing::flights(&db, &all, &[]), std::slice::from_ref(&opened));
+        // Closing writes every column but the callsign, which only a rename sets.
+        let mut closed = crate::flight::FlightRow {
+            status: 1,
+            landed_ms: Some(90_000),
+            dest: Some("LEBL".into()),
+            last_ms: 90_000,
+            last_alt_ft: Some(0),
+            touch_and_goes: 1,
+            callsign: Some("RYR9ZZ".into()),
+            ..opened.clone()
+        };
+        write(&closed, false);
+        let stored = testing::flights(&db, &all, &[]);
+        assert_eq!(stored, [crate::flight::FlightRow { callsign: Some("RYR922".into()), ..closed.clone() }]);
+        write(&closed, true);
+        assert_eq!(testing::flights(&db, &all, &[]), [closed.clone()]);
+        closed.callsign = None;
+        write(&leg(0x4ca6fb, 500, None, 2, 700), false);
+        assert_eq!(
+            testing::flights(&db, FLIGHTS_OF_AIRCRAFT, &[&0x4ca6fb, &1]),
+            [testing::flights(&db, &all, &[])[1].clone()]
+        );
+        assert_eq!(testing::flights(&db, FLIGHT_BY_KEY, &[&0x4ca6fb, &500]).len(), 1);
+        assert_eq!(testing::flights(&db, FLIGHT_BY_KEY, &[&0x4ca6fb, &501]).len(), 0);
+    }
+
+    #[test]
+    fn a_callsign_is_found_through_its_index_and_an_aircraft_through_the_key() {
+        use crate::tracker::Write;
+        let db = testing::open();
+        for (i, callsign) in [Some("RYR922"), Some("BAW117"), None, Some("RYR922"), Some("SHT117")].iter().enumerate() {
+            let row = leg(0x400000 + i as i64, 1_000 * i as i64, *callsign, 1, 5_000);
+            testing::apply(&db, &[Write::UpsertFlight { row: Box::new(row), renamed: false }]);
+        }
+        let two = flights_of_callsigns(2);
+        let found = testing::flights(&db, &two, &[&"BAW117", &"SHT117", &10]);
+        assert_eq!(found.iter().map(|f| f.started_ms).collect::<Vec<_>>(), [4_000, 1_000]);
+        let one = flights_of_callsigns(1);
+        assert_eq!(testing::flights(&db, &one, &[&"RYR922", &1])[0].started_ms, 3_000);
+        for (sql, plan) in [
+            (two.as_str(), testing::plan(&db, &two, &[&"BAW117", &"SHT117", &10])),
+            (one.as_str(), testing::plan(&db, &one, &[&"RYR922", &1])),
+        ] {
+            assert!(plan.contains("USING INDEX flights_callsign"), "{sql}: {plan}");
+        }
+        let plan = testing::plan(&db, FLIGHTS_OF_AIRCRAFT, &[&1, &1]);
+        assert!(plan.contains("SEARCH flights USING PRIMARY KEY (icao=?)"), "{plan}");
+        // A start reads the legs in the air and the recent ones, and counts today's.
+        assert_eq!(testing::flights(&db, RESTORE_FLIGHTS, &[&5_001]).len(), 0);
+        assert_eq!(testing::flights(&db, RESTORE_FLIGHTS, &[&5_000]).len(), 5);
+        let n: i64 = db.query_row(COUNT_FLIGHTS_SINCE, [2_000], |r| r.get("n")).unwrap();
+        assert_eq!(n, 3);
+        assert_eq!(db.execute(PURGE_FLIGHTS, [5_000]).unwrap(), 0);
+        assert_eq!(db.execute(PURGE_FLIGHTS, [5_001]).unwrap(), 5);
+    }
+
+    /// Prints what a stored leg takes, table and callsign index together.
+    #[test]
+    #[ignore = "measurement: cargo test flight_storage -- --ignored --nocapture"]
+    fn flight_storage() {
+        use crate::tracker::Write;
+        let db = testing::open();
+        let pages = |db: &Connection| db.query_row("PRAGMA page_count", [], |r| r.get::<_, i64>(0)).unwrap();
+        let page: i64 = db.query_row("PRAGMA page_size", [], |r| r.get(0)).unwrap();
+        let empty = pages(&db);
+        let legs = 100_000;
+        db.execute_batch("BEGIN").unwrap();
+        for i in 0..legs {
+            // 20,000 aircraft with 5 legs each, written at take-off and again at landing.
+            let (icao, started) = (0x400000 + (i * 7919) % 20_000, 1_800_000_000_000 + i * 86_400);
+            let opened = leg(icao, started, Some(&format!("RYR{}", i % 9_000)), 0, started + 20_000);
+            let closed = crate::flight::FlightRow {
+                status: 1,
+                landed_ms: Some(started + 7_000_000),
+                dest: Some("LEBL".into()),
+                last_ms: started + 7_000_000,
+                ..opened.clone()
+            };
+            for row in [opened, closed] {
+                testing::apply(&db, &[Write::UpsertFlight { row: Box::new(row), renamed: false }]);
+            }
+        }
+        db.execute_batch("COMMIT; VACUUM").unwrap();
+        let bytes = (pages(&db) - empty) * page;
+        println!("{legs} legs: {bytes} bytes, {} a leg", bytes / legs);
+    }
+
+    #[test]
+    fn a_start_reads_the_routes_a_page_at_a_time_each_once_and_in_key_order() {
+        let db = testing::open();
+        let route = |callsign: &str, dest: &str, last_ms: i64| {
+            db.execute(
+                UPSERT_ROUTE,
+                params![callsign, "EGLL", dest, 1, 1.0, last_ms, None::<i64>, None::<f64>, 0, 0.0, 1],
+            )
+            .unwrap();
+        };
+        // 23 routes flown since the bound and 4 from before it, among them.
+        for n in 0..27 {
+            let dest = ["LEBL", "KJFK", "LEGE"][n % 3];
+            route(&format!("RYR{}", 900 + n / 3), dest, if n % 7 == 3 { 999 } else { 1_000 + n as i64 });
+        }
+        let pages = testing::route_pages(&db, 1_000, 5);
+        assert_eq!(pages.iter().map(Vec::len).collect::<Vec<_>>(), [5, 5, 5, 5, 3]);
+        let keys: Vec<(String, String)> =
+            pages.iter().flatten().map(|r| (r.callsign.clone(), r.dest.clone())).collect();
+        let mut sorted = keys.clone();
+        sorted.sort();
+        sorted.dedup();
+        assert_eq!((keys.len(), &keys), (23, &sorted), "each route once, in the order of the key");
+        assert!(pages.iter().flatten().all(|r| r.last_ms >= 1_000));
+        // A page of exactly the rows left is followed by an empty one, not by a second reading.
+        assert_eq!(testing::route_pages(&db, 1_000, 23).len(), 1);
+        assert_eq!(testing::routes(&db, 1_000).len(), 23);
+        // Each page starts where the last ended, by the key, and sorts nothing.
+        let plan = testing::plan(&db, RESTORE_ROUTES_PAGE, &[&"RYR903", &"EGLL", &"KJFK", &1_000, &5]);
+        assert!(plan.contains("SEARCH routes USING PRIMARY KEY") && !plan.contains("B-TREE"), "{plan}");
+    }
+
+    #[test]
+    fn the_purge_deletes_only_stays_that_ended_over_30_days_ago() {
+        let db = Connection::open_in_memory().unwrap();
+        open(&db);
+        let now = 100 * DAY_MS;
+        let none = None::<String>;
+        let stay = |icao: i64, started: i64, last_seen: i64, ended: Option<i64>, expired: i64| {
+            db.execute(
+                UPSERT_STAY,
+                params![icao, started, 1.0, 2.0, 1, last_seen, ended, none, none, none, none, expired],
+            )
+            .unwrap();
+        };
+        // Open since day 10 and silent since: kept, however old.
+        stay(1, 10 * DAY_MS, 10 * DAY_MS, None, 0);
+        // Ended 30 days and a millisecond ago, and expired as long ago: deleted.
+        stay(2, 60 * DAY_MS, 69 * DAY_MS, Some(now - STAY_RETAIN_MS - 1), 0);
+        stay(3, 50 * DAY_MS, 62 * DAY_MS, Some(now - STAY_RETAIN_MS - 1), 1);
+        // Ended exactly 30 days ago, and yesterday after starting 80 days ago: kept.
+        stay(4, 60 * DAY_MS, 69 * DAY_MS, Some(now - STAY_RETAIN_MS), 0);
+        stay(5, 20 * DAY_MS, 99 * DAY_MS, Some(99 * DAY_MS), 0);
+        assert_eq!(db.execute(PURGE_STAYS, params![now - STAY_RETAIN_MS]).unwrap(), 2);
+        assert_eq!(stays(&db).iter().map(|s| s.0).collect::<Vec<_>>(), [1, 4, 5]);
+        db.execute(UPSERT_SEGMENT, params![1, 10, now - SEGMENT_RETAIN_MS - 1, "[]"]).unwrap();
+        db.execute(UPSERT_SEGMENT, params![2, 10, now - SEGMENT_RETAIN_MS, "[]"]).unwrap();
+        assert_eq!(db.execute(PURGE_SEGMENTS, params![now - SEGMENT_RETAIN_MS]).unwrap(), 1);
+    }
+}

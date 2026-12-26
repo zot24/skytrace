@@ -1,0 +1,184 @@
+package com.zot24.skytrace
+
+import org.json.JSONObject
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.TimeZone
+import kotlin.math.roundToInt
+
+/** How often an open airport's board is asked for again. */
+const val BOARD_POLL_MS = 60_000L
+
+/** Rows asked for in each list of a board. The sheet shows fewer, and the counts say how many there are. */
+const val BOARD_ROWS = 20
+
+/** An aircraft on the ground at an airport: parked in a stay the backend holds, or heard moving in the last minutes. */
+data class GroundCraft(
+    val hex: String,
+    val callsign: String,
+    val reg: String,
+    val type: String,
+    val parked: Boolean,
+    /** Since when it has been parked, Unix ms. Null for one that is not. */
+    val sinceMs: Long?,
+    val lastSeenMs: Long,
+    val gsKt: Double?,
+    /** The flight that brought it here, when that ended in the last 12 hours. */
+    val flight: FlightLeg?,
+)
+
+/**
+ * An airport's board from a Skytrace backend: the flights it observed landing and leaving in the last [windowMs],
+ * and the aircraft on the ground now. It has no schedule. [inbound] are the flights in the air that the backend
+ * expects here, soonest first: predictions, each with its [FlightLeg.predicted], and empty from a backend that
+ * predicts nothing, which [predicts] tells apart. The counts are of the whole lists, which the reply may have cut.
+ */
+data class AirportBoard(
+    val icao: String,
+    val windowMs: Long,
+    val arrivals: List<FlightLeg>,
+    val departures: List<FlightLeg>,
+    val ground: List<GroundCraft>,
+    val arrivalCount: Int,
+    val departureCount: Int,
+    val groundCount: Int,
+    val inbound: List<FlightLeg> = emptyList(),
+    val inboundCount: Int = 0,
+    val predicts: Boolean = false,
+)
+
+private fun text(o: JSONObject, key: String): String = if (o.isNull(key)) "" else o.optString(key).trim()
+
+/** Null when the body is not a board, such as an older backend's 404 page. [icao] is the airport that was asked for. */
+fun parseBoard(json: String, icao: String): AirportBoard? {
+    val body = try {
+        JSONObject(json)
+    } catch (_: Exception) {
+        return null
+    }
+    val counts = body.optJSONObject("counts") ?: return null
+    fun legs(key: String): List<FlightLeg> =
+        body.optJSONArray(key)?.let { list -> (0 until list.length()).mapNotNull { parseLeg(list.optJSONObject(it)) } }.orEmpty()
+    val ground = body.optJSONArray("ground")?.let { list ->
+        (0 until list.length()).mapNotNull { i ->
+            val o = list.optJSONObject(i) ?: return@mapNotNull null
+            val hex = text(o, "icao").lowercase(Locale.US)
+            if (hex.isEmpty()) return@mapNotNull null
+            GroundCraft(
+                hex = hex,
+                callsign = cleanCallsign(text(o, "callsign")),
+                reg = text(o, "reg"),
+                type = text(o, "type"),
+                parked = text(o, "state") == "parked",
+                sinceMs = if (o.isNull("since_ms")) null else o.optLong("since_ms", 0L).takeIf { it > 0L },
+                lastSeenMs = o.optLong("last_seen_ms", 0L),
+                gsKt = if (o.isNull("gs_kt")) null else o.optDouble("gs_kt").takeIf { it.isFinite() },
+                flight = parseLeg(o.optJSONObject("flight")),
+            )
+        }
+    }.orEmpty()
+    val arrivals = legs("arrivals")
+    val departures = legs("departures")
+    // A row here with nothing that says why it is expected cannot be worded honestly, so it is left out.
+    val inbound = legs("inbound").filter { it.predicted != null }
+    return AirportBoard(
+        icao = icao,
+        windowMs = body.optLong("window_ms", 12 * 3_600_000L),
+        arrivals = arrivals,
+        departures = departures,
+        ground = ground,
+        arrivalCount = counts.optInt("arrivals", arrivals.size),
+        departureCount = counts.optInt("departures", departures.size),
+        groundCount = counts.optInt("ground", ground.size),
+        inbound = inbound,
+        inboundCount = maxOf(inbound.size, counts.optInt("inbound", 0)),
+        predicts = body.optJSONArray("inbound") != null,
+    )
+}
+
+private val BOARD_CODE = Regex("^[A-Z0-9-]{2,8}$")
+
+/** Null for a code that is not an airport's, so nothing odd is put in a URL. */
+fun boardUrl(base: String, icao: String, limit: Int = BOARD_ROWS): String? {
+    val code = icao.trim().uppercase(Locale.US)
+    if (!BOARD_CODE.matches(code)) return null
+    return "%s/v1/airports/%s/board?limit=%d".format(Locale.US, base.trimEnd('/'), code, limit)
+}
+
+/** One line of a board: who, what type, what it did, and when. [expected] rows are predictions, not observations. */
+data class BoardRow(val hex: String, val title: String, val type: String, val line: String, val time: String, val expected: Boolean = false)
+
+private fun clock(zone: TimeZone) = SimpleDateFormat("HH:mm", Locale.US).apply { timeZone = zone }
+
+private fun name(callsign: String, reg: String, hex: String): String = callsign.ifBlank { reg.ifBlank { hex.uppercase(Locale.US) } }
+
+/** A flight that landed here: where it came from, and when it touched down, or else when it was last heard in the air. */
+fun arrivalRow(leg: FlightLeg, zone: TimeZone = TimeZone.getDefault()): BoardRow {
+    val landed = leg.landedMs
+    return BoardRow(
+        hex = leg.hex,
+        title = name(leg.callsign, leg.reg, leg.hex),
+        type = leg.type.ifBlank { "—" },
+        line = "from ${leg.origin?.code ?: "?"}",
+        time = if (landed != null) "Landed ${clock(zone).format(Date(landed))}" else "After ${clock(zone).format(Date(leg.lastSeenMs))}",
+    )
+}
+
+/**
+ * A flight in the air that is expected here: where it came from, what the expectation rests on, and the expected
+ * landing, or how far out it is when the backend gives no time. An expected landing whose time has passed is
+ * "due now", not a time to wait for. Null for a leg that carries no prediction.
+ */
+fun inboundRow(leg: FlightLeg, zone: TimeZone = TimeZone.getDefault(), now: Long = System.currentTimeMillis()): BoardRow? {
+    val predicted = leg.predicted ?: return null
+    val eta = predicted.etaMs
+    return BoardRow(
+        hex = leg.hex,
+        title = name(leg.callsign, leg.reg, leg.hex),
+        type = leg.type.ifBlank { "—" },
+        line = "from ${leg.origin?.code ?: "?"} · ${confidenceLabel(predicted)}",
+        time = when {
+            eta == null -> "${predicted.remainingKm.roundToInt()} km out"
+            eta < now -> "due now"
+            else -> "~${clock(zone).format(Date(eta))}"
+        },
+        expected = true,
+    )
+}
+
+/** A flight that left here: when, and what became of it. Its destination is known only once it has landed. */
+fun departureRow(leg: FlightLeg, zone: TimeZone = TimeZone.getDefault()): BoardRow {
+    val took = leg.takeoffMs
+    return BoardRow(
+        hex = leg.hex,
+        title = name(leg.callsign, leg.reg, leg.hex),
+        type = leg.type.ifBlank { "—" },
+        line = when (leg.status) {
+            LegStatus.AIRBORNE -> leg.predicted?.let { "expected ${it.destination.code} · ${confidenceLabel(it)}" } ?: "in the air"
+            LegStatus.LANDED -> leg.destination?.let { "landed ${it.code}" } ?: "landed"
+            LegStatus.LOST -> "lost contact"
+        },
+        time = if (took != null) "Left ${clock(zone).format(Date(took))}" else "Heard ${clock(zone).format(Date(leg.firstSeenMs))}",
+    )
+}
+
+/** An aircraft on the ground here: parked and for how long, or moving and how fast. */
+fun groundRow(craft: GroundCraft, nowMs: Long): BoardRow {
+    val since = craft.sinceMs
+    val speed = craft.gsKt
+    return BoardRow(
+        hex = craft.hex,
+        title = name(craft.callsign, craft.reg, craft.hex),
+        type = craft.type.ifBlank { "—" },
+        line = when {
+            craft.parked -> "parked"
+            speed != null && speed >= 2.0 -> "moving · ${speed.roundToInt()} kt"
+            else -> "stopped"
+        },
+        time = when {
+            craft.parked && since != null -> span(nowMs - since)
+            else -> craft.flight?.origin?.let { "from ${it.code}" }.orEmpty()
+        },
+    )
+}

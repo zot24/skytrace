@@ -1,0 +1,18 @@
+# The Worker of the end-to-end test: the release build with the `replay` feature, which swaps
+# every feed fetch for bodies the test posts. It is bundled, never deployed: no cron trigger,
+# and `run.mjs` loads the bundle into a local workerd with no way out to the network.
+name = "skytrace-backend-replay"
+main = "../backend/build-replay/worker/shim.mjs"
+compatibility_date = "2026-10-01"
+
+[build]
+cwd = "../backend"
+command = "sh scripts/build.sh --out-dir build-replay . --features replay"
+
+[[durable_objects.bindings]]
+name = "HUB"
+class_name = "Hub"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["Hub"]

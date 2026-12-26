@@ -4,13 +4,24 @@
 //! Everything except `shell` is plain Rust and is tested natively with `cargo test`.
 
 pub mod aim;
+pub mod airports;
 pub mod api;
 pub mod feeds;
+#[cfg(test)]
+mod feeds_value;
+pub mod flight;
 pub mod fuse;
+#[cfg(any(test, feature = "replay"))]
+pub mod mem;
 pub mod model;
 pub mod motion;
+pub mod routes;
+pub mod search;
+pub mod standing;
+pub mod store;
 pub mod track;
 pub mod tracker;
+pub mod web;
 
 #[cfg(target_arch = "wasm32")]
 mod shell;

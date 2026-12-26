@@ -61,6 +61,125 @@ impl SourceId {
     }
 }
 
+/// Some of the feeds, in tie-break order. One byte, where a list would be a block.
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub struct SourceSet(u8);
+
+impl SourceSet {
+    pub fn insert(&mut self, source: SourceId) {
+        self.0 |= 1 << source.index();
+    }
+
+    pub fn contains(self, source: SourceId) -> bool {
+        self.0 & (1 << source.index()) != 0
+    }
+
+    pub fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    pub fn len(self) -> usize {
+        self.0.count_ones() as usize
+    }
+
+    pub fn iter(self) -> impl Iterator<Item = SourceId> {
+        SourceId::ALL.into_iter().filter(move |s| self.contains(*s))
+    }
+}
+
+impl FromIterator<SourceId> for SourceSet {
+    fn from_iter<I: IntoIterator<Item = SourceId>>(sources: I) -> SourceSet {
+        let mut set = SourceSet::default();
+        sources.into_iter().for_each(|s| set.insert(s));
+        set
+    }
+}
+
+impl fmt::Debug for SourceSet {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_list().entries(self.iter()).finish()
+    }
+}
+
+/// At most one value for each feed, held in place and read in tie-break order.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct PerSource<T>([Option<T>; SourceId::COUNT]);
+
+impl<T: Copy> Default for PerSource<T> {
+    fn default() -> Self {
+        PerSource([None; SourceId::COUNT])
+    }
+}
+
+impl<T: Copy> PerSource<T> {
+    pub fn set(&mut self, source: SourceId, value: T) {
+        self.0[source.index()] = Some(value);
+    }
+
+    pub fn get(&self, source: SourceId) -> Option<T> {
+        self.0[source.index()]
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.iter().all(Option::is_none)
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (SourceId, T)> + '_ {
+        SourceId::ALL.into_iter().filter_map(|s| Some((s, self.get(s)?)))
+    }
+}
+
+impl<T: Copy> FromIterator<(SourceId, T)> for PerSource<T> {
+    fn from_iter<I: IntoIterator<Item = (SourceId, T)>>(values: I) -> Self {
+        let mut all = PerSource::default();
+        values.into_iter().for_each(|(s, v)| all.set(s, v));
+        all
+    }
+}
+
+/// The newest fix of each feed that has reported an aircraft, in tie-break order. Most
+/// aircraft are heard by one or two feeds of the four, so only those take room.
+#[derive(Clone, Debug, Default)]
+pub struct Latest(Vec<Fix>);
+
+impl Latest {
+    pub fn get(&self, source: SourceId) -> Option<&Fix> {
+        self.0.iter().find(|f| f.source == source)
+    }
+
+    /// Keeps `fix` as its feed's newest. False, and nothing kept, when the one held is as
+    /// new or newer.
+    pub fn put(&mut self, fix: Fix) -> bool {
+        match self.0.iter().position(|f| f.source >= fix.source) {
+            Some(i) if self.0[i].source == fix.source => {
+                if self.0[i].at_ms >= fix.at_ms {
+                    return false;
+                }
+                self.0[i] = fix;
+            }
+            place => {
+                self.0.reserve_exact(1);
+                self.0.insert(place.unwrap_or(self.0.len()), fix);
+            }
+        }
+        true
+    }
+
+    pub fn iter(&self) -> std::slice::Iter<'_, Fix> {
+        self.0.iter()
+    }
+
+    /// Drops the fixes of the feeds `keep` refuses.
+    pub fn retain(&mut self, keep: impl Fn(SourceId) -> bool) {
+        self.0.retain(|f| keep(f.source));
+    }
+
+    /// The bytes held on the heap.
+    pub fn heap_bytes(&self) -> usize {
+        self.0.capacity() * size_of::<Fix>()
+    }
+}
+
 impl serde::Serialize for SourceId {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         s.serialize_str(self.name())
@@ -113,8 +232,101 @@ impl FixKind {
     }
 }
 
-/// One position report from one feed.
-#[derive(Clone, PartialEq, Debug)]
+/// A short text an aircraft is named by: a callsign, a registration, a type code or a
+/// category. A tracker holds four for every aircraft and three for every leg, so up to
+/// `Text::INLINE` bytes live in the value itself, with no block on the heap. A callsign has
+/// at most 8 characters, and the longest registrations about 10. A longer text is kept
+/// whole, on the heap.
+#[derive(Clone)]
+pub struct Text(Repr);
+
+#[derive(Clone)]
+enum Repr {
+    Inline { len: u8, buf: [u8; Text::INLINE] },
+    Heap(Box<str>),
+}
+
+impl Text {
+    pub const INLINE: usize = 14;
+
+    pub fn new(s: &str) -> Text {
+        if s.len() <= Text::INLINE {
+            let mut buf = [0; Text::INLINE];
+            buf[..s.len()].copy_from_slice(s.as_bytes());
+            Text(Repr::Inline { len: s.len() as u8, buf })
+        } else {
+            Text(Repr::Heap(s.into()))
+        }
+    }
+
+    pub fn as_str(&self) -> &str {
+        match &self.0 {
+            // `new` copied these bytes from a `str` and cut nowhere.
+            Repr::Inline { len, buf } => std::str::from_utf8(&buf[..usize::from(*len)]).unwrap_or_default(),
+            Repr::Heap(s) => s,
+        }
+    }
+
+    /// The bytes held on the heap: none for a text that fits inline.
+    pub fn heap_bytes(&self) -> usize {
+        match &self.0 {
+            Repr::Inline { .. } => 0,
+            Repr::Heap(s) => s.len(),
+        }
+    }
+}
+
+/// A callsign as a feed or a stored row gave it, or `None` when it names nothing. A
+/// transponder with no callsign set sends filler: spaces, `00000000`, `@@@@@@@@`, dashes.
+/// So a callsign counts only when it has a letter, or a digit other than 0.
+pub fn callsign(s: &str) -> Option<Text> {
+    let s = s.trim();
+    s.bytes().any(|b| b.is_ascii_alphanumeric() && b != b'0').then(|| Text::new(s))
+}
+
+impl std::ops::Deref for Text {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl From<&str> for Text {
+    fn from(s: &str) -> Text {
+        Text::new(s)
+    }
+}
+
+impl From<String> for Text {
+    fn from(s: String) -> Text {
+        Text::new(&s)
+    }
+}
+
+impl PartialEq for Text {
+    fn eq(&self, other: &Text) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+impl Eq for Text {}
+
+impl fmt::Debug for Text {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(self.as_str(), f)
+    }
+}
+
+impl serde::Serialize for Text {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(self.as_str())
+    }
+}
+
+/// One position report from one feed, without the names that came with it. A tracker holds
+/// one per feed and aircraft and the served one, so it is plain data: no pointer, no block.
+#[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Fix {
     pub source: SourceId,
     pub icao: Icao,
@@ -129,11 +341,221 @@ pub struct Fix {
     pub kind: FixKind,
     /// Estimated position uncertainty in metres.
     pub epu_m: f32,
-    pub callsign: Option<String>,
-    pub reg: Option<String>,
-    pub type_code: Option<String>,
+    pub tele: Telemetry,
+}
+
+/// A row of a feed's reply: a fix, and what the feed calls the aircraft. The tracker keeps
+/// the names once per aircraft, not with each feed's fix.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Report {
+    pub fix: Fix,
+    pub callsign: Option<Text>,
+    pub reg: Option<Text>,
+    pub type_code: Option<Text>,
     /// The ADS-B emitter category, such as `A3` or `A7` for a rotorcraft.
-    pub category: Option<String>,
+    pub category: Option<Text>,
+}
+
+impl From<Fix> for Report {
+    /// A fix that came with no name.
+    fn from(fix: Fix) -> Report {
+        Report { fix, callsign: None, reg: None, type_code: None, category: None }
+    }
+}
+
+impl std::ops::Deref for Report {
+    type Target = Fix;
+
+    fn deref(&self) -> &Fix {
+        &self.fix
+    }
+}
+
+impl std::ops::DerefMut for Report {
+    fn deref_mut(&mut self) -> &mut Fix {
+        &mut self.fix
+    }
+}
+
+/// A transponder code: four octal digits, held as the number they read as, so `7700` is
+/// `Squawk(7700)`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Squawk(pub u16);
+
+impl Squawk {
+    /// Parses exactly four digits from 0 to 7.
+    pub fn parse(s: &str) -> Option<Squawk> {
+        if s.len() != 4 || !s.bytes().all(|b| (b'0'..=b'7').contains(&b)) {
+            return None;
+        }
+        s.parse().ok().map(Squawk)
+    }
+
+    /// What the three emergency codes mean, in readsb's words.
+    pub fn emergency(self) -> Option<Emergency> {
+        match self.0 {
+            7500 => Some(Emergency::Unlawful),
+            7600 => Some(Emergency::Nordo),
+            7700 => Some(Emergency::General),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for Squawk {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:04}", self.0)
+    }
+}
+
+impl serde::Serialize for Squawk {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_str(self)
+    }
+}
+
+/// The ADS-B emergency status, with readsb's names.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Emergency {
+    None,
+    General,
+    Lifeguard,
+    Minfuel,
+    Nordo,
+    Unlawful,
+    Downed,
+    Reserved,
+}
+
+impl Emergency {
+    const ALL: [Emergency; 8] = [
+        Emergency::None,
+        Emergency::General,
+        Emergency::Lifeguard,
+        Emergency::Minfuel,
+        Emergency::Nordo,
+        Emergency::Unlawful,
+        Emergency::Downed,
+        Emergency::Reserved,
+    ];
+
+    /// Maps readsb's `emergency` field. `None` for a value readsb does not send.
+    pub fn from_readsb(s: &str) -> Option<Emergency> {
+        Emergency::ALL.into_iter().find(|e| e.name() == s)
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Emergency::None => "none",
+            Emergency::General => "general",
+            Emergency::Lifeguard => "lifeguard",
+            Emergency::Minfuel => "minfuel",
+            Emergency::Nordo => "nordo",
+            Emergency::Unlawful => "unlawful",
+            Emergency::Downed => "downed",
+            Emergency::Reserved => "reserved",
+        }
+    }
+}
+
+/// What an aircraft reports besides its position, as one feed gave it with one fix. Every
+/// field is `None` when the feed did not send it. The integer fields are narrow because a
+/// tracker holds up to five fixes per aircraft.
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+pub struct Telemetry {
+    pub squawk: Option<Squawk>,
+    pub emergency: Option<Emergency>,
+    /// Barometric and geometric vertical rate, in feet per minute.
+    pub baro_rate_fpm: Option<i16>,
+    pub geom_rate_fpm: Option<i16>,
+    /// Geometric (GNSS) altitude in feet.
+    pub alt_geom_ft: Option<i32>,
+    pub mag_heading: Option<f32>,
+    pub true_heading: Option<f32>,
+    pub ias_kt: Option<u16>,
+    pub tas_kt: Option<u16>,
+    pub mach: Option<f32>,
+    /// The altitude selected on the autopilot panel, or the flight management system's
+    /// when the feed gave only that, in feet.
+    pub nav_alt_ft: Option<i32>,
+    pub nav_heading: Option<f32>,
+    /// Where the wind comes from, in degrees, and its speed.
+    pub wind_dir: Option<u16>,
+    pub wind_kt: Option<u16>,
+    /// Outside and total air temperature, in °C.
+    pub oat_c: Option<i8>,
+    pub tat_c: Option<i8>,
+}
+
+impl Telemetry {
+    /// The emergency this aircraft declares: squawk 7500, 7600 or 7700, or else an
+    /// emergency status other than `none`.
+    pub fn declared(&self) -> Option<Emergency> {
+        self.squawk.and_then(Squawk::emergency).or(self.emergency.filter(|e| *e != Emergency::None))
+    }
+
+    /// The vertical rate in feet per minute: barometric, or else geometric.
+    pub fn vert_rate_fpm(&self) -> Option<i16> {
+        self.baro_rate_fpm.or(self.geom_rate_fpm)
+    }
+
+    /// Takes the squawk and emergency status from `other` where this has none.
+    pub fn fill_codes(&mut self, other: &Telemetry) {
+        self.squawk = self.squawk.or(other.squawk);
+        self.emergency = self.emergency.or(other.emergency);
+    }
+
+    /// Takes every other field from `other` where this has none.
+    pub fn fill_flight(&mut self, other: &Telemetry) {
+        self.baro_rate_fpm = self.baro_rate_fpm.or(other.baro_rate_fpm);
+        self.geom_rate_fpm = self.geom_rate_fpm.or(other.geom_rate_fpm);
+        self.alt_geom_ft = self.alt_geom_ft.or(other.alt_geom_ft);
+        self.mag_heading = self.mag_heading.or(other.mag_heading);
+        self.true_heading = self.true_heading.or(other.true_heading);
+        self.ias_kt = self.ias_kt.or(other.ias_kt);
+        self.tas_kt = self.tas_kt.or(other.tas_kt);
+        self.mach = self.mach.or(other.mach);
+        self.nav_alt_ft = self.nav_alt_ft.or(other.nav_alt_ft);
+        self.nav_heading = self.nav_heading.or(other.nav_heading);
+        self.wind_dir = self.wind_dir.or(other.wind_dir);
+        self.wind_kt = self.wind_kt.or(other.wind_kt);
+        self.oat_c = self.oat_c.or(other.oat_c);
+        self.tat_c = self.tat_c.or(other.tat_c);
+    }
+}
+
+/// What kind of thing sends under an address. Feeds list airport vehicles and fixed
+/// transmitters next to aircraft.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Class {
+    Aircraft,
+    /// A surface vehicle: a tug, a fire engine, a follow-me car.
+    Vehicle,
+    /// A fixed transmitter, such as one on a tower or an obstacle.
+    Obstacle,
+}
+
+impl Class {
+    /// From the type code and the ADS-B emitter category. readsb's aircraft database gives
+    /// ground vehicles the type `GND` and tower transmitters `TWR`. Category `C1` is a
+    /// surface emergency vehicle, `C2` a surface service vehicle, and `C3` to `C5` are
+    /// point, cluster and line obstacles. Either one decides, so a vehicle that sends no
+    /// category or is missing from the database is still found by the other.
+    pub fn of(type_code: Option<&str>, category: Option<&str>) -> Class {
+        match (type_code, category) {
+            (Some("TWR"), _) | (_, Some("C3" | "C4" | "C5")) => Class::Obstacle,
+            (Some("GND"), _) | (_, Some("C1" | "C2")) => Class::Vehicle,
+            _ => Class::Aircraft,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Class::Aircraft => "aircraft",
+            Class::Vehicle => "vehicle",
+            Class::Obstacle => "obstacle",
+        }
+    }
 }
 
 /// Position uncertainty in metres. NACp is the 95% containment radius that an ADS-B
@@ -187,6 +609,23 @@ pub fn distance_m(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
     EARTH_RADIUS_M * x.hypot(y)
 }
 
+/// Great-circle distance in metres, by the haversine formula: for the hundreds and
+/// thousands of kilometres to a destination, where `distance_m` is off.
+pub fn great_circle_m(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
+    let (p1, p2) = (lat1.to_radians(), lat2.to_radians());
+    let a = ((p2 - p1) / 2.0).sin().powi(2) + p1.cos() * p2.cos() * ((lon2 - lon1).to_radians() / 2.0).sin().powi(2);
+    2.0 * EARTH_RADIUS_M * a.sqrt().min(1.0).asin()
+}
+
+/// The initial bearing of the great circle from the first place to the second, in degrees
+/// from north, 0 to 360.
+pub fn bearing_deg(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
+    let (p1, p2, dlon) = (lat1.to_radians(), lat2.to_radians(), (lon2 - lon1).to_radians());
+    let y = dlon.sin() * p2.cos();
+    let x = p1.cos() * p2.sin() - p1.sin() * p2.cos() * dlon.cos();
+    y.atan2(x).to_degrees().rem_euclid(360.0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -197,6 +636,107 @@ mod tests {
         assert_eq!(icao, Icao(0x45cf24));
         assert_eq!(icao.to_string(), "45cf24");
         assert_eq!(Icao(0xab).to_string(), "0000ab");
+    }
+
+    #[test]
+    fn a_callsign_of_filler_is_no_callsign() {
+        for junk in [
+            "",
+            " ",
+            "        ",
+            "00000000",
+            "0",
+            " 000 ",
+            "@@@@@@@@",
+            "????????",
+            "--------",
+            "________",
+            "........",
+            "0-0 0",
+            "\u{0}\u{0}",
+        ] {
+            assert_eq!(callsign(junk), None, "{junk:?}");
+        }
+        for (given, kept) in [
+            ("RYR922  ", "RYR922"),
+            (" N100AB", "N100AB"),
+            ("1", "1"),
+            ("A0", "A0"),
+            ("0001", "0001"),
+            ("G-EUYK", "G-EUYK"),
+        ] {
+            assert_eq!(callsign(given).as_deref(), Some(kept), "{given:?}");
+        }
+    }
+
+    #[test]
+    fn a_text_is_the_same_text_inline_or_on_the_heap() {
+        for s in [
+            "",
+            "A3",
+            "RYR922",
+            "EI-DYX",
+            "Ñ-ÉÀ",
+            "12345678901234",
+            "123456789012345",
+            "a registration longer than any",
+        ] {
+            let t = Text::new(s);
+            assert_eq!((t.as_str(), &*t, t.len()), (s, s, s.len()));
+            assert_eq!(t.heap_bytes(), if s.len() <= Text::INLINE { 0 } else { s.len() });
+            assert_eq!(t, Text::from(s.to_string()));
+            assert_eq!(format!("{t:?}"), format!("{s:?}"));
+            assert_eq!(serde_json::to_string(&t).unwrap(), serde_json::to_string(s).unwrap());
+        }
+        assert_ne!(Text::new("A3"), Text::new("A30"));
+        assert_eq!(Some(Text::new("B738")).as_deref(), Some("B738"));
+        // Four of them and a fix are what a feed's row is, and none of it needs a block.
+        assert!(size_of::<Option<Text>>() <= 24);
+    }
+
+    #[test]
+    fn the_newest_fix_of_each_feed_is_kept_in_tie_break_order_with_no_room_to_spare() {
+        let fix = |source: SourceId, at_ms: i64| Fix {
+            source,
+            icao: Icao(1),
+            at_ms,
+            lat: 0.0,
+            lon: 0.0,
+            alt_ft: None,
+            ground: false,
+            gs_kt: None,
+            track_deg: None,
+            kind: FixKind::Adsb,
+            epu_m: 10.0,
+            tele: Telemetry::default(),
+        };
+        let mut latest = Latest::default();
+        assert_eq!((latest.iter().count(), latest.heap_bytes()), (0, 0));
+        assert!(latest.put(fix(SourceId::AdsbLol, 10)));
+        assert!(latest.put(fix(SourceId::OpenSky, 5)));
+        assert!(latest.put(fix(SourceId::FlyItaly, 7)));
+        // As new or older: the one held stays.
+        assert!(!latest.put(fix(SourceId::AdsbLol, 10)));
+        assert!(!latest.put(fix(SourceId::AdsbLol, 9)));
+        assert!(latest.put(fix(SourceId::AdsbLol, 11)));
+        let held: Vec<(SourceId, i64)> = latest.iter().map(|f| (f.source, f.at_ms)).collect();
+        assert_eq!(held, [(SourceId::OpenSky, 5), (SourceId::AdsbLol, 11), (SourceId::FlyItaly, 7)]);
+        assert_eq!(latest.get(SourceId::AdsbLol).map(|f| f.at_ms), Some(11));
+        assert_eq!(latest.get(SourceId::AdsbFi), None);
+        assert_eq!(latest.heap_bytes(), 3 * size_of::<Fix>());
+    }
+
+    #[test]
+    fn a_set_of_feeds_and_a_value_per_feed_read_in_tie_break_order() {
+        let set: SourceSet = [SourceId::FlyItaly, SourceId::OpenSky, SourceId::FlyItaly].into_iter().collect();
+        assert_eq!(set.iter().collect::<Vec<_>>(), [SourceId::OpenSky, SourceId::FlyItaly]);
+        assert_eq!((set.len(), set.is_empty(), set.contains(SourceId::AdsbFi)), (2, false, false));
+        assert_eq!(format!("{set:?}"), "[OpenSky, FlyItaly]");
+        assert!(SourceSet::default().is_empty());
+        let each: PerSource<f32> = [(SourceId::AdsbLol, 2.5), (SourceId::OpenSky, 1.0)].into_iter().collect();
+        assert_eq!(each.iter().collect::<Vec<_>>(), [(SourceId::OpenSky, 1.0), (SourceId::AdsbLol, 2.5)]);
+        assert_eq!((each.get(SourceId::AdsbLol), each.get(SourceId::AdsbFi)), (Some(2.5), None));
+        assert!(PerSource::<f32>::default().is_empty() && !each.is_empty());
     }
 
     #[test]
@@ -256,6 +796,43 @@ mod tests {
         assert_eq!(epu_m(FixKind::Mlat, Some(11)), 250.0);
         assert_eq!(epu_m(FixKind::Tisb, None), 500.0);
         assert_eq!(epu_m(FixKind::Other, Some(11)), 1_000.0);
+    }
+
+    #[test]
+    fn squawks_and_emergencies() {
+        assert_eq!(Squawk::parse("7700"), Some(Squawk(7700)));
+        assert_eq!(Squawk::parse("0237").unwrap().to_string(), "0237");
+        for bad in ["770", "77000", "7800", "77 0", "-700", ""] {
+            assert_eq!(Squawk::parse(bad), None, "{bad}");
+        }
+        let with = |squawk: &str, emergency: Option<Emergency>| {
+            Telemetry { squawk: Squawk::parse(squawk), emergency, ..Telemetry::default() }.declared()
+        };
+        assert_eq!(with("7500", None), Some(Emergency::Unlawful));
+        assert_eq!(with("7600", Some(Emergency::None)), Some(Emergency::Nordo));
+        assert_eq!(with("7700", Some(Emergency::None)), Some(Emergency::General));
+        assert_eq!(with("2000", Some(Emergency::Lifeguard)), Some(Emergency::Lifeguard));
+        assert_eq!(with("2000", Some(Emergency::None)), None);
+        assert_eq!(with("7777", None), None);
+        for e in Emergency::ALL {
+            assert_eq!(Emergency::from_readsb(e.name()), Some(e));
+        }
+        assert_eq!(Emergency::from_readsb("mayday"), None);
+    }
+
+    #[test]
+    fn vehicles_and_obstacles_are_told_from_aircraft() {
+        assert_eq!(Class::of(Some("A320"), Some("A3")), Class::Aircraft);
+        assert_eq!(Class::of(None, None), Class::Aircraft);
+        assert_eq!(Class::of(Some("GND"), None), Class::Vehicle);
+        assert_eq!(Class::of(None, Some("C1")), Class::Vehicle);
+        assert_eq!(Class::of(None, Some("C2")), Class::Vehicle);
+        assert_eq!(Class::of(Some("TWR"), None), Class::Obstacle);
+        assert_eq!(Class::of(None, Some("C3")), Class::Obstacle);
+        assert_eq!(Class::of(Some("GND"), Some("C3")), Class::Obstacle);
+        // B categories are gliders, balloons and drones, and C0 says nothing.
+        assert_eq!(Class::of(None, Some("B1")), Class::Aircraft);
+        assert_eq!(Class::of(None, Some("C0")), Class::Aircraft);
     }
 
     #[test]

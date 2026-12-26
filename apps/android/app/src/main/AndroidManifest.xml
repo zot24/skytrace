@@ -2,6 +2,10 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- The location button only: one fix on a tap, while the app is open. -->
+    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
+    <!-- Favourite alerts only: asked for when that setting is turned on, never before. -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
     <application
         android:allowBackup="false"
@@ -23,7 +27,23 @@
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
+                <!-- So a shared flight link tapped in a browser or a chat opens here. A link only selects an aircraft or an airport. -->
+                <category android:name="android.intent.category.BROWSABLE" />
                 <data android:scheme="skytrace" />
+            </intent-filter>
+            <!--
+                A shared flight is a link to the web app, https://skytrace.skylog.lat/#zoom/lat/lon/ac/hex. This offers
+                the app for such a link. It is a plain filter, not a verified app link: nothing is hosted at
+                /.well-known/assetlinks.json, so Android 12 and later open the link in the browser unless the owner
+                of the phone turns on "Open supported links" for Skytrace. Only "/" is claimed, because the same host
+                serves the backend's API. A filter cannot see what follows the #, so the app is also handed links to
+                views it lacks, such as the statistics: it passes those on to the browser (linkForBrowser).
+            -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="https" android:host="skytrace.skylog.lat" android:path="/" />
             </intent-filter>
         </activity>
         <receiver

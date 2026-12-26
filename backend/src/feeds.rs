@@ -2,9 +2,9 @@
 
 use std::fmt;
 
-use serde_json::Value;
+use serde::de::{DeserializeSeed, Deserializer, Error, MapAccess, SeqAccess, Visitor};
 
-use crate::model::{Fix, FixKind, Icao, MPS_PER_KT, SourceId, epu_m};
+use crate::model::{self, Emergency, Fix, FixKind, Icao, MPS_PER_KT, Report, SourceId, Squawk, Telemetry, Text, epu_m};
 
 /// Sent with every request. FlyItalyADSB's Cloudflare blocks requests without a user agent.
 pub const USER_AGENT: &str = "skytrace-backend (github.com/zot24/skytrace)";
@@ -15,8 +15,8 @@ pub const OPENSKY_TOKEN_URL: &str =
 pub const TOKEN_EARLY_MS: i64 = 60_000;
 
 /// readsb rows whose position is older than this are dropped at the parser.
-const MAX_SEEN_POS_S: f64 = 60.0;
-const FT_PER_M: f64 = 3.280_84;
+pub(crate) const MAX_SEEN_POS_S: f64 = 60.0;
+pub(crate) const FT_PER_M: f64 = 3.280_84;
 
 /// Cron ticks drift by a second or two. Without this slack a source due every 120 s
 /// would slip to 180 s whenever a tick starts a little early.
@@ -27,6 +27,26 @@ const DAY_MS: i64 = 24 * 3_600_000;
 /// A feed that reports its monthly use stops for the rest of the month once the use
 /// reaches this share of its quota, in percent.
 const QUOTA_STOP_PERCENT: u64 = 95;
+/// A feed that reports what is left of its rate window stops for the rest of that window once
+/// this share of the window is left, in percent.
+const RATE_STOP_PERCENT: u64 = 2;
+/// adsb.lol's daily requests without a key, and the share of a day's quota the schedule
+/// spends, in percent: 480 of 500, one call every 180 s.
+pub const ADSBLOL_DAILY: u64 = 500;
+const DAILY_SPEND_PERCENT: u64 = 96;
+/// adsb.lol's feeder tier allows 2 GB a day beside its 7,200 requests. Its page does not say
+/// whether that counts the reply as sent or as read, so the reply is counted as read, the
+/// larger, and adsb.lol gets no call for the rest of 24 hours once 96% of it is used.
+const ADSBLOL_BYTES_DAY: u64 = 2_000_000_000 / 100 * DAILY_SPEND_PERCENT;
+/// A follower's call that takes longer than this ends the follower's round for the tick,
+/// while its lead still has calls to make. The lead's calls are 1.1 s apart and the tick
+/// has 53 s for 44 of them, so every second a follower takes beyond that gap is a lead call
+/// dropped at the end of the tick.
+pub const FOLLOWER_SLOW_MS: i64 = 2_500;
+/// The most adsb.lol calls in one tick, whatever the quota, so a tick still ends in a minute.
+const ADSBLOL_MAX_CALLS: u64 = 12;
+const TICKS_PER_DAY: u64 = 1_440;
+const TICK_MS: i64 = 60_000;
 /// A provider's month may turn later than the UTC one. In the first days of a UTC month a
 /// feed whose quota still reads as spent tries again the next UTC day, not the next month.
 const QUOTA_RETRY_DAILY_DAYS: i64 = 3;
@@ -56,7 +76,7 @@ pub struct SourceSpec {
     pub id: SourceId,
     /// The request URL for a centre and a radius in km. A world source ignores both.
     make_url: fn((f64, f64), f64) -> String,
-    pub parse: fn(&str) -> Result<Vec<Fix>, FeedError>,
+    pub parse: fn(&str) -> Result<Vec<Report>, FeedError>,
     /// Resolution of the feed's position timestamps.
     pub time_resolution_ms: i64,
     pub coverage: Coverage,
@@ -83,12 +103,13 @@ impl SourceSpec {
         (self.make_url)(centre.unwrap_or_default(), radius_km)
     }
 
-    /// A disabled source gets no calls.
+    /// A disabled source gets no calls: one named in `DISABLED_FEEDS`, or one without its key.
     pub fn enabled(&self, cfg: &Config) -> bool {
-        match self.id {
-            SourceId::FlyItaly => cfg.flyitaly_key,
-            _ => true,
-        }
+        !cfg.disabled[self.id.index()]
+            && match self.id {
+                SourceId::FlyItaly => cfg.flyitaly_key,
+                _ => true,
+            }
     }
 }
 
@@ -126,6 +147,9 @@ pub static SOURCES: [SourceSpec; SourceId::COUNT] = [
         follows: None,
         view_every: 2,
     },
+    // One call every 180 s is 480 of the 500 a day without a key. `round` raises the calls with
+    // the quota a key gives. From its second call on, every second one may go to a watched place
+    // that no feed covered lately, which matters when adsb.fi is off.
     SourceSpec {
         id: SourceId::AdsbLol,
         make_url: |(lat, lon), km| format!("https://api.adsb.lol/v2/point/{lat}/{lon}/{}", nautical_miles(km)),
@@ -133,10 +157,10 @@ pub static SOURCES: [SourceSpec; SourceId::COUNT] = [
         time_resolution_ms: 100,
         coverage: Coverage::Circles { radius_km: 463.0 },
         every_ms: 180_000,
-        gap_ms: 0,
+        gap_ms: 1_000,
         calls: 1,
         follows: Some(SourceId::AdsbFi),
-        view_every: 0,
+        view_every: 2,
     },
     // The Free plan allows 30 calls a minute, 300,000 a month, and 500 km. 6 calls a tick are
     // 267,840 in a 31-day month. Only enabled when FLYITALY_API_KEY is set. Each call goes to
@@ -182,124 +206,611 @@ impl fmt::Display for FeedError {
 
 /// The unit of a readsb body's `now`, which differs between feeds.
 #[derive(Clone, Copy)]
-enum NowUnit {
+pub(crate) enum NowUnit {
     Millis,
     Seconds,
 }
 
-pub fn parse_adsbfi(body: &str) -> Result<Vec<Fix>, FeedError> {
+pub fn parse_adsbfi(body: &str) -> Result<Vec<Report>, FeedError> {
     parse_readsb(SourceId::AdsbFi, NowUnit::Millis, body)
 }
 
-pub fn parse_adsblol(body: &str) -> Result<Vec<Fix>, FeedError> {
+pub fn parse_adsblol(body: &str) -> Result<Vec<Report>, FeedError> {
     parse_readsb(SourceId::AdsbLol, NowUnit::Millis, body)
 }
 
-pub fn parse_flyitaly(body: &str) -> Result<Vec<Fix>, FeedError> {
+pub fn parse_flyitaly(body: &str) -> Result<Vec<Report>, FeedError> {
     parse_readsb(SourceId::FlyItaly, NowUnit::Seconds, body)
 }
 
-fn parse_readsb(source: SourceId, unit: NowUnit, body: &str) -> Result<Vec<Fix>, FeedError> {
-    let doc: Value = serde_json::from_str(body).map_err(|e| FeedError::Json(e.to_string()))?;
-    let now = num(&doc["now"]).ok_or(FeedError::Shape("no `now`"))?;
+// The parsers read a reply as a stream: each row becomes a `Report` as it is read, and
+// nothing else of the reply is kept. A reply of 20,000 aircraft is 7 MB of text, and read
+// into a `serde_json::Value` first it held about 77 MB more for the length of the parse.
+// What a reply means is unchanged, and `feeds_value` holds the first parsers to say what
+// that is: a field of the wrong type is a field left out, a row that is not an object is
+// skipped, and of two fields with one name the last counts.
+
+/// One JSON value as a parser reads it: a number of the kind `serde_json` found, a string
+/// turned into `T` where it stood, or anything else, read through and dropped.
+enum Scalar<T> {
+    Unsigned(u64),
+    Signed(i64),
+    Float(f64),
+    Bool(bool),
+    Text(T),
+    Other,
+}
+
+impl<T> Scalar<T> {
+    fn num(&self) -> Option<f64> {
+        match *self {
+            Scalar::Unsigned(n) => Some(n as f64),
+            Scalar::Signed(n) => Some(n as f64),
+            Scalar::Float(x) => Some(x),
+            _ => None,
+        }
+        .filter(|x| x.is_finite())
+    }
+
+    /// The number when it was written as a whole number that an `i64` holds.
+    fn int(&self) -> Option<i64> {
+        match *self {
+            Scalar::Unsigned(n) => i64::try_from(n).ok(),
+            Scalar::Signed(n) => Some(n),
+            _ => None,
+        }
+    }
+
+    fn text(self) -> Option<T> {
+        match self {
+            Scalar::Text(t) => Some(t),
+            _ => None,
+        }
+    }
+}
+
+// A value that is not kept is still read as closely as one that is, and not skipped with
+// `IgnoredAny`: skipping passes a number too large for an `f64` and a broken escape in a
+// string, which the first parsers refused with the whole reply.
+
+fn drain_seq<'de, A: SeqAccess<'de>>(mut seq: A) -> Result<(), A::Error> {
+    while seq.next_element_seed(Read(no_text))?.is_some() {}
+    Ok(())
+}
+
+fn drain_map<'de, A: MapAccess<'de>>(mut map: A) -> Result<(), A::Error> {
+    while map.next_key_seed(Key(&[]))?.is_some() {
+        map.next_value_seed(Read(no_text))?;
+    }
+    Ok(())
+}
+
+/// The `Visitor` methods for the JSON values a visitor has no use for. Each reads the value
+/// to its end and gives `$other`.
+macro_rules! other_values {
+    ($other:expr, scalars) => {
+        fn visit_bool<E: Error>(self, _: bool) -> Result<Self::Value, E> {
+            Ok($other)
+        }
+
+        fn visit_u64<E: Error>(self, _: u64) -> Result<Self::Value, E> {
+            Ok($other)
+        }
+
+        fn visit_i64<E: Error>(self, _: i64) -> Result<Self::Value, E> {
+            Ok($other)
+        }
+
+        fn visit_f64<E: Error>(self, _: f64) -> Result<Self::Value, E> {
+            Ok($other)
+        }
+
+        fn visit_str<E: Error>(self, _: &str) -> Result<Self::Value, E> {
+            Ok($other)
+        }
+    };
+    ($other:expr, null) => {
+        fn visit_unit<E: Error>(self) -> Result<Self::Value, E> {
+            Ok($other)
+        }
+    };
+    ($other:expr, seq) => {
+        fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+            drain_seq(seq).map(|()| $other)
+        }
+    };
+    ($other:expr, map) => {
+        fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+            drain_map(map).map(|()| $other)
+        }
+    };
+    ($other:expr, $($kind:ident),+) => {
+        $(other_values!($other, $kind);)+
+    };
+}
+
+/// Reads one value as a `Scalar`, giving a string to `F`.
+struct Read<F>(F);
+
+impl<'de, T, F: FnOnce(&str) -> T> DeserializeSeed<'de> for Read<F> {
+    type Value = Scalar<T>;
+
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Scalar<T>, D::Error> {
+        d.deserialize_any(self)
+    }
+}
+
+impl<'de, T, F: FnOnce(&str) -> T> Visitor<'de> for Read<F> {
+    type Value = Scalar<T>;
+
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("any value")
+    }
+
+    fn visit_bool<E: Error>(self, v: bool) -> Result<Scalar<T>, E> {
+        Ok(Scalar::Bool(v))
+    }
+
+    fn visit_u64<E: Error>(self, v: u64) -> Result<Scalar<T>, E> {
+        Ok(Scalar::Unsigned(v))
+    }
+
+    fn visit_i64<E: Error>(self, v: i64) -> Result<Scalar<T>, E> {
+        Ok(Scalar::Signed(v))
+    }
+
+    fn visit_f64<E: Error>(self, v: f64) -> Result<Scalar<T>, E> {
+        Ok(Scalar::Float(v))
+    }
+
+    fn visit_str<E: Error>(self, v: &str) -> Result<Scalar<T>, E> {
+        Ok(Scalar::Text((self.0)(v)))
+    }
+
+    other_values!(Scalar::Other, null, seq, map);
+}
+
+/// A string with something in it besides spaces, without the spaces round it.
+fn named(s: &str) -> Option<Text> {
+    let s = s.trim();
+    (!s.is_empty()).then(|| Text::new(s))
+}
+
+/// For a value whose text is not read.
+fn no_text(_: &str) {}
+
+/// The value of a map's entry, when it is a number.
+fn number<'de, A: MapAccess<'de>>(map: &mut A) -> Result<Option<f64>, A::Error> {
+    Ok(map.next_value_seed(Read(no_text))?.num())
+}
+
+/// A key of a JSON object, as one of `KEYS` or none of them. Reading it allocates nothing.
+struct Key<const N: usize>(&'static [&'static str; N]);
+
+impl<'de, const N: usize> DeserializeSeed<'de> for Key<N> {
+    type Value = Option<usize>;
+
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Option<usize>, D::Error> {
+        d.deserialize_str(self)
+    }
+}
+
+impl<'de, const N: usize> Visitor<'de> for Key<N> {
+    type Value = Option<usize>;
+
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("a key")
+    }
+
+    fn visit_str<E: Error>(self, v: &str) -> Result<Option<usize>, E> {
+        Ok(self.0.iter().position(|k| *k == v))
+    }
+}
+
+/// What a reply had under the name of its rows.
+#[derive(Default)]
+enum Rows<R> {
+    #[default]
+    Missing,
+    Null,
+    NotAnArray,
+    Array(Vec<R>),
+}
+
+/// Reads an array of rows, each through a copy of the seed `S`, which gives `None` for a
+/// row to leave out.
+struct ReadRows<S>(S);
+
+impl<'de, R, S: DeserializeSeed<'de, Value = Option<R>> + Copy> DeserializeSeed<'de> for ReadRows<S> {
+    type Value = Rows<R>;
+
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Rows<R>, D::Error> {
+        d.deserialize_any(self)
+    }
+}
+
+impl<'de, R, S: DeserializeSeed<'de, Value = Option<R>> + Copy> Visitor<'de> for ReadRows<S> {
+    type Value = Rows<R>;
+
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("any value")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Rows<R>, A::Error> {
+        let mut rows = Vec::new();
+        while let Some(row) = seq.next_element_seed(self.0)? {
+            rows.extend(row);
+        }
+        Ok(Rows::Array(rows))
+    }
+
+    other_values!(Rows::Null, null);
+    other_values!(Rows::NotAnArray, scalars, map);
+}
+
+fn parsed<'de, S: DeserializeSeed<'de>>(seed: S, body: &'de str) -> Result<S::Value, FeedError> {
+    let mut de = serde_json::Deserializer::from_str(body);
+    let doc = seed.deserialize(&mut de).map_err(|e| FeedError::Json(e.to_string()))?;
+    de.end().map_err(|e| FeedError::Json(e.to_string()))?;
+    Ok(doc)
+}
+
+/// A readsb row's fix, and how long before the reply's `now` its position was heard, in
+/// seconds. `now` may come after the rows in the reply, so the fix gets its time last.
+type ReadsbReport = (Report, f64);
+
+fn parse_readsb(source: SourceId, unit: NowUnit, body: &str) -> Result<Vec<Report>, FeedError> {
+    let doc = parsed(ReadsbDoc(source), body)?;
+    let now = doc.now.ok_or(FeedError::Shape("no `now`"))?;
     let now = match unit {
         NowUnit::Millis => now,
         NowUnit::Seconds => now * 1000.0,
     };
-    let rows = doc.get("ac").or_else(|| doc.get("aircraft")).ok_or(FeedError::Shape("no `ac` array"))?;
+    let rows = match (doc.ac, doc.aircraft) {
+        (Rows::Missing, Rows::Missing) => return Err(FeedError::Shape("no `ac` array")),
+        (Rows::Missing, rows) | (rows, _) => rows,
+    };
     let rows = match rows {
-        Value::Array(rows) => rows.as_slice(),
-        Value::Null => &[],
-        _ => return Err(FeedError::Shape("`ac` is not an array")),
+        Rows::Array(rows) => rows,
+        Rows::Null => Vec::new(),
+        Rows::NotAnArray | Rows::Missing => return Err(FeedError::Shape("`ac` is not an array")),
     };
-    Ok(rows.iter().filter_map(|row| readsb_fix(source, now, row)).collect())
+    Ok(rows
+        .into_iter()
+        .map(|(mut report, seen_pos)| {
+            report.fix.at_ms = (now - seen_pos * 1000.0).round() as i64;
+            report
+        })
+        .collect())
 }
 
-fn readsb_fix(source: SourceId, now_ms: f64, row: &Value) -> Option<Fix> {
-    let icao = Icao::parse(row["hex"].as_str()?)?;
-    let (lat, lon) = (num(&row["lat"])?, num(&row["lon"])?);
-    if !in_range(lat, lon) {
-        return None;
-    }
-    let seen_pos = num(&row["seen_pos"])?.max(0.0);
-    if seen_pos > MAX_SEEN_POS_S {
-        return None;
-    }
-    let kind = row["type"].as_str().map_or(FixKind::Other, FixKind::from_readsb);
-    let nac_p = row["nac_p"].as_u64().and_then(|n| u8::try_from(n).ok());
-    let ground = row["alt_baro"].as_str() == Some("ground");
-    let alt = num(&row["alt_baro"]).or_else(|| num(&row["alt_geom"]));
-    Some(Fix {
-        source,
-        icao,
-        at_ms: (now_ms - seen_pos * 1000.0).round() as i64,
-        lat,
-        lon,
-        alt_ft: alt.map(|a| a.round() as i32),
-        ground,
-        gs_kt: num(&row["gs"]).map(|v| v as f32),
-        track_deg: num(&row["track"]).or_else(|| num(&row["true_heading"])).map(|v| v as f32),
-        kind,
-        epu_m: epu_m(kind, nac_p),
-        callsign: text(&row["flight"]),
-        reg: text(&row["r"]),
-        type_code: text(&row["t"]),
-        category: text(&row["category"]),
-    })
+/// The parts of a readsb reply that are read.
+#[derive(Default)]
+struct ReadsbReply {
+    now: Option<f64>,
+    ac: Rows<ReadsbReport>,
+    aircraft: Rows<ReadsbReport>,
 }
 
-pub fn parse_opensky(body: &str) -> Result<Vec<Fix>, FeedError> {
-    let doc: Value = serde_json::from_str(body).map_err(|e| FeedError::Json(e.to_string()))?;
-    let states = match &doc["states"] {
-        Value::Array(states) => states.as_slice(),
-        Value::Null if doc.get("time").is_some() => &[],
-        _ => return Err(FeedError::Shape("no `states` array")),
-    };
-    Ok(states.iter().filter_map(opensky_fix).collect())
+struct ReadsbDoc(SourceId);
+
+impl<'de> DeserializeSeed<'de> for ReadsbDoc {
+    type Value = ReadsbReply;
+
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<ReadsbReply, D::Error> {
+        d.deserialize_any(self)
+    }
 }
 
-fn opensky_fix(state: &Value) -> Option<Fix> {
-    let s = state.as_array()?;
-    let at = |i: usize| s.get(i).unwrap_or(&Value::Null);
-    let icao = Icao::parse(at(0).as_str()?)?;
-    let time_position = num(at(3))?;
-    let (lon, lat) = (num(at(5))?, num(at(6))?);
-    if !in_range(lat, lon) {
-        return None;
+impl<'de> Visitor<'de> for ReadsbDoc {
+    type Value = ReadsbReply;
+
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("any value")
     }
-    let kind = at(16).as_i64().map_or(FixKind::Other, FixKind::from_opensky);
-    let alt_m = num(at(7)).or_else(|| num(at(13)));
-    Some(Fix {
-        source: SourceId::OpenSky,
-        icao,
-        at_ms: (time_position * 1000.0).round() as i64,
-        lat,
-        lon,
-        alt_ft: alt_m.map(|m| (m * FT_PER_M).round() as i32),
-        ground: at(8).as_bool().unwrap_or(false),
-        gs_kt: num(at(9)).map(|mps| (mps / MPS_PER_KT) as f32),
-        track_deg: num(at(10)).map(|v| v as f32),
-        kind,
-        epu_m: epu_m(kind, None),
-        callsign: text(at(1)),
-        reg: None,
-        type_code: None,
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<ReadsbReply, A::Error> {
+        let mut doc = ReadsbReply::default();
+        while let Some(key) = map.next_key_seed(Key(&["now", "ac", "aircraft"]))? {
+            match key {
+                Some(0) => doc.now = number(&mut map)?,
+                Some(1) => doc.ac = map.next_value_seed(ReadRows(ReadsbRow(self.0)))?,
+                Some(2) => doc.aircraft = map.next_value_seed(ReadRows(ReadsbRow(self.0)))?,
+                _ => {
+                    map.next_value_seed(Read(no_text))?;
+                }
+            }
+        }
+        Ok(doc)
+    }
+
+    other_values!(ReadsbReply::default(), scalars, null, seq);
+}
+
+/// The fields of a readsb row that are numbers and nothing else, in the order of `Num`.
+const READSB_NUMBERS: [&str; 20] = [
+    "lat",
+    "lon",
+    "seen_pos",
+    "alt_geom",
+    "gs",
+    "track",
+    "true_heading",
+    "baro_rate",
+    "geom_rate",
+    "mag_heading",
+    "ias",
+    "tas",
+    "mach",
+    "nav_altitude_mcp",
+    "nav_altitude_fms",
+    "nav_heading",
+    "wd",
+    "ws",
+    "oat",
+    "tat",
+];
+
+/// The other fields of a readsb row that are read, after the numbers.
+const READSB_KEYS: [&str; 30] = {
+    let others = ["hex", "type", "nac_p", "alt_baro", "flight", "r", "t", "category", "squawk", "emergency"];
+    let mut keys = [""; 30];
+    let mut i = 0;
+    while i < 30 {
+        keys[i] = if i < 20 { READSB_NUMBERS[i] } else { others[i - 20] };
+        i += 1;
+    }
+    keys
+};
+
+#[derive(Clone, Copy)]
+struct ReadsbRow(SourceId);
+
+impl<'de> DeserializeSeed<'de> for ReadsbRow {
+    type Value = Option<ReadsbReport>;
+
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Option<ReadsbReport>, D::Error> {
+        d.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for ReadsbRow {
+    type Value = Option<ReadsbReport>;
+
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("any value")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Option<ReadsbReport>, A::Error> {
+        let mut n = [None; READSB_NUMBERS.len()];
+        let (mut icao, mut kind, mut nac_p) = (None, FixKind::Other, None);
+        let (mut ground, mut alt_baro) = (false, None);
+        let (mut callsign, mut reg, mut type_code, mut category) = (None, None, None, None);
+        let (mut squawk, mut emergency) = (None, None);
+        while let Some(key) = map.next_key_seed(Key(&READSB_KEYS))? {
+            match key {
+                Some(i) if i < n.len() => n[i] = number(&mut map)?,
+                Some(20) => icao = map.next_value_seed(Read(Icao::parse))?.text().flatten(),
+                Some(21) => {
+                    kind = map.next_value_seed(Read(FixKind::from_readsb))?.text().unwrap_or(FixKind::Other);
+                }
+                Some(22) => {
+                    nac_p = match map.next_value_seed(Read(no_text))? {
+                        Scalar::Unsigned(n) => u8::try_from(n).ok(),
+                        _ => None,
+                    };
+                }
+                Some(23) => {
+                    let v = map.next_value_seed(Read(|s: &str| s == "ground"))?;
+                    alt_baro = v.num();
+                    ground = v.text() == Some(true);
+                }
+                Some(24) => callsign = map.next_value_seed(Read(model::callsign))?.text().flatten(),
+                Some(25) => reg = map.next_value_seed(Read(named))?.text().flatten(),
+                Some(26) => type_code = map.next_value_seed(Read(named))?.text().flatten(),
+                Some(27) => category = map.next_value_seed(Read(named))?.text().flatten(),
+                Some(28) => squawk = map.next_value_seed(Read(Squawk::parse))?.text().flatten(),
+                Some(29) => emergency = map.next_value_seed(Read(Emergency::from_readsb))?.text().flatten(),
+                _ => {
+                    map.next_value_seed(Read(no_text))?;
+                }
+            }
+        }
+        let [
+            lat,
+            lon,
+            seen_pos,
+            alt_geom,
+            gs,
+            track,
+            true_heading,
+            baro_rate,
+            geom_rate,
+            mag_heading,
+            ias,
+            tas,
+            mach,
+            nav_mcp,
+            nav_fms,
+            nav_heading,
+            wd,
+            ws,
+            oat,
+            tat,
+        ] = n;
+        let (Some(icao), Some(lat), Some(lon)) = (icao, lat, lon) else { return Ok(None) };
+        if !in_range(lat, lon) {
+            return Ok(None);
+        }
+        let Some(seen_pos) = seen_pos.map(|s| s.max(0.0)).filter(|s| *s <= MAX_SEEN_POS_S) else { return Ok(None) };
+        let single = |v: Option<f64>| v.map(|v| v as f32);
+        let fix = Fix {
+            source: self.0,
+            icao,
+            // Set once the reply's `now` is known.
+            at_ms: 0,
+            lat,
+            lon,
+            alt_ft: alt_baro.or(alt_geom).map(|a| a.round() as i32),
+            ground,
+            gs_kt: single(gs),
+            track_deg: single(track.or(true_heading)),
+            kind,
+            epu_m: epu_m(kind, nac_p),
+            // readsb leaves a field out when the aircraft did not send it.
+            tele: Telemetry {
+                squawk,
+                emergency,
+                baro_rate_fpm: whole(baro_rate),
+                geom_rate_fpm: whole(geom_rate),
+                alt_geom_ft: whole(alt_geom),
+                mag_heading: single(mag_heading),
+                true_heading: single(true_heading),
+                ias_kt: whole(ias),
+                tas_kt: whole(tas),
+                mach: single(mach),
+                nav_alt_ft: whole(nav_mcp.or(nav_fms)),
+                nav_heading: single(nav_heading),
+                wind_dir: whole(wd),
+                wind_kt: whole(ws),
+                oat_c: whole(oat),
+                tat_c: whole(tat),
+            },
+        };
+        Ok(Some((Report { fix, callsign, reg, type_code, category }, seen_pos)))
+    }
+
+    other_values!(None, scalars, null, seq);
+}
+
+pub fn parse_opensky(body: &str) -> Result<Vec<Report>, FeedError> {
+    match parsed(OpenSkyDoc, body)? {
+        (Rows::Array(states), _) => Ok(states),
+        (Rows::Null | Rows::Missing, true) => Ok(Vec::new()),
+        _ => Err(FeedError::Shape("no `states` array")),
+    }
+}
+
+/// Reads an OpenSky reply as its states and whether it has a `time`.
+struct OpenSkyDoc;
+
+impl<'de> DeserializeSeed<'de> for OpenSkyDoc {
+    type Value = (Rows<Report>, bool);
+
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+        d.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for OpenSkyDoc {
+    type Value = (Rows<Report>, bool);
+
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("any value")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let (mut states, mut time) = (Rows::Missing, false);
+        while let Some(key) = map.next_key_seed(Key(&["states", "time"]))? {
+            match key {
+                Some(0) => states = map.next_value_seed(ReadRows(OpenSkyState))?,
+                _ => {
+                    time |= key.is_some();
+                    map.next_value_seed(Read(no_text))?;
+                }
+            }
+        }
+        Ok((states, time))
+    }
+
+    other_values!((Rows::Missing, false), scalars, null, seq);
+}
+
+#[derive(Clone, Copy)]
+struct OpenSkyState;
+
+impl<'de> DeserializeSeed<'de> for OpenSkyState {
+    type Value = Option<Report>;
+
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Option<Report>, D::Error> {
+        d.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for OpenSkyState {
+    type Value = Option<Report>;
+
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("any value")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Option<Report>, A::Error> {
+        // A state is an array, and a field is its place in it.
+        let mut n = [None; 14];
+        let (mut icao, mut callsign, mut ground, mut squawk, mut position_source) = (None, None, false, None, None);
+        for i in 0.. {
+            let more = match i {
+                0 => seq.next_element_seed(Read(Icao::parse))?.map(|v| icao = v.text().flatten()),
+                1 => seq.next_element_seed(Read(model::callsign))?.map(|v| callsign = v.text().flatten()),
+                8 => seq.next_element_seed(Read(no_text))?.map(|v| ground = matches!(v, Scalar::Bool(true))),
+                14 => seq.next_element_seed(Read(Squawk::parse))?.map(|v| squawk = v.text().flatten()),
+                16 => seq.next_element_seed(Read(no_text))?.map(|v| position_source = v.int()),
+                _ => seq.next_element_seed(Read(no_text))?.map(|v| {
+                    if let Some(slot) = n.get_mut(i) {
+                        *slot = v.num();
+                    }
+                }),
+            };
+            if more.is_none() {
+                break;
+            }
+        }
+        let (Some(icao), Some(time_position), Some(lon), Some(lat)) = (icao, n[3], n[5], n[6]) else {
+            return Ok(None);
+        };
+        if !in_range(lat, lon) {
+            return Ok(None);
+        }
+        let kind = position_source.map_or(FixKind::Other, FixKind::from_opensky);
+        let fix = Fix {
+            source: SourceId::OpenSky,
+            icao,
+            at_ms: (time_position * 1000.0).round() as i64,
+            lat,
+            lon,
+            alt_ft: n[7].or(n[13]).map(|m| (m * FT_PER_M).round() as i32),
+            ground,
+            gs_kt: n[9].map(|mps| (mps / MPS_PER_KT) as f32),
+            track_deg: n[10].map(|v| v as f32),
+            kind,
+            epu_m: epu_m(kind, None),
+            tele: Telemetry {
+                squawk,
+                // OpenSky does not say which vertical rate this is. It is kept as barometric.
+                baro_rate_fpm: whole(n[11].map(|mps| mps * FT_PER_M * 60.0)),
+                alt_geom_ft: whole(n[13].map(|m| m * FT_PER_M)),
+                ..Telemetry::default()
+            },
+        };
         // OpenSky sends a category only with `extended=1`. Over Frankfurt on 6 December 2026 it
         // was 0 or 1, no information, for all 30 aircraft, so the backend does not ask for it.
-        category: None,
-    })
+        Ok(Some(Report { callsign, ..Report::from(fix) }))
+    }
+
+    other_values!(None, scalars, null, map);
 }
 
-fn num(v: &Value) -> Option<f64> {
-    v.as_f64().filter(|x| x.is_finite())
+/// Rounds to a whole number of the field's type. `None` when it does not fit, so a
+/// nonsense value is dropped and not clamped into a plausible one.
+pub(crate) fn whole<T: TryFrom<i64>>(v: Option<f64>) -> Option<T> {
+    let v = v?.round();
+    if v.abs() > 1e15 {
+        return None;
+    }
+    T::try_from(v as i64).ok()
 }
 
-fn text(v: &Value) -> Option<String> {
-    let s = v.as_str()?.trim();
-    (!s.is_empty()).then(|| s.to_string())
-}
-
-fn in_range(lat: f64, lon: f64) -> bool {
+pub(crate) fn in_range(lat: f64, lon: f64) -> bool {
     lat.abs() <= 90.0 && lon.abs() <= 180.0
 }
 
@@ -311,6 +822,93 @@ pub struct Config {
     pub opensky_every_s: Option<i64>,
     /// `FLYITALY_API_KEY` is set. FlyItalyADSB gets no calls without it.
     pub flyitaly_key: bool,
+    /// The feeds that are switched off, by `SourceId::index()`: `Switches::off`. They get no
+    /// calls, so nothing of theirs is fused, and what they gave before is withheld.
+    pub disabled: [bool; SourceId::COUNT],
+    /// `ADSBLOL_DAILY`, when set: adsb.lol's requests a day. It wins over what the replies report.
+    pub adsblol_daily: Option<u64>,
+}
+
+/// The feeds whose published terms do not let a public backend pass their data on: OpenSky's
+/// forbid making it available to others, and adsb.fi's allow personal use only. They get no
+/// calls unless `PERMITTED_FEEDS` names them. See "What each provider allows" in README.md.
+pub const NEEDS_PERMISSION: [SourceId; 2] = [SourceId::OpenSky, SourceId::AdsbFi];
+
+/// What each feed is called in `DISABLED_FEEDS` and `PERMITTED_FEEDS`, without case and
+/// punctuation: its name here, its provider's name, and its host.
+const FEED_NAMES: [(SourceId, &[&str]); SourceId::COUNT] = [
+    (SourceId::OpenSky, &["opensky", "openskynetwork", "openskynetworkorg", "theopenskynetwork"]),
+    (SourceId::AdsbFi, &["adsbfi", "opendataadsbfi"]),
+    (SourceId::AdsbLol, &["adsblol", "apiadsblol"]),
+    (SourceId::FlyItaly, &["flyitaly", "flyitalyadsb", "flyitalyadsbcom", "apiflyitalyadsbcom", "fia"]),
+];
+
+/// Reads a list of feed names, such as `adsb.fi,opensky`. Anything but a letter, a digit, a
+/// dot, a hyphen or an underscore separates two names, and case and those three are ignored
+/// inside one, so `ADSBFI`, `adsb-fi` and `FlyItalyADSB` each name their feed. Returns the
+/// flags by `SourceId::index()` and the names that are no feed's.
+pub fn disabled_feeds(value: &str) -> ([bool; SourceId::COUNT], Vec<String>) {
+    let plain = |s: &str| s.chars().filter(char::is_ascii_alphanumeric).collect::<String>().to_ascii_lowercase();
+    let mut named = [false; SourceId::COUNT];
+    let mut unknown = Vec::new();
+    let separates = |c: char| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'));
+    for name in value.split(separates).filter(|n| !plain(n).is_empty()) {
+        match FEED_NAMES.iter().find(|(_, names)| names.contains(&plain(name).as_str())) {
+            Some((id, _)) => named[id.index()] = true,
+            None => unknown.push(name.to_string()),
+        }
+    }
+    (named, unknown)
+}
+
+/// Which feeds get no calls, by `DISABLED_FEEDS` and `PERMITTED_FEEDS`.
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct Switches {
+    /// By `SourceId::index()`.
+    pub off: [bool; SourceId::COUNT],
+    /// The names in either variable that are no feed's.
+    pub unknown: Vec<String>,
+    /// The feeds that are off only because `PERMITTED_FEEDS` does not name them.
+    pub unpermitted: Vec<SourceId>,
+}
+
+/// Reads both switches. A feed is off when `DISABLED_FEEDS` names it, or when it is one of
+/// `NEEDS_PERMISSION` and `PERMITTED_FEEDS` does not name it.
+///
+/// Both fail towards off, since they are how an operator keeps to a provider's terms. A name
+/// in `DISABLED_FEEDS` that is no feed's switches every feed off: whichever feed was meant is
+/// then off, and a backend with no aircraft is noticed where one that still polls the feed
+/// is not. A name in `PERMITTED_FEEDS` that is no feed's permits nothing.
+pub fn switches(disabled: Option<&str>, permitted: Option<&str>) -> Switches {
+    let (named_off, mut unknown) = disabled.map(disabled_feeds).unwrap_or_default();
+    let (allowed, unknown_allowed) = permitted.map(disabled_feeds).unwrap_or_default();
+    let unpermitted: Vec<SourceId> =
+        NEEDS_PERMISSION.into_iter().filter(|s| !allowed[s.index()] && !named_off[s.index()]).collect();
+    let off = SourceId::ALL.map(|s| !unknown.is_empty() || named_off[s.index()] || unpermitted.contains(&s));
+    unknown.extend(unknown_allowed);
+    Switches { off, unknown, unpermitted }
+}
+
+/// A round of adsb.lol for a quota of `daily` requests a day, as `(every_ms, calls)`. It spends
+/// at most 96% of the quota: one call every few ticks below 1,500 a day, and from there on
+/// several calls every tick, 12 at most.
+pub fn adsblol_round(daily: u64) -> (i64, usize) {
+    let budget = (daily.saturating_mul(DAILY_SPEND_PERCENT) / 100).max(1);
+    if budget >= TICKS_PER_DAY {
+        (TICK_MS, (budget / TICKS_PER_DAY).min(ADSBLOL_MAX_CALLS) as usize)
+    } else {
+        (TICKS_PER_DAY.div_ceil(budget) as i64 * TICK_MS, 1)
+    }
+}
+
+/// How often `spec`'s round runs and how many calls it makes, as `(every_ms, calls)`. Only
+/// adsb.lol's changes with what is known of its quota: `ADSBLOL_DAILY`, or else the daily
+/// limit its last reply reported, or else the 500 a day it gives without a key.
+pub fn round(spec: &SourceSpec, cfg: &Config, st: &SourceSchedule) -> (i64, usize) {
+    match spec.id {
+        SourceId::AdsbLol => adsblol_round(cfg.adsblol_daily.or(st.quota_day).unwrap_or(ADSBLOL_DAILY)),
+        _ => (every_ms(spec, cfg), spec.calls),
+    }
 }
 
 pub fn every_ms(spec: &SourceSpec, cfg: &Config) -> i64 {
@@ -328,6 +926,13 @@ pub fn every_ms(spec: &SourceSpec, cfg: &Config) -> i64 {
 /// `calls` calls, so the follower's calls fall evenly between the lead's.
 fn spread(i: usize, calls: usize, lead_calls: usize) -> usize {
     (((i as f64 + 0.5) * lead_calls as f64 / calls as f64).round() as usize).min(lead_calls)
+}
+
+/// True when a call of `source` that took `took_ms` should be its last of the tick: it
+/// answered, but so slowly that more such calls would cost its lead's. Nothing is recorded
+/// as a failure and nothing backs off: the next tick tries again.
+pub fn too_slow(source: SourceId, took_ms: i64, lead_has_calls_left: bool) -> bool {
+    spec(source).follows.is_some() && lead_has_calls_left && took_ms > FOLLOWER_SLOW_MS
 }
 
 /// `prior_failures` counts the consecutive failures before this one, so the first
@@ -365,6 +970,55 @@ pub struct SourceSchedule {
     /// This month's calls and quota, as the feed's last reply reported them.
     pub used_month: Option<u64>,
     pub quota_month: Option<u64>,
+    /// The requests a day the feed allows, and what is left of its tightest rate window, as
+    /// the feed's last reply reported them.
+    pub quota_day: Option<u64>,
+    pub quota_left: Option<u64>,
+    /// The feed is switched off, or lacks its key, as of the last tick.
+    pub off: bool,
+    /// The bytes of the replies read since `bytes_from_ms`, which is at most 24 hours ago.
+    /// Memory only, so a restart counts from nothing.
+    pub bytes_day: u64,
+    pub bytes_from_ms: i64,
+}
+
+/// What a reply said of the feed's quotas.
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
+pub struct Usage {
+    /// This month's use and quota, as FlyItalyADSB reports them.
+    pub month: Option<(u64, u64)>,
+    /// The rate windows, as adsb.lol reports them.
+    pub rate: Option<RateLimit>,
+    /// The length of the reply's body as read.
+    pub bytes: u64,
+}
+
+/// What a reply's `x-ratelimit-*` headers say, as adsb.lol sends them.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct RateLimit {
+    /// The limit of the window that `remaining` counts down.
+    pub window: u64,
+    pub remaining: u64,
+    /// How long until that window starts again.
+    pub reset_ms: i64,
+    /// The limit of the 24-hour window, when the reply names one.
+    pub day: Option<u64>,
+}
+
+/// Reads `x-ratelimit-limit`, `x-ratelimit-remaining` and `x-ratelimit-reset`. adsb.lol sent
+/// `500, 500;w=86400`, `499` and `69352` on 25 December 2026: the limit of the window nearest
+/// its end, then every window as `limit;w=seconds`, the requests left in that nearest window,
+/// and the seconds until it starts again. `None` unless all three are there and read as that.
+pub fn rate_limit(limit: Option<&str>, remaining: Option<&str>, reset: Option<&str>) -> Option<RateLimit> {
+    let mut items = limit?.split(',').map(str::trim);
+    let window = items.next()?.split(';').next()?.trim().parse::<u64>().ok().filter(|&n| n > 0)?;
+    let day = items.find_map(|item| {
+        let (n, params) = item.split_once(';')?;
+        params.split(';').any(|p| p.trim() == "w=86400").then(|| n.trim().parse::<u64>().ok())?
+    });
+    let remaining = remaining?.trim().parse::<u64>().ok()?;
+    let reset_s = reset?.trim().parse::<f64>().ok().filter(|s| s.is_finite() && *s >= 0.0)?;
+    Some(RateLimit { window, remaining, reset_ms: (reset_s * 1000.0) as i64, day })
 }
 
 #[derive(Clone, Default, Debug)]
@@ -383,42 +1037,50 @@ impl Scheduler {
     /// see a circle at nearly the same time. A follower whose lead has no calls this tick
     /// runs on its own.
     pub fn claim(&mut self, now_ms: i64, cfg: &Config) -> Vec<SourceId> {
-        let mut due: Vec<&SourceSpec> = Vec::new();
-        for spec in SOURCES.iter().filter(|s| s.enabled(cfg)) {
+        // Each due source with the calls of its round.
+        let mut due: Vec<(&SourceSpec, usize)> = Vec::new();
+        for spec in &SOURCES {
             let st = &mut self.sources[spec.id.index()];
-            if now_ms + DUE_SLACK_MS < st.next_due_ms {
+            st.off = !spec.enabled(cfg);
+            if st.off || now_ms + DUE_SLACK_MS < st.next_due_ms {
                 continue;
             }
-            st.next_due_ms = now_ms + every_ms(spec, cfg);
-            due.push(spec);
+            let (every_ms, calls) = round(spec, cfg, st);
+            st.next_due_ms = now_ms + every_ms;
+            due.push((spec, calls));
         }
         let mut slots = Vec::new();
-        for spec in due.iter().filter(|s| s.coverage == Coverage::World) {
-            slots.extend(std::iter::repeat_n(spec.id, spec.calls));
+        for (spec, calls) in due.iter().filter(|(s, _)| s.coverage == Coverage::World) {
+            slots.extend(std::iter::repeat_n(spec.id, *calls));
         }
-        let leads: Vec<&SourceSpec> =
-            due.iter().copied().filter(|s| s.coverage != Coverage::World && s.follows.is_none()).collect();
-        for lead in &leads {
+        let leads: Vec<(&SourceSpec, usize)> =
+            due.iter().copied().filter(|(s, _)| s.coverage != Coverage::World && s.follows.is_none()).collect();
+        for &(lead, lead_calls) in &leads {
             // (lead calls before it, source) for each follower call.
             let mut followers: Vec<(usize, SourceId)> = due
                 .iter()
-                .filter(|f| f.follows == Some(lead.id))
-                .flat_map(|f| (0..f.calls).map(|i| (spread(i, f.calls, lead.calls), f.id)))
+                .filter(|(f, _)| f.follows == Some(lead.id))
+                .flat_map(|&(f, calls)| (0..calls).map(move |i| (spread(i, calls, lead_calls), f.id)))
                 .collect();
             followers.sort_unstable();
             let mut followers = followers.into_iter().peekable();
-            for n in 0..=lead.calls {
+            for n in 0..=lead_calls {
                 while let Some((_, id)) = followers.next_if(|&(after, _)| after == n) {
                     slots.push(id);
                 }
-                if n < lead.calls {
+                if n < lead_calls {
                     slots.push(lead.id);
                 }
             }
         }
-        for spec in due.iter().filter(|s| s.follows.is_some_and(|lead| !leads.iter().any(|l| l.id == lead))) {
-            slots.extend(std::iter::repeat_n(spec.id, spec.calls));
-        }
+        // Followers whose lead has no round this tick take turns, so their circles alternate.
+        let mut alone: Vec<(usize, SourceId)> = due
+            .iter()
+            .filter(|(s, _)| s.follows.is_some_and(|lead| !leads.iter().any(|(l, _)| l.id == lead)))
+            .flat_map(|&(s, calls)| (0..calls).map(move |i| (i * 1_000 / calls, s.id)))
+            .collect();
+        alone.sort_by_key(|&(at, _)| at);
+        slots.extend(alone.into_iter().map(|(_, id)| id));
         slots
     }
 
@@ -441,6 +1103,45 @@ impl Scheduler {
         let spent = used.saturating_mul(100) >= quota.saturating_mul(QUOTA_STOP_PERCENT);
         if spent {
             st.next_due_ms = st.next_due_ms.max(quota_resume_ms(now_ms));
+        }
+        spent
+    }
+
+    /// Records what a reply said of the feed's quotas. Returns true when one of them is spent.
+    pub fn note_usage(&mut self, source: SourceId, now_ms: i64, usage: &Usage) -> bool {
+        let month = usage.month.is_some_and(|(used, quota)| self.note_quota(source, now_ms, used, quota));
+        let rate = usage.rate.is_some_and(|rate| self.note_rate(source, now_ms, &rate));
+        let bytes = self.note_bytes(source, now_ms, usage.bytes);
+        month || rate || bytes
+    }
+
+    /// Counts the bytes of a reply into the feed's 24 hours. Returns true when the feed has
+    /// a daily allowance of bytes and this reply used it up. The source then makes no more
+    /// calls until the 24 hours are over.
+    pub fn note_bytes(&mut self, source: SourceId, now_ms: i64, bytes: u64) -> bool {
+        let st = &mut self.sources[source.index()];
+        if now_ms - st.bytes_from_ms >= DAY_MS {
+            (st.bytes_day, st.bytes_from_ms) = (0, now_ms);
+        }
+        st.bytes_day = st.bytes_day.saturating_add(bytes);
+        let spent = source == SourceId::AdsbLol && st.bytes_day >= ADSBLOL_BYTES_DAY;
+        if spent {
+            st.next_due_ms = st.next_due_ms.max(st.bytes_from_ms + DAY_MS);
+        }
+        spent
+    }
+
+    /// Records what a reply said of the feed's rate windows. Returns true when 2% or less of
+    /// the window is left. The source then makes no more calls until the window starts again.
+    pub fn note_rate(&mut self, source: SourceId, now_ms: i64, rate: &RateLimit) -> bool {
+        let st = &mut self.sources[source.index()];
+        st.quota_left = Some(rate.remaining);
+        if rate.day.is_some() {
+            st.quota_day = rate.day;
+        }
+        let spent = rate.remaining.saturating_mul(100) <= rate.window.saturating_mul(RATE_STOP_PERCENT);
+        if spent {
+            st.next_due_ms = st.next_due_ms.max(now_ms + rate.reset_ms);
         }
         spent
     }
@@ -542,14 +1243,268 @@ pub fn retry_after_ms(opensky_header: Option<&str>, retry_after: Option<&str>) -
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::feeds_value;
 
     fn fixture(name: &str) -> String {
         std::fs::read_to_string(format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"))).unwrap()
     }
 
-    fn find(fixes: &[Fix], hex: &str) -> Fix {
+    fn find(fixes: &[Report], hex: &str) -> Report {
         let icao = Icao::parse(hex).unwrap();
         fixes.iter().find(|f| f.icao == icao).cloned().unwrap()
+    }
+
+    /// A source of the same numbers on every run.
+    struct Rng(u64);
+
+    impl Rng {
+        fn below(&mut self, n: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 % n as u64) as usize
+        }
+
+        fn pick<'a>(&mut self, from: &[&'a str]) -> &'a str {
+            from[self.below(from.len())]
+        }
+    }
+
+    /// Values a feed sends, and values it should not: every JSON type, in and out of range.
+    const VALUES: [&str; 40] = [
+        "0",
+        "1",
+        "-1",
+        "7",
+        "12",
+        "255",
+        "256",
+        "51.47",
+        "-0.45",
+        "-0",
+        "90.0001",
+        "181",
+        "59.9",
+        "60.1",
+        "36000",
+        "-1984",
+        "99999",
+        "1e3",
+        "1e300",
+        "18446744073709551615",
+        "18446744073709551616",
+        "-9223372036854775809",
+        "1795826660001",
+        "1795826660.5",
+        "null",
+        "true",
+        "false",
+        "\"ground\"",
+        "\"4ca6fb\"",
+        "\"~4CA6FB\"",
+        "\" BAW5GU \"",
+        "\"\"",
+        "\"  \"",
+        "\"7700\"",
+        "\"general\"",
+        "\"adsb_icao\"",
+        "\"mlat\"",
+        "\"a registration longer than any\"",
+        "[1, [2], {\"a\": 3}]",
+        "{\"lat\": 1, \"b\": [null]}",
+    ];
+
+    /// Values that make the whole reply bad JSON.
+    const BROKEN: [&str; 3] = ["1e999", "\"\\ud800\"", "nul"];
+
+    fn value(rng: &mut Rng) -> &'static str {
+        if rng.below(400) == 0 { rng.pick(&BROKEN) } else { rng.pick(&VALUES) }
+    }
+
+    /// An object of up to `fields` fields after `first`, with keys doubled and values of
+    /// any type.
+    fn object(rng: &mut Rng, first: &str, keys: &[&str], fields: usize) -> String {
+        let mut all = Vec::new();
+        if rng.below(4) > 0 {
+            all.push(first.to_string());
+        }
+        all.extend((0..rng.below(fields + 1)).map(|_| format!("\"{}\": {}", rng.pick(keys), value(rng))));
+        format!("{{{}}}", all.join(", "))
+    }
+
+    /// A reply with `first` and then rows under keys from `top`: fields missing, doubled
+    /// and of the wrong type, rows that are not rows, and now and then a reply cut short.
+    fn reply(rng: &mut Rng, first: &str, top: &[&str], row: impl Fn(&mut Rng) -> String) -> String {
+        let mut fields = Vec::new();
+        if rng.below(8) > 0 {
+            fields.push(first.to_string());
+        }
+        for _ in 0..rng.below(4) {
+            let key = rng.pick(top);
+            let content = match rng.below(10) {
+                0 => value(rng).to_string(),
+                _ => {
+                    let rows: Vec<String> = (0..rng.below(6))
+                        .map(|_| if rng.below(8) == 0 { value(rng).to_string() } else { row(rng) })
+                        .collect();
+                    format!("[{}]", rows.join(", "))
+                }
+            };
+            fields.push(format!("\"{key}\": {content}"));
+        }
+        let mut body = match rng.below(40) {
+            0 => value(rng).to_string(),
+            _ => format!("{{{}}}", fields.join(", ")),
+        };
+        match rng.below(40) {
+            0 => body.truncate(body.len() / 2),
+            1 => body.push_str(" x"),
+            _ => {}
+        }
+        body
+    }
+
+    #[test]
+    fn a_callsign_of_filler_from_any_feed_is_read_as_none() {
+        let row = |flight: &str| {
+            format!(
+                r#"{{"now": 5000, "ac": [{{"hex": "4ca6fb", "flight": "{flight}", "r": "EI-DYX", "lat": 1, "lon": 2, "seen_pos": 0}}]}}"#
+            )
+        };
+        let state = |callsign: &str| {
+            format!(
+                r#"{{"time": 1700000001, "states": [["4ca6fb", "{callsign}", "IE", 1700000000, 1700000000, -6.2, 53.4, 300, false, 5, 90, 0, null, 310, "7000", false, 0]]}}"#
+            )
+        };
+        for junk in ["00000000", "0", "        ", "@@@@@@@@", "????????", "--------", "0000    "] {
+            for parse in [parse_adsbfi, parse_adsblol, parse_flyitaly] {
+                let reports = parse(&row(junk)).unwrap();
+                assert_eq!(
+                    (reports[0].callsign.as_deref(), reports[0].reg.as_deref()),
+                    (None, Some("EI-DYX")),
+                    "{junk:?}"
+                );
+            }
+            let reports = parse_opensky(&state(junk)).unwrap();
+            assert_eq!(reports[0].callsign, None, "{junk:?}");
+            assert_eq!(reports, feeds_value::parse_opensky(&state(junk)).unwrap());
+        }
+        assert_eq!(parse_adsblol(&row("RYR922  ")).unwrap()[0].callsign.as_deref(), Some("RYR922"));
+        assert_eq!(parse_opensky(&state("N100AB  ")).unwrap()[0].callsign.as_deref(), Some("N100AB"));
+    }
+
+    #[test]
+    fn a_reply_read_as_a_stream_means_what_it_meant_read_as_a_tree() {
+        type Parse = fn(&str) -> Result<Vec<Report>, FeedError>;
+        let readsb: [(Parse, Parse); 3] = [
+            (parse_adsbfi, |b| feeds_value::parse_readsb(SourceId::AdsbFi, NowUnit::Millis, b)),
+            (parse_adsblol, |b| feeds_value::parse_readsb(SourceId::AdsbLol, NowUnit::Millis, b)),
+            (parse_flyitaly, |b| feeds_value::parse_readsb(SourceId::FlyItaly, NowUnit::Seconds, b)),
+        ];
+        // The recorded replies, each through every parser: a reply of the wrong feed is a
+        // reply of the wrong shape.
+        let recorded = [
+            "flyitaly.json",
+            "fra-adsbfi.json",
+            "fra-adsblol.json",
+            "fra-opensky.json",
+            "lon-adsbfi.json",
+            "lon-adsblol.json",
+            "world-opensky-300.json",
+        ];
+        let mut rows = 0;
+        for name in recorded {
+            let body = fixture(name);
+            for (stream, tree) in readsb {
+                let read = stream(&body);
+                assert_eq!(read, tree(&body), "{name}");
+                rows += read.map_or(0, |r| r.len());
+            }
+            let read = parse_opensky(&body);
+            assert_eq!(read, feeds_value::parse_opensky(&body), "{name}");
+            rows += read.map_or(0, |r| r.len());
+        }
+        // 8 + 25 from each of adsb.fi and adsb.lol, through three parsers; FlyItaly's 0 in
+        // seconds and its rows through the other two a long time old; 6 + 298 from OpenSky.
+        assert!(rows >= 3 * 66 + 304, "{rows}");
+
+        // Replies no feed sent.
+        let written = [
+            "",
+            "null",
+            "[]",
+            "{}",
+            r#"{"now": 1}"#,
+            r#"{"ac": []}"#,
+            r#"{"now": 1, "ac": null}"#,
+            r#"{"now": 1, "ac": 3, "aircraft": []}"#,
+            r#"{"now": 1, "aircraft": [], "ac": null}"#,
+            r#"{"ac": [{"hex": "4ca6fb", "lat": 1, "lon": 2, "seen_pos": 0.5}], "now": 5000}"#,
+            r#"{"now": 5000, "ac": [{"hex": "4ca6fb", "lat": 1, "lon": 2, "seen_pos": 0.5}], "ac": []}"#,
+            r#"{"now": "5000", "now": 5000, "ac": [{"hex": "4ca6fb", "hex": 1, "lat": 1, "lon": 2, "seen_pos": 0}]}"#,
+            r#"{"now": 5000, "ac": [{"hex": "4ca6fb", "lat": 1, "lat": 2, "lon": 2, "seen_pos": 0, "flight": "A\u0042C"}]}"#,
+            r#"{"now": 5000, "ac": [{"hex": "4ca6fb", "lat": 1, "lon": 2, "seen_pos": 0, "alt_baro": "ground", "alt_baro": 300}]}"#,
+            r#"{"now": 5000, "ac": [{"hex": "4ca6fb", "lat": 1, "lon": 2, "seen_pos": 0, "nac_p": 9.0, "type": 4}]}"#,
+            r#"{"now": 5000, "ac": [{"hex": "4ca6fb", "lat": 1, "lon": 2, "seen_pos": 1e400}]}"#,
+            // What is not kept is read as closely as what is.
+            r#"{"now": 5000, "total": 1e400, "ac": []}"#,
+            r#"{"now": 5000, "ac": [{"seen": 1e400}]}"#,
+            r#"{"now": 5000, "ac": [{"note": "\ud800"}]}"#,
+            r#"{"now": 5000, "ac": [], "\ud800": 1}"#,
+            r#"{"now": 5000, "ac": [[1e400]]}"#,
+            r#"{"now": 5000, "ac": [], "deep": {"a": [{"b": "\x"}]}}"#,
+            r#"{"time": 1, "states": [[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 1e400]]}"#,
+            r#"{"time": 1, "states": null}"#,
+            r#"{"states": null}"#,
+            r#"{"time": null}"#,
+            r#"{"states": [["4ca6fb", "RYR1 ", "IE", 1700000000, 1700000000, -6.2, 53.4, 300, true, 5, 90, 0, null, 310, "7000", false, 0]]}"#,
+            r#"{"time": 2, "states": [["4ca6fb", "00000000", "IE", 1700000000, 1700000000, -6.2, 53.4, 300, true, 5, 90, 0, null, 310, "7000", false, 0]]}"#,
+            r#"{"now": 5000, "ac": [{"hex": "4ca6fb", "lat": 1, "lon": 2, "seen_pos": 0, "flight": "@@@@@@@@"}, {"hex": "4ca6fc", "lat": 1, "lon": 2, "seen_pos": 0, "flight": "00000000"}]}"#,
+            r#"{"states": [["4ca6fb", null, "IE", 1700000000.4], 4, ["4ca6fb", 1, 2, 3, 4, 5, 6, "7", 1, 9, 10, 11, 12, 13, 14, 15, -2, 17, 18]], "time": 2}"#,
+            r#"{"states": {"0": []}, "time": 2}"#,
+        ];
+        let mut errors = 0;
+        let mut same = |body: &str| {
+            for (stream, tree) in readsb {
+                assert_eq!(stream(body), tree(body), "{body}");
+            }
+            let read = parse_opensky(body);
+            assert_eq!(read, feeds_value::parse_opensky(body), "{body}");
+            errors += usize::from(read.is_err());
+            read.map_or(0, |r| r.len())
+        };
+        for body in written {
+            same(body);
+        }
+
+        // And 20,000 made of the fields the parsers read and of others, with every kind of
+        // value in every field.
+        let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+        let mut keys = READSB_KEYS.to_vec();
+        keys.extend(["hex", "lat", "lon", "seen_pos", "hex", "lat", "lon", "seen_pos", "seen", "messages"]);
+        let (mut readsb_rows, mut opensky_rows) = (0, 0);
+        for _ in 0..10_000 {
+            let body = reply(&mut rng, r#""now": 1795826660001"#, &["now", "ac", "ac", "aircraft", "total"], |rng| {
+                object(rng, r#""hex": "4ca6fb", "lat": 53.4, "lon": -6.2, "seen_pos": 1.5"#, &keys, 10)
+            });
+            readsb_rows += parse_adsbfi(&body).map_or(0, |r| r.len());
+            same(&body);
+            let body = reply(&mut rng, r#""time": 1795826660"#, &["states", "states", "time", "total"], |rng| {
+                // A state with a position, and then one field in six replaced.
+                let mut fields: Vec<&str> = r#""4ca6fb", "RYR1 ", "IE", 1795826650, 1795826655, -6.2, 53.4, 300, false, 150, 90, -3.2, null, 310, "7000", false, 0, 1"#.split(", ").collect();
+                fields.truncate(20 - rng.below(8));
+                for field in &mut fields {
+                    if rng.below(6) == 0 {
+                        *field = value(rng);
+                    }
+                }
+                format!("[{}]", fields.join(", "))
+            });
+            opensky_rows += same(&body);
+        }
+        // The made-up replies do reach every outcome: fixes, and errors of both kinds.
+        assert!(readsb_rows > 1_000 && opensky_rows > 1_000 && errors > 1_000, "{readsb_rows} {opensky_rows} {errors}");
+        println!("{readsb_rows} readsb fixes, {opensky_rows} OpenSky fixes, {errors} replies refused");
     }
 
     #[test]
@@ -587,6 +1542,56 @@ mod tests {
         assert_eq!(f.category.as_deref(), Some("A5"));
         let lol = find(&parse_adsblol(&fixture("fra-adsblol.json")).unwrap(), "45cf24");
         assert_eq!(lol.category.as_deref(), Some("A5"));
+        assert_eq!(
+            f.tele,
+            Telemetry {
+                squawk: Some(Squawk(7517)),
+                emergency: Some(Emergency::None),
+                baro_rate_fpm: Some(-2048),
+                alt_geom_ft: Some(14_175),
+                nav_alt_ft: Some(11_008),
+                nav_heading: Some(340.31),
+                ..Telemetry::default()
+            }
+        );
+        assert_eq!(f.tele.declared(), None);
+    }
+
+    #[test]
+    fn telemetry_is_none_where_a_feed_sends_none() {
+        // An MLAT row carries what Mode S gave: no emergency status and no headings.
+        let lon = parse_adsbfi(&fixture("lon-adsbfi.json")).unwrap();
+        assert_eq!(
+            find(&lon, "400f2a").tele,
+            Telemetry {
+                squawk: Some(Squawk(43)),
+                baro_rate_fpm: Some(-40),
+                tas_kt: Some(106),
+                oat_c: Some(49),
+                ..Telemetry::default()
+            }
+        );
+        // OpenSky: squawk, vertical rate in m/s and geometric altitude in metres.
+        let os = find(&parse_opensky(&fixture("fra-opensky.json")).unwrap(), "a48850");
+        assert_eq!(
+            os.tele,
+            Telemetry {
+                squawk: Some(Squawk(237)),
+                baro_rate_fpm: Some(0),
+                alt_geom_ft: Some(34_175),
+                ..Telemetry::default()
+            }
+        );
+        assert_eq!(os.tele.squawk.unwrap().to_string(), "0237");
+        let body = r#"{"now": 1000000, "ac": [{"hex": "abcdef", "lat": 1, "lon": 1, "seen_pos": 1,
+            "squawk": "7700", "emergency": "general", "baro_rate": -1984, "geom_rate": 99999, "oat": -56.4,
+            "nav_altitude_fms": 36000, "ias": -3, "wd": 271.6, "ws": 48}]}"#;
+        let t = parse_adsblol(body).unwrap()[0].tele;
+        assert_eq!((t.squawk, t.emergency), (Some(Squawk(7700)), Some(Emergency::General)));
+        assert_eq!(t.declared(), Some(Emergency::General));
+        // A rate that does not fit and a negative speed are dropped.
+        assert_eq!((t.baro_rate_fpm, t.geom_rate_fpm, t.ias_kt), (Some(-1984), None, None));
+        assert_eq!((t.oat_c, t.nav_alt_ft, t.wind_dir, t.wind_kt), (Some(-56), Some(36_000), Some(272), Some(48)));
     }
 
     #[test]
@@ -725,6 +1730,214 @@ mod tests {
         // With adsb.fi backing off, adsb.lol runs on its own.
         s.sources[SourceId::AdsbFi.index()].next_due_ms = t0 + 3_600_000;
         assert_eq!(plan(&s.claim(t0 + 360_000, &forced)), "Ol");
+    }
+
+    #[test]
+    fn an_ocean_reply_recorded_from_adsb_lol() {
+        // api.adsb.lol/v2/point/51/-18/250 on 25 December 2026, 04:46 UTC: the eastbound
+        // flights between 16° W and 12° W, the edge of what receivers in Ireland hear.
+        let fixes = parse_adsblol(&fixture("ocean-adsblol.json")).unwrap();
+        assert_eq!(fixes.len(), 10);
+        assert!(fixes.iter().all(|f| f.kind == FixKind::Adsb && !f.ground && f.lon < -11.0 && f.lon > -16.0));
+        let f = find(&fixes, "c058c2");
+        assert_eq!((f.callsign.as_deref(), f.type_code.as_deref()), (Some("ACA898"), Some("B788")));
+        assert_eq!((f.alt_ft, f.epu_m), (Some(40_000), 30.0), "NACp 9");
+        assert_eq!((f.tele.mach, f.tele.nav_alt_ft), (Some(0.848), Some(40_000)));
+    }
+
+    #[test]
+    fn disabled_feeds_names_the_feeds_to_switch_off() {
+        let off = |v: &str| {
+            let (flags, unknown) = disabled_feeds(v);
+            let names: Vec<&str> = SourceId::ALL.into_iter().filter(|s| flags[s.index()]).map(SourceId::name).collect();
+            (names.join("+"), unknown.join("+"))
+        };
+        assert_eq!(off(""), (String::new(), String::new()));
+        assert_eq!(off("adsb.fi"), ("adsb.fi".into(), String::new()));
+        assert_eq!(off(" ADSBFI , OpenSky "), ("opensky+adsb.fi".into(), String::new()));
+        assert_eq!(off("adsb-fi adsb_lol;flyitaly"), ("adsb.fi+adsb.lol+flyitaly".into(), String::new()));
+        // A name that is no feed's is reported.
+        assert_eq!(off("adsb.fy,opensky"), ("opensky".into(), "adsb.fy".into()));
+        assert_eq!(off("true"), (String::new(), "true".into()));
+        // The names the providers and this README use, and every way to separate two.
+        assert_eq!(off("FlyItalyADSB"), ("flyitaly".into(), String::new()));
+        assert_eq!(off("opensky-network, flyitalyadsb.com"), ("opensky+flyitaly".into(), String::new()));
+        for list in
+            ["adsb.fi/opensky", "adsb.fi|opensky", "adsb.fi+opensky", "[\"adsb.fi\",\"opensky\"]", "adsb.fi\r\nopensky"]
+        {
+            assert_eq!(off(list), ("opensky+adsb.fi".into(), String::new()), "{list}");
+        }
+    }
+
+    #[test]
+    fn the_switches_fail_towards_off() {
+        let off = |disabled: Option<&str>, permitted: Option<&str>| {
+            let s = switches(disabled, permitted);
+            let names: Vec<&str> =
+                SourceId::ALL.into_iter().filter(|id| s.off[id.index()]).map(SourceId::name).collect();
+            (names.join("+"), s.unknown.join("+"), s.unpermitted.len())
+        };
+        // Unset, the two feeds whose terms do not allow a public backend get no calls.
+        assert_eq!(off(None, None), ("opensky+adsb.fi".into(), String::new(), 2));
+        assert_eq!(off(None, Some("adsb.fi")), ("opensky".into(), String::new(), 1));
+        assert_eq!(off(None, Some("adsb.fi, OpenSky")), (String::new(), String::new(), 0));
+        // Disabled wins over permitted, and the other two need no permission.
+        assert_eq!(off(Some("adsb.fi"), Some("adsb.fi,opensky")), ("adsb.fi".into(), String::new(), 0));
+        assert_eq!(off(Some("adsb.lol"), Some("adsb.fi,opensky")), ("adsb.lol".into(), String::new(), 0));
+        // A name that is no feed's: every feed is off, since the one that was meant must be.
+        let all = "opensky+adsb.fi+adsb.lol+flyitaly";
+        assert_eq!(off(Some("adsb.fy"), Some("adsb.fi,opensky")), (all.into(), "adsb.fy".into(), 0));
+        assert_eq!(off(Some("adsbfiopensky"), Some("adsb.fi,opensky")), (all.into(), "adsbfiopensky".into(), 0));
+        // And one in the permissions permits nothing.
+        assert_eq!(off(None, Some("adsb.fy,opensky")), ("adsb.fi".into(), "adsb.fy".into(), 1));
+        assert_eq!(off(None, Some("all")), ("opensky+adsb.fi".into(), "all".into(), 2));
+        // The default takes both out of a tick.
+        let cfg = Config { disabled: switches(None, None).off, flyitaly_key: true, ..Config::default() };
+        assert_eq!(plan(&Scheduler::default().claim(1_000_000_000, &cfg)), "lyyyyyy");
+    }
+
+    #[test]
+    fn a_switched_off_feed_gets_no_calls_and_its_followers_run_alone() {
+        let t0 = 1_000_000_000;
+        let keyed = Config { flyitaly_key: true, opensky_every_s: Some(120), ..Config::default() };
+        // With every feed permitted, nothing is off.
+        assert_eq!(switches(None, Some("opensky,adsb.fi")).off, Config::default().disabled);
+        let mut s = Scheduler::default();
+        assert_eq!(plan(&s.claim(t0, &keyed)).matches('f').count(), 44);
+        assert!(s.sources.iter().all(|st| !st.off));
+
+        // adsb.fi off: OpenSky, then adsb.lol's call among FlyItalyADSB's six.
+        let no_fi = Config { disabled: disabled_feeds("adsb.fi").0, ..keyed };
+        let mut s = Scheduler::default();
+        assert_eq!(plan(&s.claim(t0, &no_fi)), "Olyyyyyy");
+        assert_eq!(plan(&s.claim(t0 + 60_000, &no_fi)), "yyyyyy");
+        assert_eq!(plan(&s.claim(t0 + 120_000, &no_fi)), "Oyyyyyy");
+        assert!(s.sources[SourceId::AdsbFi.index()].off);
+        assert_eq!(s.sources[SourceId::AdsbFi.index()].next_due_ms, 0, "never claimed");
+        // adsb.fi and OpenSky off, and a feeder's quota at adsb.lol: its 4 calls take turns
+        // with FlyItalyADSB's 6.
+        let clean = Config { disabled: disabled_feeds("adsb.fi,opensky").0, adsblol_daily: Some(7_200), ..keyed };
+        assert_eq!(plan(&s.claim(t0 + 180_000, &clean)), "lyylylyyly");
+        // Switched on again, adsb.fi leads at once.
+        assert_eq!(plan(&s.claim(t0 + 240_000, &keyed)).matches('f').count(), 44);
+        assert!(!s.sources[SourceId::AdsbFi.index()].off);
+    }
+
+    #[test]
+    fn adsb_lol_stops_for_the_day_once_its_replies_reach_the_bytes_it_allows() {
+        let t0 = 1_800_000_000_000;
+        let cfg =
+            Config { adsblol_daily: Some(7_200), disabled: switches(None, Some("adsb.fi")).off, ..Config::default() };
+        let mut s = Scheduler::default();
+        let lol = SourceId::AdsbLol;
+        // A feeder's 4 calls a tick, each answered with 500 KB: 2.88 GB in a day of 5,760 calls.
+        let reply = Usage { bytes: 500_000, ..Usage::default() };
+        let mut calls = 0;
+        let mut stopped_at = None;
+        for tick in 0..1_440 {
+            let now = t0 + tick * 60_000;
+            for _ in s.claim(now, &cfg).into_iter().filter(|id| *id == lol) {
+                calls += 1;
+                if s.note_usage(lol, now, &reply) {
+                    stopped_at.get_or_insert(tick);
+                    break;
+                }
+            }
+        }
+        // 1.92 GB is 3,840 replies, the 960th tick. Nothing more is asked until the day is over.
+        assert_eq!((calls, stopped_at), (3_840, Some(959)));
+        assert_eq!(s.sources[lol.index()].bytes_day, 1_920_000_000);
+        assert_eq!(s.sources[lol.index()].next_due_ms, t0 + DAY_MS);
+        assert!(s.claim(t0 + DAY_MS, &cfg).contains(&lol));
+        assert!(!s.note_usage(lol, t0 + DAY_MS, &reply), "a new day counts from nothing");
+        // Only adsb.lol has such an allowance.
+        assert!(!s.note_usage(SourceId::AdsbFi, t0, &Usage { bytes: u64::MAX, ..Usage::default() }));
+    }
+
+    #[test]
+    fn a_slow_follower_stops_for_the_tick_while_its_lead_has_calls_left() {
+        // adsb.lol answers in 4 s, with 200: no failure, and no backoff.
+        assert!(too_slow(SourceId::AdsbLol, 4_000, true));
+        assert!(too_slow(SourceId::FlyItaly, 9_000, true));
+        assert!(!too_slow(SourceId::AdsbLol, 2_500, true), "a reply within the allowance");
+        // With no lead call left to delay, a slow reply costs nothing.
+        assert!(!too_slow(SourceId::AdsbLol, 9_000, false));
+        // The lead itself and OpenSky are never stopped for it.
+        assert!(!too_slow(SourceId::AdsbFi, 9_000, true) && !too_slow(SourceId::OpenSky, 9_000, true));
+        // 12 adsb.lol calls at 4 s would take 48 s of the tick's 53. One takes 4.
+        let cfg = Config { adsblol_daily: Some(20_000), ..Config::default() };
+        let slots = Scheduler::default().claim(1_800_000_000_000, &cfg);
+        assert_eq!(slots.iter().filter(|s| **s == SourceId::AdsbLol).count(), 12);
+    }
+
+    #[test]
+    fn adsb_lol_spends_at_most_96_percent_of_its_daily_quota() {
+        // Without a key, an ad hoc key, a feeder's key, and a sponsor's.
+        assert_eq!(adsblol_round(500), (180_000, 1));
+        assert_eq!(adsblol_round(1_000), (120_000, 1));
+        assert_eq!(adsblol_round(7_200), (60_000, 4));
+        assert_eq!(adsblol_round(360_000), (60_000, 12));
+        assert_eq!(adsblol_round(0), (86_400_000, 1));
+        for daily in [1, 7, 499, 500, 501, 1_000, 1_499, 1_500, 1_563, 7_200, 20_000] {
+            let (every_ms, calls) = adsblol_round(daily);
+            let a_day = 86_400_000 / every_ms as u64 * calls as u64;
+            assert!(a_day * 100 <= daily.max(2) * 96, "{daily}: {a_day} a day");
+        }
+
+        let cfg = Config { opensky_every_s: Some(1_000_000_000), ..Config::default() };
+        let lol = SourceId::AdsbLol;
+        let mut s = Scheduler::default();
+        let t0 = 1_000_000_000;
+        assert_eq!(plan(&s.claim(t0, &cfg)).matches('l').count(), 1);
+        // The reply names a feeder's daily window, so the next rounds make 4 calls a tick,
+        // after adsb.fi's calls 6, 17, 28 and 39.
+        let rate = rate_limit(Some("600, 600;w=300, 7200;w=86400"), Some("599"), Some("12")).unwrap();
+        assert!(!s.note_usage(lol, t0, &Usage { month: None, rate: Some(rate), bytes: 0 }));
+        assert_eq!(s.sources[lol.index()].quota_day, Some(7_200));
+        let f = |n: usize| "f".repeat(n);
+        let four = format!("{}l{}l{}l{}l{}", f(6), f(11), f(11), f(11), f(5));
+        assert_eq!(plan(&s.claim(t0 + 180_000, &cfg)), four);
+        assert_eq!(plan(&s.claim(t0 + 240_000, &cfg)), four);
+        // `ADSBLOL_DAILY` wins over what the reply said.
+        let forced = Config { adsblol_daily: Some(500), ..cfg };
+        assert_eq!(plan(&s.claim(t0 + 300_000, &forced)).matches('l').count(), 1);
+        assert_eq!(plan(&s.claim(t0 + 360_000, &forced)).matches('l').count(), 0);
+    }
+
+    #[test]
+    fn adsb_lol_rate_headers_and_a_spent_window() {
+        // The headers of api.adsb.lol's reply on 25 December 2026, without a key.
+        let rate = rate_limit(Some("500, 500;w=86400"), Some("499"), Some("69352")).unwrap();
+        assert_eq!(rate, RateLimit { window: 500, remaining: 499, reset_ms: 69_352_000, day: Some(500) });
+        // No daily window named: the limit is not taken for one.
+        assert_eq!(rate_limit(Some("100"), Some("3"), Some("7")).unwrap().day, None);
+        assert_eq!(rate_limit(Some("60, 60;w=60"), Some("3"), Some("7")).unwrap().day, None);
+        assert_eq!(rate_limit(None, Some("3"), Some("7")), None);
+        assert_eq!(rate_limit(Some("500, 500;w=86400"), None, Some("7")), None);
+        assert_eq!(rate_limit(Some("500, 500;w=86400"), Some("-1"), Some("7")), None);
+        assert_eq!(rate_limit(Some("lots"), Some("3"), Some("7")), None);
+        assert_eq!(rate_limit(Some("0, 0;w=86400"), Some("0"), Some("7")), None);
+
+        let lol = SourceId::AdsbLol;
+        let cfg = Config::default();
+        let t0 = 1_000_000_000;
+        let mut s = Scheduler::default();
+        s.claim(t0, &cfg);
+        let left = |remaining: u64| RateLimit { remaining, ..rate };
+        assert!(!s.note_rate(lol, t0, &left(11)));
+        assert_eq!(s.sources[lol.index()].next_due_ms, t0 + 180_000);
+        // 10 of 500 left is 2%: no call until the window starts again, 69,352 s later.
+        assert!(s.note_rate(lol, t0, &left(10)));
+        let st = &s.sources[lol.index()];
+        assert_eq!((st.quota_day, st.quota_left, st.next_due_ms), (Some(500), Some(10), t0 + 69_352_000));
+        for t in (t0 + 60_000..t0 + 69_352_000 - DUE_SLACK_MS).step_by(60_000) {
+            assert!(!s.claim(t, &cfg).contains(&lol), "called at {t}");
+        }
+        assert!(s.claim(t0 + 69_352_000, &cfg).contains(&lol));
+        // A window of 30 stops only when nothing is left.
+        let small = RateLimit { window: 30, remaining: 1, reset_ms: 60_000, day: None };
+        assert!(!s.note_rate(lol, t0, &small));
+        assert!(s.note_rate(lol, t0, &RateLimit { remaining: 0, ..small }));
     }
 
     #[test]

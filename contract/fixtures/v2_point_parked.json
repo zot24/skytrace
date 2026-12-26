@@ -1,0 +1,47 @@
+{
+  "ac": [
+    {
+      "hex": "40649f",
+      "flight": "BAW5GU",
+      "r": "G-EUYK",
+      "t": "A320",
+      "category": "A3",
+      "alt_baro": "ground",
+      "lastPosition": {
+        "lat": 51.472914,
+        "lon": -0.480347,
+        "seen_pos": 240.63
+      },
+      "parked_since": 1795826475371,
+      "dst": 0.99,
+      "dir": 280.2
+    },
+    {
+      "hex": "4081bc",
+      "r": "G-TNEG",
+      "t": "A21N",
+      "alt_baro": "ground",
+      "lastPosition": {
+        "lat": 51.469458,
+        "lon": -0.434532,
+        "seen_pos": 241.514
+      },
+      "parked_since": 1795826474487,
+      "dst": 0.74,
+      "dir": 92.5
+    }
+  ],
+  "msg": "No error",
+  "now": 1795826716001,
+  "total": 2,
+  "ctime": 1795826716001,
+  "airports": [
+    {
+      "icao": "EGLL",
+      "lat": 51.4707,
+      "lon": -0.4599,
+      "parked": 2,
+      "moving": 0
+    }
+  ]
+}

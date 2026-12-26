@@ -22,7 +22,20 @@ data class PlaneRow(
     val fixAtMs: Long = 0L,
     /** Since when a Skytrace backend has held this aircraft parked on the ground, epoch ms; 0 when it does not say. */
     val parkedSinceMs: Long = 0L,
+    /** Climb or descent in ft/min, barometric when the feed has it; null when the row does not say. */
+    val vertRateFpm: Double? = null,
+    /** The four-digit transponder code, or blank. */
+    val squawk: String = "",
+    /** The feed's emergency status, such as "general" or "nordo"; blank for none. */
+    val emergency: String = "",
+    /** In the air by the feed's word, but it gave no altitude, so [altFt] is 0 and must not be read as on the ground. */
+    val airborneNoAlt: Boolean = false,
+    /** The feed's own word that the aircraft is on the ground: adsb.lol's `alt_baro` of "ground". */
+    val ground: Boolean = false,
 )
+
+/** On the ground as far as the row says: [isOnGround], except for a row the feed holds in the air without an altitude. */
+fun rowOnGround(row: PlaneRow): Boolean = !row.airborneNoAlt && isOnGround(row.altFt, row.gsKt)
 
 data class TrailPoint(val lon: Double, val lat: Double, val altFt: Double)
 
@@ -42,6 +55,11 @@ data class VisiblePlane(
     val resting: Boolean = false,
     /** Set on a resting aircraft that the backend holds as parked, epoch ms; 0 otherwise. */
     val parkedSinceMs: Long = 0L,
+    val vertRateFpm: Double? = null,
+    val squawk: String = "",
+    val emergency: String = "",
+    /** The feed's own word that it is on the ground; see [PlaneRow.ground]. */
+    val ground: Boolean = false,
 )
 
 fun project(lat0: Double, lon0: Double, gsKt: Double, trackDeg: Double, dtSec: Double): Pair<Double, Double> {
@@ -116,6 +134,11 @@ class Fleet {
         }
         trimResting(now)
         return parked
+    }
+
+    /** Drops [hex] when it rests at a last fix, such as a quiet flight a search put on the map. A live one stays. */
+    fun forgetResting(hex: String) {
+        resting.remove(hex)
     }
 
     /** Main thread. A shallow copy, so a background merge never reads a map the frame loop is pruning. */
@@ -296,6 +319,8 @@ private fun pose(item: Craft, now: Long, resting: Boolean = false): VisiblePlane
             silhouette = silhouetteFor(item.row.typeCode, item.row.category),
             resting = true,
             parkedSinceMs = item.row.parkedSinceMs,
+            squawk = item.row.squawk,
+            emergency = item.row.emergency,
         )
     }
     val opacity = freshness(now - item.fixAtMs)?.opacity ?: return null
@@ -328,6 +353,10 @@ private fun pose(item: Craft, now: Long, resting: Boolean = false): VisiblePlane
         lon = lon,
         opacity = opacity,
         silhouette = silhouetteFor(item.row.typeCode, item.row.category),
+        vertRateFpm = item.row.vertRateFpm,
+        squawk = item.row.squawk,
+        emergency = item.row.emergency,
+        ground = item.row.ground,
     )
 }
 
@@ -355,7 +384,7 @@ private fun same(a: TrailPoint, b: TrailPoint): Boolean {
     return abs(a.lon - b.lon) < 1e-6 && abs(a.lat - b.lat) < 1e-6
 }
 
-private fun splitAntimeridian(points: List<TrailPoint>): List<List<TrailPoint>> {
+internal fun splitAntimeridian(points: List<TrailPoint>): List<List<TrailPoint>> {
     val lines = ArrayList<List<TrailPoint>>()
     var current = ArrayList<TrailPoint>()
     for (point in points) {
@@ -426,6 +455,9 @@ private fun absorb(existing: Craft?, row: PlaneRow, now: Long): Craft {
         typeCode = row.typeCode.ifBlank { existing.row.typeCode },
         reg = row.reg.ifBlank { existing.row.reg },
         category = row.category.ifBlank { existing.row.category },
+        vertRateFpm = row.vertRateFpm,
+        squawk = row.squawk,
+        emergency = row.emergency,
         // Only a fix new enough to draw says a parked aircraft was heard again, such as a lookup's old row.
         parkedSinceMs = when {
             row.parkedSinceMs > 0L -> row.parkedSinceMs
@@ -440,7 +472,7 @@ private fun absorb(existing: Craft?, row: PlaneRow, now: Long): Craft {
     }
 }
 
-private fun freeze(item: Craft): Craft = item.copy(row = item.row.copy(gsKt = 0.0))
+private fun freeze(item: Craft): Craft = item.copy(row = item.row.copy(gsKt = 0.0, vertRateFpm = null))
 
 /** A parked aircraft the backend lists is kept however long ago it was last heard; [merge] drops it once unlisted. */
 private fun trimRestingMap(rest: LinkedHashMap<String, Craft>, now: Long, keep: Set<String>) {

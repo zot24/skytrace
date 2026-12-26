@@ -1,0 +1,15 @@
+{
+  "name": "skytrace-e2e",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "description": "End-to-end test of the backend Worker in a local workerd, fed recorded data.",
+  "scripts": {
+    "test": "node run.mjs",
+    "browser": "node browser.mjs"
+  },
+  "devDependencies": {
+    "wrangler": "4.177.0",
+    "workerd": "1.20261127.1"
+  }
+}

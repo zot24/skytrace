@@ -2,6 +2,7 @@ plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
     id("org.jetbrains.kotlin.plugin.compose")
+    id("io.github.takahirom.roborazzi")
 }
 
 android {
@@ -51,6 +52,13 @@ android {
         buildConfig = true
     }
 
+    // The screenshot tests draw the real screen on the JVM, so they need the app's resources and assets.
+    testOptions {
+        unitTests {
+            isIncludeAndroidResources = true
+        }
+    }
+
     packaging {
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
@@ -68,6 +76,11 @@ val copyAirports = tasks.register<Copy>("copyAirports") {
 }
 
 tasks.named("preBuild").configure { dependsOn(copyAirports) }
+
+// ContractTest reads the backend's replies from here, so a changed file runs the tests again.
+tasks.withType<Test>().configureEach {
+    inputs.dir(rootProject.layout.projectDirectory.dir("../../contract")).withPathSensitivity(PathSensitivity.RELATIVE)
+}
 
 dependencies {
     val composeBom = platform("androidx.compose:compose-bom:2024.12.01")
@@ -90,4 +103,11 @@ dependencies {
     // Android ships org.json; unit tests only see stubs of it, so they need the real one to parse replies.
     testImplementation("org.json:json:20250517")
     testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.9.0")
+    // Screenshot tests: Robolectric draws Compose on the JVM and Roborazzi writes and compares the images.
+    testImplementation("org.robolectric:robolectric:4.14.1")
+    testImplementation("io.github.takahirom.roborazzi:roborazzi:1.43.1")
+    testImplementation("io.github.takahirom.roborazzi:roborazzi-compose:1.43.1")
+    testImplementation("androidx.compose.ui:ui-test-junit4")
+    // The view model schedules alert work as it starts; under Robolectric WorkManager has to be set up by hand.
+    testImplementation("androidx.work:work-testing:2.10.0")
 }
