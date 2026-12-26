@@ -236,6 +236,37 @@ test('contract: /v1/search gives a live aircraft and a parked one', () => {
   assert.deepEqual([c.hex, c.reg, c.type, c.category, c.lat, c.lon, c.alt, c.ground, c.parked, c.parkedSince], ['40649f', 'G-EUYK', 'A320', 'A3', 51.472914, -0.480347, 0, true, true, 1_795_826_475_371]);
 });
 
+test('contract: search and the lookup by address give an estimated aircraft, marked as one', () => {
+  // BAW176A again, searched for as BA 176A and looked up as 400773, 1 h 12 min after it was last heard.
+  const body = fixture('v1_search_estimated') as { now_ms: number; results: unknown[]; estimated: Record<string, unknown>[] };
+  const now = body.now_ms;
+  assert.deepEqual(body.results, []);
+  const hits = hitsFromSearch(body, now);
+  assert.deepEqual(hits.map((h) => [h.state, h.craft.hex, h.craft.callsign, h.via, h.ageS]), [['estimated', '400773', 'BAW176A', 'BA', 72 * 60]]);
+  const [area] = parseTraffic(fixture('v1_aircraft_estimated'), now);
+  assert.deepEqual(hits[0]!.craft, area);
+  assert.deepEqual(hits[0]!.craft.estimated, { lastAt: now - 72 * 60_000, lastLat: 48.38846, lastLon: -65.72472, errM: 460290, to: 'LHR' });
+  // Opened from the list it goes into the store as the area reply's row does: estimated, not a fix.
+  const store = new Traffic();
+  assert.ok(store.upsert(hits[0]!.craft, now).estimated);
+  // While the backend still holds the aircraft it is also a quiet row: it is listed once, as estimated.
+  const quiet = { icao: '400773', callsign: 'BAW176A', state: 'quiet', lat: 48.38846, lon: -65.72472, alt_ft: 38000, ground: false, gs_kt: 626.1, track: 74.4, age_s: 900 };
+  assert.deepEqual(hitsFromSearch({ ...body, results: [quiet] }, now).map((h) => h.state), ['estimated']);
+  // Heard again in the same reply, it is the heard one. A row that does not say it is an estimate is no hit.
+  assert.deepEqual(hitsFromSearch({ ...body, results: [{ ...quiet, state: 'live', age_s: 1 }] }, now).map((h) => h.state), ['live']);
+  assert.deepEqual(hitsFromSearch({ ...body, estimated: [{ ...body.estimated[0], estimated: undefined }, 7, null] }, now), []);
+  // An older backend sends no list.
+  assert.deepEqual(hitsFromSearch({ now_ms: now, results: [quiet] }, now).map((h) => h.state), ['quiet']);
+
+  const hex = fixture('v2_hex_estimated') as { ac: unknown[]; total: number };
+  assert.deepEqual([hex.ac, hex.total], [[], 0]);
+  const looked = parseTraffic(hex, now);
+  assert.deepEqual(looked, [area]);
+  assert.deepEqual(hitsFromLookups([hex, null, { ac: [] }], now).map((h) => [h.state, h.craft.hex, !!h.craft.estimated]), [['estimated', '400773', true]]);
+  assert.deepEqual((fixture('v2_hex') as { estimated: unknown[] }).estimated, []);
+  assert.deepEqual((fixture('v1_search') as { estimated: unknown[] }).estimated, []);
+});
+
 test('contract: /v1/aircraft/{icao}/history gives the stays and the flight', () => {
   const history = parseHistory(fixture('v1_history'))!;
   assert.deepEqual(history.stays, [{ started: 1_799_982_000_000, ended: 1_799_999_940_000, ground: true }]);

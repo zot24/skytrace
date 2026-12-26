@@ -1,5 +1,5 @@
 import { cleanCallsign } from './callsign.ts';
-import { craftFromV2, type Craft } from './traffic.ts';
+import { craftFromEstimated, craftFromV2, type Craft } from './traffic.ts';
 import { kindFor } from './kinds.ts';
 import { cleanSquawk, emergencyOf } from './emergency.ts';
 
@@ -38,7 +38,8 @@ export function searchAirports(airports: Airport[], query: string, limit = 5): A
   return scored.slice(0, limit).map((s) => s[1]);
 }
 
-export type HitState = 'live' | 'parked' | 'quiet';
+/** `estimated` is an aircraft nobody hears, at the place the backend reckons: its craft has `estimated` set. */
+export type HitState = 'live' | 'parked' | 'quiet' | 'estimated';
 export type AircraftHit = { craft: Craft; state: HitState; ageS: number; via: string };
 
 /** Letters and digits only, upper case, as the backend compares. */
@@ -65,14 +66,21 @@ export function flightNumberLike(query: string): boolean {
 
 type Json = Record<string, unknown>;
 
-/** The reply of `/v1/search`. */
+/**
+ * The reply of `/v1/search`: the aircraft heard, then those of its `estimated`, which an older backend does not
+ * send. An estimated aircraft is still a `quiet` row of `results` for its first half hour of silence: it is listed
+ * once, as estimated.
+ */
 export function hitsFromSearch(body: unknown, clientNow: number): AircraftHit[] {
-  const b = body as { results?: unknown; now_ms?: unknown } | null;
+  const b = body as { results?: unknown; estimated?: unknown; now_ms?: unknown } | null;
   if (!b || !Array.isArray(b.results)) return [];
   const serverNow = typeof b.now_ms === 'number' ? b.now_ms : clientNow;
+  const estimated = estimatedHits(b.estimated, clientNow, serverNow);
+  const reckoned = new Set(estimated.map((hit) => hit.craft.hex));
   const out: AircraftHit[] = [];
   for (const r of b.results as Json[]) {
     if (!r || typeof r.icao !== 'string' || typeof r.lat !== 'number' || typeof r.lon !== 'number') continue;
+    if (r.state === 'quiet' && reckoned.has(r.icao.toLowerCase())) continue;
     const state: HitState = r.state === 'parked' ? 'parked' : r.state === 'quiet' ? 'quiet' : 'live';
     const ageS = typeof r.age_s === 'number' ? r.age_s : 0;
     const type = typeof r.type === 'string' ? r.type : '';
@@ -105,6 +113,18 @@ export function hitsFromSearch(body: unknown, clientNow: number): AircraftHit[] 
       },
     });
   }
+  const heard = new Set(out.map((hit) => hit.craft.hex));
+  return [...out, ...estimated.filter((hit) => !heard.has(hit.craft.hex))];
+}
+
+/** Rows of an `estimated` list as hits. A row that does not say it is an estimate is left out. */
+function estimatedHits(rows: unknown, clientNow: number, serverNow: number): AircraftHit[] {
+  if (!Array.isArray(rows)) return [];
+  const out: AircraftHit[] = [];
+  for (const row of rows as Json[]) {
+    const craft = row && typeof row === 'object' ? craftFromEstimated(row, clientNow, serverNow) : null;
+    if (craft?.estimated) out.push({ craft, state: 'estimated', ageS: (clientNow - craft.estimated.lastAt) / 1000, via: typeof row.via === 'string' ? row.via : '' });
+  }
   return out;
 }
 
@@ -124,12 +144,13 @@ export function fallbackPaths(query: string): string[] {
   return Array.from(new Set(paths));
 }
 
-/** Rows of the fallback lookups, one per aircraft. */
+/** Rows of the fallback lookups, one per aircraft: those heard, then those `/v2/hex` lists as estimated. */
 export function hitsFromLookups(bodies: unknown[], clientNow: number): AircraftHit[] {
   const seen = new Set<string>();
   const out: AircraftHit[] = [];
+  const estimated: AircraftHit[] = [];
   for (const body of bodies) {
-    const b = body as { ac?: unknown; now?: unknown } | null;
+    const b = body as { ac?: unknown; estimated?: unknown; now?: unknown } | null;
     if (!b || !Array.isArray(b.ac)) continue;
     const serverNow = typeof b.now === 'number' ? b.now : clientNow;
     for (const row of b.ac as Json[]) {
@@ -138,6 +159,12 @@ export function hitsFromLookups(bodies: unknown[], clientNow: number): AircraftH
       seen.add(craft.hex);
       out.push({ craft, state: craft.parked ? 'parked' : 'live', ageS: (clientNow - craft.fixAt) / 1000, via: '' });
     }
+    estimated.push(...estimatedHits(b.estimated, clientNow, serverNow));
+  }
+  for (const hit of estimated) {
+    if (seen.has(hit.craft.hex)) continue;
+    seen.add(hit.craft.hex);
+    out.push(hit);
   }
   return out;
 }

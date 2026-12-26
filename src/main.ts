@@ -490,7 +490,7 @@ async function openLinkedAircraft(hex: string, fly: boolean) {
   selectAircraft(craft.hex, fly);
 }
 
-/** A parked aircraft is not in `/v2/hex`. A newer backend's search finds it by its address. */
+/** A parked aircraft is not in `/v2/hex`, and an older backend lists no estimated one there. A newer backend's search finds both by address. */
 async function lookupParked(hex: string): Promise<Craft | null> {
   if (Date.now() < holdUntil) return null;
   try {
