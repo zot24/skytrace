@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 
 use crate::aim::{ActiveView, Aim, Circle, ServedFix, ViewedCell};
-use crate::feeds::{self, Call, Config, PollOutcome, Scheduler, SourceSchedule};
+use crate::feeds::{self, Call, Config, Coverage, PollOutcome, Scheduler, SourceSchedule};
 use crate::flight::{self, FlightRow, Flights, GroundRef, Who};
 use crate::fuse::{self, Decision, fuse};
 use crate::model::{self, Bbox, Class, Fix, Icao, Latest, Report, SourceId, Telemetry, Text};
@@ -539,6 +539,9 @@ pub struct Tracker {
     /// room the table keeps spare is room for pointers.
     crafts: HashMap<Icao, Box<Craft>>,
     dirty: Vec<Icao>,
+    /// The successful circle calls whose fixes are not settled yet: the feed and the centre.
+    /// `settle` empties it, so it holds one call.
+    calls: Vec<(SourceId, (f64, f64))>,
     stats: Stats,
     pub sched: Scheduler,
     aim: Aim,
@@ -565,6 +568,7 @@ impl Tracker {
         Tracker {
             crafts: HashMap::new(),
             dirty: Vec::new(),
+            calls: Vec::new(),
             stats: Stats { hours: std::array::from_fn(|_| HourStats::new(0)), pending: Vec::new() },
             sched: Scheduler::default(),
             aim: Aim::default(),
@@ -758,6 +762,7 @@ impl Tracker {
         self.sched.record(source, now_ms, outcome);
         if let (PollOutcome::Ok { .. }, Some(centre)) = (outcome, call.centre) {
             self.aim.note_polled(source, centre, now_ms);
+            self.calls.push((source, centre));
         }
         let h = self.stats.get(source, now_ms);
         h.polls += 1;
@@ -832,6 +837,12 @@ impl Tracker {
             craft.advance(&fix, &mut out);
             if craft.class() == Class::Aircraft {
                 self.flights.on_fix(&craft.who(), ground, &fix, &mut out);
+            }
+        }
+        // Only now does a leg's last fix say whether a call returned its aircraft.
+        for (source, centre) in std::mem::take(&mut self.calls) {
+            if let Coverage::Circles { radius_km } = feeds::spec(source).coverage {
+                self.flights.on_call(source, centre, radius_km * 1000.0, now_ms);
             }
         }
         out

@@ -86,6 +86,17 @@ pub fn find_ident(ident: &str) -> Option<AirportId> {
 
 /// The airport nearest to a place and at most `max_km` from it, with the distance in km.
 pub fn nearest(lat: f64, lon: f64, max_km: f64) -> Option<(AirportId, f64)> {
+    reached(lat, lon, max_km).min_by(|a, b| a.1.total_cmp(&b.1))
+}
+
+/// Whether any airport is at most `max_km` from a place. It stops at the first one found.
+pub fn within(lat: f64, lon: f64, max_km: f64) -> bool {
+    reached(lat, lon, max_km).next().is_some()
+}
+
+/// The airports at most `max_km` from a place, each with its distance in km, from south to
+/// north.
+fn reached(lat: f64, lon: f64, max_km: f64) -> impl Iterator<Item = (AirportId, f64)> {
     let t = table();
     let band = (max_km * 1000.0 / EARTH_RADIUS_M).to_degrees();
     let from = t.by_lat.partition_point(|&(l, _, _)| l < lat - band);
@@ -94,20 +105,12 @@ pub fn nearest(lat: f64, lon: f64, max_km: f64) -> Option<(AirportId, f64)> {
     // degree of longitude is short, and nothing is left out.
     let cos = (lat.abs() + band).min(90.0).to_radians().cos();
     let side = if cos > 0.05 { 2.0 * band / cos } else { 360.0 };
-    let mut best: Option<(AirportId, f64)> = None;
-    for &(l, airport_lon, id) in &t.by_lat[from..] {
-        if l > lat + band {
-            break;
-        }
-        if ((airport_lon - lon + 540.0).rem_euclid(360.0) - 180.0).abs() > side {
-            continue;
-        }
-        let km = distance_m(lat, lon, l, airport_lon) / 1000.0;
-        if km <= max_km && best.is_none_or(|(_, b)| km < b) {
-            best = Some((id, km));
-        }
-    }
-    best
+    t.by_lat[from..]
+        .iter()
+        .take_while(move |&&(l, _, _)| l <= lat + band)
+        .filter(move |&&(_, airport_lon, _)| ((airport_lon - lon + 540.0).rem_euclid(360.0) - 180.0).abs() <= side)
+        .map(move |&(l, airport_lon, id)| (id, distance_m(lat, lon, l, airport_lon) / 1000.0))
+        .filter(move |&(_, km)| km <= max_km)
 }
 
 #[cfg(test)]
@@ -136,6 +139,8 @@ mod tests {
         assert!((0.5..1.5).contains(&km), "{km}");
         // Mid-Atlantic, and a place 20 km from Heathrow with a 7 km reach.
         assert_eq!(nearest(45.0, -30.0, 15.0), None);
+        assert_eq!((within(45.0, -30.0, 500.0), within(45.0, -30.0, 1_000.0)), (false, true), "the Azores");
+        assert_eq!((within(51.65, -0.46, 7.0), within(51.65, -0.46, 25.0)), (false, true));
         assert_eq!(nearest(51.65, -0.46, 7.0), None);
         // What the longitude test leaves out is never the answer: the same as looking at all.
         for (i, a) in all().iter().enumerate().step_by(13) {

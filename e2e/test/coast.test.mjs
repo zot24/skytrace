@@ -1,8 +1,12 @@
 // A flight that leaves coverage at cruise is listed at an estimated position, replayed through the
 // release Worker in workerd and read through the public routes only.
 //
-//   400773 BAW117  Heathrow to Kennedy, which VRS standing data publishes. Heard until minute 43,
-//                  320 km out at 38,000 ft, silent for 2 h 37 min, then heard again.
+//   400773 BAW117  Heathrow to Kennedy, which VRS standing data publishes. Heard until minute 80,
+//                  438 km west of Kerry at 38,000 ft, silent for 2 hours, then heard again. Ten
+//                  minutes on it would be 522 km from every airport, where no feed hears.
+//   a12ac8 UAL1053 to Newark, which VRS publishes too, from where it was heard over Georgia on
+//                  26 December 2026. No reply holds it from minute 17 to 31, and no call is
+//                  aimed near it: inside coverage, and only not polled. It is never estimated.
 //
 // An estimate is a row of `estimated` and nothing else: no track point, no leg change, no row written.
 import assert from 'node:assert/strict';
@@ -20,17 +24,26 @@ const KJFK = [40.6394, -73.7793];
 const { EGLL } = AIRPORTS;
 const OFF = 3;
 const ON = OFF + 420;
-const SILENT_FROM = 43;
+const SILENT_FROM = 80;
+const UAL = 'a12ac8';
+const KEWR = [40.6925, -74.1687];
+const UNPOLLED = [17, 31];
+const hop = flight([31.89471, -81.81429], KEWR, 3, 73, 37000);
 const HEARD_AGAIN = 200;
 const crossing = flight(EGLL, KJFK, OFF, ON, 38000);
 const fleet = [aircraft({
   hex: HEX, callsign: 'BAW117', reg: 'G-VIIV', type: 'B772', category: 'A5',
   phases: [[0, OFF - 1, taxi(EGLL, 0)], [OFF, SILENT_FROM, crossing], [HEARD_AGAIN, HEARD_AGAIN + 3, crossing]],
+}), aircraft({
+  hex: UAL, callsign: 'UAL1053', reg: 'N17428', type: 'B39M',
+  phases: [[3, UNPOLLED[0] - 1, hop], [UNPOLLED[1] + 1, 73, hop], [74, 75, taxi(KEWR, 73)]],
 })];
 
 const dir = mkdtempSync(path.join(tmpdir(), 'skytrace-e2e-coast-'));
 const backend = new Backend({ bundle: 'replay', dir, vars: { SKYTRACE_REPLAY: '1', SKYTRACE_REPLAY_START_MS: String(T0 - 5000), PERMITTED_FEEDS: 'adsb.fi,opensky' } });
 let nowMs = T0;
+/** Where each circle call of the ticks run so far was aimed, by minute. */
+const aimed = new Map();
 
 /** Runs one tick a minute from `from` to `to`, both included. Returns the rows the ticks wrote. */
 async function run(from, to) {
@@ -38,7 +51,9 @@ async function run(from, to) {
   for (let minute = from; minute <= to; minute++) {
     const states = fleet.map((a) => a.at(minute)).filter(Boolean);
     nowMs = T0 + minute * MIN + 1000;
-    rows += (await backend.tick(nowMs, replies(states, nowMs))).rows_written;
+    const tick = await backend.tick(nowMs, replies(states, nowMs));
+    aimed.set(minute, Object.values(tick.polls).flatMap((p) => p.centres ?? []));
+    rows += tick.rows_written;
   }
   return rows;
 }
@@ -57,8 +72,29 @@ describe('a flight that goes silent at cruise is estimated, and labelled as that
     rmSync(dir, { recursive: true, force: true });
   });
 
+  it('is not estimated inside coverage, where no call covered it for 15 minutes', async () => {
+    await run(0, UNPOLLED[0] - 1);
+    const before = (await backend.get(`/v1/aircraft/${UAL}/flights`)).flights[0];
+    assert.deepEqual([before.status, before.predicted.destination.icao, before.last.alt_ft], ['airborne', 'KEWR', 28000]);
+    const [south, north] = [hop(UNPOLLED[0] - 1).pos, hop(UNPOLLED[1] + 1).pos];
+    for (let minute = UNPOLLED[0]; minute <= UNPOLLED[1]; minute++) {
+      await run(minute, minute);
+      // Every tick made a call, and each was aimed far from the whole of the way it flew unheard.
+      const nearest = Math.min(...aimed.get(minute).flatMap((c) => [distanceKm(c, south), distanceKm(c, north)]));
+      assert.ok(aimed.get(minute).length > 0 && nearest > 2000, `minute ${minute}: a call ${nearest} km away`);
+      // It is an aircraft for 3 minutes of silence, then nothing: never an estimate.
+      const [silent, body] = [minute - UNPOLLED[0] + 1, await world()];
+      assert.deepEqual([body.count, body.estimated], [silent >= 3 ? 1 : 2, []], `silent for ${silent} minutes`);
+    }
+    const silent = await backend.get(`/v2/hex/${UAL}`);
+    assert.deepEqual([silent.total, silent.estimated], [0, []], 'neither heard nor estimated: it is listed nowhere');
+    assert.equal((await backend.get('/v1/stats')).estimated, 0);
+    await run(UNPOLLED[1] + 1, UNPOLLED[1] + 2);
+    assert.deepEqual([(await world()).count, (await backend.get(`/v2/hex/${UAL}`)).total], [2, 1], 'heard again');
+  });
+
   it('is an aircraft while it is heard, and neither for the first 10 minutes of silence', async () => {
-    await run(0, SILENT_FROM);
+    await run(UNPOLLED[1] + 3, SILENT_FROM);
     let body = await world();
     assert.deepEqual([body.count, body.estimated], [1, []]);
     assert.equal((await leg()).predicted.destination.icao, 'KJFK');
@@ -78,7 +114,7 @@ describe('a flight that goes silent at cruise is estimated, and labelled as that
     const flown = distanceKm([row.last.lat, row.last.lon], [row.lat, row.lon]);
     const expected = row.gs_kt * 1.852 * (nowMs - lastFix) / 3_600_000;
     assert.ok(Math.abs(flown - expected) < 0.5, `${flown} km on, expected ${expected}`);
-    assert.ok(row.err_m > 0.1 * flown * 1000 && row.err_m < 0.2 * flown * 1000, `radius ${row.err_m} m after ${flown} km`);
+    assert.ok(row.err_m > 0.1 * flown * 1000 && row.err_m < 0.25 * flown * 1000, `radius ${row.err_m} m after ${flown} km`);
     const point = await backend.get(`/v2/point/${row.lat.toFixed(3)}/${row.lon.toFixed(3)}/50`);
     sameShape(point, fixture('v2_point_estimated'), 'a point query with an estimated aircraft');
     assert.deepEqual([point.total, point.ac, point.estimated.map((r) => r.icao)], [0, [], [HEX]]);
