@@ -4,7 +4,7 @@ import { cellFor, declutter } from './declutter.ts';
 import { mercY } from './geo.ts';
 import { kindScale } from './kinds.ts';
 import { SHAPES, shapeTriangles, type Shape } from './shapes.ts';
-import { fade, keeps, positionAt, type Craft, type Filters, type Traffic } from './traffic.ts';
+import { ESTIMATED_ALPHA, fade, keeps, positionAt, type Craft, type Filters, type Traffic } from './traffic.ts';
 
 const VERT = `#version 300 es
 uniform mat4 u_matrix;
@@ -287,11 +287,12 @@ export class PlaneLayer implements CustomLayerInterface {
         group = 0;
       } else {
         alpha = fade(now - craft.fixAt, wide) ?? 0.3;
+        if (craft.estimated) alpha = Math.min(alpha, ESTIMATED_ALPHA);
         rgb = altitudeRgb(craft.alt);
       }
       if (picked) {
         rgb = SELECTED_RGB;
-        alpha = Math.max(alpha, 0.55);
+        alpha = craft.estimated ? alpha : Math.max(alpha, 0.55);
         scale = base * kindScale(craft.kind) * 1.2;
         group = 2;
         ringAt = d;

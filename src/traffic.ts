@@ -30,6 +30,12 @@ export type Craft = {
   parked: boolean;
   /** When the stay began, on this device's clock. */
   parkedSince: number | null;
+  /**
+   * Set when nobody hears the aircraft and the backend worked out where it should be: `lat`, `lon` and
+   * `track` are then an estimate along the great circle to its expected destination, and `alt` and `gs`
+   * are as last heard. `fixAt` is when the estimate was made, not a fix.
+   */
+  estimated?: Estimate;
   /** When a reply last listed it, on this device's clock. Set by the store. */
   heardAt?: number;
   /** Kept through replies that leave it out: the selected aircraft, or one opened from search or a link. */
@@ -37,6 +43,18 @@ export type Craft = {
   slipLat?: number;
   slipLon?: number;
   slipAt?: number;
+};
+
+/** What an estimated position rests on. */
+export type Estimate = {
+  /** When the aircraft was last heard, on this device's clock, and where. */
+  lastAt: number;
+  lastLat: number;
+  lastLon: number;
+  /** How far from the estimate the aircraft may be, in metres. */
+  errM: number;
+  /** The airport it is estimated towards: IATA code, or else ICAO. */
+  to: string;
 };
 
 type Json = Record<string, unknown>;
@@ -114,23 +132,88 @@ export function craftFromV1(row: Json, clientNow: number, serverNow: number): Cr
   };
 }
 
-/** Rows of either reply shape. `now` and `now_ms` are the backend's clock. */
+/**
+ * One row of `estimated`, in `/v2/point` and `/v1/aircraft`: an aircraft silent at cruise, at the place the
+ * backend estimates. Null unless the row says it is an estimate and when the aircraft was last heard.
+ */
+export function craftFromEstimated(row: Json, clientNow: number, serverNow: number): Craft | null {
+  const hex = str(row.icao).toLowerCase();
+  const lat = num(row.lat);
+  const lon = num(row.lon);
+  const last = (row.last && typeof row.last === 'object' ? row.last : null) as Json | null;
+  const lastMs = num(last?.fix_ms);
+  if (!hex || lat === null || lon === null || row.estimated !== true || lastMs === null) return null;
+  const to = (row.destination && typeof row.destination === 'object' ? row.destination : {}) as Json;
+  const type = str(row.type);
+  return {
+    hex,
+    callsign: cleanCallsign(row.callsign),
+    reg: str(row.reg),
+    type,
+    category: '',
+    kind: kindFor(type, ''),
+    lat,
+    lon,
+    alt: num(row.alt_ft) ?? 0,
+    ground: false,
+    gs: num(row.gs_kt) ?? 0,
+    track: num(row.track) ?? 0,
+    vrate: null,
+    fixAt: clientNow,
+    parked: false,
+    parkedSince: null,
+    estimated: {
+      lastAt: clientNow - Math.max(0, serverNow - lastMs),
+      lastLat: num(last?.lat) ?? lat,
+      lastLon: num(last?.lon) ?? lon,
+      errM: num(row.err_m) ?? 0,
+      to: str(to.iata) || str(to.icao),
+    },
+  };
+}
+
+/** "Estimated position · last heard 1 h 12 min ago": what a panel says of an estimated aircraft. */
+export function estimatedText(e: Estimate, now: number): string {
+  const min = Math.max(0, Math.round((now - e.lastAt) / 60_000));
+  const ago = min < 60 ? `${min} min` : `${Math.floor(min / 60)} h ${min % 60} min`;
+  return `Estimated position · last heard ${ago} ago`;
+}
+
+/** "towards LHR, within about 460 km": where the estimate heads and how far off it may be. */
+export function estimateFact(e: Estimate): string {
+  const km = e.errM / 1000;
+  const within = `within about ${(km < 100 ? Math.max(1, Math.round(km)) : Math.round(km / 10) * 10).toLocaleString('en-US')} km`;
+  return e.to ? `towards ${e.to}, ${within}` : within;
+}
+
+/** Rows of either reply shape, then the estimated ones. `now` and `now_ms` are the backend's clock. */
 export function parseTraffic(body: unknown, clientNow: number): Craft[] {
   if (!body || typeof body !== 'object') return [];
   const b = body as Json;
   const out: Craft[] = [];
+  // An older backend, and adsb.lol, send no `estimated`. One heard in the same reply is not estimated.
+  const estimated = (serverNow: number) => {
+    if (!Array.isArray(b.estimated)) return;
+    const heard = new Set(out.map((c) => c.hex));
+    for (const row of b.estimated) {
+      const craft = row && typeof row === 'object' ? craftFromEstimated(row as Json, clientNow, serverNow) : null;
+      if (craft && !heard.has(craft.hex)) out.push(craft);
+    }
+  };
   if (Array.isArray(b.ac)) {
     const serverNow = num(b.now) ?? clientNow;
     for (const row of b.ac) {
       const craft = row && typeof row === 'object' ? craftFromV2(row as Json, clientNow, serverNow) : null;
       if (craft) out.push(craft);
     }
+    estimated(serverNow);
   } else if (Array.isArray(b.aircraft)) {
     const serverNow = num(b.now_ms) ?? clientNow;
     for (const row of b.aircraft) {
       const craft = row && typeof row === 'object' ? craftFromV1(row as Json, clientNow, serverNow) : null;
       if (craft) out.push(craft);
     }
+    estimated(serverNow);
   }
   return out;
 }
@@ -155,6 +238,9 @@ export function positionAt(craft: Craft, now: number, reckon = true): LatLon {
   }
   return p;
 }
+
+/** How an estimated aircraft is drawn: dimmer than any live one, so it is never taken for a fix. */
+export const ESTIMATED_ALPHA = 0.4;
 
 /** Opacity for a fix of this age, or null when it is too old to draw. A wide view holds fixes longer. */
 export function fade(ageMs: number, wide: boolean): number | null {
