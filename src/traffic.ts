@@ -180,6 +180,21 @@ export function estimatedText(e: Estimate, now: number): string {
 }
 
 /** "towards LHR, within about 460 km": where the estimate heads and how far off it may be. */
+/**
+ * The status line's count of what the map shows. An estimated aircraft is not one in view: nobody hears
+ * it, so it is counted apart, as the Android header does.
+ */
+export function countText(crafts: Iterable<Craft>): string {
+  let heard = 0;
+  let estimated = 0;
+  for (const craft of crafts) {
+    if (craft.estimated) estimated++;
+    else heard++;
+  }
+  const n = (v: number) => v.toLocaleString('en-US');
+  return estimated ? `${n(heard)} in view · ${n(estimated)} estimated` : `${n(heard)} aircraft in view`;
+}
+
 export function estimateFact(e: Estimate): string {
   const km = e.errM / 1000;
   const within = `within about ${(km < 100 ? Math.max(1, Math.round(km)) : Math.round(km / 10) * 10).toLocaleString('en-US')} km`;

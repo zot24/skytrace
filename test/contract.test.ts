@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { estimatedText, estimateFact, ESTIMATED_ALPHA, fade, parseTraffic, positionAt, Traffic } from '../src/traffic.ts';
+import { countText, estimatedText, estimateFact, ESTIMATED_ALPHA, fade, parseTraffic, positionAt, Traffic } from '../src/traffic.ts';
 import { airportBoard } from '../src/board.ts';
 import { queryPath } from '../src/geo.ts';
 import { groundPoints, parseGround } from '../src/ground.ts';
@@ -357,4 +357,17 @@ test('contract: an estimated aircraft is listed apart, marked, and never read as
   assert.deepEqual(parseTraffic({ now: 1, ac: [], estimated: [{ icao: '400773', lat: 1, lon: 1 }, 7, null] }, 1), []);
   // A backend from before estimates, and the fixtures with an empty list, give what they gave.
   assert.equal(parseTraffic(fixture('v2_point'), 1_795_826_476_001).filter((c) => c.estimated).length, 0);
+});
+
+test('contract: the status line counts an estimated aircraft apart from those in view', () => {
+  const now = Date.now();
+  const heard = parseTraffic(fixture('v2_point'), now).filter((c) => !c.estimated);
+  const estimated = parseTraffic(fixture('v1_aircraft_estimated'), now);
+  assert.ok(heard.length >= 2 && estimated.length === 1 && estimated[0]!.estimated);
+  // It read "3 aircraft in view" with two heard and one estimated.
+  assert.equal(countText([...heard.slice(0, 2), ...estimated]), '2 in view · 1 estimated');
+  assert.equal(countText(heard.slice(0, 2)), '2 aircraft in view');
+  assert.equal(countText(estimated), '0 in view · 1 estimated');
+  assert.equal(countText([]), '0 aircraft in view');
+  assert.equal(countText(Array.from({ length: 1200 }, () => heard[0]!)), '1,200 aircraft in view');
 });

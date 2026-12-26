@@ -27,7 +27,7 @@ import { groundPoints, parseGround, type GroundAirport } from './ground.ts';
 import { airportsFromRows, type Airport, type AirportRow } from './search.ts';
 import { SearchBox } from './searchbox.ts';
 import { shapePath } from './shapes.ts';
-import { estimatedText, estimateFact, filtersActive, lookupDue, lookupReplaces, noFilters, parseTraffic, positionAt, synthetic, Traffic, type Craft } from './traffic.ts';
+import { countText, estimatedText, estimateFact, filtersActive, lookupDue, lookupReplaces, noFilters, parseTraffic, positionAt, synthetic, Traffic, type Craft } from './traffic.ts';
 import { estimateLine, NO_LINES, trailLines, unwrapLons } from './trail.ts';
 
 declare global {
@@ -1579,7 +1579,7 @@ function paintStatus() {
   } else if (!lastOk) text = 'Listening for aircraft';
   else {
     const hidden = store.list.length - shown;
-    text = `${shown.toLocaleString('en-US')} aircraft in view`;
+    text = countText(layer.drawn.map((d) => d.craft));
     if (filtersActive(filters) && hidden > 0) text += ' · filtered';
     if (store.wide) text += ' · zoom in for parked aircraft';
   }
