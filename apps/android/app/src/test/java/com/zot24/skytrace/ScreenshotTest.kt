@@ -402,6 +402,8 @@ class ScreenshotTest {
         compose.runOnIdle { vm.focusAirport(vm.airports.first { it.icao == "EGLL" }) }
         await("the board") { vm.board != null }
         assertEquals(false, vm.board?.predicts)
+        // The tabs are drawn a frame after the board arrives.
+        await("the Arrivals tab") { compose.onAllNodes(hasText("Arrivals 312")).fetchSemanticsNodes().isNotEmpty() }
         compose.onNodeWithText("Arrivals 312").performClick()
         compose.onAllNodes(hasText("Expected", substring = true)).assertCountEquals(0)
         shot("airport_arrivals_older_backend")
@@ -447,6 +449,8 @@ class ScreenshotTest {
         shot("airport_departures")
         assertSheetFits()
         assertEquals(true, vm.board?.predicts)
+        // The tabs are drawn a frame after the board arrives.
+        await("the Arrivals tab") { compose.onAllNodes(hasText("Arrivals 312")).fetchSemanticsNodes().isNotEmpty() }
         compose.onNodeWithText("Arrivals 312").performClick()
         compose.onNodeWithText("Expected · 23").assertIsDisplayed()
         compose.onNodeWithText("from DUB · 94%").assertIsDisplayed()
