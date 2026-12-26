@@ -53,6 +53,9 @@ async function served() {
 }
 
 describe('the feed switches', () => {
+  /** What the start that switched the feeds off withheld up to. */
+  let withheldTo;
+
   after(async () => {
     await backend.stop();
     rmSync(dir, { recursive: true, force: true });
@@ -92,11 +95,28 @@ describe('the feed switches', () => {
     assert.equal(now.track, 1);
     assert.ok(now.trackFrom > tick.withheld_to_ms && now.trackFrom <= T0 + 22 * MIN, String(now.trackFrom));
     assert.deepEqual(now.departures, ['EZY5']);
+    withheldTo = tick.withheld_to_ms;
+  });
+
+  it('started again with the feeds still off, withholds no more than before', async () => {
+    // The hours say only that adsb.fi gave a fix between 09:00 and 10:00. A start that knew
+    // no more withheld up to itself, and with that the leg begun since the
+    // feeds went off, under adsb.lol alone. (The track in memory ends with the process.)
+    await restart({});
+    assert.deepEqual((await backend.get('/v1/airports/LHR/board')).departures.map((l) => l.callsign), ['EZY5'], 'before the first tick');
+    await run(41, 43);
+    const tick = (await backend.get('/health')).last_tick;
+    assert.deepEqual(tick.feeds_off, ['opensky', 'adsb.fi']);
+    assert.equal(tick.withheld_to_ms, withheldTo);
+    const now = await served();
+    assert.deepEqual([now.legs, now.parked, now.stays], [[], [], 0]);
+    assert.deepEqual(now.departures, ['EZY5']);
+    assert.ok(now.track >= 1 && now.trackFrom > withheldTo, String(now.trackFrom));
   });
 
   it('switches every feed off for a name it does not know', async () => {
     await restart({ PERMITTED_FEEDS: 'adsb.fi,opensky', DISABLED_FEEDS: 'adsb.fy' });
-    await run(41, 42);
+    await run(44, 45);
     const tick = (await backend.get('/health')).last_tick;
     assert.deepEqual(tick.feeds_off, ['opensky', 'adsb.fi', 'adsb.lol', 'flyitaly']);
     assert.deepEqual(tick.feeds_unknown, ['adsb.fy']);
@@ -105,7 +125,7 @@ describe('the feed switches', () => {
 
   it('serves it all again once the feeds are permitted: nothing was deleted', async () => {
     await restart({ PERMITTED_FEEDS: 'adsb.fi,opensky' });
-    await run(43, 44);
+    await run(46, 47);
     const now = await served();
     assert.equal(now.legs.length, 1);
     assert.ok(now.track >= 1 && now.stays >= 1);

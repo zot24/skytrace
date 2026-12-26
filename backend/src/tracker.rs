@@ -98,6 +98,11 @@ pub enum Write {
         dev_p90_m: Option<f64>,
         age_p50_s: Option<f64>,
     },
+    /// The `feed_last` row of a feed. See `FeedMark`.
+    UpsertFeedLast {
+        source: SourceId,
+        mark: FeedMark,
+    },
 }
 
 /// A `stays` row as read back from storage.
@@ -145,6 +150,56 @@ pub struct SourceHourRow {
     pub dev_p50_m: Option<f64>,
     pub dev_p90_m: Option<f64>,
     pub age_p50_s: Option<f64>,
+}
+
+/// What storage says of when a feed last gave a fix: its `feed_last` row.
+///
+/// `last_ms` is when the feed last gave a fix, or a time after it, or a start that came
+/// within `fuse::MAX_AGE_MS` of it: what began more than `fuse::MAX_AGE_MS` after `last_ms`
+/// holds nothing of the feed. That is so for as long as the last `source_hours` row that
+/// counts a fix of the feed is the one of `hour_ms`, with `fixes` in it. A build from before this table goes on counting fixes and leaves this row as it was,
+/// and after it the two differ: then the row says nothing. See `Tracker::restore_feed_last`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Deserialize, Serialize)]
+pub struct FeedMark {
+    pub last_ms: i64,
+    /// The last hour `source_hours` counts a fix of the feed in, and the count. Both 0 when
+    /// no hour counts one.
+    pub hour_ms: i64,
+    pub fixes: i64,
+}
+
+/// What a start reads of one feed, for `Tracker::restore_feed_last`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct FeedLastRow {
+    pub source: SourceId,
+    /// The last hour `source_hours` counts a fix of the feed in, and the count.
+    pub hour: Option<(i64, i64)>,
+    /// The feed's `feed_last` row.
+    pub stored: Option<FeedMark>,
+    /// What the operator says in `FEED_LAST_FIX_MS`: the feed gave no fix after this.
+    pub told_ms: Option<i64>,
+}
+
+#[cfg(test)]
+impl FeedLastRow {
+    /// A feed of which storage holds only the last hour it gave a fix in.
+    pub fn of_hour(source: SourceId, hour_ms: i64) -> Self {
+        FeedLastRow { source, hour: Some((hour_ms, 1)), stored: None, told_ms: None }
+    }
+}
+
+/// Reads `FEED_LAST_FIX_MS`: `opensky=1798244100061`, and more of them after a comma, a
+/// semicolon or a space. A part that names no one feed or gives no time is left out, and
+/// that feed is then withheld as far as storage says.
+pub fn told_feed_last(text: &str) -> Vec<(SourceId, i64)> {
+    let part = |part: &str| {
+        let (name, ms) = part.split_once('=')?;
+        let (named, unknown) = feeds::disabled_feeds(name);
+        let mut hit = SourceId::ALL.into_iter().filter(|s| named[s.index()]);
+        let source = hit.next().filter(|_| unknown.is_empty() && hit.next().is_none())?;
+        Some((source, ms.parse::<i64>().ok().filter(|ms| *ms > 0)?))
+    };
+    text.split([',', ';', ' ', '\n', '\r']).filter_map(part).collect()
 }
 
 /// Fixed-bucket histogram. Quantiles interpolate inside a bucket.
@@ -489,9 +544,12 @@ pub struct Tracker {
     aim: Aim,
     pub flights: Flights,
     /// Per feed, when a fix of it was last taken in, or 0 when none was. After a restart it
-    /// is the end of the last hour `source_hours` counted a fix of it in, or the start if
-    /// that is earlier.
+    /// is what `restore_feed_last` made of storage: a time the feed gave no fix after.
     feed_last_ms: [i64; SourceId::COUNT],
+    /// Per feed, the last hour its stored `source_hours` rows count a fix in, and the count.
+    feed_hour: [(i64, i64); SourceId::COUNT],
+    /// Per feed, its `feed_last` row as the writes handed out so far leave it.
+    feed_stored: [Option<FeedMark>; SourceId::COUNT],
     /// The feeds that are switched off: `Config::disabled`. What they gave is not served.
     barred: [bool; SourceId::COUNT],
 }
@@ -512,6 +570,8 @@ impl Tracker {
             aim: Aim::default(),
             flights: Flights::default(),
             feed_last_ms: [0; SourceId::COUNT],
+            feed_hour: [(0, 0); SourceId::COUNT],
+            feed_stored: [None; SourceId::COUNT],
             barred: [false; SourceId::COUNT],
         }
     }
@@ -531,19 +591,75 @@ impl Tracker {
         }
     }
 
-    /// Puts back when each feed last gave a fix: `rows` are `(source, hour_ms)`, the last
-    /// hour `source_hours` counted a fix of that feed in. Call it at a start, at `now_ms`.
+    /// Puts back when each feed last gave a fix, from what storage says of it. Call it at a
+    /// start, at `now_ms`.
     ///
-    /// The fix may have come at the end of that hour and been fused for `fuse::MAX_AGE_MS`
-    /// more, but never after this start: memory began empty here. So what a feed that is off
-    /// gave is withheld up to the start and no further. A minute more would hide the leg of
-    /// every aircraft heard in the first minute after a deployment that switches a feed off,
-    /// for as long as it flies: on 26 December 2026 that was every arrival at JFK for 45
-    /// minutes, though only permitted feeds had been polled since the start.
-    pub fn restore_feed_last(&mut self, rows: &[(SourceId, i64)], now_ms: i64) {
-        for &(source, hour_ms) in rows {
-            let last = (hour_ms + HOUR_MS).min(now_ms - fuse::MAX_AGE_MS);
-            self.feed_last_ms[source.index()] = self.feed_last_ms[source.index()].max(last);
+    /// The feed's `feed_last` row says it to the tick, when the row still fits the feed's
+    /// hours: see `FeedMark`. Without it, as on a database from before that table, or when a
+    /// build from before it has counted fixes since, all that is known is the last hour
+    /// `source_hours` counts a fix in. The feed is then taken to have run to the end of that
+    /// hour, or to what `FEED_LAST_FIX_MS` says when that lies in the hour. The hour alone
+    /// hid up to an hour of legs flown under permitted feeds at every start after one that
+    /// had switched a feed off in the middle of an hour.
+    ///
+    /// Whatever storage says, the fix was fused for `fuse::MAX_AGE_MS` more but never after
+    /// this start: memory began empty here. So what a feed that is off gave is withheld up to
+    /// the start and no further. A minute more would hide the leg of every aircraft heard in
+    /// the first minute after a deployment that switches a feed off, for as long as it
+    /// flies: on 26 December 2026 that was every arrival at JFK for 45 minutes, though only
+    /// permitted feeds had been polled since the start.
+    pub fn restore_feed_last(&mut self, rows: &[FeedLastRow], now_ms: i64) {
+        for row in rows {
+            let i = row.source.index();
+            let hour_end = row.hour.map(|(hour_ms, _)| hour_ms + HOUR_MS);
+            let fits = |m: &FeedMark| row.hour.is_none_or(|hour| hour == (m.hour_ms, m.fixes));
+            let last = match (row.stored, hour_end) {
+                (Some(m), _) if fits(&m) => m.last_ms,
+                // Fixes were counted that the row does not know of: the later of the two.
+                (Some(m), Some(end)) => end.max(m.last_ms),
+                (None, Some(end)) => row.told_ms.filter(|told| (end - HOUR_MS..=end).contains(told)).unwrap_or(end),
+                (_, None) => continue,
+            };
+            self.feed_last_ms[i] = self.feed_last_ms[i].max(last.min(now_ms - fuse::MAX_AGE_MS));
+            self.feed_hour[i] = row.hour.or(row.stored.map(|m| (m.hour_ms, m.fixes))).unwrap_or_default();
+            self.feed_stored[i] = row.stored;
+        }
+    }
+
+    /// Call it before the fixes of a call to `source` are taken in at `now_ms`, and run the
+    /// write it returns before any other. The feed's `feed_last` row then says no fix came
+    /// after `ahead_ms` from now, so it is never behind a fix that a stored leg, stay or
+    /// segment may hold, wherever the tick is cut off. `sweep` writes the time of the last
+    /// fix over it.
+    pub fn feed_ahead(&mut self, source: SourceId, now_ms: i64, ahead_ms: i64) -> Option<Write> {
+        let i = source.index();
+        let (hour_ms, fixes) = self.feed_hour[i];
+        if self.feed_stored[i].is_some_and(|m| m.last_ms >= now_ms && (m.hour_ms, m.fixes) == (hour_ms, fixes)) {
+            return None;
+        }
+        let mark = FeedMark { last_ms: now_ms + ahead_ms, hour_ms, fixes };
+        self.feed_stored[i] = Some(mark);
+        Some(Write::UpsertFeedLast { source, mark })
+    }
+
+    /// Adds to `out`, the writes of a sweep, the `feed_last` rows that changed with them.
+    fn feed_last_writes(&mut self, out: &mut Vec<Write>) {
+        for w in out.iter() {
+            if let Write::UpsertSourceHour { hour_ms, source, fixes, .. } = w
+                && *fixes > 0
+                && *hour_ms >= self.feed_hour[source.index()].0
+            {
+                self.feed_hour[source.index()] = (*hour_ms, i64::from(*fixes));
+            }
+        }
+        for source in SourceId::ALL {
+            let i = source.index();
+            let (hour_ms, fixes) = self.feed_hour[i];
+            let mark = FeedMark { last_ms: self.feed_last_ms[i], hour_ms, fixes };
+            if mark.last_ms > 0 && self.feed_stored[i] != Some(mark) {
+                self.feed_stored[i] = Some(mark);
+                out.push(Write::UpsertFeedLast { source, mark });
+            }
         }
     }
 
@@ -760,6 +876,7 @@ impl Tracker {
                 h.dirty = false;
             }
         }
+        self.feed_last_writes(&mut out);
         out
     }
 
@@ -1321,7 +1438,8 @@ mod tests {
         let os = t.hour_stats(SourceId::OpenSky);
         assert_eq!((os.polls, os.fixes, os.compared, os.outliers), (1, 6, 6, 0));
         assert!(os.dev_p50_m().unwrap() < 150.0);
-        let rows = t.sweep(now);
+        let mut rows = t.sweep(now);
+        rows.retain(|w| matches!(w, Write::UpsertSourceHour { .. }));
         assert_eq!(rows.len(), SourceId::COUNT);
         assert_eq!(t.sweep(now), []);
 
@@ -1333,6 +1451,152 @@ mod tests {
         assert!(
             matches!(rows.as_slice(), [Write::UpsertSourceHour { hour_ms, polls: 1, errors: 1, .. }] if *hour_ms == next_hour)
         );
+    }
+
+    /// OpenSky's Frankfurt fixes as a call at `now` would give them.
+    fn opensky_fixes(now: i64) -> Vec<Report> {
+        let mut batch = parse_opensky(&fixture("fra-opensky.json")).unwrap();
+        batch.iter_mut().for_each(|f| f.at_ms += now - 1_795_826_661_000);
+        batch
+    }
+
+    /// A tick at `now` in which OpenSky answers, as the shell runs it on `db`. `feed_last` is
+    /// false for the build from before that table, which writes all the rest.
+    fn opensky_tick(t: &mut Tracker, db: &rusqlite::Connection, now: i64, feed_last: bool) {
+        let mut writes: Vec<Write> = t.feed_ahead(SourceId::OpenSky, now, 73_000).into_iter().collect();
+        assert!(t.ingest(opensky_fixes(now), now) > 0);
+        writes.extend(t.settle(now));
+        writes.extend(t.sweep(now));
+        writes.retain(|w| feed_last || !matches!(w, Write::UpsertFeedLast { .. }));
+        crate::store::testing::apply(db, &writes);
+    }
+
+    /// A tracker started at `now` on `db` with OpenSky off, and the writes of its first sweep.
+    fn start_without_opensky(db: &rusqlite::Connection, now: i64, told: &str) -> Tracker {
+        let mut t = Tracker::new();
+        t.restore_feed_last(&crate::store::testing::feed_last(db, &told_feed_last(told)), now);
+        t.bar(feeds::switches(None, Some("adsb.fi")).off);
+        crate::store::testing::apply(db, &t.sweep(now + MIN));
+        t
+    }
+
+    const NOON: i64 = 1_798_286_400_000;
+
+    #[test]
+    fn a_start_knows_a_switched_off_feeds_last_fix_to_the_tick() {
+        let db = crate::store::testing::open();
+        let mut t = Tracker::new();
+        opensky_tick(&mut t, &db, NOON + 14 * MIN, true);
+        opensky_tick(&mut t, &db, NOON + 15 * MIN, true);
+        // Hours later, and at every start after it, what began a minute after OpenSky's last
+        // fix is served. The hour alone withheld it up to 13:01.
+        for start in [NOON + 16 * MIN, NOON + 3 * HOUR_MS, NOON + 50 * HOUR_MS] {
+            let t = start_without_opensky(&db, start, "");
+            assert_eq!(t.withheld_to_ms(), Some(NOON + 16 * MIN), "{start}");
+            assert!(t.withholds(NOON + 16 * MIN) && !t.withholds(NOON + 16 * MIN + 1));
+        }
+        // A start within the minute withholds up to itself, as before.
+        let t = start_without_opensky(&db, NOON + 15 * MIN + 20_000, "");
+        assert_eq!(t.withheld_to_ms(), Some(NOON + 15 * MIN + 20_000));
+        // Permitted, nothing is withheld, and the feed's row is written as it gives fixes.
+        let mut t = Tracker::new();
+        t.restore_feed_last(&crate::store::testing::feed_last(&db, &[]), NOON + 2 * HOUR_MS);
+        assert_eq!(t.withheld_to_ms(), None);
+        opensky_tick(&mut t, &db, NOON + 2 * HOUR_MS, true);
+        assert_eq!(start_without_opensky(&db, NOON + 9 * HOUR_MS, "").withheld_to_ms(), Some(NOON + 2 * HOUR_MS + MIN));
+    }
+
+    #[test]
+    fn a_database_from_before_feed_last_withholds_the_whole_hour_once() {
+        // As the live database was on 26 December 2026: OpenSky gave fixes until 12:15, under
+        // a build that kept only its hours.
+        let db = crate::store::testing::open();
+        opensky_tick(&mut Tracker::new(), &db, NOON + 15 * MIN, false);
+        // All a start knows is the hour, so it withholds to the hour's end and the minute
+        // after it, or to itself. What it concluded is stored, and holds at the next start.
+        let t = start_without_opensky(&db, NOON + 16 * MIN, "");
+        assert_eq!(t.withheld_to_ms(), Some(NOON + 16 * MIN));
+        assert_eq!(start_without_opensky(&db, NOON + 5 * HOUR_MS, "").withheld_to_ms(), Some(NOON + 16 * MIN));
+
+        let db = crate::store::testing::open();
+        opensky_tick(&mut Tracker::new(), &db, NOON + 15 * MIN, false);
+        let late = NOON + 2 * HOUR_MS;
+        assert_eq!(start_without_opensky(&db, late, "").withheld_to_ms(), Some(NOON + HOUR_MS + MIN));
+    }
+
+    #[test]
+    fn the_operator_can_say_when_a_feed_last_ran_within_its_last_hour() {
+        let old = || {
+            let db = crate::store::testing::open();
+            opensky_tick(&mut Tracker::new(), &db, NOON + 15 * MIN, false);
+            db
+        };
+        let late = NOON + 2 * HOUR_MS;
+        let said = format!("opensky={}", NOON + 16 * MIN);
+        let db = old();
+        assert_eq!(start_without_opensky(&db, late, &said).withheld_to_ms(), Some(NOON + 17 * MIN));
+        // Stored, so the variable can go. And once a row is stored the variable says nothing.
+        assert_eq!(start_without_opensky(&db, late + HOUR_MS, "").withheld_to_ms(), Some(NOON + 17 * MIN));
+        let earlier = format!("opensky={}", NOON + 2 * MIN);
+        assert_eq!(start_without_opensky(&db, late + HOUR_MS, &earlier).withheld_to_ms(), Some(NOON + 17 * MIN));
+        // A time outside the feed's last hour, another feed's, or no time: the whole hour.
+        for said in [
+            format!("opensky={}", NOON - 1),
+            format!("opensky={}", NOON + HOUR_MS + 1),
+            format!("adsb.fi={}", NOON + 16 * MIN),
+            "opensky".to_string(),
+            format!("opensky,adsb.fi={}", NOON + 16 * MIN),
+        ] {
+            assert_eq!(
+                start_without_opensky(&old(), late, &said).withheld_to_ms(),
+                Some(NOON + HOUR_MS + MIN),
+                "{said}"
+            );
+        }
+        assert_eq!(
+            told_feed_last("OpenSky=5, adsb.fi=7;flyitaly=x adsb.fy=9 adsb.lol=-1 opensky+adsb.fi=3"),
+            [(SourceId::OpenSky, 5), (SourceId::AdsbFi, 7)]
+        );
+    }
+
+    #[test]
+    fn a_feed_last_row_that_an_older_build_left_behind_is_not_believed() {
+        let db = crate::store::testing::open();
+        let mut t = Tracker::new();
+        opensky_tick(&mut t, &db, NOON + 15 * MIN, true);
+        // A rollback: the build from before the table counts fixes in the same hour.
+        let mut old = Tracker::new();
+        old.restore_source_hours(crate::store::testing::source_hours(&db, NOON), NOON + 20 * MIN);
+        opensky_tick(&mut old, &db, NOON + 40 * MIN, false);
+        let late = NOON + 5 * HOUR_MS;
+        assert_eq!(start_without_opensky(&db, late, "").withheld_to_ms(), Some(NOON + HOUR_MS + MIN));
+        // What that start made of it is stored beside the hour as it is now, and holds.
+        assert_eq!(start_without_opensky(&db, late + MIN, "").withheld_to_ms(), Some(NOON + HOUR_MS + MIN));
+
+        // And in a later hour.
+        let db = crate::store::testing::open();
+        opensky_tick(&mut Tracker::new(), &db, NOON + 15 * MIN, true);
+        opensky_tick(&mut Tracker::new(), &db, NOON + 3 * HOUR_MS + 5 * MIN, false);
+        assert_eq!(start_without_opensky(&db, late, "").withheld_to_ms(), Some(NOON + 4 * HOUR_MS + MIN));
+    }
+
+    #[test]
+    fn a_tick_cut_off_after_its_fixes_leaves_a_row_that_is_not_behind_them() {
+        let db = crate::store::testing::open();
+        let mut t = Tracker::new();
+        opensky_tick(&mut t, &db, NOON + 14 * MIN, true);
+        // The next tick stores the row, takes in fixes over 50 s and writes a leg, and ends
+        // there: no sweep, so the hour and the time of the last fix are never written.
+        let began = NOON + 15 * MIN;
+        let ahead: Vec<Write> = t.feed_ahead(SourceId::OpenSky, began, 73_000).into_iter().collect();
+        assert_eq!(ahead.len(), 1);
+        crate::store::testing::apply(&db, &ahead);
+        assert_eq!(t.feed_ahead(SourceId::OpenSky, began + 50_000, 73_000), None, "one row a tick");
+        assert!(t.ingest(opensky_fixes(began + 50_000), began + 50_000) > 0);
+        let to = start_without_opensky(&db, NOON + 5 * HOUR_MS, "").withheld_to_ms().unwrap();
+        assert!(to >= began + 50_000 + fuse::MAX_AGE_MS && to <= began + 73_000 + fuse::MAX_AGE_MS, "{to}");
+        // A reply later than the row allows stores it again.
+        assert!(t.feed_ahead(SourceId::OpenSky, began + 80_000, 73_000).is_some());
     }
 
     #[test]

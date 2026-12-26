@@ -156,7 +156,7 @@ describe('the deployed backend, this build on its database, and back again', () 
     assert.deepEqual([ezy.status, ezy.origin.icao, ezy.destination.icao, ezy.landed_ms], ['landed', 'EGKK', 'EGSS', at(62)]);
 
     await current.stop();
-    assert.deepEqual(tables(current), ['flights', 'flights_callsign', 'replay_clock', 'routes', 'segments', 'source_hours', 'stays']);
+    assert.deepEqual(tables(current), ['feed_last', 'flights', 'flights_callsign', 'replay_clock', 'routes', 'segments', 'source_hours', 'stays']);
     assert.deepEqual(columns(current, 'stays').slice(8), ['reg', 'type_code', 'category', 'expired']);
     assert.deepEqual(columns(current, 'segments').slice(4), ['simplifier']);
     assert.deepEqual(sql(current, `SELECT started_ms, simplifier FROM segments WHERE icao = ${parseInt(KLM, 16)} ORDER BY started_ms`), [[at(0), 0], [at(45), 1]]);
@@ -240,6 +240,29 @@ describe('the deployed backend, this build on its database, and back again', () 
     assert.deepEqual([stats.tracked, stats.parked, stats.flights.airborne], [4, 2, 1]);
     await current.stop();
     assert.deepEqual(sql(current, 'SELECT count(*) FROM flights').flat(), [4]);
+  });
+
+  it('after another rollback does not believe the row of when adsb.fi last gave a fix', async () => {
+    // This build stored that adsb.fi last gave a fix in minute 130, beside the hour's count.
+    const [[lastMs, hourMs, fixes]] = sql(current, "SELECT last_ms, hour_ms, fixes FROM feed_last WHERE source = 'adsb.fi'");
+    near(lastMs, T0 + 130 * MIN + 1000, 1000, 'feed_last');
+    assert.deepEqual(sql(current, `SELECT fixes FROM source_hours WHERE source = 'adsb.fi' AND hour_ms = ${hourMs}`), [[fixes]]);
+    // The deployed build takes fixes of it for five minutes more and leaves the row alone.
+    await deployed.start();
+    await runTo(deployed, 135);
+    await deployed.stop();
+    assert.deepEqual(sql(deployed, "SELECT last_ms, fixes FROM feed_last WHERE source = 'adsb.fi'"), [[lastMs, fixes]]);
+    assert.ok(sql(deployed, `SELECT fixes FROM source_hours WHERE source = 'adsb.fi' AND hour_ms = ${hourMs}`)[0][0] > fixes);
+    // Started with adsb.fi off, this build withholds up to the start, not to minute 131.
+    current.vars = { ...vars, PERMITTED_FEEDS: 'opensky' };
+    await current.start();
+    const nowMs = T0 + 136 * MIN + 1000;
+    const tick = await current.tick(nowMs, replies(fleet.map((a) => a.at(136)).filter(Boolean), nowMs));
+    assert.deepEqual(tick.feeds_off, ['adsb.fi']);
+    near(tick.withheld_to_ms, T0 + 135 * MIN + 1000, 5000, 'withheld up to the start');
+    assert.ok(!(await legs(current, KLM)).some((l) => l.id === seen.klmLeg.id), 'the leg flown under adsb.fi is withheld');
+    await current.stop();
+    current.vars = vars;
   });
 });
 

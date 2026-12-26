@@ -3159,11 +3159,11 @@ mod tests {
         // and nothing that began after the start, when memory was empty.
         let hour = parked_at - parked_at.rem_euclid(3_600_000);
         let mut t = Tracker::new();
-        t.restore_feed_last(&[(SourceId::AdsbFi, hour)], later);
+        t.restore_feed_last(&[crate::tracker::FeedLastRow::of_hour(SourceId::AdsbFi, hour)], later);
         t.bar(feeds::switches(None, None).off);
         assert!(t.withholds(parked_at) && t.withholds(hour + 3_600_000) && !t.withholds(hour + 3_661_000));
         let mut t = Tracker::new();
-        t.restore_feed_last(&[(SourceId::AdsbFi, hour)], hour + 60_000);
+        t.restore_feed_last(&[crate::tracker::FeedLastRow::of_hour(SourceId::AdsbFi, hour)], hour + 60_000);
         t.bar(feeds::switches(None, None).off);
         assert!(t.withholds(hour + 60_000) && !t.withholds(hour + 60_001));
         // A feed that never gave a fix withholds nothing.
@@ -3231,7 +3231,7 @@ mod tests {
     /// is off, and adsb.fi is permitted.
     fn started_with_opensky_off(r: &Recorded) -> Tracker {
         let mut t = Tracker::new();
-        t.restore_feed_last(&[(SourceId::OpenSky, r.opensky_hour_ms)], r.start_ms);
+        t.restore_feed_last(&[crate::tracker::FeedLastRow::of_hour(SourceId::OpenSky, r.opensky_hour_ms)], r.start_ms);
         t.bar(feeds::switches(None, Some("adsb.fi")).off);
         t
     }
@@ -3333,7 +3333,10 @@ mod tests {
         // OpenSky last heard in an hour long over: withheld to the end of that hour and the
         // minute its last fix could still be fused, as before.
         let mut t = Tracker::new();
-        t.restore_feed_last(&[(SourceId::OpenSky, r.opensky_hour_ms)], r.start_ms + 5 * 3_600_000);
+        t.restore_feed_last(
+            &[crate::tracker::FeedLastRow::of_hour(SourceId::OpenSky, r.opensky_hour_ms)],
+            r.start_ms + 5 * 3_600_000,
+        );
         t.bar(feeds::switches(None, Some("adsb.fi")).off);
         assert_eq!(t.withheld_to_ms(), Some(r.opensky_hour_ms + 3_660_000));
     }

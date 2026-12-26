@@ -14,7 +14,7 @@ pub const FLIGHT_RETAIN_MS: i64 = SEGMENT_RETAIN_MS;
 
 /// Creates the tables of a new database. An existing table keeps the columns it was made
 /// with, and `migrations` adds the rest.
-pub const SCHEMA: [&str; 6] = [
+pub const SCHEMA: [&str; 7] = [
     "CREATE TABLE IF NOT EXISTS stays (
         icao INTEGER NOT NULL, started_ms INTEGER NOT NULL, lat REAL NOT NULL, lon REAL NOT NULL,
         ground INTEGER NOT NULL, last_seen_ms INTEGER NOT NULL, ended_ms INTEGER, callsign TEXT,
@@ -47,6 +47,12 @@ pub const SCHEMA: [&str; 6] = [
         weight REAL NOT NULL, last_ms INTEGER NOT NULL, prev_ms INTEGER, dur_s REAL,
         dur_n INTEGER NOT NULL DEFAULT 0, dep_min REAL NOT NULL, days INTEGER NOT NULL,
         PRIMARY KEY (callsign, origin, dest)) WITHOUT ROWID",
+    // When each feed last gave a fix, to the tick: one row a feed. See `tracker::FeedMark`.
+    // Code from before it never reads or writes it, and the row says which `source_hours`
+    // row it was written beside, so a row that such code has left behind is not believed.
+    "CREATE TABLE IF NOT EXISTS feed_last (
+        source TEXT NOT NULL PRIMARY KEY, last_ms INTEGER NOT NULL, hour_ms INTEGER NOT NULL,
+        fixes INTEGER NOT NULL) WITHOUT ROWID",
 ];
 
 /// A table that gained columns after its first schema.
@@ -227,10 +233,20 @@ pub const UPSERT_SOURCE_HOUR: &str = "INSERT INTO source_hours \
     outliers = excluded.outliers, dev_p50_m = excluded.dev_p50_m, \
     dev_p90_m = excluded.dev_p90_m, age_p50_s = excluded.age_p50_s";
 
-/// For each feed, the last hour it gave a fix in: what a start knows of when a feed that is
-/// switched off now last ran. It reads the whole table, 96 small rows a day.
+/// For each feed, the last hour it gave a fix in and the fixes counted in it: what a start
+/// knows of when a feed that is switched off now last ran, without `feed_last`. `fixes` is
+/// of the row that holds the `max`, as SQLite gives a bare column beside one `max`. It reads
+/// the whole table, 96 small rows a day.
 pub const FEED_LAST_HOURS: &str =
-    "SELECT source, max(hour_ms) AS hour_ms FROM source_hours WHERE fixes > 0 GROUP BY source";
+    "SELECT source, max(hour_ms) AS hour_ms, fixes FROM source_hours WHERE fixes > 0 GROUP BY source";
+
+/// Every feed's `feed_last` row.
+pub const FEED_LAST: &str = "SELECT source, last_ms, hour_ms, fixes FROM feed_last";
+
+/// Binds the feed's name, `last_ms`, `hour_ms` and `fixes`.
+pub const UPSERT_FEED_LAST: &str = "INSERT INTO feed_last (source, last_ms, hour_ms, fixes) VALUES (?, ?, ?, ?) \
+    ON CONFLICT (source) DO UPDATE SET last_ms = excluded.last_ms, hour_ms = excluded.hour_ms, \
+    fixes = excluded.fixes";
 
 /// Binds the time before which a segment's end makes it old: now less `SEGMENT_RETAIN_MS`.
 pub const PURGE_SEGMENTS: &str = "DELETE FROM segments WHERE ended_ms < ?";
@@ -248,8 +264,9 @@ pub mod testing {
 
     use super::*;
     use crate::flight::FlightRow;
+    use crate::model::SourceId;
     use crate::routes::RouteRow;
-    use crate::tracker::{StandRow, Write};
+    use crate::tracker::{FeedLastRow, FeedMark, SourceHourRow, StandRow, Write};
 
     pub fn open() -> Connection {
         let db = Connection::open_in_memory().unwrap();
@@ -259,7 +276,45 @@ pub mod testing {
         db
     }
 
-    /// Runs the flight, route and segment writes, as `shell::apply` does, and skips the rest.
+    /// What a start reads of each feed, as the shell reads it. `told` is `FEED_LAST_FIX_MS`.
+    pub fn feed_last(db: &Connection, told: &[(SourceId, i64)]) -> Vec<FeedLastRow> {
+        let mut hours = db.prepare(FEED_LAST_HOURS).unwrap();
+        let hours: Vec<(String, i64, i64)> =
+            hours.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap().map(Result::unwrap).collect();
+        let mut stored = db.prepare(FEED_LAST).unwrap();
+        let mark = |r: &Row| Ok((r.get(0)?, FeedMark { last_ms: r.get(1)?, hour_ms: r.get(2)?, fixes: r.get(3)? }));
+        let stored: Vec<(String, FeedMark)> = stored.query_map([], mark).unwrap().map(Result::unwrap).collect();
+        let row = |source: SourceId| FeedLastRow {
+            source,
+            hour: hours.iter().find(|r| r.0 == source.name()).map(|r| (r.1, r.2)),
+            stored: stored.iter().find(|r| r.0 == source.name()).map(|r| r.1),
+            told_ms: told.iter().find(|(s, _)| *s == source).map(|(_, ms)| *ms),
+        };
+        SourceId::ALL.map(row).to_vec()
+    }
+
+    /// The `source_hours` rows of `hour_ms`, as a start reads them.
+    pub fn source_hours(db: &Connection, hour_ms: i64) -> Vec<SourceHourRow> {
+        let mut q = db.prepare(&format!("SELECT {HOUR_COLUMNS} FROM source_hours WHERE hour_ms = ?")).unwrap();
+        let row = |r: &Row| {
+            Ok(SourceHourRow {
+                hour_ms: r.get(0)?,
+                source: r.get(1)?,
+                polls: r.get(2)?,
+                errors: r.get(3)?,
+                fixes: r.get(4)?,
+                compared: r.get(5)?,
+                outliers: r.get(6)?,
+                dev_p50_m: r.get(7)?,
+                dev_p90_m: r.get(8)?,
+                age_p50_s: r.get(9)?,
+            })
+        };
+        q.query_map([hour_ms], row).unwrap().map(Result::unwrap).collect()
+    }
+
+    /// Runs the flight, route, segment and feed writes, as `shell::apply` does, and skips the
+    /// rest.
     pub fn apply(db: &Connection, writes: &[Write]) {
         for w in writes {
             match w {
@@ -304,6 +359,39 @@ pub mod testing {
                 }
                 Write::DeleteRoute { callsign, origin, dest } => {
                     db.execute(DELETE_ROUTE, params![callsign, origin, dest]).unwrap();
+                }
+                Write::UpsertFeedLast { source, mark } => {
+                    db.execute(UPSERT_FEED_LAST, params![source.name(), mark.last_ms, mark.hour_ms, mark.fixes])
+                        .unwrap();
+                }
+                Write::UpsertSourceHour {
+                    hour_ms,
+                    source,
+                    polls,
+                    errors,
+                    fixes,
+                    compared,
+                    outliers,
+                    dev_p50_m,
+                    dev_p90_m,
+                    age_p50_s,
+                } => {
+                    db.execute(
+                        UPSERT_SOURCE_HOUR,
+                        params![
+                            hour_ms,
+                            source.name(),
+                            polls,
+                            errors,
+                            fixes,
+                            compared,
+                            outliers,
+                            dev_p50_m,
+                            dev_p90_m,
+                            age_p50_s
+                        ],
+                    )
+                    .unwrap();
                 }
                 _ => {}
             }
@@ -418,6 +506,8 @@ mod tests {
     use rusqlite::{Connection, params};
 
     use super::*;
+    use crate::model::SourceId;
+    use crate::tracker::FeedMark;
 
     /// The `stays` table as every database made before `reg` was stored has it.
     const FIRST_STAYS: &str = "CREATE TABLE IF NOT EXISTS stays (
@@ -562,6 +652,27 @@ mod tests {
             .query_row(&format!("SELECT {HOUR_COLUMNS} FROM source_hours"), [], |r| Ok((r.get(2)?, r.get(4)?)))
             .unwrap();
         assert_eq!(hour, (2, 9));
+    }
+
+    #[test]
+    fn a_start_reads_each_feeds_last_hour_with_a_fix_and_its_count() {
+        let db = testing::open();
+        let hour = |hour_ms: i64, source: &str, fixes: i64| {
+            db.execute(UPSERT_SOURCE_HOUR, params![hour_ms, source, 1, 0, fixes, 0, 0, 1.5, 2.5, 4.0]).unwrap();
+        };
+        // Written out of order, with a later hour that counts no fix.
+        hour(7_200_000, "opensky", 40);
+        hour(3_600_000, "opensky", 90);
+        hour(10_800_000, "opensky", 0);
+        hour(3_600_000, "adsb.fi", 5);
+        db.execute(UPSERT_FEED_LAST, params!["adsb.fi", 1, 2, 3]).unwrap();
+        db.execute(UPSERT_FEED_LAST, params!["adsb.fi", 4_000_000, 3_600_000, 5]).unwrap();
+        let rows = testing::feed_last(&db, &[]);
+        let of = |source: SourceId| rows.iter().find(|r| r.source == source).map(|r| (r.hour, r.stored));
+        assert_eq!(of(SourceId::OpenSky), Some((Some((7_200_000, 40)), None)));
+        let mark = FeedMark { last_ms: 4_000_000, hour_ms: 3_600_000, fixes: 5 };
+        assert_eq!(of(SourceId::AdsbFi), Some((Some((3_600_000, 5)), Some(mark))));
+        assert_eq!(of(SourceId::AdsbLol), Some((None, None)));
     }
 
     fn leg(icao: i64, started_ms: i64, callsign: Option<&str>, status: i64, last_ms: i64) -> crate::flight::FlightRow {
