@@ -240,6 +240,7 @@ fun FlightSheet(vm: SkyViewModel, detail: PlaneDetail, favourite: Boolean, modif
             if (detail.seen.isNotEmpty()) {
                 Text(detail.seen, color = SheetMuted, fontSize = 12.sp, modifier = Modifier.padding(top = 6.dp))
             }
+            detail.estimateNote?.let { Text(it, color = SheetMuted, fontSize = 12.sp, modifier = Modifier.padding(top = 2.dp)) }
             if (expanded) {
                 Spacer(Modifier.onGloballyPositioned { moreAt = it.positionInParent().y.toInt() })
                 // Looked up only now, so a tap on an aircraft that is never expanded asks the photo API nothing.
@@ -527,14 +528,14 @@ private fun FlightNumbers(detail: PlaneDetail) {
     Row(Modifier.fillMaxWidth()) {
         FlightNumber(
             Modifier.weight(1f),
-            "Altitude",
+            if (detail.estimated) "Altitude · as last heard" else "Altitude",
             when {
                 detail.resting -> "Resting"
                 detail.onGround -> "On ground"
                 else -> detail.altitude
             },
         )
-        FlightNumber(Modifier.weight(1f), "Ground speed", detail.speed, TextAlign.End)
+        FlightNumber(Modifier.weight(1f), if (detail.estimated) "Ground speed · as last heard" else "Ground speed", detail.speed, TextAlign.End)
     }
 }
 

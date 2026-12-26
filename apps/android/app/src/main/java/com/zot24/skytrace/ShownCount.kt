@@ -3,8 +3,11 @@ package com.zot24.skytrace
 import java.text.NumberFormat
 import java.util.Locale
 
-/** The aircraft on the part of the map the screen shows: in the air, and on the ground (parked or taxiing). */
-data class ShownCount(val flying: Int, val ground: Int)
+/**
+ * The aircraft on the part of the map the screen shows: in the air, and on the ground (parked or taxiing).
+ * [estimated] are the ones the backend no longer hears and places by reckoning; they are not among the flying.
+ */
+data class ShownCount(val flying: Int, val ground: Int, val estimated: Int = 0)
 
 /** The feed answers every five seconds or so. Past this long without an answer, the header says it is waiting. */
 const val LATE_REPLY_MS = 20_000L
@@ -28,10 +31,13 @@ fun countShown(
 ): ShownCount {
     var flying = 0
     var ground = 0
+    var estimated = 0
     val known = if (airports == null) null else counted
     for (plane in planes) {
         if (view != null && !inView(view, plane.lat, plane.lon)) continue
-        if (!isGrounded(plane)) {
+        if (plane.estimate != null) {
+            estimated += 1
+        } else if (!isGrounded(plane)) {
             flying += 1
         } else if (known == null || airports?.nearest(plane.lat, plane.lon, COUNTED_AIRPORT_NM)?.icao !in known) {
             ground += 1
@@ -40,7 +46,7 @@ fun countShown(
     if (known != null) {
         for (airport in known.values) if (view == null || inView(view, airport.lat, airport.lon)) ground += airport.total
     }
-    return ShownCount(flying, ground)
+    return ShownCount(flying, ground, estimated)
 }
 
 /** A view across the antimeridian comes as west > east. */
@@ -61,12 +67,15 @@ fun replyIsLate(lastAnswerMs: Long, now: Long): Boolean = lastAnswerMs > 0L && n
  */
 fun headerLine(shown: ShownCount, source: String, late: Boolean, replaying: String? = null): String {
     val n = NumberFormat.getIntegerInstance(Locale.US)
+    val parts = listOfNotNull(
+        shown.flying.takeIf { it > 0 }?.let { "${n.format(it)} flying" },
+        shown.estimated.takeIf { it > 0 }?.let { "${n.format(it)} estimated" },
+        shown.ground.takeIf { it > 0 }?.let { "${n.format(it)} on ground" },
+    )
     val counts = when {
         replaying != null -> if (replaying.isBlank()) "Replaying a flight" else "Replaying $replaying"
-        shown.flying == 0 && shown.ground == 0 -> "No aircraft in view"
-        shown.ground == 0 -> "${n.format(shown.flying)} flying"
-        shown.flying == 0 -> "${n.format(shown.ground)} on ground"
-        else -> "${n.format(shown.flying)} flying · ${n.format(shown.ground)} on ground"
+        parts.isEmpty() -> "No aircraft in view"
+        else -> parts.joinToString(" · ")
     }
     val named = source.endsWith("stale") || source == "connecting" || source == "feed unavailable"
     return "$counts · ${if (late && !named) "updating…" else source}"

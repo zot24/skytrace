@@ -117,6 +117,7 @@ fun shareText(detail: PlaneDetail, route: String?): String {
     val where = "%.4f, %.4f".format(Locale.US, detail.lat, detail.lon)
     lines.add(
         when {
+            detail.estimated -> "Estimated position, not heard now: near $where"
             detail.resting -> "Last heard at $where"
             detail.onGround -> "On the ground at $where"
             else -> "At $where · ${detail.altitude} · ${detail.speed}"

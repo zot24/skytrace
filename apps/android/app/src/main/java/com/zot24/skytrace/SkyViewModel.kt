@@ -68,6 +68,10 @@ data class PlaneDetail(
     val heading: String,
     val seen: String,
     val resting: Boolean = false,
+    /** The position is the backend's reckoning; [altitude] and [speed] are the last ones heard. See [estimatedLabel]. */
+    val estimated: Boolean = false,
+    /** "within about 460 km · towards LHR" for an estimated aircraft, when the backend says. */
+    val estimateNote: String? = null,
     /** "↑ 1,800 ft/min", "Level"; null when the feed row has no vertical rate. */
     val vertical: String? = null,
     val squawk: String? = null,
@@ -352,7 +356,7 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun openRow(row: PlaneRow) {
         val now = System.currentTimeMillis()
-        val drawable = row.parkedSinceMs > 0L || now - row.fixAtMs < DROP_MS
+        val drawable = row.parkedSinceMs > 0L || row.estimate != null || now - row.fixAtMs < DROP_MS
         val held = fleet.fixAt(row.hex)
         if (held == null || held < row.fixAtMs) {
             fleet.upsert(listOf(row), now, if (drawable) emptySet() else setOf(row.hex))
@@ -732,7 +736,8 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
             emptyList()
         } else {
             val plane = fleet.one(hex, now)
-            if (plane != null && now - lastTrail >= 1_000L) {
+            // An estimated position is not a point the aircraft was heard at, so it is no part of its trail.
+            if (plane != null && plane.estimate == null && now - lastTrail >= 1_000L) {
                 fleet.noteTrail(hex, plane.lon, plane.lat, plane.altFt, now)
                 lastTrail = now
             }
@@ -747,7 +752,7 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
             pinsInView = inView.count { it.hex in pins },
             pinsDrawn = planes.count { it.hex in pins },
             route = if (past != null) emptyList() else selectedRoute(),
-            gaps = if (past != null) past.gaps else track?.gaps.orEmpty(),
+            gaps = if (past != null) past.gaps else track?.gaps.orEmpty() + estimateGap(hex?.let { fleet.one(it, now) }),
             trackStamp = past?.stamp ?: track?.stamp ?: 0,
             parked = ground.markers,
         )
@@ -911,8 +916,9 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
             // What this server says of the ground now: nothing, from adsb.lol or a backend older than the counts.
             groundCounts = body.ground?.associateBy { it.icao }
         }
-        if (answered && body.src != "none" && body.rows.isNotEmpty()) {
-            acceptFresh(body.rows, now, listsParked = body.ground != null)
+        if (answered && body.src != "none" && (body.rows.isNotEmpty() || body.estimated.isNotEmpty())) {
+            // Over an ocean a reply can hold estimated aircraft and nobody heard: it is an answer all the same.
+            acceptFresh(body.rows + body.estimated, now, listsParked = body.ground != null)
             applyPendingLink()
             source = body.src.ifBlank { "adsb.lol" }
             recount(now)
@@ -922,6 +928,7 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
             return AreaResult.Answered(medianAgeMs(body.rows, now))
         }
         fleet.accept(body.rows, now, fresh = false)
+        if (answered) fleet.forgetEstimates(favouriteAircraft.value + listOfNotNull(selected))
         val label = body.src.takeIf { it.isNotBlank() && it != "none" } ?: source
         markStale(label, now)
         logCount(body.rows.size, true)
@@ -1273,7 +1280,8 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
     private suspend fun recordFavourites(now: Long, force: Set<String> = emptySet()) {
         val seen = lastSeen.value
         val due = favouriteAircraft.value.mapNotNull { hex ->
-            val plane = fleet.one(hex, now) ?: return@mapNotNull null
+            // An estimated position is not a sighting: the one written when it was last heard stands.
+            val plane = fleet.one(hex, now)?.takeIf { it.estimate == null } ?: return@mapNotNull null
             val at = fleet.fixAt(hex) ?: now
             val sighting = Sighting(hex, plane.callsign, plane.lat, plane.lon, plane.altFt, isOnGround(plane.altFt, plane.gsKt), at, null)
             sighting.takeIf { hex in force || shouldRecord(seen[hex], sighting, FAVOURITE_SIGHTING_EVERY_MS) }
@@ -1507,15 +1515,19 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
             onGround = isOnGround(plane.altFt, plane.gsKt),
             speed = "${numbers.format(plane.gsKt.roundToInt())} kt",
             heading = "%03d°".format(Locale.US, heading.roundToInt() % 360),
-            seen = if (plane.resting) {
+            seen = if (plane.estimate != null) {
+                estimatedLabel(plane.estimate.lastHeardMs, System.currentTimeMillis())
+            } else if (plane.resting) {
                 restingLine(plane.parkedSinceMs, fleet.fixAt(plane.hex), System.currentTimeMillis())
             } else {
                 fleet.freshness(plane.hex, System.currentTimeMillis())?.let { seenLabel(it) }.orEmpty()
             },
             resting = plane.resting,
-            vertical = if (plane.resting || isOnGround(plane.altFt, plane.gsKt)) null else verticalRateLabel(plane.vertRateFpm),
-            squawk = squawkLabel(plane.squawk),
-            emergency = emergencyBanner(plane.squawk, plane.emergency),
+            estimated = plane.estimate != null,
+            estimateNote = plane.estimate?.let { estimatedNote(it) },
+            vertical = if (plane.resting || plane.estimate != null || isOnGround(plane.altFt, plane.gsKt)) null else verticalRateLabel(plane.vertRateFpm),
+            squawk = if (plane.estimate != null) null else squawkLabel(plane.squawk),
+            emergency = if (plane.estimate != null) null else emergencyBanner(plane.squawk, plane.emergency),
             lat = plane.lat,
             lon = plane.lon,
         )
@@ -1602,6 +1614,7 @@ internal fun isHelicopter(kind: Silhouette): Boolean =
 
 internal fun describeHit(plane: VisiblePlane): String {
     val state = when {
+        plane.estimate != null -> "estimated position"
         plane.resting -> "resting"
         isHelicopter(plane.silhouette) -> "helicopter"
         else -> "live"
@@ -1719,6 +1732,8 @@ fun classifyTraffic(airport: Airport, near: List<VisiblePlane>): AirportTraffic 
     val arrivals = ArrayList<TrafficRow>()
     val ground = ArrayList<TrafficRow>()
     for (plane in near) {
+        // An estimated aircraft is at cruise somewhere the backend reckons, and no traffic of any field.
+        if (plane.estimate != null) continue
         val nm = distanceNm(airport.lat, airport.lon, plane.lat, plane.lon)
         val row = TrafficRow(
             plane.hex,
