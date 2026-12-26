@@ -70,5 +70,6 @@
       "emergency": "lifeguard"
     }
   ],
-  "airports": []
+  "airports": [],
+  "estimated": []
 }
