@@ -24,7 +24,9 @@ enum class PredictedSource { LEARNED, STANDING }
 /**
  * Where a Skytrace backend expects a flight in the air to land. It is a prediction from past flights or from a
  * published route, never an observation, and the app words it so. [confidence] is 0.5 to 1 for a learned route and
- * null for a published one, which nothing measures. [observations] counts the flights heard on the route in 30 days.
+ * null for a published one, which nothing measures. [observations] counts the flights heard on the route since the first.
+ * [few] is the backend's word that a learned route was flown too few times for a percentage: the app then says how
+ * often it was flown. It is false from a backend that does not say.
  * [remainingKm] is the great circle from the flight's last fix, and [etaMs] the expected landing, when there is one.
  */
 data class Predicted(
@@ -34,6 +36,7 @@ data class Predicted(
     val observations: Int,
     val remainingKm: Double,
     val etaMs: Long?,
+    val few: Boolean = false,
 )
 
 /** `lost`: not heard for 30 minutes and not seen to land. */
@@ -99,12 +102,21 @@ fun parsePredicted(o: JSONObject?): Predicted? {
         observations = o.optInt("observations", 0),
         remainingKm = remaining,
         etaMs = time(o, "eta_ms"),
+        few = source == PredictedSource.LEARNED && o.optBoolean("few_observations", false),
     )
 }
 
-/** "86%", or what stands in for it: a published route has no measured confidence, and the app invents none. */
+/** "flown once before", "flown 3 times before": what is said of a route the backend marks as flown [Predicted.few] times. */
+fun flownBefore(predicted: Predicted): String =
+    if (predicted.observations == 1) "flown once before" else "flown %d times before".format(Locale.US, predicted.observations)
+
+/**
+ * "86%", or what stands in for it: a published route has no measured confidence, and the app invents none, and a
+ * route flown a few times is said as that, not as a percentage.
+ */
 fun confidenceLabel(predicted: Predicted): String = when {
     predicted.source == PredictedSource.STANDING -> "published route"
+    predicted.few -> flownBefore(predicted)
     predicted.confidence != null -> "%d%%".format(Locale.US, Math.round(predicted.confidence * 100))
     else -> "usual route"
 }

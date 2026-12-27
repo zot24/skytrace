@@ -423,6 +423,28 @@ class FlightsTest {
     }
 
     @Test
+    fun aRouteFlownAFewTimesIsSaidAsThatAndNotAsAPercentage() {
+        fun of(source: String, observations: Int, few: String) = parsePredicted(
+            org.json.JSONObject("""{"destination":{"icao":"LEBL","iata":"BCN","lat":41.3,"lon":2.08},"source":"$source","confidence":0.67,"observations":$observations,"distance_remaining_km":10.0,"eta_ms":null$few}"""),
+        )!!
+        val once = of("learned", 1, ""","few_observations":true""")
+        assertTrue(once.few)
+        assertEquals("flown once before", confidenceLabel(once))
+        assertEquals("flown 3 times before", confidenceLabel(of("learned", 3, ""","few_observations":true""")))
+        // The backend's word, not a count the app compares: an older backend does not say, and its percentage stands.
+        assertEquals("67%", confidenceLabel(of("learned", 1, "")))
+        assertEquals("67%", confidenceLabel(of("learned", 1, ""","few_observations":false""")))
+        assertEquals("published route", confidenceLabel(of("standing", 1, ""","few_observations":true""")))
+
+        val route = flightRoute(null, flying(once), airports, plane(), false, t0, utc)!!
+        assertEquals("Expected · flown once before to BCN", route.basis)
+        val thrice = flightRoute(null, flying(once.copy(observations = 3)), airports, plane(), false, t0, utc)!!
+        assertEquals("Expected · flown 3 times before to BCN", thrice.basis)
+        assertEquals("expected BCN · flown once before", departureRow(flying(once), utc).line)
+        assertEquals("from LHR · flown once before", inboundRow(flying(once), utc, t0)!!.line)
+    }
+
+    @Test
     fun withNoScheduleTheLearnedDestinationIsShownAsExpected() {
         val route = flightRoute(null, flying(learned()), airports, plane(), false, t0, utc)!!
         assertTrue(route.expected)

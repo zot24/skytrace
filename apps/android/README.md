@@ -50,7 +50,7 @@ A tap opens whatever is drawn nearest the finger: an aircraft, an airport's dot,
 
 ### Expected destinations
 
-A newer backend says where it expects a flight in the air to land, with a landing time. That is a prediction, and the app never shows it as fact: the airport is in gold with "expected" under it, the progress line ends "if it lands at DUB", and the line below says what it rests on, such as "usually flies to DUB · 86% confidence · 12 flights in 30 days" or "published route, confidence not measured". The sources for the route card win in this order, in `flightRoute`:
+A newer backend says where it expects a flight in the air to land, with a landing time. That is a prediction, and the app never shows it as fact: the airport is in gold with "expected" under it, the progress line ends "if it lands at DUB", and the line below says what it rests on, such as "usually flies to DUB · 86% confidence · 12 flights heard", "flown once before to DUB" where the backend marks the flights as too few for a percentage, or "published route, confidence not measured". The sources for the route card win in this order, in `flightRoute`:
 
 1. Airports the backend observed this flight use. A landing somewhere else than planned is shown where it happened.
 2. The backend's learned destination, from earlier flights of the same flight number. It replaces the phone's schedule only where the two name different airports. Where they agree the schedule stays and adds "usually flown, 86%".

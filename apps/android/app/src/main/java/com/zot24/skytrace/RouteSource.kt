@@ -273,7 +273,7 @@ fun flightRoute(
     // What the flight number was heard to do lately wins over a schedule that names another airport.
     val learnedElsewhere = predicted != null && predicted.source == PredictedSource.LEARNED && !agrees
     if (predicted != null && (learnedElsewhere || !fits)) return expectedRoute(leg!!, from, predicted, planned, airports, plane, now, zone)
-    val usual = if (agrees && predicted?.source == PredictedSource.LEARNED) " · usually flown, ${confidenceLabel(predicted)}" else ""
+    val usual = if (agrees && predicted?.source == PredictedSource.LEARNED) (if (predicted.few) " · ${flownBefore(predicted)}" else " · usually flown, ${confidenceLabel(predicted)}") else ""
     if (from == null && to == null) {
         if (fitted == null) return null
         return describeRoute(fitted, airports, plane, onGround, now).copy(basis = ("Scheduled route$usual").takeIf { stops.size >= 2 }, stops = stops)
@@ -337,7 +337,7 @@ private fun expectedRoute(
         }
     }
     val why = when (predicted.source) {
-        PredictedSource.LEARNED -> {
+        PredictedSource.LEARNED -> if (predicted.few) "Expected · ${flownBefore(predicted)} to ${to.code}" else {
             val sure = predicted.confidence?.let { " · ${confidenceLabel(predicted)} confidence" }.orEmpty()
             // Every flight since the route was first heard, not those of the last 30 days.
             "Expected · usually flies to ${to.code}$sure · ${predicted.observations} ${if (predicted.observations == 1) "flight" else "flights"} heard"

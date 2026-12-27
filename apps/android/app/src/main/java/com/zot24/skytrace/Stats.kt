@@ -12,7 +12,16 @@ data class FeedHealth(val src: String, val ok: Boolean, val lastOkMs: Long?, val
  * destination each flight was given, and the arrival time that stood half an hour before the landing. The backend
  * measures both. The app only words them.
  */
-data class PredictionAccuracy(val fromMs: Long, val flights: Int, val right: Int, val etaFlights: Int, val etaWithin10: Int)
+data class PredictionAccuracy(
+    val fromMs: Long,
+    val flights: Int,
+    val right: Int,
+    val etaFlights: Int,
+    val etaWithin10: Int,
+    /** Every flight the backend heard land, predicted or not, and the share of them it predicted. Null from a backend that does not say. */
+    val landed: Int? = null,
+    val predictedShare: Double? = null,
+)
 
 /** The numbers of `/v1/stats`: what a Skytrace backend holds right now. */
 data class BackendStats(
@@ -55,7 +64,11 @@ fun parseStats(json: String): BackendStats? {
     val accuracy = if (scored == null || first == null) {
         null
     } else {
-        PredictionAccuracy(scored.optLong("from_ms", 0L), first.optInt("flights", 0), first.optInt("right", 0), eta?.optInt("flights", 0) ?: 0, eta?.optInt("within_10_min", 0) ?: 0)
+        PredictionAccuracy(
+            scored.optLong("from_ms", 0L), first.optInt("flights", 0), first.optInt("right", 0), eta?.optInt("flights", 0) ?: 0, eta?.optInt("within_10_min", 0) ?: 0,
+            landed = if (scored.isNull("flights")) null else scored.optInt("flights", 0),
+            predictedShare = if (scored.isNull("predicted_share")) null else scored.optDouble("predicted_share").takeIf { it.isFinite() },
+        )
     }
     return BackendStats(
         accuracy = accuracy,
@@ -72,14 +85,21 @@ fun parseStats(json: String): BackendStats? {
 }
 
 /**
- * "Destination right for 83% of 4,120 flights in the last 7 days · arrival time within 10 min for 61%, half an hour out".
+ * "Destination predicted for 64% of 6,430 flights heard to land in the last 7 days, right for 83% of those · arrival time
+ * within 10 min for 61%, half an hour out". "Right" is of the flights that were given a prediction, which the line says.
  * Null when the backend has scored no flight yet. The web app words it the same way.
  */
 fun accuracyText(a: PredictionAccuracy): String? {
     if (a.flights <= 0) return null
     val numbers = NumberFormat.getIntegerInstance(Locale.US)
     fun share(part: Int, of: Int) = "${Math.round(part * 100.0 / of)}%"
-    val destination = "Destination right for ${share(a.right, a.flights)} of ${numbers.format(a.flights)} ${if (a.flights == 1) "flight" else "flights"} in the last 7 days"
+    fun flights(n: Int) = "${numbers.format(n)} ${if (n == 1) "flight" else "flights"}"
+    val destination = if (a.landed != null && a.predictedShare != null) {
+        "Destination predicted for ${Math.round(a.predictedShare * 100)}% of ${flights(a.landed)} heard to land in the last 7 days, right for ${share(a.right, a.flights)} of those"
+    } else {
+        // A backend that does not say how many flights got no prediction: the line says whose share it is.
+        "Destination right for ${share(a.right, a.flights)} of ${numbers.format(a.flights)} predicted ${if (a.flights == 1) "flight" else "flights"} in the last 7 days"
+    }
     return if (a.etaFlights > 0) "$destination · arrival time within 10 min for ${share(a.etaWithin10, a.etaFlights)}, half an hour out" else destination
 }
 
