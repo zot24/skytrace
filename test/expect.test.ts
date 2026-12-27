@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { airportRouteMap, arc, basisText, callsignRouteMap, confidenceText, etaClock, etaText, expectFacts, expectShort, inboundBasis, kmBetween, progress, publishedOnly, routeBounds, routeDetail, tallyText } from '../src/expect.ts';
+import { accuracyText, airportRouteMap, arc, basisText, callsignRouteMap, confidenceText, etaClock, etaText, expectFacts, expectShort, inboundBasis, kmBetween, progress, publishedOnly, routeBounds, routeDetail, tallyText } from '../src/expect.ts';
 import { parseBoard, parseLeg, parsePredicted, parseStats, type CallsignRoutes, type Place, type Predicted } from '../src/legs.ts';
 
 const LHR: Place = { icao: 'EGLL', iata: 'LHR', lat: 51.4707, lon: -0.4599 };
@@ -97,6 +97,21 @@ test('statistics carry how the predictions did, or nothing from an older backend
   assert.equal(tallyText(p.learned), '96% landed where expected (8,120 of 8,430), 95 dropped on the way');
   assert.equal(tallyText(p.standing), null, 'no share is given before a predicted flight has landed');
   assert.equal(tallyText({ right: 1, wrong: 1, dropped: 0 }), '50% landed where expected (1 of 2)');
+  assert.equal(p.accuracy, null, 'a backend that scores nothing');
+});
+
+test('the measured accuracy is worded from what the backend scored, and not at all before a flight landed', () => {
+  const base = { now_ms: 1, tracked: 1, flights: {}, feeds: [] };
+  const eta = { flights: 3900, within_5_min: 1700, within_10_min: 2379, within_20_min: 3800 };
+  const scored = { from_ms: 5, unpredicted: 900, first: { flights: 4120, right: 3420, share: 0.83, eta: {} }, half_hour: { flights: 3950, right: 3900, share: 0.987, eta } };
+  const with_ = (accuracy: unknown) => parseStats({ ...base, predictions: { routes: 1, airborne: {}, since_start: {}, accuracy } })!.predictions!.accuracy;
+  const a = with_(scored)!;
+  assert.deepEqual(a, { fromMs: 5, flights: 4120, right: 3420, etaFlights: 3900, etaWithin10: 2379 });
+  assert.equal(accuracyText(a), 'Destination right for 83% of 4,120 flights in the last 7 days · arrival time within 10 min for 61%, half an hour out');
+  assert.equal(accuracyText({ ...a, etaFlights: 0, etaWithin10: 0 }), 'Destination right for 83% of 4,120 flights in the last 7 days');
+  assert.equal(accuracyText({ ...a, flights: 1, right: 1, etaFlights: 0 }), 'Destination right for 100% of 1 flight in the last 7 days');
+  assert.equal(accuracyText({ ...a, flights: 0, right: 0 }), null);
+  assert.equal(with_(undefined), null);
 });
 
 test('a usual route says how often, when and how long', () => {

@@ -7,7 +7,7 @@ import { renderProfile } from './chart.ts';
 import { apiBase } from './config.ts';
 import { $, h, s } from './dom.ts';
 import { emergencyLabel, isDistress } from './emergency.ts';
-import { airportRouteMap, callsignRouteMap, distanceText, etaClock, expectFacts, expectShort, inboundBasis, kmBetween, NO_ROUTES, progress, publishedOnly, routeBounds, routeDetail, tallyText, type RouteMap } from './expect.ts';
+import { accuracyText, airportRouteMap, callsignRouteMap, distanceText, etaClock, expectFacts, expectShort, inboundBasis, kmBetween, NO_ROUTES, progress, publishedOnly, routeBounds, routeDetail, tallyText, type RouteMap } from './expect.ts';
 import { climbRate, flightFacts, latestFlight, localClock, localDay, parkedFact, parseHistory, span, type Flight, type TimedPoint } from './flight.ts';
 import { ageText, altText, headingText, rateText, speedText, title } from './format.ts';
 import {
@@ -1289,6 +1289,8 @@ function predictionParts(st: Stats): HTMLElement[] {
   if (!p) return [];
   const int = (n: number) => n.toLocaleString('en-US');
   const flying = p.airborne.learned + p.airborne.standing + p.airborne.none;
+  // What the backend measured on the flights it heard land: the first destination each was given.
+  const measured = p.accuracy ? accuracyText(p.accuracy) : null;
   const line = (name: string, now: number, text: string | null) => h('li', { 'data-state': text ? 'ok' : 'off' },
     h('i', { class: 'swatch', style: `background:${text ? 'var(--gold)' : 'transparent'}` }),
     h('b', { text: name }),
@@ -1300,6 +1302,7 @@ function predictionParts(st: Stats): HTMLElement[] {
       line('Usual route', p.airborne.learned, tallyText(p.learned)),
       line('Published route', p.airborne.standing, tallyText(p.standing)),
     ),
+    ...(measured ? [h('p', { class: 'note accuracy', text: measured })] : []),
     h('p', { class: 'note', text: `A flight in the air is expected where its flight number usually landed (${int(p.routes)} routes heard in 30 days), or else where its published route goes. The shares count the flights that landed since the backend last started, so they say how far to trust "expected".` }),
   ];
 }

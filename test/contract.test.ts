@@ -138,7 +138,7 @@ test('contract: /v1/airports/{code}/board gives arrivals, departures and the air
 
 test('contract: a leg in the air carries where it is expected, apart from where it landed', () => {
   const JFK = { icao: 'KJFK', iata: 'JFK', lat: 40.6394, lon: -73.7793 };
-  const expected = { destination: JFK, source: 'learned', confidence: 1, observations: 2, remainingKm: 3361.7, eta: 1_800_201_360_000 };
+  const expected = { destination: JFK, source: 'learned', confidence: 1, observations: 2, remainingKm: 3361.7, eta: 1_800_201_540_000 };
   const [leg] = parseLegs(fixture('v1_flights_predicted'))!;
   assert.deepEqual([leg!.status, leg!.destination, routeText(leg!)], ['airborne', null, 'LHR → —'], 'the prediction is never written into the destination');
   assert.deepEqual(leg!.predicted, expected);
@@ -148,7 +148,7 @@ test('contract: a leg in the air carries where it is expected, apart from where 
   const clock = (ms: number) => `@${(ms - 1_800_184_800_000) / 60_000}`;
   assert.deepEqual(expectFacts(leg!.predicted!, leg!.predicted!.remainingKm, 1_800_184_800_000, (p) => p.icao, clock), [
     { label: 'Expected to', value: 'KJFK' },
-    { label: 'Expected landing', value: 'about @276 · in 4 h 36 min' },
+    { label: 'Expected landing', value: 'about @279 · in 4 h 39 min' },
     { label: 'Still to fly', value: '3,362 km · 1,815 nm' },
     { label: 'Based on', value: 'Usually flies to JFK: heard 2 times · 100% confidence' },
   ]);
@@ -161,7 +161,7 @@ test('contract: the board lists the flights expected in, each with its predictio
   const board = parseBoard(fixture('v1_board_inbound'))!;
   assert.deepEqual([board.predicts, board.counts, board.arrivals.length], [true, { arrivals: 0, inbound: 1, departures: 0, ground: 0 }, 0]);
   const [leg] = board.inbound;
-  assert.deepEqual([leg!.callsign, leg!.origin!.iata, leg!.destination, leg!.predicted!.destination.iata, leg!.predicted!.source, leg!.predicted!.eta], ['BAW117', 'LHR', null, 'JFK', 'learned', 1_800_201_360_000]);
+  assert.deepEqual([leg!.callsign, leg!.origin!.iata, leg!.destination, leg!.predicted!.destination.iata, leg!.predicted!.source, leg!.predicted!.eta], ['BAW117', 'LHR', null, 'JFK', 'learned', 1_800_201_540_000]);
   assert.deepEqual(parseBoard(fixture('v1_board'))!.inbound, []);
 });
 
@@ -224,6 +224,11 @@ test('contract: /v1/stats gives the counts, each feed and the busiest airports',
   assert.deepEqual([stats.feeds[1]!.lastOk, stats.feeds[1]!.live, stats.feeds[1]!.fixes], [1_800_007_740_000, 1, 38]);
   assert.deepEqual(stats.busiest, [{ icao: 'LEBL', iata: 'BCN', lat: 41.2971, lon: 2.0785, departures: 0, arrivals: 1, movements: 1 }]);
   assert.equal(parseStats(fixture('v1_board')), null);
+  // Nothing predicted has landed there. Where two flights have, both were scored.
+  assert.deepEqual(stats.predictions!.accuracy, { fromMs: 1_799_452_800_000, flights: 0, right: 0, etaFlights: 0, etaWithin10: 0 });
+  const scored = parseStats(fixture('v1_stats_predicted'))!.predictions!.accuracy!;
+  assert.deepEqual([scored.flights, scored.right, scored.etaFlights], [2, 2, 2]);
+  assert.ok(scored.etaWithin10 <= scored.etaFlights);
 });
 
 test('contract: /v1/search gives a live aircraft and a parked one', () => {

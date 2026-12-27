@@ -1,6 +1,6 @@
 import { localClock, span, type Clock } from './flight.ts';
 import { distanceNm } from './geo.ts';
-import type { AirportRoutes, CallsignRoutes, Fact, FlownRoute, Leg, Place, Predicted, PublishedRoute, Tally } from './legs.ts';
+import type { Accuracy, AirportRoutes, CallsignRoutes, Fact, FlownRoute, Leg, Place, Predicted, PublishedRoute, Tally } from './legs.ts';
 
 /**
  * Words and geometry for what the backend predicts: where a flight in the air is expected to land,
@@ -94,6 +94,17 @@ export function tallyText(t: Tally): string | null {
   const landed = t.right + t.wrong;
   if (!landed) return null;
   return `${Math.round((t.right / landed) * 100)}% landed where expected (${int(t.right)} of ${int(landed)})${t.dropped ? `, ${int(t.dropped)} dropped on the way` : ''}`;
+}
+
+/**
+ * "Destination right for 83% of 4,120 flights in the last 7 days · arrival time within 10 min for 61%, half an hour out".
+ * The backend measured both on the flights it heard land. Null when it has scored none yet.
+ */
+export function accuracyText(a: Accuracy): string | null {
+  if (!a.flights) return null;
+  const share = (part: number, of: number) => `${Math.round((part / of) * 100)}%`;
+  const destination = `Destination right for ${share(a.right, a.flights)} of ${int(a.flights)} ${a.flights === 1 ? 'flight' : 'flights'} in the last 7 days`;
+  return a.etaFlights ? `${destination} · arrival time within 10 min for ${share(a.etaWithin10, a.etaFlights)}, half an hour out` : destination;
 }
 
 const DAYS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];

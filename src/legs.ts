@@ -249,7 +249,19 @@ export type BusyAirport = Place & { departures: number; arrivals: number; moveme
 
 /** How the predictions did since the backend started: legs that landed where expected, elsewhere, or whose prediction was dropped on the way. */
 export type Tally = { right: number; wrong: number; dropped: number };
-export type PredictionStats = { routes: number; airborne: { learned: number; standing: number; none: number }; learned: Tally; standing: Tally };
+/**
+ * How the predictions of the flights heard to land turned out, as the backend scored them: the first destination each was
+ * given, and the arrival time that stood half an hour before the landing. Counted over the days from `fromMs` on.
+ */
+export type Accuracy = { fromMs: number; flights: number; right: number; etaFlights: number; etaWithin10: number };
+export type PredictionStats = {
+  routes: number;
+  airborne: { learned: number; standing: number; none: number };
+  learned: Tally;
+  standing: Tally;
+  /** Null from a backend that does not score its predictions. */
+  accuracy: Accuracy | null;
+};
 
 export type Stats = {
   serverNow: number;
@@ -310,9 +322,15 @@ export function parseStats(body: unknown): Stats | null {
     const t = obj(v);
     return { right: num(t?.right) ?? 0, wrong: num(t?.wrong) ?? 0, dropped: num(t?.dropped) ?? 0 };
   };
+  const scored = obj(pred?.accuracy);
+  const first = obj(scored?.first);
+  const eta = obj(obj(scored?.half_hour)?.eta);
+  const accuracy: Accuracy | null = scored && first
+    ? { fromMs: num(scored.from_ms) ?? 0, flights: num(first.flights) ?? 0, right: num(first.right) ?? 0, etaFlights: num(eta?.flights) ?? 0, etaWithin10: num(eta?.within_10_min) ?? 0 }
+    : null;
   return {
     predictions: pred && flying
-      ? { routes: num(pred.routes) ?? 0, airborne: { learned: num(flying.learned) ?? 0, standing: num(flying.standing) ?? 0, none: num(flying.none) ?? 0 }, learned: tally(since?.learned), standing: tally(since?.standing) }
+      ? { routes: num(pred.routes) ?? 0, airborne: { learned: num(flying.learned) ?? 0, standing: num(flying.standing) ?? 0, none: num(flying.none) ?? 0 }, learned: tally(since?.learned), standing: tally(since?.standing), accuracy }
       : null,
     serverNow: num(b.now_ms) ?? 0,
     tracked,
