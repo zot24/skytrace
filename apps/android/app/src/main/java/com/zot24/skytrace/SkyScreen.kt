@@ -570,6 +570,11 @@ private fun StatsCard(stats: BackendStats) {
                 Text(line.value, color = if (line.ok == false) SheetAlert else Paper, fontSize = 13.sp)
             }
         }
+        // How often "expected" was right, as the backend measured it on the flights it heard land.
+        stats.accuracy?.let(::accuracyText)?.let { measured ->
+            Spacer(Modifier.height(6.dp))
+            Text(measured, color = Muted, fontSize = 12.sp, lineHeight = 16.sp)
+        }
     }
 }
 

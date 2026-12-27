@@ -38,7 +38,7 @@ Six things use routes that only a newer Skytrace backend has. Each is left out, 
 | Replay of one flight: its track on the map, a scrubber, play, pause and speed | `/v1/flights/{id}` | once, on a tap on a recent flight |
 | The airport sheet's Departures, Arrivals and Ground, with times | `/v1/airports/{icao}/board` | every minute while an airport is open |
 | The mark beside Layers while an aircraft declares an emergency, and its list | `/v1/emergencies` | every minute while the app is open |
-| The statistics card in About | `/v1/stats` | once each time About is opened |
+| The statistics card in About, with the line on how often the expected destinations and arrival times were right | `/v1/stats` | once each time About is opened |
 
 A newer backend's area reply also carries `airports`: for each airport in the area, how many aircraft are parked and how many are moving on its ground, counted over every aircraft the backend holds. Below zoom 11, where an airport's ground is one marker, the marker shows that count and sits on the airport, and the header's ground count adds the airports in view. Without the key, from an older backend or adsb.lol, the app counts the rows it was sent, as before; a point reply lists only the 200 parked aircraft nearest its centre, so those counts fall short at a busy airport and change as the map moves. Under a type filter the rows are counted too, since the backend's count is of every type.
 

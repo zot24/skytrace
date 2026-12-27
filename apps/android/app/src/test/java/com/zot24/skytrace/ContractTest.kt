@@ -164,14 +164,14 @@ class ContractTest {
         assertEquals(LegStatus.AIRBORNE, leg.status)
         assertNull(leg.destination)
         assertEquals(
-            Predicted(LegAirport("KJFK", "JFK", 40.6394, -73.7793), PredictedSource.LEARNED, 1.0, 2, 3361.7, 1_800_201_360_000L),
+            Predicted(LegAirport("KJFK", "JFK", 40.6394, -73.7793), PredictedSource.LEARNED, 1.0, 2, 3361.7, 1_800_201_540_000L),
             leg.predicted,
         )
         val board = parseBoard(fixture("v1_board_inbound"), "KJFK")!!
         assertTrue(board.predicts)
         assertEquals(1, board.inboundCount)
         assertEquals(leg, board.inbound.single())
-        assertEquals(BoardRow("4ca6fb", "BAW117", "B738", "from LHR · 100%", "~15:56", expected = true), inboundRow(board.inbound.single(), java.util.TimeZone.getTimeZone("UTC"), 0L))
+        assertEquals(BoardRow("4ca6fb", "BAW117", "B738", "from LHR · 100%", "~15:59", expected = true), inboundRow(board.inbound.single(), java.util.TimeZone.getTimeZone("UTC"), 0L))
         // The boards from before predictions say so, and list nobody as expected.
         val before = parseBoard(fixture("v1_board"), "LEBL")!!
         assertTrue(before.inbound.isEmpty())
@@ -236,6 +236,12 @@ class ContractTest {
     @Test
     fun aStatsReplyGivesTheCountsAndEachFeed() {
         val stats = parseStats(fixture("v1_stats"))!!
+        // Nothing predicted has landed there. Where two flights have, both were scored, and the card says so.
+        assertEquals(PredictionAccuracy(1_799_452_800_000L, 0, 0, 0, 0), stats.accuracy)
+        assertNull(accuracyText(stats.accuracy!!))
+        val scored = parseStats(fixture("v1_stats_predicted"))!!.accuracy!!
+        assertEquals(PredictionAccuracy(1_799_625_600_000L, 2, 2, 2, 0), scored)
+        assertEquals("Destination right for 100% of 2 flights in the last 7 days · arrival time within 10 min for 0%, half an hour out", accuracyText(scored))
         assertEquals(1_800_007_740_000L, stats.nowMs)
         assertEquals(listOf(1, 1, 0, 1, 0), listOf(stats.tracked, stats.live, stats.airborne, stats.onGround, stats.parked))
         assertEquals(listOf(1, 0), listOf(stats.flightsToday, stats.flightsAirborne))

@@ -79,6 +79,28 @@ class StatsTest {
     }
 
     @Test
+    fun theMeasuredAccuracyIsWordedFromWhatTheBackendScored() {
+        assertNull(parseStats(body)!!.accuracy)
+        val scored = body.replace(
+            """"busiest_window_ms"""",
+            """"predictions":{"routes":61200,"accuracy":{"from_ms":5,"unpredicted":900,
+               "first":{"flights":4120,"right":3420,"share":0.83,"eta":{"flights":3000,"within_10_min":1500}},
+               "half_hour":{"flights":3950,"right":3900,"share":0.987,"eta":{"flights":3900,"within_5_min":1700,"within_10_min":2379,"within_20_min":3800}}}},
+               "busiest_window_ms"""",
+        )
+        val accuracy = parseStats(scored)!!.accuracy!!
+        assertEquals(PredictionAccuracy(5L, 4_120, 3_420, 3_900, 2_379), accuracy)
+        assertEquals(
+            "Destination right for 83% of 4,120 flights in the last 7 days · arrival time within 10 min for 61%, half an hour out",
+            accuracyText(accuracy),
+        )
+        assertEquals("Destination right for 83% of 4,120 flights in the last 7 days", accuracyText(accuracy.copy(etaFlights = 0, etaWithin10 = 0)))
+        assertEquals("Destination right for 100% of 1 flight in the last 7 days", accuracyText(PredictionAccuracy(5L, 1, 1, 0, 0)))
+        // Before any predicted flight was heard to land there is nothing to say.
+        assertNull(accuracyText(PredictionAccuracy(5L, 0, 0, 0, 0)))
+    }
+
+    @Test
     fun theUrlIsTheBackendsRoute() {
         assertEquals("https://x.test/v1/stats", statsUrl("https://x.test/"))
     }
