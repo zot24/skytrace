@@ -3,9 +3,9 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { countText, estimatedText, estimateFact, ESTIMATED_ALPHA, fade, parseTraffic, positionAt, Traffic } from '../src/traffic.ts';
 import { airportBoard } from '../src/board.ts';
-import { queryPath } from '../src/geo.ts';
+import { lookupPath, queryPath } from '../src/geo.ts';
 import { groundPoints, parseGround } from '../src/ground.ts';
-import { fallbackPaths, hitsFromLookups, hitsFromSearch, searchPath } from '../src/search.ts';
+import { hitsFromSearch, searchPath } from '../src/search.ts';
 import { latestFlight, parseHistory, splitAtGaps } from '../src/flight.ts';
 import {
   airportRoutesPath, boardPath, callsignPath, callsignRoutesPath, EMERGENCIES_PATH, flightsPath, historyPath, legFacts, legPath, parseAirportRoutes, parseBoard, parseCallsignLegs,
@@ -50,9 +50,9 @@ test('contract: both area replies count each airport\'s ground, and a lookup doe
 
 test('contract: /v2/hex gives the one aircraft a lookup asked for', () => {
   const now = 1_795_826_476_001;
-  const [hit] = hitsFromLookups([fixture('v2_hex')], now);
-  assert.equal(hit!.state, 'live');
-  const c = hit!.craft;
+  const c = parseTraffic(fixture('v2_hex'), now)[0]!;
+  assert.equal(c.parked, false);
+  assert.equal(c.estimated, undefined);
   assert.deepEqual([c.hex, c.callsign, c.reg, c.type, c.alt, c.gs, c.track, c.vrate], ['4ca6fb', 'RYR922', 'EI-DYX', 'B738', 32650, 484.5, 102.5, -1024]);
 });
 
@@ -262,7 +262,6 @@ test('contract: search and the lookup by address give an estimated aircraft, mar
   assert.deepEqual([hex.ac, hex.total], [[], 0]);
   const looked = parseTraffic(hex, now);
   assert.deepEqual(looked, [area]);
-  assert.deepEqual(hitsFromLookups([hex, null, { ac: [] }], now).map((h) => [h.state, h.craft.hex, !!h.craft.estimated]), [['estimated', '400773', true]]);
   assert.deepEqual((fixture('v2_hex') as { estimated: unknown[] }).estimated, []);
   assert.deepEqual((fixture('v1_search') as { estimated: unknown[] }).estimated, []);
 });
@@ -298,8 +297,7 @@ test('contract: the paths the app builds are the ones the backend routes', () =>
     queryPath({ kind: 'point', lat: 51.47, lon: -0.45, radiusNm: 10 }),
     queryPath({ kind: 'bbox', bbox: [-12.3, 35.1, 30.5, 60.2] }),
     queryPath({ kind: 'bbox', bbox: null }),
-    ...fallbackPaths('4ca6fb'),
-    ...fallbackPaths('g-euyk'),
+    lookupPath('4ca6fb'),
     searchPath('fr 922'),
     historyPath('4ca6fb'),
     flightsPath('4ca6fb'),

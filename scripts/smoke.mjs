@@ -11,7 +11,7 @@ import { launch } from './chromium.mjs';
 // Another checkout's run can hold the usual port: SKYTRACE_SMOKE_PORT picks another.
 const port = Number(process.env.SKYTRACE_SMOKE_PORT) || 4173;
 const base = `http://127.0.0.1:${port}`;
-const OLD_API = 'http://old-backend.test'; // answers 404 for /v1/search, as the backend on main does
+const OLD_API = 'http://old-backend.test'; // answers 404 for /v1/search and the flight routes, as a backend from before them does
 const NEW_API = 'http://new-backend.test';
 // The backend deployed before predictions: it has the flight routes, but no `predicted`, `inbound`, `bridged` or route lists.
 const MID_API = 'http://mid-backend.test';
@@ -385,20 +385,15 @@ try {
   await shot(page, 'airport');
   ok('search by keyboard opens an airport with arriving, departing and ground lists');
 
-  // --- 5. Aircraft search falls back to exact lookups when /v1/search is missing
+  // --- 5. Aircraft search is the backend's /v1/search and nothing else: no exact lookup stands in for it
   await page.fill('#q', 'vlg1075');
-  await page.waitForFunction(() => [...document.querySelectorAll('#hits [role="option"] b')].some((b) => b.textContent === 'VLG1075'), null, { timeout: 10_000 });
-  must(calls.some((c) => c.path.startsWith('/v1/search')) && calls.some((c) => c.path === '/v2/callsign/VLG1075'), 'fallback lookups were not made');
+  await page.waitForFunction(() => (document.querySelector('#hits')?.textContent || '').includes('Nothing found'), null, { timeout: 10_000 });
+  must(calls.some((c) => c.path.startsWith('/v1/search')), '/v1/search was not asked');
+  must(!calls.some((c) => /^\/v2\/(callsign|reg)\//.test(c.path)), 'an exact lookup was made in place of /v1/search');
   must(!((await page.textContent('#hits')) || '').includes('Flight number'), 'an older backend offers a flight number history');
-  await page.click('#hits [role="option"]');
-  await page.waitForFunction(() => document.querySelector('#p-title')?.textContent === 'VLG1075');
-  const searchCalls = calls.filter((c) => c.path.startsWith('/v1/search')).length;
-  await page.fill('#q', 'ryr6tl');
-  await page.waitForFunction(() => [...document.querySelectorAll('#hits [role="option"] b')].some((b) => b.textContent === 'RYR6TL'), null, { timeout: 10_000 });
-  must(calls.filter((c) => c.path.startsWith('/v1/search')).length === searchCalls, '/v1/search was asked again after its 404');
   await page.keyboard.press('Escape');
   await page.keyboard.press('Escape');
-  ok('aircraft search falls back to /v2 lookups after a 404, and remembers it');
+  ok('aircraft search asks /v1/search only, and a backend without it finds no aircraft');
 
   // --- 6. Filters
   await page.click('#close');

@@ -16,7 +16,7 @@ import {
   type AirportBoard, type AirportRoutes, type CallsignLegs, type CallsignRoutes, type Fact, type GroundRow, type Leg, type LegTrack, type Place, type Stats,
 } from './legs.ts';
 import { advance, DEFAULT_SPEED, fromStep, REPLAY_SPEEDS, replayAt, toStep } from './replay.ts';
-import { distanceNm, MAX_POINT_NM, queryPath, sameQuery, viewQuery, type ViewQuery } from './geo.ts';
+import { distanceNm, lookupPath, MAX_POINT_NM, queryPath, sameQuery, viewQuery, type ViewQuery } from './geo.ts';
 import { GROUPS, KIND_LABEL } from './kinds.ts';
 import { formatLink, parseLink, type Link } from './link.ts';
 import { kindFor } from './kinds.ts';
@@ -403,7 +403,7 @@ async function lookup(hex: string): Promise<Craft | null> {
   if (!/^[0-9a-f]{6}$/.test(hex) || Date.now() < holdUntil) return null;
   lookupAt = Date.now();
   try {
-    const body = await getJson(api, `/v2/hex/${hex}`);
+    const body = await getJson(api, lookupPath(hex));
     const [craft] = parseTraffic(body, Date.now());
     if (!craft) return null;
     const held = store.get(hex);
@@ -490,7 +490,7 @@ async function openLinkedAircraft(hex: string, fly: boolean) {
   selectAircraft(craft.hex, fly);
 }
 
-/** A parked aircraft is not in `/v2/hex`, and an older backend lists no estimated one there. A newer backend's search finds both by address. */
+/** A parked aircraft is not in the backend's `/v2/hex`, and an older backend lists no estimated one there. A newer backend's search finds both by address. */
 async function lookupParked(hex: string): Promise<Craft | null> {
   if (Date.now() < holdUntil) return null;
   try {
