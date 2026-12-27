@@ -23,7 +23,35 @@ if [ -z "$parts" ]; then
 fi
 cargo build --release --features import --bin skytrace-archive
 mkdir -p "$out"
-# A download that fails leaves a tar without its end, which the importer refuses.
+# sh has no pipefail, and a pipe answers with its last command alone. So curl leaves its own
+# answer in a file, and a download that failed or came short (curl checks the length each part
+# declares) fails the script whatever the importer made of the bytes. The day's manifest is
+# then removed, so archive-load.sh refuses the day, and carry.json is put back as it was.
+status=$(mktemp)
+kept=$(mktemp)
+trap 'rm -f "$status" "$kept"' EXIT
+had_carry=no
+if [ -f "$out/carry.json" ]; then
+  cp "$out/carry.json" "$kept"
+  had_carry=yes
+fi
+undo() {
+  rm -f "$out/$day/manifest.json"
+  if [ "$had_carry" = yes ]; then cp "$kept" "$out/carry.json"; else rm -f "$out/carry.json"; fi
+}
+echo 1 >"$status"
+imported=0
 # shellcheck disable=SC2086
-curl -sSfL $parts |
-  target/release/skytrace-archive --day "$day" --release "$release" --out "$out" --carry "$out/carry.json"
+{
+  downloaded=0
+  curl -sSfL $parts || downloaded=$?
+  echo "$downloaded" >"$status"
+} |
+  target/release/skytrace-archive --day "$day" --release "$release" --out "$out" --carry "$out/carry.json" ||
+  imported=$?
+downloaded=$(cat "$status")
+if [ "$downloaded" != 0 ] || [ "$imported" != 0 ]; then
+  undo
+  echo "$day was not imported: curl ended with $downloaded and skytrace-archive with $imported" >&2
+  exit 1
+fi
