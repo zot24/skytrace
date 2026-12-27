@@ -21,6 +21,7 @@ class ServerAddressTest {
             "https://api.flyitalyadsb.com",
             "https://user@API.ADSB.LOL/",
             "https://adsbexchange.com",
+            "https://api.adsb.lol#x",
         )) {
             assertTrue(feed, isFeedHost(feed))
             assertNotNull(feed, feedRefusal(feed))

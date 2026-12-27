@@ -21,7 +21,7 @@ private val FEED_HOSTS = listOf(
 
 /** The host of [base], lower case, without port or path. */
 fun serverHost(base: String): String =
-    base.substringAfter("://").substringBefore('/').substringBefore('?').substringAfterLast('@').substringBefore(':').lowercase(Locale.US)
+    base.substringAfter("://").substringBefore('/').substringBefore('?').substringBefore('#').substringAfterLast('@').substringBefore(':').lowercase(Locale.US)
 
 /** True when [base] names an ADS-B feed's own host, such as `api.adsb.lol`. */
 fun isFeedHost(base: String): Boolean {

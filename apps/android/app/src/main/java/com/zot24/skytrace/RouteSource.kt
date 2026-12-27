@@ -118,6 +118,8 @@ internal fun chainStops(steps: List<Pair<String, String>>): List<String> {
 object RouteSource {
     private const val KEEP_MS = 6L * 3600_000L
     private const val KEEP = 256
+    /** Request timeout, too early, too many requests: answers about the moment, not about the callsign. */
+    private val RETRY_CODES = setOf(408, 425, 429)
 
     /** The date of the backend's snapshot, such as `2026-10-24`. Blank until a lookup has answered. */
     @Volatile var snapshotLabel: String = ""
@@ -136,6 +138,8 @@ object RouteSource {
                 val text = response.body?.string().orEmpty()
                 when {
                     response.isSuccessful -> parsePublishedRoute(text, callsign)
+                    // A request the server had no time for says nothing about the route, and is made again.
+                    response.code in RETRY_CODES -> null
                     // A backend from before this route says so once, and is not asked for every callsign again and again.
                     response.code in 400..499 -> PublishedRoute(emptyList(), "")
                     else -> null
