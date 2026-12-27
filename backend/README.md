@@ -332,7 +332,7 @@ All times are Unix milliseconds. A leg in the air is read from memory, so it is 
 
 ### The routes
 
-`GET /v1/aircraft/{icao}/flights?limit=` lists an aircraft's legs, newest first. `limit` is 20 by default and at most 100. An aircraft with no leg gets `count` 0, not a `404`.
+`GET /v1/aircraft/{icao}/flights?limit=` lists an aircraft's legs, newest first. `limit` is 20 by default and at most 100. An aircraft with no leg gets `count` 0, not a `404`. `before_ms=` asks for the legs that began before that time: the reply's `next_before_ms` is the value to send for the page after it, and null when there is none. The callsign route below pages the same way.
 
 ```json
 {"icao":"4ca6fb","now_ms":1800007740000,"count":1,"flights":[leg, ...]}
@@ -532,6 +532,13 @@ The three repositories are under ODbL 1.0: GitHub reports `ODbL-1.0`, and each R
 
 `skytrace-archive` is a program of this crate, built with `--features import`, that runs on any machine and never in the Worker. It reads the tar from standard input, a tar file or a folder of trace files, and feeds each aircraft's fixes to the code the Worker runs on live fixes: `flight::Flights` opens and closes the legs and finds the airports with `airports::nearest`, and `track::simplify` thins each leg's track. So a take-off, a landing, a lost leg and a touch-and-go mean the same in an archive leg as in one the backend heard. Times are whole seconds, as the archive has them. A `~` address and a ground vehicle are skipped.
 
+Two rules are the importer's own, because it has the whole day in hand where the backend has only the last fix:
+
+- **Another flight number is another flight.** The backend takes a lost leg up again when the aircraft is heard within 12 hours, since it cannot tell an ocean crossing from a landing nobody heard. When the silence was 30 minutes or more and the first callsign heard within 10 minutes of its end is not the one before it, the importer ends the leg there and begins a new one. Under the same callsign the leg goes on, as in the backend.
+- **No leg of no distance.** A leg whose distance is 0 km is one fix or an aircraft that did not move, and is left out.
+
+`--no-tracks` writes the legs without their tracks. Such a leg is listed with its times and airports, `/v1/flights/{id}` answers with `points: []`, and both apps then say that it has no track.
+
 A leg's track is packed with `archive::encode`: varints of the differences in time, position, altitude, speed and track, about 11 bytes a point.
 
 **Midnight.** A day's file ends at 24:00 UTC with many aircraft in the air. The importer writes `OUT/carry.json`: for each aircraft whose latest leg is in the air, was lost less than 12 hours before, or landed less than 2 minutes before, the leg, its track so far and what the reducer knew. The next day's run reads it and goes on with the same leg, so a flight over midnight is one leg with one id and one track. A leg in the air at the end of the last day imported is in `carry.json` only, and is served once the next day is imported. Days must be run in order with the same `OUT`, each once: `carry.json` names the day it was written after, and the importer refuses any day but the next, because the same day again, or a day after a gap, would begin from the wrong flights and write a day with legs missing. To begin again at some day, remove `carry.json`: the flights in the air at that day's start are then left out.
@@ -542,51 +549,80 @@ The importer writes `OUT/<day>/batch-NNNNN.json`, 2,000 legs each, and `manifest
 
 | Route | Returns |
 |---|---|
-| `GET /v1/aircraft/{icao}/flights?limit=&archive=1` | As without `archive`, with the archive's legs of the aircraft among the others, newest first. Each archive leg has `"source": "adsb.lol archive"`. A leg the backend heard has no `source`. The body has `archive`: `{"source", "licence", "licence_url", "url", "notice", "count"}`, with `count` the archive legs in this reply. |
-| `GET /v1/callsign/{callsign}/flights?limit=&archive=1` | The same for a callsign or flight number. |
+| `GET /v1/aircraft/{icao}/flights?limit=&archive=1&before_ms=` | As without `archive`, with the archive's legs of the aircraft among the others, newest first. Each archive leg has `"source": "adsb.lol archive"`. A leg the backend heard has no `source`. The body has `archive`: `{"source", "licence", "licence_url", "url", "notice", "count"}`, with `count` the archive legs in this reply. |
+| `GET /v1/callsign/{callsign}/flights?limit=&archive=1&before_ms=` | The same for a callsign or flight number. |
 | `GET /v1/flights/{id}` | An id the backend has no leg for is looked up in the archive. The reply then has `flight.source`, `archive` with the notice, and `bridged: []`. |
 | `GET /v1/archive` | The notice and `days`: each imported day with its `release`, `aircraft`, `flights`, `points`, `track_bytes` and `imported_ms`. |
 | `POST /v1/archive/import` | Takes one batch file. It exists only where `ARCHIVE_IMPORT_KEY` is set, and answers `404` otherwise. The key comes in the header `x-archive-key`. `403` for another key, `400` for a body that is not a batch. Replies `{"day", "stored", "listed"}`. |
+| `DELETE /v1/archive/days/{day}` | Removes an imported day: the legs its import brought, their tracks and its line in `/v1/archive`. Under the same key as the import, and `404` without one. `400` for a day that is not like `2026-12-26`. Replies `{"day", "deleted", "listed"}`, with `deleted` the legs removed and `listed` whether the day was listed. A day that was never imported answers with 0 and `false`. |
 
-Without `archive=1` no reply has an archive leg, so a client from before this change sees nothing new. An archive leg that overlaps in time a leg of the same aircraft that the backend heard is left out: it is the same flight, and the backend's own is shown.
+Without `archive=1` no reply has an archive leg, so a client from before this change sees nothing new but the key `next_before_ms`. An archive leg that overlaps in time a leg of the same aircraft that the backend heard is left out: it is the same flight, and the backend's own is shown, on whichever page it is.
 
-The feed switches of [Switching a feed off](#switching-a-feed-off) withhold rows by which feed gave them. They never read the archive's tables: an archive leg is served whatever `PERMITTED_FEEDS` and `DISABLED_FEEDS` say, and a leg the backend heard is withheld as before whatever the archive holds. The 30-day purge does not touch the archive either. There is no route that deletes a day: `DELETE FROM archive_flights`, `archive_tracks` and `archive_days` on the database is the way.
+**Pages.** The newest legs heard would fill any list, and an airliner's archive flights would never come. So both lists are paged. A reply holds the newest `limit` legs that began before `before_ms`, of those heard and those of the archive together, and `next_before_ms`: the start of its last leg when older ones exist, else null. A client asks again with that value as `before_ms` and so goes back through the legs heard and then the archive's, each once. A page is cut before a leg is withheld or left out as the same flight, so it can show fewer than `limit` legs, or none, and still have a page after it. A backend from before the pages ignores `before_ms` and sends no `next_before_ms`: the apps then offer no earlier flights, and add nothing twice if they ask.
 
-The web app lists archive flights among an aircraft's "Recent flights" and a flight number's flights, each row ending in "adsb.lol archive", with the notice under the list and in the open flight. The Android app lists them apart, under "Earlier flights · adsb.lol archive", with the notice as the caption. Both replay one like any other flight. Neither counts an archive flight as the flight an aircraft is on now, and the Android alerts never ask for the archive.
+The feed switches of [Switching a feed off](#switching-a-feed-off) withhold rows by which feed gave them. They never read the archive's tables: an archive leg is served whatever `PERMITTED_FEEDS` and `DISABLED_FEEDS` say, and a leg the backend heard is withheld as before whatever the archive holds. The 30-day purge does not touch the archive either.
+
+A leg belongs to the day whose import brought it: the day it ended in, or the day after for a leg in the air at midnight that was never heard again. Deleting a day reads every leg of the archive once, and SQLite keeps the freed pages for the next import: the file does not shrink.
+
+Both apps list archive flights among the others, in an aircraft's "Recent flights" and a flight number's flights, each row ending in "adsb.lol archive", with the notice under a list that has one and in the open flight. Under each list "Show earlier flights" asks for the page before, while there is one. Both replay an archive flight like any other. Neither counts one as the flight an aircraft is on now, and the Android alerts never ask for the archive.
 
 ### What a day costs
 
-Measured on six of the 256 folders of 26 December 2026, 1,310 trace files, and multiplied by 256/6. Nobody has imported a whole day.
+Measured on the whole of 26 December 2026, release `v2026.12.26-planes-readsb-prod-0`, read on 27 December with `scripts/archive-day.sh` into an empty folder, so without the flights in the air when the day began. The earlier figures were six of the 256 folders multiplied by 256/6, and the last column says how far above the day they were.
 
-| | Sample | A day, estimated |
-|---|---|---|
-| Trace files | 1,310 | 55,900 |
-| Compressed traces | 57.3 MB | 2.45 GB, in a tar of 3.1 GB |
-| Extracted JSON | 372 MB | 15.9 GB |
-| Aircraft with a leg | 1,169 | 49,900 |
-| Legs | 3,330 | 142,000 |
-| Flight hours | 5,342 | 228,000 |
-| Track points kept | 139,302 | 5.9 million |
-| Batch files | 4.2 MB | 178 MB |
-| SQLite, legs and tracks | 2,240,512 bytes | 96 MB |
-| SQLite, legs alone | 405,504 bytes | 17 MB |
+| | Six folders | Estimated from them | The whole day | Estimate over by |
+|---|---|---|---|---|
+| Trace files | 1,310 | 55,900 | 54,960 | 2% |
+| Compressed traces | 57.3 MB | 2.45 GB | 2.32 GB, in a tar of 3.1 GB | 6% |
+| Extracted JSON | 372 MB | 15.9 GB | 15.0 GB | 6% |
+| Aircraft with a leg | 1,169 | 49,900 | 47,662 | 5% |
+| Legs | 3,330 | 142,000 | 135,525 | 5% |
+| Flight hours | 5,342 | 228,000 | 199,608 | 14% |
+| Track points kept | 139,302 | 5.9 million | 5,508,088 | 7% |
+| Batch files | 4.2 MB | 178 MB | 166,749,721 bytes, 68 files | 7% |
+| SQLite, legs and tracks | 2,240,512 bytes | 96 MB | 91,144,192 bytes | 5% |
+| SQLite, legs alone | 405,504 bytes | 17 MB | 17,940,480 bytes | 5% under |
 
-The SQLite sizes are of a file made with this schema by `node:sqlite` and vacuumed: 673 bytes a leg with its track, 122 without.
+The six-folder column is from a run that began with the carry file of the day before, so it holds the flights that crossed midnight. The same six folders read alone, as the whole day was, gave 3,317 legs of 1,165 aircraft, 137,393 points and 1,523,488 bytes of track. The whole-day column is the importer with the two rules of [How a day becomes legs](#how-a-day-becomes-legs): without them the day was 134,951 legs of 47,737 aircraft. 5,584 files were left out as not an aircraft's. The day's packed tracks are 61,130,988 bytes, 11.1 bytes a point.
+
+The SQLite sizes are the file of the Durable Object in a local workerd after the day was loaded and the Worker stopped: 673 bytes a leg with its track, 132 without.
 
 | Kept | A day | 30 days | A year | Days in 1 GB |
 |---|---|---|---|---|
-| Legs and tracks | 96 MB | 2.9 GB | 35 GB | 10 |
-| Legs alone | 17 MB | 0.5 GB | 6.3 GB | 58 |
+| Legs and tracks | 91 MB | 2.7 GB | 33 GB | 11 |
+| Legs alone | 18 MB | 0.5 GB | 6.5 GB | 55 |
 
-Time for a day: the importer read the sample at 30 to 36 MB of gzip a second on one core, so 70 to 80 s for a day's traces, and this machine downloaded 100 MB of a release at 73 MB a second, so about 45 s for the tar. The download and the importer run as one pipe, so a day should take about 2 minutes here. Loading is quick beside that: `archive-load.sh` posted the sample, 3,330 legs in two batches, to this build in a local workerd in 0.1 s, which makes a day's 72 batches a few seconds plus the network. The file workerd wrote for both sample days, 3,982 legs, was 2,723,840 bytes, 684 bytes a leg. `carry.json` was 1.5 MB for the sample, so about 63 MB for a day, and each run replaces it.
+What the run took on this machine:
+
+| | Measured | Was estimated |
+|---|---|---|
+| `archive-day.sh`, download and importer in one pipe | 82 s | about 2 minutes |
+| The importer's share, one core | 81.6 s, 28 MB of gzip a second | 70 to 80 s |
+| The importer's peak memory | 82 MB | not estimated |
+| `carry.json` | 58 MB | 63 MB |
+| `archive-load.sh`, 68 batches into a local workerd | 7.9 s | a few seconds |
+| The same without tracks | 3.3 s | |
+| A start of the Worker with the day loaded | 75 ms | not measured |
+| `DELETE /v1/archive/days/2026-12-26` | 0.65 s | |
+
+And what a request took with the day loaded, over loopback, the median and the slowest of 200:
+
+| Request | Median | Slowest |
+|---|---|---|
+| An aircraft's list with `archive=1&limit=8`, the aircraft with most legs (55) | 1.1 ms | 9.9 ms |
+| The same without `archive` | 0.6 ms | 3.3 ms |
+| A flight number's list with `archive=1&limit=40`, the callsign with most legs (54) | 2.1 ms | 15.4 ms |
+| A leg with its track, the longest of the day, 2,503 points in 20,249 bytes | 4.0 ms | 16.9 ms |
+
+Paging that aircraft's list 8 at a time gave its 55 legs in 7 pages, each once.
 
 ### On Umbrel
 
-The deployment has one Durable Object, and its SQLite file is the only storage. Under workerd on Umbrel that file has no size limit but the disk. So the smallest thing that works is the one built: the archive's tables in the same file. No object store and no second database are needed until the file is too large to back up or copy comfortably. At 96 MB a day, 90 days are 8.6 GB and a year 35 GB.
+The deployment has one Durable Object, and its SQLite file is the only storage. Under workerd on Umbrel that file has no size limit but the disk. So the smallest thing that works is the one built: the archive's tables in the same file. No object store and no second database are needed until the file is too large to back up or copy comfortably. At 91 MB a day, 90 days are 8.2 GB and a year 33 GB.
 
-If that is too much, the next smaller option is legs without tracks: 17 MB a day, the lists and the airports of every flight, and no replay. The importer does not have a switch for it yet. It would be a `--no-tracks` flag, and the apps would have to say that such a flight has no replay. Neither is built.
+If that is too much, the next smaller option is legs without tracks: 18 MB a day, the lists and the airports of every flight, and no replay. `ARCHIVE_NO_TRACKS=1 sh scripts/archive-day.sh ...` reads a day that way.
 
-Two costs are not measured. A start of the Worker does not read the archive's tables, so it should not slow, but that was tried only with two days of one aircraft. And a list with `archive=1` runs one more indexed query, which was not timed on a file of many gigabytes.
+One day was loaded, not many. The lists read by key and by the callsign index, so they should not slow as days are added, but that was not tried on a file of many gigabytes, and neither was a start of the Worker. Deleting a day reads every leg held, so it takes longer the more days there are.
 
 ### The commands
 
@@ -599,12 +635,21 @@ sh scripts/archive-day.sh 2026-12-26 archive-out
 ARCHIVE_IMPORT_KEY=... sh scripts/archive-load.sh archive-out/2026-12-26 https://skytrace.example
 ```
 
-Posting a day twice changes nothing. Unset `ARCHIVE_IMPORT_KEY` afterwards and the import route is gone again.
+Posting a day twice changes nothing. To take a day out again:
+
+```sh
+printf 'header = "x-archive-key: %s"\n' "$ARCHIVE_IMPORT_KEY" | curl --config - -sS -X DELETE https://skytrace.example/v1/archive/days/2026-12-26
+```
+
+Unset `ARCHIVE_IMPORT_KEY` afterwards and both routes are gone again.
+
+`archive-day.sh` fails, removes the day's manifest and puts `carry.json` back as it was when the download fails or comes short, so a day cut off is never loaded.
 
 ### Known limits of the archive legs
 
-- The legs are only as good as the reducer. Of the sample's legs, 63% ended in an observed landing and 35% have both airports. One in five was lost with neither airport: aircraft crossing an ocean, or the edge of adsb.lol's coverage.
-- The reducer joins a leg that goes on within 12 hours of a silence. With a whole day in hand that sometimes joins two flights: the sample has an AFL1943 from Moscow to Moscow of nearly 14 hours.
+- The legs are only as good as the reducer. Of the legs of 26 December 2026, 63% ended in an observed landing and 36% have both airports. 27% have neither, and most of those, 22% of all, were lost: aircraft crossing an ocean, or the edge of adsb.lol's coverage.
+- Before the importer's two rules, 549 of the day's 134,951 legs looked wrong: 91 from an airport back to itself that lasted 6 hours or more, in 81 of which the callsign changed over the longest silence, 1 of over 20 hours, and 457 of no distance. With the rules 4 of 135,525 do, all four from an airport back to itself in 6 to 8 hours, none over 20 hours and none of no distance. The case that showed it is in `tests/fixtures/archive/joined`: AFL1942 into Almaty and AFL1943 over Moscow 9 hours 35 minutes later were one leg.
+- Two flights flown under one callsign with a silence between them are still joined, as in the backend, and so is a round trip whose turn nobody heard.
 - adsb.lol heard less in 2024 than now, so older days hold fewer flights. Only two days of December 2026 were looked at.
 - The predicted destinations of [Predicted destinations](#predicted-destinations) do not learn from archive legs. They would be under ODbL if they did.
 

@@ -6,7 +6,7 @@
 
 `v2_point_estimated`, `v1_aircraft_estimated`, `v2_hex_estimated` and `v1_search_estimated` are the replies with an aircraft at an estimated position, described there under "Estimated positions": around it, in the whole world, looked up by its address and searched for by its flight number. Every area reply, lookup by address and search has the list `estimated`, empty in the other fixtures. An estimated aircraft is never a row of `ac`, `aircraft` or `results`.
 
-`v1_flights_archive`, `v1_callsign_flights_archive`, `v1_flight_archive` and `v1_archive` are the replies with flights of adsb.lol's archive, made from the two real trace files in `backend/tests/fixtures/archive`: one aircraft on 25 and 26 December 2026, with a flight over midnight UTC. Both apps read the first three. They are described in `backend/README.md` under "Flights from adsb.lol's archive".
+`v1_flights_archive`, `v1_callsign_flights_archive`, `v1_flight_archive` and `v1_archive` are the replies with flights of adsb.lol's archive, made from the two real trace files in `backend/tests/fixtures/archive`: one aircraft on 25 and 26 December 2026, with a flight over midnight UTC. `v1_flights_archive_page` is the same aircraft's list one flight at a time: the first page, with `next_before_ms` for the second. Both apps read these but `v1_archive`. They are described in `backend/README.md` under "Flights from adsb.lol's archive".
 
 `urls.json` lists the requests each app makes. The backend test checks that every one routes, and the apps' tests check that their URL builders make them. Every path either app asks for is listed, the flight routes included.
 

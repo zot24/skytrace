@@ -37,7 +37,7 @@ A view that fits in a 250 nm circle asks `/v2/point/{lat}/{lon}/{nm}` every 5 s,
 
 Search uses `/v1/search`. A backend without that route answers 404; the app then asks `/v2/callsign`, `/v2/reg` and `/v2/hex`, which find only a whole callsign, registration or address of an aircraft flying now, and it says so under the results.
 
-The flight routes are read only for what is open. `archive=1` asks for the flights of [adsb.lol's archive](backend/README.md#flights-from-adsblols-archive) too, which the app marks "adsb.lol archive" and shows with the notice its licence asks for:
+The flight routes are read only for what is open. `archive=1` asks for the flights of [adsb.lol's archive](backend/README.md#flights-from-adsblols-archive) too, which the app marks "adsb.lol archive" and shows with the notice its licence asks for. "Show earlier flights" under either list asks for the page before with `before_ms`, 20 flights of an aircraft or 40 of a flight number at a time, while the backend says there is one:
 
 | Route | When | What a 404 does |
 |---|---|---|
