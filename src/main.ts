@@ -830,8 +830,9 @@ async function loadEarlierCallsign() {
  * A row that says a prediction, expected or not, may take two lines, so how sure it is is never cut off.
  */
 function legRow(leg: Leg, name: string, detail: string, time: string, expected = false): HTMLElement {
+  // A row that says a prediction or names an archive wraps: neither may be cut off at the end of the line.
   return h('li', null,
-    h('button', { type: 'button', class: expected || (leg.status === 'airborne' && leg.predicted) ? 'wrap' : null, 'data-key': leg.id, 'data-leg': leg.id, onclick: () => void openLeg(leg.id, true) },
+    h('button', { type: 'button', class: expected || leg.source || (leg.status === 'airborne' && leg.predicted) ? 'wrap' : null, 'data-key': leg.id, 'data-leg': leg.id, onclick: () => void openLeg(leg.id, true) },
       h('i', { class: expected ? 'swatch ring' : 'swatch', style: expected ? `color:${GREEN}` : `background:${legColour(leg)}` }),
       h('b', { text: name }),
       h('span', { text: detail }),

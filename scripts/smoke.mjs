@@ -116,6 +116,12 @@ const LEGS = [
   leg({ ...VLG, first_seen_ms: VLG_T0 - 24 * 60 * MIN, origin: place.LEMD, destination: place.LEBL }),
   leg({ ...VLG, first_seen_ms: VLG_T0 - 48 * 60 * MIN, takeoff_ms: null, takeoff_observed: false, status: 'lost', landed_ms: null, landing_observed: false, destination: null }),
 ];
+// The page before LEGS: two flights of the same aircraft that the backend did not hear, from adsb.lol's archive.
+const ARCHIVE = { source: 'adsb.lol archive', licence: 'ODbL-1.0', licence_url: 'https://opendatacommons.org/licenses/odbl/1-0/', url: 'https://github.com/adsblol', notice: 'Contains information from adsb.lol globe_history, which is made available here under the Open Database License (ODbL).' };
+const OLDER = [
+  leg({ ...VLG, callsign: 'VLG2204', first_seen_ms: VLG_T0 - 40 * 24 * 60 * MIN, origin: place.LEBL, destination: place.LIRF, source: ARCHIVE.source }),
+  leg({ ...VLG, callsign: 'VLG2203', first_seen_ms: VLG_T0 - 41 * 24 * 60 * MIN, origin: place.LIRF, destination: place.LEBL, source: ARCHIVE.source }),
+];
 const RYR = leg({ icao: '4ca6fb', callsign: 'RYR922', reg: 'EI-DYX', type: 'B738', first_seen_ms: START - 150 * MIN, landed_ms: START - 22 * MIN, last_seen_ms: START - 22 * MIN, origin: place.EGLL, destination: place.LEBL, distance_km: 1147.9 });
 const DEP = leg({ icao: 'aaa005', callsign: 'DEP123', reg: 'EC-DEP', type: 'B738', first_seen_ms: START - 4 * MIN, takeoff_ms: START - 3 * MIN, status: 'airborne', landed_ms: null, landing_observed: false, last_seen_ms: START, origin: place.LEBL, predicted: predicted(place.LEMD, { confidence: 0.9, observations: 21, distance_remaining_km: 471.2, eta_ms: START + 52 * MIN }) });
 // Expected at Barcelona only because VRS publishes that route for its flight number: no confidence, and too slow a report for a time.
@@ -168,8 +174,12 @@ function flightRoutes(url) {
     };
   }
   if ((m = path.match(/^\/v1\/aircraft\/([0-9a-f]{6})\/flights$/))) {
+    // The first page of the one aircraft with more says where the next begins, and before_ms brings it.
+    if (m[1] === '344099' && url.searchParams.get('before_ms') === String(LEGS[3].first_seen_ms)) {
+      return { icao: m[1], now_ms: now, count: 2, next_before_ms: null, flights: OLDER, archive: { ...ARCHIVE, count: 2 } };
+    }
     const flights = m[1] === '344099' ? LEGS : m[1] === '3420cc' ? [IBE] : [];
-    return { icao: m[1], now_ms: now, count: flights.length, flights };
+    return { icao: m[1], now_ms: now, count: flights.length, next_before_ms: m[1] === '344099' ? LEGS[3].first_seen_ms : null, flights };
   }
   if ((m = path.match(/^\/v1\/flights\/([0-9a-f]{6}-\d+)$/))) return legBody(m[1]);
   if ((m = path.match(/^\/v1\/callsign\/([A-Z0-9]+)\/flights$/))) {
@@ -696,6 +706,19 @@ try {
   // The row that says a prediction wraps, so its confidence is not cut off; the others stay one line.
   must((await desk.locator('#p-legs button.wrap').count()) === 1 && (await desk.locator('#p-legs button.wrap').textContent()).includes('86%'), 'the row with a prediction does not wrap');
   await shot(desk, 'aircraft-flights');
+  // Earlier flights: the page before these joins the list, its archive flights marked, with the licence notice.
+  must((await desk.isVisible('#p-legs-earlier')) && !(await desk.isVisible('#p-legs-archive')), 'a list with a page before it offers no earlier flights, or shows the archive notice with no archive flight');
+  await desk.click('#p-legs-earlier');
+  await desk.waitForFunction(() => document.querySelectorAll('#p-legs button').length === 6, null, { timeout: 10_000 });
+  has((await desk.textContent('#p-legs')) || '', ['MAD → —', 'contact lost', 'BCN → FCO', 'VLG2204 · adsb.lol archive', 'FCO → BCN', 'VLG2203 · adsb.lol archive'], 'earlier flights');
+  has((await desk.textContent('#p-legs-archive')) || '', ['were not heard by Skytrace', 'Open Database License (ODbL)', 'Database', 'ODbL-1.0'], 'archive notice');
+  must(!(await desk.isVisible('#p-legs-more')), 'the last page still offers earlier flights');
+  // The mark of an archive flight is the end of its row, so the row wraps and the mark is never cut off.
+  must((await desk.locator('#p-legs button.wrap').count()) === 3, 'an archive flight\'s row does not wrap');
+  const pages = calls.filter((c) => /before_ms=/.test(c.path)).length;
+  must(pages === 1, `earlier flights asked ${pages} times`);
+  await shot(desk, 'aircraft-earlier-flights');
+  ok('Show earlier flights adds the page before, marks its archive flights and shows the notice');
   const legId = LEGS[2].id;
   await desk.click(`#p-legs button[data-leg="${legId}"]`);
   await desk.waitForSelector('#g-body:not([hidden])', { timeout: 10_000 });
