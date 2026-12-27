@@ -560,7 +560,7 @@ mod tests {
     }
 
     /// Runs whole ticks against a fixed traffic map. Each feed answers a call with the
-    /// aircraft it hears inside the circle, each 1 s old, and the calls are 1.1 s apart.
+    /// aircraft it hears inside the circle, each 1 s old, and a call takes 1.1 s.
     struct Sim {
         tracker: Tracker,
         cfg: Config,
@@ -816,7 +816,7 @@ mod tests {
         };
         let counts = per_tick(&busy, busy_from);
         assert_eq!(counts, per_tick(&idle, idle_from));
-        assert!(counts.iter().all(|c| c[SourceId::AdsbFi.index()] == 44 && c[SourceId::FlyItaly.index()] == 5));
+        assert!(counts.iter().all(|c| c[SourceId::AdsbFi.index()] == 40 && c[SourceId::FlyItaly.index()] == 5));
         for source in SourceId::ALL {
             let starts: Vec<i64> = busy.calls.iter().filter(|(_, c)| c.source == source).map(|(t, _)| *t).collect();
             assert!(starts.windows(2).all(|w| w[1] - w[0] >= feeds::spec(source).gap_ms), "{source:?}");
@@ -886,8 +886,8 @@ mod tests {
         let mut hits = Vec::new();
         for tick in 0..3 {
             aim.start_tick();
-            for k in 0..44 {
-                let now = T0 + tick * MIN + k * 1_100;
+            for k in 0..40 {
+                let now = T0 + tick * MIN + k * 1_250;
                 // The app asks every 10 s, and stops after the second tick.
                 if tick < 2 && k % 9 == 0 {
                     watch(&mut aim, PACIFIC, now);
@@ -899,8 +899,8 @@ mod tests {
         }
         // The first call of a tick explores. Then every other call may serve the view, and
         // does once its last call is more than 10 s old. The view ends 30 s after the last
-        // request, at 99.6 s.
-        let want = [(0, 1), (0, 11), (0, 21), (0, 31), (0, 41), (1, 1), (1, 11), (1, 21), (1, 31), (1, 41), (2, 1)];
+        // request, at 105 s.
+        let want = [(0, 1), (0, 11), (0, 21), (0, 31), (1, 1), (1, 11), (1, 21), (1, 31), (2, 1), (2, 11)];
         assert_eq!(hits, want);
     }
 
@@ -1120,7 +1120,7 @@ mod tests {
         let mut sim = Sim::new(planes, OPENSKY_ONCE);
         sim.tick();
         let count = |source| sim.calls.iter().filter(|(_, c)| c.source == source).count();
-        assert_eq!((count(SourceId::OpenSky), count(SourceId::AdsbFi), count(SourceId::AdsbLol)), (1, 44, 1));
+        assert_eq!((count(SourceId::OpenSky), count(SourceId::AdsbFi), count(SourceId::AdsbLol)), (1, 40, 1));
     }
 
     #[test]
