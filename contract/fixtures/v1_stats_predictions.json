@@ -1,0 +1,719 @@
+{
+  "now_ms": 1800184800000,
+  "retain_ms": 7776000000,
+  "half_hour_ms": [
+    1800000,
+    3600000
+  ],
+  "today": {
+    "from_ms": 1800144000000,
+    "unpredicted": 0,
+    "first": {
+      "flights": 0,
+      "right": 0,
+      "share": null,
+      "eta": {
+        "flights": 0,
+        "within_5_min": 0,
+        "within_10_min": 0,
+        "within_20_min": 0,
+        "within_10_min_share": null,
+        "mean_abs_error_s": null,
+        "mean_error_s": null
+      }
+    },
+    "half_hour": {
+      "flights": 0,
+      "right": 0,
+      "share": null,
+      "eta": {
+        "flights": 0,
+        "within_5_min": 0,
+        "within_10_min": 0,
+        "within_20_min": 0,
+        "within_10_min_share": null,
+        "mean_abs_error_s": null,
+        "mean_error_s": null
+      }
+    },
+    "sources": [
+      {
+        "source": "learned",
+        "half_hour": {
+          "flights": 0,
+          "right": 0,
+          "share": null,
+          "eta": {
+            "flights": 0,
+            "within_5_min": 0,
+            "within_10_min": 0,
+            "within_20_min": 0,
+            "within_10_min_share": null,
+            "mean_abs_error_s": null,
+            "mean_error_s": null
+          }
+        },
+        "first": {
+          "flights": 0,
+          "right": 0,
+          "share": null,
+          "eta": {
+            "flights": 0,
+            "within_5_min": 0,
+            "within_10_min": 0,
+            "within_20_min": 0,
+            "within_10_min_share": null,
+            "mean_abs_error_s": null,
+            "mean_error_s": null
+          }
+        },
+        "buckets": []
+      },
+      {
+        "source": "standing",
+        "half_hour": {
+          "flights": 0,
+          "right": 0,
+          "share": null,
+          "eta": {
+            "flights": 0,
+            "within_5_min": 0,
+            "within_10_min": 0,
+            "within_20_min": 0,
+            "within_10_min_share": null,
+            "mean_abs_error_s": null,
+            "mean_error_s": null
+          }
+        },
+        "first": {
+          "flights": 0,
+          "right": 0,
+          "share": null,
+          "eta": {
+            "flights": 0,
+            "within_5_min": 0,
+            "within_10_min": 0,
+            "within_20_min": 0,
+            "within_10_min_share": null,
+            "mean_abs_error_s": null,
+            "mean_error_s": null
+          }
+        },
+        "buckets": []
+      }
+    ]
+  },
+  "week": {
+    "from_ms": 1799625600000,
+    "unpredicted": 0,
+    "first": {
+      "flights": 2,
+      "right": 2,
+      "share": 1.0,
+      "eta": {
+        "flights": 2,
+        "within_5_min": 0,
+        "within_10_min": 0,
+        "within_20_min": 2,
+        "within_10_min_share": 0.0,
+        "mean_abs_error_s": 870,
+        "mean_error_s": -870
+      }
+    },
+    "half_hour": {
+      "flights": 2,
+      "right": 2,
+      "share": 1.0,
+      "eta": {
+        "flights": 2,
+        "within_5_min": 0,
+        "within_10_min": 0,
+        "within_20_min": 2,
+        "within_10_min_share": 0.0,
+        "mean_abs_error_s": 720,
+        "mean_error_s": 720
+      }
+    },
+    "sources": [
+      {
+        "source": "learned",
+        "half_hour": {
+          "flights": 0,
+          "right": 0,
+          "share": null,
+          "eta": {
+            "flights": 0,
+            "within_5_min": 0,
+            "within_10_min": 0,
+            "within_20_min": 0,
+            "within_10_min_share": null,
+            "mean_abs_error_s": null,
+            "mean_error_s": null
+          }
+        },
+        "first": {
+          "flights": 0,
+          "right": 0,
+          "share": null,
+          "eta": {
+            "flights": 0,
+            "within_5_min": 0,
+            "within_10_min": 0,
+            "within_20_min": 0,
+            "within_10_min_share": null,
+            "mean_abs_error_s": null,
+            "mean_error_s": null
+          }
+        },
+        "buckets": []
+      },
+      {
+        "source": "standing",
+        "half_hour": {
+          "flights": 2,
+          "right": 2,
+          "share": 1.0,
+          "eta": {
+            "flights": 2,
+            "within_5_min": 0,
+            "within_10_min": 0,
+            "within_20_min": 2,
+            "within_10_min_share": 0.0,
+            "mean_abs_error_s": 720,
+            "mean_error_s": 720
+          }
+        },
+        "first": {
+          "flights": 2,
+          "right": 2,
+          "share": 1.0,
+          "eta": {
+            "flights": 2,
+            "within_5_min": 0,
+            "within_10_min": 0,
+            "within_20_min": 2,
+            "within_10_min_share": 0.0,
+            "mean_abs_error_s": 870,
+            "mean_error_s": -870
+          }
+        },
+        "buckets": [
+          {
+            "bucket": "unseen",
+            "first": {
+              "flights": 1,
+              "right": 1,
+              "share": 1.0,
+              "eta": {
+                "flights": 1,
+                "within_5_min": 0,
+                "within_10_min": 0,
+                "within_20_min": 1,
+                "within_10_min_share": 0.0,
+                "mean_abs_error_s": 720,
+                "mean_error_s": -720
+              }
+            },
+            "half_hour": {
+              "flights": 1,
+              "right": 1,
+              "share": 1.0,
+              "eta": {
+                "flights": 1,
+                "within_5_min": 0,
+                "within_10_min": 0,
+                "within_20_min": 1,
+                "within_10_min_share": 0.0,
+                "mean_abs_error_s": 720,
+                "mean_error_s": 720
+              }
+            }
+          },
+          {
+            "bucket": "seen",
+            "first": {
+              "flights": 1,
+              "right": 1,
+              "share": 1.0,
+              "eta": {
+                "flights": 1,
+                "within_5_min": 0,
+                "within_10_min": 0,
+                "within_20_min": 1,
+                "within_10_min_share": 0.0,
+                "mean_abs_error_s": 1020,
+                "mean_error_s": -1020
+              }
+            },
+            "half_hour": {
+              "flights": 1,
+              "right": 1,
+              "share": 1.0,
+              "eta": {
+                "flights": 1,
+                "within_5_min": 0,
+                "within_10_min": 0,
+                "within_20_min": 1,
+                "within_10_min_share": 0.0,
+                "mean_abs_error_s": 720,
+                "mean_error_s": 720
+              }
+            }
+          }
+        ]
+      }
+    ]
+  },
+  "all": {
+    "from_ms": 1799971200000,
+    "unpredicted": 0,
+    "first": {
+      "flights": 2,
+      "right": 2,
+      "share": 1.0,
+      "eta": {
+        "flights": 2,
+        "within_5_min": 0,
+        "within_10_min": 0,
+        "within_20_min": 2,
+        "within_10_min_share": 0.0,
+        "mean_abs_error_s": 870,
+        "mean_error_s": -870
+      }
+    },
+    "half_hour": {
+      "flights": 2,
+      "right": 2,
+      "share": 1.0,
+      "eta": {
+        "flights": 2,
+        "within_5_min": 0,
+        "within_10_min": 0,
+        "within_20_min": 2,
+        "within_10_min_share": 0.0,
+        "mean_abs_error_s": 720,
+        "mean_error_s": 720
+      }
+    },
+    "sources": [
+      {
+        "source": "learned",
+        "half_hour": {
+          "flights": 0,
+          "right": 0,
+          "share": null,
+          "eta": {
+            "flights": 0,
+            "within_5_min": 0,
+            "within_10_min": 0,
+            "within_20_min": 0,
+            "within_10_min_share": null,
+            "mean_abs_error_s": null,
+            "mean_error_s": null
+          }
+        },
+        "first": {
+          "flights": 0,
+          "right": 0,
+          "share": null,
+          "eta": {
+            "flights": 0,
+            "within_5_min": 0,
+            "within_10_min": 0,
+            "within_20_min": 0,
+            "within_10_min_share": null,
+            "mean_abs_error_s": null,
+            "mean_error_s": null
+          }
+        },
+        "buckets": []
+      },
+      {
+        "source": "standing",
+        "half_hour": {
+          "flights": 2,
+          "right": 2,
+          "share": 1.0,
+          "eta": {
+            "flights": 2,
+            "within_5_min": 0,
+            "within_10_min": 0,
+            "within_20_min": 2,
+            "within_10_min_share": 0.0,
+            "mean_abs_error_s": 720,
+            "mean_error_s": 720
+          }
+        },
+        "first": {
+          "flights": 2,
+          "right": 2,
+          "share": 1.0,
+          "eta": {
+            "flights": 2,
+            "within_5_min": 0,
+            "within_10_min": 0,
+            "within_20_min": 2,
+            "within_10_min_share": 0.0,
+            "mean_abs_error_s": 870,
+            "mean_error_s": -870
+          }
+        },
+        "buckets": [
+          {
+            "bucket": "unseen",
+            "first": {
+              "flights": 1,
+              "right": 1,
+              "share": 1.0,
+              "eta": {
+                "flights": 1,
+                "within_5_min": 0,
+                "within_10_min": 0,
+                "within_20_min": 1,
+                "within_10_min_share": 0.0,
+                "mean_abs_error_s": 720,
+                "mean_error_s": -720
+              }
+            },
+            "half_hour": {
+              "flights": 1,
+              "right": 1,
+              "share": 1.0,
+              "eta": {
+                "flights": 1,
+                "within_5_min": 0,
+                "within_10_min": 0,
+                "within_20_min": 1,
+                "within_10_min_share": 0.0,
+                "mean_abs_error_s": 720,
+                "mean_error_s": 720
+              }
+            }
+          },
+          {
+            "bucket": "seen",
+            "first": {
+              "flights": 1,
+              "right": 1,
+              "share": 1.0,
+              "eta": {
+                "flights": 1,
+                "within_5_min": 0,
+                "within_10_min": 0,
+                "within_20_min": 1,
+                "within_10_min_share": 0.0,
+                "mean_abs_error_s": 1020,
+                "mean_error_s": -1020
+              }
+            },
+            "half_hour": {
+              "flights": 1,
+              "right": 1,
+              "share": 1.0,
+              "eta": {
+                "flights": 1,
+                "within_5_min": 0,
+                "within_10_min": 0,
+                "within_20_min": 1,
+                "within_10_min_share": 0.0,
+                "mean_abs_error_s": 720,
+                "mean_error_s": 720
+              }
+            }
+          }
+        ]
+      }
+    ]
+  },
+  "days": [
+    {
+      "day_ms": 1800144000000,
+      "sources": [
+        {
+          "source": "learned",
+          "half_hour": {
+            "flights": 0,
+            "right": 0,
+            "share": null,
+            "eta": {
+              "flights": 0,
+              "within_5_min": 0,
+              "within_10_min": 0,
+              "within_20_min": 0,
+              "within_10_min_share": null,
+              "mean_abs_error_s": null,
+              "mean_error_s": null
+            }
+          },
+          "first": {
+            "flights": 0,
+            "right": 0,
+            "share": null,
+            "eta": {
+              "flights": 0,
+              "within_5_min": 0,
+              "within_10_min": 0,
+              "within_20_min": 0,
+              "within_10_min_share": null,
+              "mean_abs_error_s": null,
+              "mean_error_s": null
+            }
+          }
+        },
+        {
+          "source": "standing",
+          "half_hour": {
+            "flights": 0,
+            "right": 0,
+            "share": null,
+            "eta": {
+              "flights": 0,
+              "within_5_min": 0,
+              "within_10_min": 0,
+              "within_20_min": 0,
+              "within_10_min_share": null,
+              "mean_abs_error_s": null,
+              "mean_error_s": null
+            }
+          },
+          "first": {
+            "flights": 0,
+            "right": 0,
+            "share": null,
+            "eta": {
+              "flights": 0,
+              "within_5_min": 0,
+              "within_10_min": 0,
+              "within_20_min": 0,
+              "within_10_min_share": null,
+              "mean_abs_error_s": null,
+              "mean_error_s": null
+            }
+          }
+        }
+      ],
+      "unpredicted": 0,
+      "first": {
+        "flights": 0,
+        "right": 0,
+        "share": null,
+        "eta": {
+          "flights": 0,
+          "within_5_min": 0,
+          "within_10_min": 0,
+          "within_20_min": 0,
+          "within_10_min_share": null,
+          "mean_abs_error_s": null,
+          "mean_error_s": null
+        }
+      },
+      "half_hour": {
+        "flights": 0,
+        "right": 0,
+        "share": null,
+        "eta": {
+          "flights": 0,
+          "within_5_min": 0,
+          "within_10_min": 0,
+          "within_20_min": 0,
+          "within_10_min_share": null,
+          "mean_abs_error_s": null,
+          "mean_error_s": null
+        }
+      }
+    },
+    {
+      "day_ms": 1800057600000,
+      "sources": [
+        {
+          "source": "learned",
+          "half_hour": {
+            "flights": 0,
+            "right": 0,
+            "share": null,
+            "eta": {
+              "flights": 0,
+              "within_5_min": 0,
+              "within_10_min": 0,
+              "within_20_min": 0,
+              "within_10_min_share": null,
+              "mean_abs_error_s": null,
+              "mean_error_s": null
+            }
+          },
+          "first": {
+            "flights": 0,
+            "right": 0,
+            "share": null,
+            "eta": {
+              "flights": 0,
+              "within_5_min": 0,
+              "within_10_min": 0,
+              "within_20_min": 0,
+              "within_10_min_share": null,
+              "mean_abs_error_s": null,
+              "mean_error_s": null
+            }
+          }
+        },
+        {
+          "source": "standing",
+          "half_hour": {
+            "flights": 1,
+            "right": 1,
+            "share": 1.0,
+            "eta": {
+              "flights": 1,
+              "within_5_min": 0,
+              "within_10_min": 0,
+              "within_20_min": 1,
+              "within_10_min_share": 0.0,
+              "mean_abs_error_s": 720,
+              "mean_error_s": 720
+            }
+          },
+          "first": {
+            "flights": 1,
+            "right": 1,
+            "share": 1.0,
+            "eta": {
+              "flights": 1,
+              "within_5_min": 0,
+              "within_10_min": 0,
+              "within_20_min": 1,
+              "within_10_min_share": 0.0,
+              "mean_abs_error_s": 1020,
+              "mean_error_s": -1020
+            }
+          }
+        }
+      ],
+      "unpredicted": 0,
+      "first": {
+        "flights": 1,
+        "right": 1,
+        "share": 1.0,
+        "eta": {
+          "flights": 1,
+          "within_5_min": 0,
+          "within_10_min": 0,
+          "within_20_min": 1,
+          "within_10_min_share": 0.0,
+          "mean_abs_error_s": 1020,
+          "mean_error_s": -1020
+        }
+      },
+      "half_hour": {
+        "flights": 1,
+        "right": 1,
+        "share": 1.0,
+        "eta": {
+          "flights": 1,
+          "within_5_min": 0,
+          "within_10_min": 0,
+          "within_20_min": 1,
+          "within_10_min_share": 0.0,
+          "mean_abs_error_s": 720,
+          "mean_error_s": 720
+        }
+      }
+    },
+    {
+      "day_ms": 1799971200000,
+      "sources": [
+        {
+          "source": "learned",
+          "half_hour": {
+            "flights": 0,
+            "right": 0,
+            "share": null,
+            "eta": {
+              "flights": 0,
+              "within_5_min": 0,
+              "within_10_min": 0,
+              "within_20_min": 0,
+              "within_10_min_share": null,
+              "mean_abs_error_s": null,
+              "mean_error_s": null
+            }
+          },
+          "first": {
+            "flights": 0,
+            "right": 0,
+            "share": null,
+            "eta": {
+              "flights": 0,
+              "within_5_min": 0,
+              "within_10_min": 0,
+              "within_20_min": 0,
+              "within_10_min_share": null,
+              "mean_abs_error_s": null,
+              "mean_error_s": null
+            }
+          }
+        },
+        {
+          "source": "standing",
+          "half_hour": {
+            "flights": 1,
+            "right": 1,
+            "share": 1.0,
+            "eta": {
+              "flights": 1,
+              "within_5_min": 0,
+              "within_10_min": 0,
+              "within_20_min": 1,
+              "within_10_min_share": 0.0,
+              "mean_abs_error_s": 720,
+              "mean_error_s": 720
+            }
+          },
+          "first": {
+            "flights": 1,
+            "right": 1,
+            "share": 1.0,
+            "eta": {
+              "flights": 1,
+              "within_5_min": 0,
+              "within_10_min": 0,
+              "within_20_min": 1,
+              "within_10_min_share": 0.0,
+              "mean_abs_error_s": 720,
+              "mean_error_s": -720
+            }
+          }
+        }
+      ],
+      "unpredicted": 0,
+      "first": {
+        "flights": 1,
+        "right": 1,
+        "share": 1.0,
+        "eta": {
+          "flights": 1,
+          "within_5_min": 0,
+          "within_10_min": 0,
+          "within_20_min": 1,
+          "within_10_min_share": 0.0,
+          "mean_abs_error_s": 720,
+          "mean_error_s": -720
+        }
+      },
+      "half_hour": {
+        "flights": 1,
+        "right": 1,
+        "share": 1.0,
+        "eta": {
+          "flights": 1,
+          "within_5_min": 0,
+          "within_10_min": 0,
+          "within_20_min": 1,
+          "within_10_min_share": 0.0,
+          "mean_abs_error_s": 720,
+          "mean_error_s": 720
+        }
+      }
+    }
+  ],
+  "misses": []
+}

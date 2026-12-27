@@ -21,6 +21,7 @@ use crate::feeds::{
 use crate::flight::{self, FlightRow};
 use crate::model::{Icao, Report, SourceId};
 use crate::routes::{self, RouteRow};
+use crate::score::{self, MissRow, ScoreRow};
 use crate::store::{self, FLIGHT_RETAIN_MS, HOUR_COLUMNS, SEGMENT_RETAIN_MS, STAY_COLUMNS, STAY_RETAIN_MS};
 use crate::tracker::{self, FeedLastRow, FeedMark, SourceHourRow, StandRow, StayRow, Tracker, Write};
 use crate::web;
@@ -31,6 +32,9 @@ use crate::web;
 static ALLOCATOR: crate::mem::Counting = crate::mem::Counting;
 
 const DAY_MS: i64 = 24 * 3_600_000;
+/// What a start put back: open stays, source hours, the columns added to each table, legs,
+/// legs landed where their aircraft parked, routes and prediction tallies.
+type Restored = (usize, usize, [usize; 2], usize, usize, usize, usize);
 /// No call starts later than this into a tick. A call may take `FETCH_TIMEOUT_MS` more.
 const TICK_BUDGET_MS: i64 = 53_000;
 /// Before a tick takes in a feed's fixes it stores that the feed may give fixes for this
@@ -213,7 +217,7 @@ impl DurableObject for Hub {
         let mut tracker = Tracker::new();
         #[cfg(feature = "replay")]
         replay::load_clock(&sql, &env);
-        let restored = (|| -> Result<(usize, usize, [usize; 2], usize, usize, usize)> {
+        let restored = (|| -> Result<Restored> {
             let added = migrate(&sql)?;
             let now = now_ms();
             // Each table's rows are dropped before the next is read, so a start never holds two.
@@ -264,6 +268,13 @@ impl DurableObject for Hub {
                 }
             }
             tracker.flights.routes.restored();
+            // How the predictions turned out, by day, and the latest misses.
+            let scores: Vec<ScoreRow> =
+                sql.exec(store::RESTORE_SCORES, vec![(now - score::RETAIN_MS).into()])?.to_array()?;
+            let misses: Vec<MissRow> =
+                sql.exec(store::RESTORE_MISSES, vec![(score::MISSES_MAX as i64).into()])?.to_array()?;
+            let score_count = scores.len();
+            tracker.flights.accuracy.restore(&scores, misses, now);
             // Both read the whole `flights` table once: the legs in the air or ended in the
             // last 12 hours go back in memory, and today's legs are counted.
             let flights: Vec<FlightRow> =
@@ -278,10 +289,10 @@ impl DurableObject for Hub {
                 sql.exec(store::FIRST_STANDS, vec![(now - flight::RECENT_MS).into()])?.to_array()?;
             let landed = tracker.land_parked(&stands);
             apply(&sql, &landed)?;
-            Ok((counts.0, counts.1, counts.2, counts.3, landed.len(), tracker.flights.routes.len()))
+            Ok((counts.0, counts.1, counts.2, counts.3, landed.len(), tracker.flights.routes.len(), score_count))
         })();
         match restored {
-            Ok((stays, hours, added, flights, landed, routes)) => {
+            Ok((stays, hours, added, flights, landed, routes, scores)) => {
                 let log = json!({
                     "restored_open_stays": stays,
                     "restored_source_hours": hours,
@@ -290,6 +301,7 @@ impl DurableObject for Hub {
                     "restored_flights": flights,
                     "flights_landed_parked": landed,
                     "restored_routes": routes,
+                    "restored_prediction_scores": scores,
                     "routes_full": routes >= routes::MAX_ROUTES,
                     "withheld_to_ms": tracker.withheld_to_ms(),
                 });
@@ -430,6 +442,7 @@ impl DurableObject for Hub {
                 respond(200, &api::airport_routes(&self.tracker.borrow(), airport, limit, now))
             }
             Route::Stats => respond(200, &api::stats(&self.tracker.borrow(), now)),
+            Route::PredictionStats => respond(200, &api::prediction_stats(&self.tracker.borrow(), now)),
         }
     }
 }
@@ -648,7 +661,12 @@ impl Hub {
         let stays = sql.exec(store::PURGE_STAYS, vec![(now - STAY_RETAIN_MS).into()])?.rows_written();
         let flights = sql.exec(store::PURGE_FLIGHTS, vec![(now - FLIGHT_RETAIN_MS).into()])?.rows_written();
         let learned = sql.exec(store::PURGE_ROUTES, vec![(now - routes::EXPIRE_MS).into()])?.rows_written();
-        self.tracker.borrow_mut().flights.routes.expire(now);
+        let mut tracker = self.tracker.borrow_mut();
+        tracker.flights.routes.expire(now);
+        // The tallies older than they are kept, and the misses that are no longer the latest.
+        let (day_ms, landed_ms) = tracker.flights.accuracy.expire(now);
+        sql.exec(store::PURGE_SCORES, vec![day_ms.into()])?;
+        sql.exec(store::PURGE_MISSES, vec![landed_ms.into()])?;
         Ok(Some((segments, stays, flights, learned)))
     }
 
@@ -829,6 +847,40 @@ fn apply(sql: &SqlStorage, writes: &[Write]) -> Result<usize> {
             Write::UpsertFeedLast { source, mark } => sql.exec(
                 store::UPSERT_FEED_LAST,
                 vec![source.name().into(), mark.last_ms.into(), mark.hour_ms.into(), mark.fixes.into()],
+            )?,
+            Write::UpsertScore { row: r } => sql.exec(
+                store::UPSERT_SCORE,
+                vec![
+                    r.day_ms.into(),
+                    r.source.as_str().into(),
+                    r.bucket.into(),
+                    r.checkpoint.as_str().into(),
+                    r.n.into(),
+                    r.ok.into(),
+                    r.eta_n.into(),
+                    r.eta_5.into(),
+                    r.eta_10.into(),
+                    r.eta_20.into(),
+                    r.eta_abs_s.into(),
+                    r.eta_bias_s.into(),
+                ],
+            )?,
+            Write::InsertMiss { row: r } => sql.exec(
+                store::INSERT_MISS,
+                vec![
+                    r.landed_ms.into(),
+                    r.icao.into(),
+                    r.checkpoint.as_str().into(),
+                    r.started_ms.into(),
+                    r.callsign.clone().into(),
+                    r.origin.clone().into(),
+                    r.predicted.as_str().into(),
+                    r.actual.clone().into(),
+                    r.source.as_str().into(),
+                    r.bucket.into(),
+                    r.at_ms.into(),
+                    r.eta_error_s.into(),
+                ],
             )?,
             Write::UpsertSourceHour {
                 hour_ms,

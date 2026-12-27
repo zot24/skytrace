@@ -12,6 +12,7 @@ use crate::fuse::{self, Decision, fuse};
 use crate::model::{self, Bbox, Class, Fix, Icao, Latest, Report, SourceId, Telemetry, Text};
 use crate::motion::{self, Motion, StayEvent};
 use crate::routes::RouteRow;
+use crate::score::{MissRow, ScoreRow};
 use crate::search::Names;
 use crate::track::{Point, Segment};
 
@@ -102,6 +103,14 @@ pub enum Write {
     UpsertFeedLast {
         source: SourceId,
         mark: FeedMark,
+    },
+    /// One day's tally of how the predictions turned out, as it is now. See `score`.
+    UpsertScore {
+        row: Box<ScoreRow>,
+    },
+    /// A prediction that was wrong, kept to look at.
+    InsertMiss {
+        row: Box<MissRow>,
     },
 }
 

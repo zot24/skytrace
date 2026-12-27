@@ -14,7 +14,7 @@ pub const FLIGHT_RETAIN_MS: i64 = SEGMENT_RETAIN_MS;
 
 /// Creates the tables of a new database. An existing table keeps the columns it was made
 /// with, and `migrations` adds the rest.
-pub const SCHEMA: [&str; 7] = [
+pub const SCHEMA: [&str; 9] = [
     "CREATE TABLE IF NOT EXISTS stays (
         icao INTEGER NOT NULL, started_ms INTEGER NOT NULL, lat REAL NOT NULL, lon REAL NOT NULL,
         ground INTEGER NOT NULL, last_seen_ms INTEGER NOT NULL, ended_ms INTEGER, callsign TEXT,
@@ -53,6 +53,21 @@ pub const SCHEMA: [&str; 7] = [
     "CREATE TABLE IF NOT EXISTS feed_last (
         source TEXT NOT NULL PRIMARY KEY, last_ms INTEGER NOT NULL, hour_ms INTEGER NOT NULL,
         fixes INTEGER NOT NULL) WITHOUT ROWID",
+    // How the predictions of the legs heard to land turned out: one row per UTC day, source,
+    // confidence bucket and checkpoint, some 20 a day. See `score`. Code from before it never
+    // reads or writes it, so a rollback needs nothing and the counts wait for the next upgrade.
+    "CREATE TABLE IF NOT EXISTS prediction_scores (
+        day_ms INTEGER NOT NULL, source TEXT NOT NULL, bucket INTEGER NOT NULL, checkpoint TEXT NOT NULL,
+        n INTEGER NOT NULL, ok INTEGER NOT NULL, eta_n INTEGER NOT NULL, eta_5 INTEGER NOT NULL,
+        eta_10 INTEGER NOT NULL, eta_20 INTEGER NOT NULL, eta_abs_s INTEGER NOT NULL, eta_bias_s INTEGER NOT NULL,
+        PRIMARY KEY (day_ms, source, bucket, checkpoint)) WITHOUT ROWID",
+    // The latest predictions that were wrong, to look at: `score::MISSES_MAX` of them, and
+    // those of the day until the daily purge.
+    "CREATE TABLE IF NOT EXISTS prediction_misses (
+        landed_ms INTEGER NOT NULL, icao INTEGER NOT NULL, checkpoint TEXT NOT NULL, started_ms INTEGER NOT NULL,
+        callsign TEXT, origin TEXT, predicted TEXT NOT NULL, actual TEXT, source TEXT NOT NULL,
+        bucket INTEGER NOT NULL, at_ms INTEGER NOT NULL, eta_error_s INTEGER,
+        PRIMARY KEY (landed_ms, icao, checkpoint)) WITHOUT ROWID",
 ];
 
 /// A table that gained columns after its first schema.
@@ -248,6 +263,39 @@ pub const UPSERT_FEED_LAST: &str = "INSERT INTO feed_last (source, last_ms, hour
     ON CONFLICT (source) DO UPDATE SET last_ms = excluded.last_ms, hour_ms = excluded.hour_ms, \
     fixes = excluded.fixes";
 
+pub const SCORE_COLUMNS: &str =
+    "day_ms, source, bucket, checkpoint, n, ok, eta_n, eta_5, eta_10, eta_20, eta_abs_s, eta_bias_s";
+
+/// Writes a day's tally as memory holds it. Binds `SCORE_COLUMNS` in order.
+pub const UPSERT_SCORE: &str = "INSERT INTO prediction_scores \
+    (day_ms, source, bucket, checkpoint, n, ok, eta_n, eta_5, eta_10, eta_20, eta_abs_s, eta_bias_s) \
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (day_ms, source, bucket, checkpoint) DO UPDATE SET \
+    n = excluded.n, ok = excluded.ok, eta_n = excluded.eta_n, eta_5 = excluded.eta_5, \
+    eta_10 = excluded.eta_10, eta_20 = excluded.eta_20, eta_abs_s = excluded.eta_abs_s, \
+    eta_bias_s = excluded.eta_bias_s";
+
+/// The tallies to put back in memory at a start. Binds the first day wanted.
+pub const RESTORE_SCORES: &str = "SELECT day_ms, source, bucket, checkpoint, n, ok, eta_n, eta_5, eta_10, eta_20, \
+    eta_abs_s, eta_bias_s FROM prediction_scores WHERE day_ms >= ? ORDER BY day_ms";
+
+/// Binds the day before which a tally is old: now less `score::RETAIN_MS`.
+pub const PURGE_SCORES: &str = "DELETE FROM prediction_scores WHERE day_ms < ?";
+
+pub const MISS_COLUMNS: &str =
+    "landed_ms, icao, checkpoint, started_ms, callsign, origin, predicted, actual, source, bucket, at_ms, eta_error_s";
+
+/// Binds `MISS_COLUMNS` in order. A miss is written once and never changes.
+pub const INSERT_MISS: &str = "INSERT INTO prediction_misses \
+    (landed_ms, icao, checkpoint, started_ms, callsign, origin, predicted, actual, source, bucket, at_ms, \
+    eta_error_s) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (landed_ms, icao, checkpoint) DO NOTHING";
+
+/// The latest misses, newest first. Binds how many: `score::MISSES_MAX`.
+pub const RESTORE_MISSES: &str = "SELECT landed_ms, icao, checkpoint, started_ms, callsign, origin, predicted, actual, \
+    source, bucket, at_ms, eta_error_s FROM prediction_misses ORDER BY landed_ms DESC, icao DESC LIMIT ?";
+
+/// Binds the landing before which a miss is no longer among those kept.
+pub const PURGE_MISSES: &str = "DELETE FROM prediction_misses WHERE landed_ms < ?";
+
 /// Binds the time before which a segment's end makes it old: now less `SEGMENT_RETAIN_MS`.
 pub const PURGE_SEGMENTS: &str = "DELETE FROM segments WHERE ended_ms < ?";
 /// Binds the time before which a stay's end makes it old: now less `STAY_RETAIN_MS`. An
@@ -266,6 +314,7 @@ pub mod testing {
     use crate::flight::FlightRow;
     use crate::model::SourceId;
     use crate::routes::RouteRow;
+    use crate::score::{MissRow, ScoreRow};
     use crate::tracker::{FeedLastRow, FeedMark, SourceHourRow, StandRow, Write};
 
     pub fn open() -> Connection {
@@ -393,9 +442,93 @@ pub mod testing {
                     )
                     .unwrap();
                 }
+                Write::UpsertScore { row: r } => {
+                    db.execute(
+                        UPSERT_SCORE,
+                        params![
+                            r.day_ms,
+                            r.source,
+                            r.bucket,
+                            r.checkpoint,
+                            r.n,
+                            r.ok,
+                            r.eta_n,
+                            r.eta_5,
+                            r.eta_10,
+                            r.eta_20,
+                            r.eta_abs_s,
+                            r.eta_bias_s
+                        ],
+                    )
+                    .unwrap();
+                }
+                Write::InsertMiss { row: r } => {
+                    db.execute(
+                        INSERT_MISS,
+                        params![
+                            r.landed_ms,
+                            r.icao,
+                            r.checkpoint,
+                            r.started_ms,
+                            r.callsign,
+                            r.origin,
+                            r.predicted,
+                            r.actual,
+                            r.source,
+                            r.bucket,
+                            r.at_ms,
+                            r.eta_error_s
+                        ],
+                    )
+                    .unwrap();
+                }
                 _ => {}
             }
         }
+    }
+
+    /// The tallies of the days from `since_ms` on, as a start reads them.
+    pub fn scores(db: &Connection, since_ms: i64) -> Vec<ScoreRow> {
+        let mut q = db.prepare(RESTORE_SCORES).unwrap();
+        let row = |r: &Row| {
+            Ok(ScoreRow {
+                day_ms: r.get("day_ms")?,
+                source: r.get("source")?,
+                bucket: r.get("bucket")?,
+                checkpoint: r.get("checkpoint")?,
+                n: r.get("n")?,
+                ok: r.get("ok")?,
+                eta_n: r.get("eta_n")?,
+                eta_5: r.get("eta_5")?,
+                eta_10: r.get("eta_10")?,
+                eta_20: r.get("eta_20")?,
+                eta_abs_s: r.get("eta_abs_s")?,
+                eta_bias_s: r.get("eta_bias_s")?,
+            })
+        };
+        q.query_map([since_ms], row).unwrap().map(Result::unwrap).collect()
+    }
+
+    /// The latest `limit` misses, as a start reads them.
+    pub fn misses(db: &Connection, limit: usize) -> Vec<MissRow> {
+        let mut q = db.prepare(RESTORE_MISSES).unwrap();
+        let row = |r: &Row| {
+            Ok(MissRow {
+                landed_ms: r.get("landed_ms")?,
+                icao: r.get("icao")?,
+                checkpoint: r.get("checkpoint")?,
+                started_ms: r.get("started_ms")?,
+                callsign: r.get("callsign")?,
+                origin: r.get("origin")?,
+                predicted: r.get("predicted")?,
+                actual: r.get("actual")?,
+                source: r.get("source")?,
+                bucket: r.get("bucket")?,
+                at_ms: r.get("at_ms")?,
+                eta_error_s: r.get("eta_error_s")?,
+            })
+        };
+        q.query_map([limit as i64], row).unwrap().map(Result::unwrap).collect()
     }
 
     /// The stored routes flown since `since_ms`, as a start reads them: page by page.

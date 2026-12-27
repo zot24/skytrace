@@ -12,6 +12,7 @@ use crate::fuse;
 use crate::model::{Bbox, Class, EARTH_RADIUS_M, Fix, Icao, SourceId, Squawk, Telemetry, distance_m, great_circle_m};
 use crate::motion::Motion;
 use crate::routes::{self, Callsign};
+use crate::score::{self, Checkpoint, Entry, Scores, Source, Tally};
 use crate::search::{self, Found, Key, Query};
 use crate::standing;
 use crate::track::{self, Point};
@@ -138,6 +139,8 @@ pub enum Route {
         limit: usize,
     },
     Stats,
+    /// How often the predictions were right.
+    PredictionStats,
 }
 
 impl Route {
@@ -227,6 +230,7 @@ pub fn route(method: &str, path: &str, query: &[(String, String)], now_ms: i64) 
         },
         ["v1", "routes", callsign] => Route::CallsignRoutes { callsigns: parse_callsigns(callsign)? },
         ["v1", "stats"] => Route::Stats,
+        ["v1", "stats", "predictions"] => Route::PredictionStats,
         ["v2", "point", lat, lon, radius] => parse_point(lat, lon, radius, parse_vehicles(param("vehicles"))?)?,
         ["v2", "hex", list] => {
             let mut icaos: Vec<Icao> = Vec::new();
@@ -1859,10 +1863,153 @@ pub fn stats(t: &Tracker, now_ms: i64) -> Value {
                 "learned": t.flights.score(Basis::Learned),
                 "standing": t.flights.score(Basis::Standing),
             },
+            "accuracy": accuracy_json(&t.flights.accuracy, week_start(now_ms), |_| true),
         },
         "feeds": feeds,
         "busiest_window_ms": BUSIEST_WINDOW_MS,
         "busiest_airports": busiest,
+    })
+}
+
+/// The days `predictions.accuracy` of `/v1/stats` covers: today and the six before.
+pub const ACCURACY_WINDOW_MS: i64 = 7 * DAY_MS;
+/// How many days `/v1/stats/predictions` lists one by one.
+const ACCURACY_DAYS: i64 = 30;
+
+/// 00:00 UTC six days before today.
+fn week_start(now_ms: i64) -> i64 {
+    now_ms - now_ms.rem_euclid(DAY_MS) - (ACCURACY_WINDOW_MS - DAY_MS)
+}
+
+fn share(part: u32, of: u32) -> Value {
+    if of == 0 { Value::Null } else { json!((f64::from(part) / f64::from(of) * 1000.0).round() / 1000.0) }
+}
+
+/// One tally: how many legs were scored, how many landed where predicted, and how far the
+/// arrival times of those were from the landing.
+fn tally_json(t: &Tally) -> Value {
+    let mean = |sum: f64| if t.eta_n == 0 { Value::Null } else { json!((sum / f64::from(t.eta_n)).round() as i64) };
+    json!({
+        "flights": t.n,
+        "right": t.right,
+        "share": share(t.right, t.n),
+        "eta": {
+            "flights": t.eta_n,
+            "within_5_min": t.eta_5,
+            "within_10_min": t.eta_10,
+            "within_20_min": t.eta_20,
+            "within_10_min_share": share(t.eta_10, t.eta_n),
+            "mean_abs_error_s": mean(t.eta_abs_s as f64),
+            "mean_error_s": mean(t.eta_bias_s as f64),
+        },
+    })
+}
+
+/// The tallies of the days from `from_ms` on that `keep` takes, at each checkpoint, and the
+/// legs that were never predicted.
+fn accuracy_json(scores: &Scores, from_ms: i64, keep: impl Fn(&Entry) -> bool) -> Value {
+    let at = |c: Checkpoint| scores.total(from_ms, |e| e.checkpoint == c && e.source != Source::None && keep(e));
+    json!({
+        "from_ms": from_ms,
+        "unpredicted": scores.total(from_ms, |e| e.source == Source::None && keep(e)).n,
+        "first": tally_json(&at(Checkpoint::First)),
+        "half_hour": tally_json(&at(Checkpoint::HalfHour)),
+    })
+}
+
+/// `accuracy_json` with each source apart, and under it each confidence bucket.
+fn accuracy_by_source(scores: &Scores, from_ms: i64, buckets: bool, keep: impl Fn(&Entry) -> bool) -> Value {
+    let mut body = accuracy_json(scores, from_ms, &keep);
+    let sources: Vec<Value> = [Source::Learned, Source::Standing]
+        .into_iter()
+        .map(|source| {
+            let mut row = accuracy_json(scores, from_ms, |e| e.source == source && keep(e));
+            let o = row.as_object_mut().expect("an object");
+            o.remove("from_ms");
+            o.remove("unpredicted");
+            let mut out = json!({ "source": source.name() });
+            out.as_object_mut().expect("an object").append(o);
+            if buckets {
+                let mut held: Vec<u8> = scores
+                    .entries()
+                    .filter(|e| e.day_ms >= from_ms && e.source == source && keep(e))
+                    .map(|e| e.bucket)
+                    .collect();
+                held.sort_unstable();
+                held.dedup();
+                let rows: Vec<Value> = held
+                    .into_iter()
+                    .map(|b| {
+                        let at = |c: Checkpoint| {
+                            scores
+                                .total(from_ms, |e| e.checkpoint == c && e.source == source && e.bucket == b && keep(e))
+                        };
+                        json!({
+                            "bucket": score::bucket_name(source, b),
+                            "first": tally_json(&at(Checkpoint::First)),
+                            "half_hour": tally_json(&at(Checkpoint::HalfHour)),
+                        })
+                    })
+                    .collect();
+                out["buckets"] = json!(rows);
+            }
+            out
+        })
+        .collect();
+    body["sources"] = json!(sources);
+    body
+}
+
+/// `/v1/stats/predictions`: how the predictions of the legs heard to land turned out, today,
+/// over the last 7 days and over everything kept, by source and confidence bucket, then day
+/// by day, and the latest misses. See `score`.
+pub fn prediction_stats(t: &Tracker, now_ms: i64) -> Value {
+    let scores = &t.flights.accuracy;
+    let today = now_ms - now_ms.rem_euclid(DAY_MS);
+    let first_day = scores.entries().map(|e| e.day_ms).min().unwrap_or(today);
+    let days: Vec<Value> = (0..ACCURACY_DAYS)
+        .map(|back| today - back * DAY_MS)
+        .filter(|day| *day >= first_day)
+        .map(|day| {
+            let mut row = accuracy_by_source(scores, day, false, |e| e.day_ms == day);
+            let o = row.as_object_mut().expect("an object");
+            o.remove("from_ms");
+            let mut out = json!({ "day_ms": day });
+            out.as_object_mut().expect("an object").append(o);
+            out
+        })
+        .collect();
+    let airport = |ident: &Option<String>| ident.as_deref().and_then(airports::find_ident).map(airport_json);
+    let misses: Vec<Value> = scores
+        .misses()
+        .map(|m| {
+            let icao = Icao(u32::try_from(m.icao).unwrap_or(0));
+            let source = [Source::Learned, Source::Standing].into_iter().find(|s| s.name() == m.source);
+            json!({
+                "id": format!("{icao}-{}", m.started_ms),
+                "icao": icao,
+                "callsign": m.callsign,
+                "checkpoint": m.checkpoint,
+                "predicted_ms": m.at_ms,
+                "landed_ms": m.landed_ms,
+                "source": m.source,
+                "bucket": source.map(|s| score::bucket_name(s, u8::try_from(m.bucket).unwrap_or(0))),
+                "origin": airport(&m.origin),
+                "predicted": airport(&Some(m.predicted.clone())),
+                "actual": airport(&m.actual),
+                "eta_error_s": m.eta_error_s,
+            })
+        })
+        .collect();
+    json!({
+        "now_ms": now_ms,
+        "retain_ms": score::RETAIN_MS,
+        "half_hour_ms": [score::BEFORE_MS, score::BEFORE_MAX_MS],
+        "today": accuracy_by_source(scores, today, true, |_| true),
+        "week": accuracy_by_source(scores, week_start(now_ms), true, |_| true),
+        "all": accuracy_by_source(scores, first_day, true, |_| true),
+        "days": days,
+        "misses": misses,
     })
 }
 
@@ -3037,6 +3184,7 @@ mod tests {
         assert_eq!(err("/v1/airports/LEBL/routes", &[("limit", "1001")]).status, 400);
         assert_eq!(err("/v1/airports/XXXX/routes", &[]).status, 404);
         assert_eq!(ok("/v1/stats", &[]), Route::Stats);
+        assert_eq!(ok("/v1/stats/predictions", &[]), Route::PredictionStats);
         assert_eq!(route("POST", "/v1/stats", &[], now).unwrap_err().status, 405);
     }
 
@@ -3628,8 +3776,10 @@ mod tests {
         assert_eq!(at_egll["departures"][0]["predicted"]["destination"]["icao"], "KJFK");
 
         let s = stats(&sim.t, now);
+        let mut predictions = s["predictions"].clone();
+        let accuracy = predictions.as_object_mut().unwrap().remove("accuracy").unwrap();
         assert_eq!(
-            s["predictions"],
+            predictions,
             json!({
                 "routes": 1,
                 "airborne": { "learned": 1, "standing": 0, "none": 0 },
@@ -3640,6 +3790,61 @@ mod tests {
                 },
             })
         );
+        // Both were heard to land in New York, as their first prediction said and as the one
+        // of half an hour before did. The published arrival times came once the climb was over.
+        let keys: Vec<&str> = accuracy.as_object().unwrap().keys().map(String::as_str).collect();
+        assert_eq!(keys, ["from_ms", "unpredicted", "first", "half_hour"]);
+        assert_eq!(
+            (&accuracy["from_ms"], &accuracy["unpredicted"]),
+            (&json!(now - now % DAY_MS - 6 * DAY_MS), &json!(0))
+        );
+        for checkpoint in ["first", "half_hour"] {
+            let t = &accuracy[checkpoint];
+            assert_eq!((&t["flights"], &t["right"], &t["share"]), (&json!(2), &json!(2), &json!(1.0)), "{checkpoint}");
+            assert_eq!(t["eta"]["flights"], 2, "{checkpoint}");
+        }
+        let keys: Vec<&str> = accuracy["first"]["eta"].as_object().unwrap().keys().map(String::as_str).collect();
+        assert_eq!(
+            keys,
+            [
+                "flights",
+                "within_5_min",
+                "within_10_min",
+                "within_20_min",
+                "within_10_min_share",
+                "mean_abs_error_s",
+                "mean_error_s"
+            ]
+        );
+        assert_eq!(accuracy["half_hour"]["eta"]["within_20_min"], 2);
+
+        let body = prediction_stats(&sim.t, now);
+        let keys: Vec<&str> = body.as_object().unwrap().keys().map(String::as_str).collect();
+        assert_eq!(keys, ["now_ms", "retain_ms", "half_hour_ms", "today", "week", "all", "days", "misses"]);
+        assert_eq!(body["today"]["first"]["flights"], 0, "the third flight is in the air");
+        assert_eq!(body["week"]["first"], accuracy["first"]);
+        let week = body["week"]["sources"].as_array().unwrap();
+        assert_eq!(week.iter().map(|s| s["source"].as_str().unwrap()).collect::<Vec<_>>(), ["learned", "standing"]);
+        assert_eq!((&week[0]["first"]["flights"], &week[0]["buckets"]), (&json!(0), &json!([])));
+        // The first flight's route was only published. The second had been flown once.
+        let buckets = week[1]["buckets"].as_array().unwrap();
+        assert_eq!(
+            buckets
+                .iter()
+                .map(|b| (b["bucket"].as_str().unwrap(), b["first"]["right"].as_u64().unwrap()))
+                .collect::<Vec<_>>(),
+            [("unseen", 1), ("seen", 1)]
+        );
+        let days = body["days"].as_array().unwrap();
+        assert_eq!(days.len(), 3);
+        assert_eq!(
+            days.iter().map(|d| d["first"]["flights"].as_u64().unwrap()).collect::<Vec<_>>(),
+            [0, 1, 1],
+            "newest first"
+        );
+        assert_eq!(days[1]["sources"][1]["half_hour"]["right"], 1);
+        assert_eq!(body["misses"], json!([]));
+
         // A row without a prediction has no such key, and a landed leg's is null.
         let (flown, down) = flown();
         assert!(aircraft(&flown.t, &[WORLD], down)["aircraft"][0].get("predicted").is_none());
@@ -4034,6 +4239,9 @@ mod contract {
         let tried = ["BA117".to_string(), "BAW117".to_string(), "SHT117".to_string()];
         fixture("v1_routes", &callsign_routes(&ahead.t, &tried, at));
         fixture("v1_airport_routes", &airport_routes(&ahead.t, airports::find("EGLL").unwrap(), 200, at));
+        // The same backend's statistics, with two landings scored, and the whole of the scores.
+        fixture("v1_stats_predicted", &stats(&ahead.t, at));
+        fixture("v1_stats_predictions", &prediction_stats(&ahead.t, at));
         // BAW176A as it was heard on 26 December 2026, then silent for 1 h 12 min: where it is
         // estimated to be, 250 nm around that place and in the whole world.
         let (mut over, last) = crate::flight::tests::heard(&crate::flight::tests::BAW176A);
