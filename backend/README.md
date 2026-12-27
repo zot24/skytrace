@@ -80,6 +80,7 @@ Every response of the API is JSON with `access-control-allow-origin: *` and `cac
 | `GET /v1/airports/{code}/board?kind=&limit=` | The legs that landed at and left an airport in the last 12 hours, the legs in the air predicted to land there, and the aircraft on the ground there. |
 | `GET /v1/routes/{callsign}` | The routes a callsign or flight number was seen to fly in the last 30 days, and the route published for it. See [Predicted destinations](#predicted-destinations) for this and the next. |
 | `GET /v1/airports/{code}/routes?limit=` | The destinations seen from an airport in the last 30 days, with counts. |
+| `GET /v1/archive` | The days of adsb.lol's archive this backend holds. The three flight routes above serve their flights with `archive=1`. See [Flights from adsb.lol's archive](#flights-from-adsblols-archive). |
 | `GET /v1/stats` | Counts of aircraft and of today's legs, each feed's health, and the busiest airports of the last hour. |
 | `GET /v1/views` | `active_views`, how many places were requested in the last 30 s, and `cells`, the 100 most viewed 2° cells with their centre `lat` and `lon`, their view `weight`, and whether they are `active`, viewed in the last 30 s. It lists cells only, never the points requested, since a point can be where someone stands. |
 | `GET /health` | Aircraft counts and the last tick's log line. |
@@ -502,6 +503,110 @@ A leg is written when it opens and when it closes, and again only when it goes o
 A start reads the `flights` table once to put the legs in the air and those of the last 12 hours back, and once more to count today's. A leg put back in the air gets 30 minutes from the start to be heard again. Its distance then counts the part flown before the start as the straight line from where its row left it, and its highest altitude only what is heard after the start, unless the row had it.
 
 On 24 December 2026, under `wrangler dev` 4.177.0 with no cron and no tick, a database seeded with four legs and one segment started with `restored_flights` 2, and all five routes answered from it as documented here. No tick ran there, so the leg writes ran only on the tests' SQLite, not in workerd.
+
+## Flights from adsb.lol's archive
+
+Skytrace knows a flight only if it heard it. adsb.lol publishes what its network heard, every day since 2024, and this backend can serve flights from those days: the same legs with the same tracks, each marked as the archive's. Nothing is imported unless the owner runs the two commands below. The apps ask the backend and nothing else.
+
+### What the archive is
+
+Checked on 27 December 2026 against the releases of 25 and 26 December 2026.
+
+- One release a day in `github.com/adsblol/globe_history_2024`, `_2025` and `_2026`, tagged `v2026.12.26-planes-readsb-prod-0`. The same day also has `-staging-0` and `-mlatonly-0` releases, which this importer reads only when `ARCHIVE_RELEASE` names one.
+- A release is one tar in two parts, `.tar.aa` of 2,000,000,000 bytes and `.tar.ab`. Together they were 3,115,541,504 bytes on 26 December and 2,277,426,176 bytes on 25 December.
+- The tar holds `./heatmap/NN.bin.ttf` first, about 0.75 GB, then `./traces/<last two hex digits>/trace_full_<icao>.json`, one file an aircraft. Each is gzip, whatever its name says. An address that starts with `~` is not an ICAO address.
+- A trace is readsb's: `{"icao", "r", "t", "desc", "timestamp", "trace": [...]}`. `timestamp` is 00:00 UTC of the day in seconds. A row of `trace` is seconds after it, latitude, longitude, barometric altitude in feet or `"ground"` or `null`, ground speed, track, flags (1 stale, 2 new leg), vertical rate, an object with `flight` or `null`, the kind of position, then geometric altitude and rate, IAS and roll.
+- One aircraft's day cannot be fetched alone. GitHub answers range requests, but the tar has no index and its folders are not in order, so finding one file means reading the tar until it comes. The importer reads a day whole.
+
+### The licence, and what Skytrace must show
+
+The three repositories are under ODbL 1.0: GitHub reports `ODbL-1.0`, and each README says "This database is made available under the Open Database License". The feeders' own data is CC0. What follows is a reading of the licence text, not legal advice.
+
+- **Notice (4.3).** A page or screen made from the archive must make anyone who sees it aware that its content came from the database and that the database is under ODbL. The backend sends the words with every reply that has an archive flight, and both apps show them with links: "Contains information from adsb.lol globe_history, which is made available here under the Open Database License (ODbL)." with `https://github.com/adsblol` and `https://opendatacommons.org/licenses/odbl/1-0/`.
+- **Share alike (4.4).** The tables the importer makes are a derivative database. Serving them to the public is a public use, so those tables are themselves under ODbL 1.0. A reply's `archive.licence` says so.
+- **Kept apart (4.5).** The archive's legs are in their own tables and are never merged into the rows made from adsb.fi, OpenSky or FlyItalyADSB, whose terms differ. Side by side they are a collective database, and ODbL then covers only the archive's tables.
+- **The method (4.6).** Whoever receives a reply made from the tables may ask for the tables or for the way they were made. The way is this repository: `src/archive.rs` and `src/bin/skytrace-archive.rs`, with the release named in `/v1/archive`. The repository must stay public for this to hold, or the tables must be offered.
+- **No locks (4.7).** Archive flights may not be put behind terms or technical measures that stop a recipient from reusing them. A paid tier can charge for the service, but cannot forbid reuse of what it serves from the archive.
+
+### How a day becomes legs
+
+`skytrace-archive` is a program of this crate, built with `--features import`, that runs on any machine and never in the Worker. It reads the tar from standard input, a tar file or a folder of trace files, and feeds each aircraft's fixes to the code the Worker runs on live fixes: `flight::Flights` opens and closes the legs and finds the airports with `airports::nearest`, and `track::simplify` thins each leg's track. So a take-off, a landing, a lost leg and a touch-and-go mean the same in an archive leg as in one the backend heard. Times are whole seconds, as the archive has them. A `~` address and a ground vehicle are skipped.
+
+A leg's track is packed with `archive::encode`: varints of the differences in time, position, altitude, speed and track, about 11 bytes a point.
+
+**Midnight.** A day's file ends at 24:00 UTC with many aircraft in the air. The importer writes `OUT/carry.json`: for each aircraft whose latest leg is in the air, was lost less than 12 hours before, or landed less than 2 minutes before, the leg, its track so far and what the reducer knew. The next day's run reads it and goes on with the same leg, so a flight over midnight is one leg with one id and one track. A leg in the air at the end of the last day imported is in `carry.json` only, and is served once the next day is imported. Days must be run in order with the same `OUT`.
+
+The importer writes `OUT/<day>/batch-NNNNN.json`, 2,000 legs each, and `manifest.json` last. A tar that ends early fails the run and leaves no manifest, and `archive-load.sh` refuses a day without one.
+
+### The routes
+
+| Route | Returns |
+|---|---|
+| `GET /v1/aircraft/{icao}/flights?limit=&archive=1` | As without `archive`, with the archive's legs of the aircraft among the others, newest first. Each archive leg has `"source": "adsb.lol archive"`. A leg the backend heard has no `source`. The body has `archive`: `{"source", "licence", "licence_url", "url", "notice", "count"}`, with `count` the archive legs in this reply. |
+| `GET /v1/callsign/{callsign}/flights?limit=&archive=1` | The same for a callsign or flight number. |
+| `GET /v1/flights/{id}` | An id the backend has no leg for is looked up in the archive. The reply then has `flight.source`, `archive` with the notice, and `bridged: []`. |
+| `GET /v1/archive` | The notice and `days`: each imported day with its `release`, `aircraft`, `flights`, `points`, `track_bytes` and `imported_ms`. |
+| `POST /v1/archive/import` | Takes one batch file. It exists only where `ARCHIVE_IMPORT_KEY` is set, and answers `404` otherwise. The key comes in the header `x-archive-key`. `403` for another key, `400` for a body that is not a batch. Replies `{"day", "stored", "listed"}`. |
+
+Without `archive=1` no reply has an archive leg, so a client from before this change sees nothing new. An archive leg that overlaps in time a leg of the same aircraft that the backend heard is left out: it is the same flight, and the backend's own is shown.
+
+The feed switches of [Switching a feed off](#switching-a-feed-off) withhold rows by which feed gave them. They never read the archive's tables: an archive leg is served whatever `PERMITTED_FEEDS` and `DISABLED_FEEDS` say, and a leg the backend heard is withheld as before whatever the archive holds. The 30-day purge does not touch the archive either. There is no route that deletes a day: `DELETE FROM archive_flights`, `archive_tracks` and `archive_days` on the database is the way.
+
+The web app lists archive flights among an aircraft's "Recent flights" and a flight number's flights, each row ending in "adsb.lol archive", with the notice under the list and in the open flight. The Android app lists them apart, under "Earlier flights · adsb.lol archive", with the notice as the caption. Both replay one like any other flight. Neither counts an archive flight as the flight an aircraft is on now, and the Android alerts never ask for the archive.
+
+### What a day costs
+
+Measured on six of the 256 folders of 26 December 2026, 1,310 trace files, and multiplied by 256/6. Nobody has imported a whole day.
+
+| | Sample | A day, estimated |
+|---|---|---|
+| Trace files | 1,310 | 55,900 |
+| Compressed traces | 57.3 MB | 2.45 GB, in a tar of 3.1 GB |
+| Extracted JSON | 372 MB | 15.9 GB |
+| Aircraft with a leg | 1,169 | 49,900 |
+| Legs | 3,330 | 142,000 |
+| Flight hours | 5,342 | 228,000 |
+| Track points kept | 139,302 | 5.9 million |
+| Batch files | 4.2 MB | 178 MB |
+| SQLite, legs and tracks | 2,240,512 bytes | 96 MB |
+| SQLite, legs alone | 405,504 bytes | 17 MB |
+
+The SQLite sizes are of a file made with this schema by `node:sqlite` and vacuumed: 673 bytes a leg with its track, 122 without.
+
+| Kept | A day | 30 days | A year | Days in 1 GB |
+|---|---|---|---|---|
+| Legs and tracks | 96 MB | 2.9 GB | 35 GB | 10 |
+| Legs alone | 17 MB | 0.5 GB | 6.3 GB | 58 |
+
+Time for a day: the importer read the sample at 30 to 36 MB of gzip a second on one core, so 70 to 80 s for a day's traces, and this machine downloaded 100 MB of a release at 73 MB a second, so about 45 s for the tar. The download and the importer run as one pipe, so a day should take about 2 minutes here. Loading is quick beside that: `archive-load.sh` posted the sample, 3,330 legs in two batches, to this build in a local workerd in 0.1 s, which makes a day's 72 batches a few seconds plus the network. The file workerd wrote for both sample days, 3,982 legs, was 2,723,840 bytes, 684 bytes a leg. `carry.json` was 1.5 MB for the sample, so about 63 MB for a day, and each run replaces it.
+
+### On Umbrel
+
+The deployment has one Durable Object, and its SQLite file is the only storage. Under workerd on Umbrel that file has no size limit but the disk. So the smallest thing that works is the one built: the archive's tables in the same file. No object store and no second database are needed until the file is too large to back up or copy comfortably. At 96 MB a day, 90 days are 8.6 GB and a year 35 GB.
+
+If that is too much, the next smaller option is legs without tracks: 17 MB a day, the lists and the airports of every flight, and no replay. The importer does not have a switch for it yet. It would be a `--no-tracks` flag, and the apps would have to say that such a flight has no replay. Neither is built.
+
+Two costs are not measured. A start of the Worker does not read the archive's tables, so it should not slow, but that was tried only with two days of one aircraft. And a list with `archive=1` runs one more indexed query, which was not timed on a file of many gigabytes.
+
+### The commands
+
+```sh
+cd backend
+# 1. Read a day into batch files. Sends nothing to any backend. Run days oldest first.
+sh scripts/archive-day.sh 2026-12-26 archive-out
+
+# 2. Set ARCHIVE_IMPORT_KEY on the backend to a long random value, restart it, then:
+ARCHIVE_IMPORT_KEY=... sh scripts/archive-load.sh archive-out/2026-12-26 https://skytrace.example
+```
+
+Posting a day twice changes nothing. Unset `ARCHIVE_IMPORT_KEY` afterwards and the import route is gone again.
+
+### Known limits of the archive legs
+
+- The legs are only as good as the reducer. Of the sample's legs, 63% ended in an observed landing and 35% have both airports. One in five was lost with neither airport: aircraft crossing an ocean, or the edge of adsb.lol's coverage.
+- The reducer joins a leg that goes on within 12 hours of a silence. With a whole day in hand that sometimes joins two flights: the sample has an AFL1943 from Moscow to Moscow of nearly 14 hours.
+- adsb.lol heard less in 2024 than now, so older days hold fewer flights. Only two days of December 2026 were looked at.
+- The predicted destinations of [Predicted destinations](#predicted-destinations) do not learn from archive legs. They would be under ODbL if they did.
 
 ## The web app on the same origin
 

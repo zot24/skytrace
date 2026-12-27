@@ -37,14 +37,14 @@ A view that fits in a 250 nm circle asks `/v2/point/{lat}/{lon}/{nm}` every 5 s,
 
 Search uses `/v1/search`. A backend without that route answers 404; the app then asks `/v2/callsign`, `/v2/reg` and `/v2/hex`, which find only a whole callsign, registration or address of an aircraft flying now, and it says so under the results.
 
-The flight routes are read only for what is open:
+The flight routes are read only for what is open. `archive=1` asks for the flights of [adsb.lol's archive](backend/README.md#flights-from-adsblols-archive) too, which the app marks "adsb.lol archive" and shows with the notice its licence asks for:
 
 | Route | When | What a 404 does |
 |---|---|---|
 | `/v1/emergencies` | at start, then once a minute | the mark and the list are never shown, and it is not asked again |
-| `/v1/aircraft/{icao}/flights?limit=8` | when an aircraft is selected, then every 5 minutes | "Recent flights" is hidden, the panel's times are read from the track, and it is not asked again |
+| `/v1/aircraft/{icao}/flights?limit=8&archive=1` | when an aircraft is selected, then every 5 minutes | "Recent flights" is hidden, the panel's times are read from the track, and it is not asked again |
 | `/v1/flights/{id}` | when a flight is opened, then once a minute while it is in the air | the panel closes and says the flight is not on the server |
-| `/v1/callsign/{callsign}/flights?limit=40` | when a flight number is opened | the panel closes, and flight numbers are no longer offered |
+| `/v1/callsign/{callsign}/flights?limit=40&archive=1` | when a flight number is opened | the panel closes, and flight numbers are no longer offered |
 | `/v1/airports/{code}/board?limit=50` | when an airport is opened, then once a minute | that airport shows the lists read from positions, as before. It is not asked at all once `/v1/emergencies` has answered 404 |
 | `/v1/stats` | when the statistics are opened, then once a minute | the panel closes and the button is hidden |
 
