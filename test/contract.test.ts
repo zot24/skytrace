@@ -138,7 +138,7 @@ test('contract: /v1/airports/{code}/board gives arrivals, departures and the air
 
 test('contract: a leg in the air carries where it is expected, apart from where it landed', () => {
   const JFK = { icao: 'KJFK', iata: 'JFK', lat: 40.6394, lon: -73.7793 };
-  const expected = { destination: JFK, source: 'learned', confidence: 1, observations: 2, remainingKm: 3361.7, eta: 1_800_201_540_000 };
+  const expected = { destination: JFK, source: 'learned', confidence: 0.75, few: true, observations: 2, remainingKm: 3361.7, eta: 1_800_201_540_000 };
   const [leg] = parseLegs(fixture('v1_flights_predicted'))!;
   assert.deepEqual([leg!.status, leg!.destination, routeText(leg!)], ['airborne', null, 'LHR → —'], 'the prediction is never written into the destination');
   assert.deepEqual(leg!.predicted, expected);
@@ -150,7 +150,8 @@ test('contract: a leg in the air carries where it is expected, apart from where 
     { label: 'Expected to', value: 'KJFK' },
     { label: 'Expected landing', value: 'about @279 · in 4 h 39 min' },
     { label: 'Still to fly', value: '3,362 km · 1,815 nm' },
-    { label: 'Based on', value: 'Usually flies to JFK: heard 2 times · 100% confidence' },
+    // Two flights: the backend marks them as few, and no percentage is made of them.
+    { label: 'Based on', value: 'Flown 2 times before to JFK' },
   ]);
   assert.ok(Math.abs(progress(leg!, JFK, leg!.predicted!.remainingKm)! - 0.393) < 0.005);
   // The legs from before the backend predicted have the key as null, and read as before.
@@ -225,9 +226,9 @@ test('contract: /v1/stats gives the counts, each feed and the busiest airports',
   assert.deepEqual(stats.busiest, [{ icao: 'LEBL', iata: 'BCN', lat: 41.2971, lon: 2.0785, departures: 0, arrivals: 1, movements: 1 }]);
   assert.equal(parseStats(fixture('v1_board')), null);
   // Nothing predicted has landed there. Where two flights have, both were scored.
-  assert.deepEqual(stats.predictions!.accuracy, { fromMs: 1_799_452_800_000, flights: 0, right: 0, etaFlights: 0, etaWithin10: 0 });
+  assert.deepEqual(stats.predictions!.accuracy, { fromMs: 1_799_452_800_000, flights: 0, right: 0, etaFlights: 0, etaWithin10: 0, landed: 1, predictedShare: 0 });
   const scored = parseStats(fixture('v1_stats_predicted'))!.predictions!.accuracy!;
-  assert.deepEqual([scored.flights, scored.right, scored.etaFlights], [2, 2, 2]);
+  assert.deepEqual([scored.flights, scored.right, scored.etaFlights, scored.landed, scored.predictedShare], [2, 2, 2, 2, 1]);
   assert.ok(scored.etaWithin10 <= scored.etaFlights);
 });
 

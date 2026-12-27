@@ -47,6 +47,8 @@ export type Predicted = {
   source: 'learned' | 'standing';
   /** 0.5 to 1 for a learned route. Null for a published one: nothing measures it. */
   confidence: number | null;
+  /** The backend's word that a learned route was flown too few times for a percentage. False from a backend that does not say. */
+  few: boolean;
   /** How many legs the backend heard fly this route under the callsign since it first heard one. A route unflown for 30 days is forgotten. */
   observations: number;
   /** The great circle from the leg's last fix to the airport. */
@@ -76,7 +78,7 @@ export function parsePredicted(v: unknown): Predicted | null {
   const destination = parsePlace(p?.destination);
   const remainingKm = num(p?.distance_remaining_km);
   if (!p || !destination || remainingKm === null || (p.source !== 'learned' && p.source !== 'standing')) return null;
-  return { destination, source: p.source, confidence: p.source === 'learned' ? num(p.confidence) : null, observations: num(p.observations) ?? 0, remainingKm, eta: num(p.eta_ms) };
+  return { destination, source: p.source, confidence: p.source === 'learned' ? num(p.confidence) : null, few: p.source === 'learned' && p.few_observations === true, observations: num(p.observations) ?? 0, remainingKm, eta: num(p.eta_ms) };
 }
 
 export function parseLeg(v: unknown): Leg | null {
@@ -252,8 +254,10 @@ export type Tally = { right: number; wrong: number; dropped: number };
 /**
  * How the predictions of the flights heard to land turned out, as the backend scored them: the first destination each was
  * given, and the arrival time that stood half an hour before the landing. Counted over the days from `fromMs` on.
+ * `flights` and `right` count only the flights that were given a prediction: `landed` is every flight the backend
+ * heard land and `predictedShare` the share of them that were given one, both null from a backend that does not say.
  */
-export type Accuracy = { fromMs: number; flights: number; right: number; etaFlights: number; etaWithin10: number };
+export type Accuracy = { fromMs: number; flights: number; right: number; etaFlights: number; etaWithin10: number; landed: number | null; predictedShare: number | null };
 export type PredictionStats = {
   routes: number;
   airborne: { learned: number; standing: number; none: number };
@@ -326,7 +330,7 @@ export function parseStats(body: unknown): Stats | null {
   const first = obj(scored?.first);
   const eta = obj(obj(scored?.half_hour)?.eta);
   const accuracy: Accuracy | null = scored && first
-    ? { fromMs: num(scored.from_ms) ?? 0, flights: num(first.flights) ?? 0, right: num(first.right) ?? 0, etaFlights: num(eta?.flights) ?? 0, etaWithin10: num(eta?.within_10_min) ?? 0 }
+    ? { fromMs: num(scored.from_ms) ?? 0, flights: num(first.flights) ?? 0, right: num(first.right) ?? 0, etaFlights: num(eta?.flights) ?? 0, etaWithin10: num(eta?.within_10_min) ?? 0, landed: num(scored.flights), predictedShare: num(scored.predicted_share) }
     : null;
   return {
     predictions: pred && flying

@@ -7,8 +7,8 @@ const LHR: Place = { icao: 'EGLL', iata: 'LHR', lat: 51.4707, lon: -0.4599 };
 const JFK: Place = { icao: 'KJFK', iata: 'JFK', lat: 40.6394, lon: -73.7793 };
 const NRT: Place = { icao: 'RJAA', iata: 'NRT', lat: 35.7647, lon: 140.3864 };
 const SFO: Place = { icao: 'KSFO', iata: 'SFO', lat: 37.619, lon: -122.375 };
-const learned: Predicted = { destination: JFK, source: 'learned', confidence: 0.857, observations: 12, remainingKm: 3361.7, eta: 1_800_201_360_000 };
-const standing: Predicted = { destination: JFK, source: 'standing', confidence: null, observations: 0, remainingKm: 3361.7, eta: null };
+const learned: Predicted = { destination: JFK, source: 'learned', confidence: 0.857, few: false, observations: 12, remainingKm: 3361.7, eta: 1_800_201_360_000 };
+const standing: Predicted = { destination: JFK, source: 'standing', confidence: null, few: false, observations: 0, remainingKm: 3361.7, eta: null };
 const clock = (ms: number) => `@${new Date(ms).toISOString().slice(11, 16)}`;
 
 test('a prediction is worded as expected, with how sure it is, never as fact', () => {
@@ -25,6 +25,22 @@ test('a prediction is worded as expected, with how sure it is, never as fact', (
   assert.equal(expectShort(standing, 'JFK · New York'), 'expected JFK · New York, published route');
   assert.equal(inboundBasis(learned), 'usually flies here, 86%');
   assert.equal(inboundBasis(standing), 'published route');
+  // One flight is not "67%": where the backend says the flights were few, the count is said and no percentage.
+  const once: Predicted = { ...learned, confidence: 0.67, few: true, observations: 1 };
+  const thrice: Predicted = { ...once, confidence: 0.8, observations: 3 };
+  assert.equal(basisText(once), 'Flown once before to JFK');
+  assert.equal(basisText(thrice), 'Flown 3 times before to JFK');
+  assert.equal(confidenceText(once), null);
+  assert.equal(expectShort(once), 'expected JFK, flown once before');
+  assert.equal(expectShort(thrice, 'JFK · New York'), 'expected JFK · New York, flown 3 times before');
+  assert.equal(inboundBasis(once), 'flown here once before');
+  assert.equal(inboundBasis(thrice), 'flown here 3 times before');
+  assert.equal(expectFacts(once, 3361.7, 1_800_184_800_000, (p) => p.iata, clock)[3]!.value, 'Flown once before to JFK');
+  // The backend's word, not a count the app compares: an older backend does not say, and its percentage stands.
+  const sent = { destination: JFK, source: 'learned', confidence: 0.75, observations: 2, distance_remaining_km: 10, eta_ms: null };
+  assert.equal(parsePredicted({ ...sent, few_observations: true })?.few, true);
+  assert.equal(parsePredicted(sent)?.few, false);
+  assert.equal(parsePredicted({ ...sent, source: 'standing', few_observations: true })?.few, false);
   const now = 1_800_184_800_000;
   const facts = expectFacts(learned, 3361.7, now, (p) => p.iata, clock);
   assert.deepEqual(facts, [
@@ -66,7 +82,7 @@ test('progress is the share of the great circle behind the aircraft', () => {
 
 test('a prediction is read only from a leg in the air, and only when it is whole', () => {
   const raw = { destination: JFK, source: 'learned', confidence: 0.86, observations: 3, distance_remaining_km: 12.5, eta_ms: null };
-  assert.deepEqual(parsePredicted(raw), { destination: JFK, source: 'learned', confidence: 0.86, observations: 3, remainingKm: 12.5, eta: null });
+  assert.deepEqual(parsePredicted(raw), { destination: JFK, source: 'learned', confidence: 0.86, few: false, observations: 3, remainingKm: 12.5, eta: null });
   assert.equal(parsePredicted(null), null);
   assert.equal(parsePredicted(undefined), null, 'an older backend sends no key');
   assert.equal(parsePredicted({ ...raw, source: 'schedule' }), null, 'a source this app has no words for is not shown');
@@ -103,13 +119,18 @@ test('statistics carry how the predictions did, or nothing from an older backend
 test('the measured accuracy is worded from what the backend scored, and not at all before a flight landed', () => {
   const base = { now_ms: 1, tracked: 1, flights: {}, feeds: [] };
   const eta = { flights: 3900, within_5_min: 1700, within_10_min: 2379, within_20_min: 3800 };
-  const scored = { from_ms: 5, unpredicted: 900, first: { flights: 4120, right: 3420, share: 0.83, eta: {} }, half_hour: { flights: 3950, right: 3900, share: 0.987, eta } };
+  const scored = { from_ms: 5, flights: 5020, unpredicted: 900, predicted_share: 0.821, first: { flights: 4120, right: 3420, share: 0.83, eta: {} }, half_hour: { flights: 3950, right: 3900, share: 0.987, eta } };
   const with_ = (accuracy: unknown) => parseStats({ ...base, predictions: { routes: 1, airborne: {}, since_start: {}, accuracy } })!.predictions!.accuracy;
   const a = with_(scored)!;
-  assert.deepEqual(a, { fromMs: 5, flights: 4120, right: 3420, etaFlights: 3900, etaWithin10: 2379 });
-  assert.equal(accuracyText(a), 'Destination right for 83% of 4,120 flights in the last 7 days · arrival time within 10 min for 61%, half an hour out');
-  assert.equal(accuracyText({ ...a, etaFlights: 0, etaWithin10: 0 }), 'Destination right for 83% of 4,120 flights in the last 7 days');
-  assert.equal(accuracyText({ ...a, flights: 1, right: 1, etaFlights: 0 }), 'Destination right for 100% of 1 flight in the last 7 days');
+  assert.deepEqual(a, { fromMs: 5, flights: 4120, right: 3420, etaFlights: 3900, etaWithin10: 2379, landed: 5020, predictedShare: 0.821 });
+  // "Right" is of the flights that were given a prediction, and the line says how many were.
+  assert.equal(accuracyText(a), 'Destination predicted for 82% of 5,020 flights heard to land in the last 7 days, right for 83% of those · arrival time within 10 min for 61%, half an hour out');
+  assert.equal(accuracyText({ ...a, etaFlights: 0, etaWithin10: 0 }), 'Destination predicted for 82% of 5,020 flights heard to land in the last 7 days, right for 83% of those');
+  assert.equal(accuracyText({ ...a, flights: 1, right: 1, etaFlights: 0, landed: 1, predictedShare: 1 }), 'Destination predicted for 100% of 1 flight heard to land in the last 7 days, right for 100% of those');
+  // A backend that does not say how many got none: the share is still said to be of the predicted flights.
+  const unsaid = with_({ ...scored, flights: undefined, predicted_share: undefined })!;
+  assert.deepEqual([unsaid.landed, unsaid.predictedShare], [null, null]);
+  assert.equal(accuracyText({ ...unsaid, etaFlights: 0 }), 'Destination right for 83% of 4,120 predicted flights in the last 7 days');
   assert.equal(accuracyText({ ...a, flights: 0, right: 0 }), null);
   assert.equal(with_(undefined), null);
 });
