@@ -2,7 +2,9 @@
 
 `fixtures/` holds one real reply of every backend route the Android app and the web app call. The backend's `contract` test in `backend/src/api.rs` builds each reply and fails when it differs from the file. `ContractTest.kt` and `test/contract.test.ts` run the apps' own parsers on the same files.
 
-`v1_flights_predicted`, `v1_aircraft_predicted`, `v1_board_inbound`, `v1_routes` and `v1_airport_routes` are the replies with a predicted destination and the two route lists, described in `backend/README.md` under "Predicted destinations". The web app asks for the two route lists, so they are in its part of `urls.json`. The Android app does not ask for them.
+`v1_flights_predicted`, `v1_aircraft_predicted`, `v1_board_inbound`, `v1_routes` and `v1_airport_routes` are the replies with a predicted destination and the two route lists, described in `backend/README.md` under "Predicted destinations". The web app asks for the two route lists, so they are in its part of `urls.json`. The Android app asks for `/v1/routes/{callsign}` and reads its `standing`, the published route.
+
+`health` is the reply of `/health`. The Android app asks it of an address typed in About and saves the address only when the reply is this one, so no server but a Skytrace backend is ever taken, and never an ADS-B feed.
 
 `v2_point_estimated`, `v1_aircraft_estimated`, `v2_hex_estimated` and `v1_search_estimated` are the replies with an aircraft at an estimated position, described there under "Estimated positions": around it, in the whole world, looked up by its address and searched for by its flight number. Every area reply, lookup by address and search has the list `estimated`, empty in the other fixtures. An estimated aircraft is never a row of `ac`, `aircraft` or `results`.
 

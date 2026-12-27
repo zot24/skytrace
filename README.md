@@ -35,7 +35,9 @@ It reads `https://skytrace.skylog.lat` unless told otherwise:
 
 A view that fits in a 250 nm circle asks `/v2/point/{lat}/{lon}/{nm}` every 5 s, which also lists parked aircraft. A wider view asks `/v1/aircraft?bbox=` every 30 s, without parked aircraft: that reply can hold thousands of aircraft, and the backend refreshes most of the world once a minute. A new place is asked for 350 ms after the map stops moving. After an error the wait doubles from 3 s up to 60 s, and `Retry-After` is honoured: until the time it names, moving the map asks for nothing, and neither do the once-a-minute track and the lookup of the selected aircraft. Nothing is asked while the tab is hidden. Selecting an aircraft reads `/v1/aircraft/{icao}/history` once a minute.
 
-Search uses `/v1/search`. A backend without that route answers 404; the app then asks `/v2/callsign`, `/v2/reg` and `/v2/hex`, which find only a whole callsign, registration or address of an aircraft flying now, and it says so under the results.
+Search uses `/v1/search` and nothing else. A backend from before that route answers 404, and the box then finds airports only.
+
+The page asks no ADS-B feed for anything. Besides the backend it contacts `tiles.openfreemap.org` for the dark and light maps and the label fonts, `tiles.maps.eox.at` for satellite imagery, and its own origin for the page and the airport list. The METAR line on an airport is a link to `aviationweather.gov` that opens in a new tab, and the credits link to the feeds' sites. A feed's host is never taken as the backend, from `?api=`, from `VITE_SKYTRACE_API` or under `npm run dev`.
 
 The flight routes are read only for what is open:
 
@@ -113,7 +115,7 @@ The old proxy Worker in `worker/` is gone. It fanned out to adsb.lol for `/api/p
 
 ## Backend
 
-`backend/` is a Rust Worker that polls OpenSky, adsb.fi, adsb.lol, and, when its key is set, FlyItalyADSB each minute. It aims each regional call where the served positions are stalest, serves one fused fix per aircraft, and records where aircraft park and where they flew. How to run it, its endpoints, and its cost estimates are in `backend/README.md`. The web app and the Android app both read it.
+`backend/` is a Rust Worker that polls OpenSky, adsb.fi, adsb.lol, and, when its key is set, FlyItalyADSB each minute. It aims each regional call where the served positions are stalest, serves one fused fix per aircraft, and records where aircraft park and where they flew. How to run it, its endpoints, and its cost estimates are in `backend/README.md`. The web app and the Android app both read it, and neither reads a feed: every aircraft position and fact reaches them through the backend.
 
 ## Data and licences
 
@@ -126,6 +128,6 @@ The code is MIT. The data is not, and it is not all licensed the same way.
 - **OurAirports** supplies the large and medium airports. The dataset is public domain, with no warranty.
 - The dark and light basemaps are **OpenFreeMap** styles. Its public instance is free without limits, and asks for the credit "OpenFreeMap © OpenMapTiles Data from OpenStreetMap". That credit and the feed credits stay visible under the map, and "All credits" lists every source with its licence.
 - **Satellite imagery (Android and web)** is EOxCloudless 2025 (Sentinel-2 cloudless) from EOX, licensed **CC BY-NC-SA 4.0: non-commercial use only**. The app shows EOX's required attribution while satellite is on. A paid or freemium tier would need a different imagery source or a commercial EOX licence.
-- **Routes (Android)** come from VRS standing data (CC0), bundled as a snapshot and refreshed from GitHub.
+- **Published routes** come from VRS standing data (CC0). The backend bundles a snapshot (`backend/data/vrs-routes.txt.gz`, rebuilt by `backend/scripts/update-vrs-routes.sh`) and serves it in `/v1/routes/{callsign}`. Neither app holds a copy or downloads one.
 
 The web app's aircraft symbols were drawn for Skytrace (`src/shapes.ts`) and are MIT like the code.
