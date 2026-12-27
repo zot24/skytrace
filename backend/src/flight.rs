@@ -76,19 +76,28 @@ pub const RECEDE_M: f64 = 80_000.0;
 /// No arrival time is worked out below this ground speed: the aircraft is not on its way.
 const ETA_MIN_KT: f32 = 80.0;
 /// Below this altitude an aircraft that climbs is still gathering speed, and the time its
-/// present ground speed gives is far too long: 220 kt at 5,000 ft is half the cruise.
-const ETA_CLIMB_FT: i32 = 18_000;
+/// present ground speed gives is far too long: 220 kt at 5,000 ft is half the cruise. It was
+/// 18,000 ft until 27 December 2026: see `ETA_APPROACH_S`. Above it a climb is a step
+/// between cruise levels, and the arrival time stays.
+const ETA_CLIMB_FT: i32 = 30_000;
 /// A leg first heard in the air this far from a published destination, or nearer and
 /// climbing, is not on its way there when it points away from it. Nearer and not climbing
 /// it may be on a downwind or in a hold.
 const LEAVING_M: f64 = 100_000.0;
 /// What an arrival takes beyond the remaining distance at the present ground speed: the
 /// approach, and a minute for each `ETA_FT_PER_MIN` of altitude, since the descent is flown
-/// slower than the cruise. From 36,000 ft that is 9 minutes. Both are guesses: an airliner
-/// leaves 36,000 ft some 200 km out and takes about 24 minutes from there, where the cruise
-/// would cover it in 15. Neither was fitted to arrivals.
-const ETA_APPROACH_S: f64 = 120.0;
-const ETA_FT_PER_MIN: f64 = 5_000.0;
+/// slower than the cruise. From 36,000 ft that is 12.5 minutes.
+///
+/// Fitted to 150 legs heard to land on the deployed backend on 27 December 2026, by their
+/// stored tracks. They were 2 minutes and 5,000 ft before, and the arrival times were 5
+/// minutes early at the median, 30 to 60 minutes before the landing. These were fitted on
+/// half of the legs and checked on the other 74: within 10 minutes of the landing for 93%
+/// where it had been 78%, and over all 144 with a fix in that half hour for 89% where it
+/// had been 75%, within 5 minutes for 69% where it had been 49%. With `ETA_CLIMB_FT` at
+/// 30,000 ft the first arrival time a leg is given was within 10 minutes for 59% of 147
+/// where it had been 49%. One evening's flights, so `score` goes on measuring.
+const ETA_APPROACH_S: f64 = 480.0;
+const ETA_FT_PER_MIN: f64 = 8_000.0;
 
 /// An estimate begins once a leg at cruise has been silent this long. Fixes of one aircraft
 /// came 3 to 5 minutes apart inside coverage on 26 December 2026, and up to 13, so a shorter
@@ -181,8 +190,9 @@ pub struct Prediction {
     pub remaining_km: f64,
     /// When it would land, to the minute: the remaining distance at the last ground speed, or
     /// at the speed the route usually averages when that is faster, and an allowance for the
-    /// descent and the approach. `None` when the aircraft is slow or has no speed, when it
-    /// is still climbing low on a route with no usual time, or when that time has passed.
+    /// descent and the approach. While it climbs low, the remaining distance at the route's
+    /// usual speed alone. `None` when the aircraft is slow or has no speed, when it is still
+    /// climbing low on a route with no usual time, or when that time has passed.
     pub eta_ms: Option<i64>,
 }
 
@@ -462,7 +472,10 @@ impl Flight {
                 None => now_mps,
             };
             let alt_ft = f64::from(self.last_alt_ft.unwrap_or(0).clamp(0, MAX_ALT_FT));
-            let s = remaining_m / mps + ETA_APPROACH_S + alt_ft / ETA_FT_PER_MIN * 60.0;
+            // The usual speed is the whole flight's, its descent and approach included, so
+            // in the climb, where it is the faster one, nothing is added to it.
+            let allowance_s = if climbing_low { 0.0 } else { ETA_APPROACH_S + alt_ft / ETA_FT_PER_MIN * 60.0 };
+            let s = remaining_m / mps + allowance_s;
             let at = self.last_ms + (s / 60.0).round() as i64 * 60_000;
             Some(at - at.rem_euclid(60_000)).filter(|at| *at >= now_ms)
         });
@@ -1914,10 +1927,10 @@ pub(crate) mod tests {
             assert!(p.remaining_km < left, "{} km left at minute {minute}, {left} before", p.remaining_km);
             left = p.remaining_km;
             // It lands at minute 125, and keeps its cruise speed to the runway as no aircraft
-            // does, so the estimate is late by the allowance for the descent: 9 minutes from
-            // 36,000 ft, and less as it comes down. Whole minutes.
+            // does, so the estimate is late by the allowance for the descent and the approach:
+            // 12.5 minutes from 36,000 ft, and less as it comes down. Whole minutes.
             let late = (p.eta_ms.unwrap() - third) / MIN - TRIP_MIN;
-            assert!((0..=10).contains(&late), "at minute {minute} the ETA is {late} minutes after the landing");
+            assert!((0..=13).contains(&late), "at minute {minute} the ETA is {late} minutes after the landing");
             assert_eq!(p.eta_ms.unwrap() % MIN, 0);
         }
         assert!((left - direct * 5.0 / 125.0).abs() < 3.0, "{left} km left 5 minutes out");
@@ -2023,13 +2036,14 @@ pub(crate) mod tests {
         // It took off at minute 1 and the route takes 458 minutes.
         let after_takeoff = (p.eta_ms.unwrap() - (third + MIN)) / MIN;
         assert!((after_takeoff - 458).abs() <= 10, "expected to land {after_takeoff} minutes after take-off");
-        // In a hold 100 km out at the same speed, the way left is not an hour long.
+        // Low and slow 194 km out, the way left is not an hour long: 16 minutes at the route's
+        // usual speed and 9 for the approach, where 220 kt all the way would take 28.
         sim.fly(HEATHROW, KENNEDY, third, minutes, 4..445);
         let (lat, lon) = (sim.latest().last_lat, sim.latest().last_lon);
         sim.feed(fix(third + 446 * MIN, (lat, lon), Some(7_000), 220.0));
         let p = sim.latest().prediction(third + 446 * MIN).unwrap();
         let left = (p.eta_ms.unwrap() - (third + 446 * MIN)) / MIN;
-        assert!(p.remaining_km > 150.0 && (10..=20).contains(&left), "{} km and {left} minutes left", p.remaining_km);
+        assert!(p.remaining_km > 150.0 && (20..=28).contains(&left), "{} km and {left} minutes left", p.remaining_km);
     }
 
     #[test]

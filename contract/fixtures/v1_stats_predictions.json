@@ -112,12 +112,12 @@
       "share": 1.0,
       "eta": {
         "flights": 2,
-        "within_5_min": 0,
-        "within_10_min": 0,
+        "within_5_min": 1,
+        "within_10_min": 1,
         "within_20_min": 2,
-        "within_10_min_share": 0.0,
-        "mean_abs_error_s": 870,
-        "mean_error_s": -870
+        "within_10_min_share": 0.5,
+        "mean_abs_error_s": 690,
+        "mean_error_s": -690
       }
     },
     "half_hour": {
@@ -130,8 +130,8 @@
         "within_10_min": 0,
         "within_20_min": 2,
         "within_10_min_share": 0.0,
-        "mean_abs_error_s": 720,
-        "mean_error_s": 720
+        "mean_abs_error_s": 960,
+        "mean_error_s": 960
       }
     },
     "sources": [
@@ -147,8 +147,8 @@
             "within_10_min": 0,
             "within_20_min": 1,
             "within_10_min_share": 0.0,
-            "mean_abs_error_s": 720,
-            "mean_error_s": 720
+            "mean_abs_error_s": 960,
+            "mean_error_s": 960
           }
         },
         "first": {
@@ -161,8 +161,8 @@
             "within_10_min": 0,
             "within_20_min": 1,
             "within_10_min_share": 0.0,
-            "mean_abs_error_s": 1020,
-            "mean_error_s": -1020
+            "mean_abs_error_s": 1140,
+            "mean_error_s": -1140
           }
         },
         "buckets": [
@@ -178,8 +178,8 @@
                 "within_10_min": 0,
                 "within_20_min": 1,
                 "within_10_min_share": 0.0,
-                "mean_abs_error_s": 1020,
-                "mean_error_s": -1020
+                "mean_abs_error_s": 1140,
+                "mean_error_s": -1140
               }
             },
             "half_hour": {
@@ -192,8 +192,8 @@
                 "within_10_min": 0,
                 "within_20_min": 1,
                 "within_10_min_share": 0.0,
-                "mean_abs_error_s": 720,
-                "mean_error_s": 720
+                "mean_abs_error_s": 960,
+                "mean_error_s": 960
               }
             }
           }
@@ -211,8 +211,8 @@
             "within_10_min": 0,
             "within_20_min": 1,
             "within_10_min_share": 0.0,
-            "mean_abs_error_s": 720,
-            "mean_error_s": 720
+            "mean_abs_error_s": 960,
+            "mean_error_s": 960
           }
         },
         "first": {
@@ -221,12 +221,12 @@
           "share": 1.0,
           "eta": {
             "flights": 1,
-            "within_5_min": 0,
-            "within_10_min": 0,
+            "within_5_min": 1,
+            "within_10_min": 1,
             "within_20_min": 1,
-            "within_10_min_share": 0.0,
-            "mean_abs_error_s": 720,
-            "mean_error_s": -720
+            "within_10_min_share": 1.0,
+            "mean_abs_error_s": 240,
+            "mean_error_s": -240
           }
         },
         "buckets": [
@@ -238,12 +238,12 @@
               "share": 1.0,
               "eta": {
                 "flights": 1,
-                "within_5_min": 0,
-                "within_10_min": 0,
+                "within_5_min": 1,
+                "within_10_min": 1,
                 "within_20_min": 1,
-                "within_10_min_share": 0.0,
-                "mean_abs_error_s": 720,
-                "mean_error_s": -720
+                "within_10_min_share": 1.0,
+                "mean_abs_error_s": 240,
+                "mean_error_s": -240
               }
             },
             "half_hour": {
@@ -256,8 +256,8 @@
                 "within_10_min": 0,
                 "within_20_min": 1,
                 "within_10_min_share": 0.0,
-                "mean_abs_error_s": 720,
-                "mean_error_s": 720
+                "mean_abs_error_s": 960,
+                "mean_error_s": 960
               }
             }
           }
@@ -274,12 +274,12 @@
       "share": 1.0,
       "eta": {
         "flights": 2,
-        "within_5_min": 0,
-        "within_10_min": 0,
+        "within_5_min": 1,
+        "within_10_min": 1,
         "within_20_min": 2,
-        "within_10_min_share": 0.0,
-        "mean_abs_error_s": 870,
-        "mean_error_s": -870
+        "within_10_min_share": 0.5,
+        "mean_abs_error_s": 690,
+        "mean_error_s": -690
       }
     },
     "half_hour": {
@@ -292,8 +292,8 @@
         "within_10_min": 0,
         "within_20_min": 2,
         "within_10_min_share": 0.0,
-        "mean_abs_error_s": 720,
-        "mean_error_s": 720
+        "mean_abs_error_s": 960,
+        "mean_error_s": 960
       }
     },
     "sources": [
@@ -309,8 +309,8 @@
             "within_10_min": 0,
             "within_20_min": 1,
             "within_10_min_share": 0.0,
-            "mean_abs_error_s": 720,
-            "mean_error_s": 720
+            "mean_abs_error_s": 960,
+            "mean_error_s": 960
           }
         },
         "first": {
@@ -323,8 +323,8 @@
             "within_10_min": 0,
             "within_20_min": 1,
             "within_10_min_share": 0.0,
-            "mean_abs_error_s": 1020,
-            "mean_error_s": -1020
+            "mean_abs_error_s": 1140,
+            "mean_error_s": -1140
           }
         },
         "buckets": [
@@ -340,8 +340,8 @@
                 "within_10_min": 0,
                 "within_20_min": 1,
                 "within_10_min_share": 0.0,
-                "mean_abs_error_s": 1020,
-                "mean_error_s": -1020
+                "mean_abs_error_s": 1140,
+                "mean_error_s": -1140
               }
             },
             "half_hour": {
@@ -354,8 +354,8 @@
                 "within_10_min": 0,
                 "within_20_min": 1,
                 "within_10_min_share": 0.0,
-                "mean_abs_error_s": 720,
-                "mean_error_s": 720
+                "mean_abs_error_s": 960,
+                "mean_error_s": 960
               }
             }
           }
@@ -373,8 +373,8 @@
             "within_10_min": 0,
             "within_20_min": 1,
             "within_10_min_share": 0.0,
-            "mean_abs_error_s": 720,
-            "mean_error_s": 720
+            "mean_abs_error_s": 960,
+            "mean_error_s": 960
           }
         },
         "first": {
@@ -383,12 +383,12 @@
           "share": 1.0,
           "eta": {
             "flights": 1,
-            "within_5_min": 0,
-            "within_10_min": 0,
+            "within_5_min": 1,
+            "within_10_min": 1,
             "within_20_min": 1,
-            "within_10_min_share": 0.0,
-            "mean_abs_error_s": 720,
-            "mean_error_s": -720
+            "within_10_min_share": 1.0,
+            "mean_abs_error_s": 240,
+            "mean_error_s": -240
           }
         },
         "buckets": [
@@ -400,12 +400,12 @@
               "share": 1.0,
               "eta": {
                 "flights": 1,
-                "within_5_min": 0,
-                "within_10_min": 0,
+                "within_5_min": 1,
+                "within_10_min": 1,
                 "within_20_min": 1,
-                "within_10_min_share": 0.0,
-                "mean_abs_error_s": 720,
-                "mean_error_s": -720
+                "within_10_min_share": 1.0,
+                "mean_abs_error_s": 240,
+                "mean_error_s": -240
               }
             },
             "half_hour": {
@@ -418,8 +418,8 @@
                 "within_10_min": 0,
                 "within_20_min": 1,
                 "within_10_min_share": 0.0,
-                "mean_abs_error_s": 720,
-                "mean_error_s": 720
+                "mean_abs_error_s": 960,
+                "mean_error_s": 960
               }
             }
           }
@@ -539,8 +539,8 @@
               "within_10_min": 0,
               "within_20_min": 1,
               "within_10_min_share": 0.0,
-              "mean_abs_error_s": 720,
-              "mean_error_s": 720
+              "mean_abs_error_s": 960,
+              "mean_error_s": 960
             }
           },
           "first": {
@@ -553,8 +553,8 @@
               "within_10_min": 0,
               "within_20_min": 1,
               "within_10_min_share": 0.0,
-              "mean_abs_error_s": 1020,
-              "mean_error_s": -1020
+              "mean_abs_error_s": 1140,
+              "mean_error_s": -1140
             }
           }
         },
@@ -601,8 +601,8 @@
           "within_10_min": 0,
           "within_20_min": 1,
           "within_10_min_share": 0.0,
-          "mean_abs_error_s": 1020,
-          "mean_error_s": -1020
+          "mean_abs_error_s": 1140,
+          "mean_error_s": -1140
         }
       },
       "half_hour": {
@@ -615,8 +615,8 @@
           "within_10_min": 0,
           "within_20_min": 1,
           "within_10_min_share": 0.0,
-          "mean_abs_error_s": 720,
-          "mean_error_s": 720
+          "mean_abs_error_s": 960,
+          "mean_error_s": 960
         }
       }
     },
@@ -666,8 +666,8 @@
               "within_10_min": 0,
               "within_20_min": 1,
               "within_10_min_share": 0.0,
-              "mean_abs_error_s": 720,
-              "mean_error_s": 720
+              "mean_abs_error_s": 960,
+              "mean_error_s": 960
             }
           },
           "first": {
@@ -676,12 +676,12 @@
             "share": 1.0,
             "eta": {
               "flights": 1,
-              "within_5_min": 0,
-              "within_10_min": 0,
+              "within_5_min": 1,
+              "within_10_min": 1,
               "within_20_min": 1,
-              "within_10_min_share": 0.0,
-              "mean_abs_error_s": 720,
-              "mean_error_s": -720
+              "within_10_min_share": 1.0,
+              "mean_abs_error_s": 240,
+              "mean_error_s": -240
             }
           }
         }
@@ -693,12 +693,12 @@
         "share": 1.0,
         "eta": {
           "flights": 1,
-          "within_5_min": 0,
-          "within_10_min": 0,
+          "within_5_min": 1,
+          "within_10_min": 1,
           "within_20_min": 1,
-          "within_10_min_share": 0.0,
-          "mean_abs_error_s": 720,
-          "mean_error_s": -720
+          "within_10_min_share": 1.0,
+          "mean_abs_error_s": 240,
+          "mean_error_s": -240
         }
       },
       "half_hour": {
@@ -711,8 +711,8 @@
           "within_10_min": 0,
           "within_20_min": 1,
           "within_10_min_share": 0.0,
-          "mean_abs_error_s": 720,
-          "mean_error_s": 720
+          "mean_abs_error_s": 960,
+          "mean_error_s": 960
         }
       }
     }

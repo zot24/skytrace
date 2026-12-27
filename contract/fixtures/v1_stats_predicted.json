@@ -39,12 +39,12 @@
         "share": 1.0,
         "eta": {
           "flights": 2,
-          "within_5_min": 0,
-          "within_10_min": 0,
+          "within_5_min": 1,
+          "within_10_min": 1,
           "within_20_min": 2,
-          "within_10_min_share": 0.0,
-          "mean_abs_error_s": 870,
-          "mean_error_s": -870
+          "within_10_min_share": 0.5,
+          "mean_abs_error_s": 690,
+          "mean_error_s": -690
         }
       },
       "half_hour": {
@@ -57,8 +57,8 @@
           "within_10_min": 0,
           "within_20_min": 2,
           "within_10_min_share": 0.0,
-          "mean_abs_error_s": 720,
-          "mean_error_s": 720
+          "mean_abs_error_s": 960,
+          "mean_error_s": 960
         }
       }
     }
