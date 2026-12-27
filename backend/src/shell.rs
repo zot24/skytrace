@@ -15,14 +15,17 @@ use worker::wasm_bindgen::JsCast;
 use worker::*;
 
 use crate::api::{self, Route};
+use crate::archive;
 use crate::feeds::{
     self, Call, Config, Coverage, FETCH_TIMEOUT_MS, OPENSKY_TOKEN_URL, PollOutcome, TOKEN_EARLY_MS, USER_AGENT, Usage,
 };
 use crate::flight::{self, FlightRow};
 use crate::model::{Icao, Report, SourceId};
 use crate::routes::{self, RouteRow};
+use crate::score::{self, MissRow, ScoreRow};
 use crate::store::{self, FLIGHT_RETAIN_MS, HOUR_COLUMNS, SEGMENT_RETAIN_MS, STAY_COLUMNS, STAY_RETAIN_MS};
 use crate::tracker::{self, FeedLastRow, FeedMark, SourceHourRow, StandRow, StayRow, Tracker, Write};
+use crate::weather;
 use crate::web;
 
 /// Counts what the Worker holds, for `/replay/stats`. See `mem`.
@@ -31,6 +34,9 @@ use crate::web;
 static ALLOCATOR: crate::mem::Counting = crate::mem::Counting;
 
 const DAY_MS: i64 = 24 * 3_600_000;
+/// What a start put back: open stays, source hours, the columns added to each table, legs,
+/// legs landed where their aircraft parked, routes and prediction tallies.
+type Restored = (usize, usize, [usize; 2], usize, usize, usize, usize);
 /// No call starts later than this into a tick. A call may take `FETCH_TIMEOUT_MS` more.
 const TICK_BUDGET_MS: i64 = 53_000;
 /// Before a tick takes in a feed's fixes it stores that the feed may give fixes for this
@@ -44,7 +50,7 @@ struct ColumnInfo {
     name: String,
 }
 
-/// The row of `store::COUNT_FLIGHTS_SINCE`.
+/// The row of `store::COUNT_FLIGHTS_SINCE` and of `store::COUNT_ARCHIVE_DAY`.
 #[derive(serde::Deserialize)]
 struct Count {
     n: i64,
@@ -54,7 +60,7 @@ struct Count {
 /// When a column list cannot be read, every column is tried, and one the table already has
 /// is fine. Returns how many columns each table gained, in the order of `store::Table::ALL`.
 fn migrate(sql: &SqlStorage) -> Result<[usize; 2]> {
-    for ddl in store::SCHEMA {
+    for ddl in store::SCHEMA.into_iter().chain(store::ARCHIVE_SCHEMA) {
         sql.exec(ddl, None)?;
     }
     let mut added = [0; 2];
@@ -176,6 +182,7 @@ pub struct Hub {
     token: RefCell<Option<(String, i64)>>,
     purged_day: Cell<i64>,
     last_tick: RefCell<Value>,
+    weather: RefCell<weather::Cache>,
     #[cfg(feature = "replay")]
     replay: RefCell<replay::Feeds>,
 }
@@ -213,7 +220,7 @@ impl DurableObject for Hub {
         let mut tracker = Tracker::new();
         #[cfg(feature = "replay")]
         replay::load_clock(&sql, &env);
-        let restored = (|| -> Result<(usize, usize, [usize; 2], usize, usize, usize)> {
+        let restored = (|| -> Result<Restored> {
             let added = migrate(&sql)?;
             let now = now_ms();
             // Each table's rows are dropped before the next is read, so a start never holds two.
@@ -264,6 +271,24 @@ impl DurableObject for Hub {
                 }
             }
             tracker.flights.routes.restored();
+            // How the predictions turned out, by day, and the latest misses. They are counts
+            // about the legs, not the legs: when they cannot be read the start goes on with
+            // none, and says so.
+            let tallies = (|| -> Result<(Vec<ScoreRow>, Vec<MissRow>)> {
+                let scores = sql.exec(store::RESTORE_SCORES, vec![(now - score::RETAIN_MS).into()])?.to_array()?;
+                let misses = sql.exec(store::RESTORE_MISSES, vec![(score::MISSES_MAX as i64).into()])?.to_array()?;
+                Ok((scores, misses))
+            })();
+            let score_count = match tallies {
+                Ok((scores, misses)) => {
+                    tracker.flights.accuracy.restore(&scores, misses, now);
+                    scores.len()
+                }
+                Err(e) => {
+                    console_error!("{}", json!({ "restore_scores_error": e.to_string() }));
+                    0
+                }
+            };
             // Both read the whole `flights` table once: the legs in the air or ended in the
             // last 12 hours go back in memory, and today's legs are counted.
             let flights: Vec<FlightRow> =
@@ -278,10 +303,10 @@ impl DurableObject for Hub {
                 sql.exec(store::FIRST_STANDS, vec![(now - flight::RECENT_MS).into()])?.to_array()?;
             let landed = tracker.land_parked(&stands);
             apply(&sql, &landed)?;
-            Ok((counts.0, counts.1, counts.2, counts.3, landed.len(), tracker.flights.routes.len()))
+            Ok((counts.0, counts.1, counts.2, counts.3, landed.len(), tracker.flights.routes.len(), score_count))
         })();
         match restored {
-            Ok((stays, hours, added, flights, landed, routes)) => {
+            Ok((stays, hours, added, flights, landed, routes, scores)) => {
                 let log = json!({
                     "restored_open_stays": stays,
                     "restored_source_hours": hours,
@@ -290,6 +315,7 @@ impl DurableObject for Hub {
                     "restored_flights": flights,
                     "flights_landed_parked": landed,
                     "restored_routes": routes,
+                    "restored_prediction_scores": scores,
                     "routes_full": routes >= routes::MAX_ROUTES,
                     "withheld_to_ms": tracker.withheld_to_ms(),
                 });
@@ -305,6 +331,7 @@ impl DurableObject for Hub {
             token: RefCell::new(None),
             purged_day: Cell::new(i64::MIN),
             last_tick: RefCell::new(Value::Null),
+            weather: RefCell::default(),
             #[cfg(feature = "replay")]
             replay: RefCell::default(),
         }
@@ -315,6 +342,12 @@ impl DurableObject for Hub {
         #[cfg(feature = "replay")]
         if url.path().starts_with("/replay/") {
             return self.replay(req).await;
+        }
+        if url.path() == "/v1/archive/import" {
+            return self.archive_import(req).await;
+        }
+        if let Some(day) = url.path().strip_prefix("/v1/archive/days/") {
+            return self.archive_delete(&req, day);
         }
         let now = now_ms();
         let query: Vec<(String, String)> = url.query_pairs().map(|(k, v)| (k.into_owned(), v.into_owned())).collect();
@@ -329,18 +362,7 @@ impl DurableObject for Hub {
             Route::Tick => self.tick().await,
             Route::Health => {
                 let t = self.tracker.borrow();
-                respond(
-                    200,
-                    &json!({
-                        "ok": true,
-                        "now_ms": now,
-                        "tracked": t.crafts().count(),
-                        "live": api::live_count(&t, now),
-                        "stationary": api::open_stay_count(&t),
-                        "ticking": self.ticking.get(),
-                        "last_tick": *self.last_tick.borrow(),
-                    }),
-                )
+                respond(200, &api::health(&t, self.ticking.get(), &self.last_tick.borrow(), now))
             }
             Route::Aircraft { boxes } => respond(200, &api::aircraft_list(&self.tracker.borrow(), &boxes, now)),
             Route::Stationary { boxes, vehicles } => {
@@ -395,9 +417,30 @@ impl DurableObject for Hub {
             Route::Search { query, limit, vehicles } => {
                 respond(200, &api::search(&self.tracker.borrow(), &query, limit, vehicles, now))
             }
-            Route::AircraftFlights { icao, limit } => {
-                let rows = self.flights(store::FLIGHTS_OF_AIRCRAFT, vec![key(icao), (limit as i64).into()])?;
-                respond(200, &api::aircraft_flights(&self.tracker.borrow(), icao, rows, now))
+            Route::AircraftFlights { icao, limit, archive, before_ms } => {
+                // One more than the page, so that a table with more says so. See `api::Page`.
+                let binds =
+                    || -> Vec<SqlStorageValue> { vec![key(icao), before_ms.unwrap_or(i64::MAX).into(), more(limit)] };
+                let rows = self.flights(store::FLIGHTS_OF_AIRCRAFT, binds())?;
+                if !archive {
+                    let page = api::Page::cut(rows, Vec::new(), limit);
+                    let body = api::aircraft_flights(&self.tracker.borrow(), icao, page.heard, now);
+                    return respond(200, &api::with_next(body, page.next_before_ms));
+                }
+                let old = self.flights(store::ARCHIVE_FLIGHTS_OF_AIRCRAFT, binds())?;
+                let page = api::Page::cut(rows, old, limit);
+                let overlapping = match page.archive_span() {
+                    Some((from_ms, to_ms)) => {
+                        self.flights(store::FLIGHTS_OF_AIRCRAFT_BETWEEN, vec![key(icao), to_ms.into(), from_ms.into()])?
+                    }
+                    None => Vec::new(),
+                };
+                respond(200, &api::aircraft_flights_with_archive(&self.tracker.borrow(), icao, page, overlapping, now))
+            }
+            Route::Archive => {
+                let days: Vec<api::ArchiveDayRow> =
+                    self.state.storage().sql().exec(store::ARCHIVE_DAYS, None)?.to_array()?;
+                respond(200, &api::archive_days(&days, now))
             }
             Route::Flight { icao, started_ms } => {
                 let row = self.flights(store::FLIGHT_BY_KEY, vec![key(icao), started_ms.into()])?.pop();
@@ -409,7 +452,20 @@ impl DurableObject for Hub {
                     }
                     None => Vec::new(),
                 };
-                match api::flight(&self.tracker.borrow(), icao, started_ms, row, &segments, now) {
+                if let Some(body) = api::flight(&self.tracker.borrow(), icao, started_ms, row, &segments, now) {
+                    return respond(200, &body);
+                }
+                // Not a leg this backend heard, or one it withholds: a leg of the archive has
+                // the same kind of id, and the feed switches say nothing about it.
+                let old = self.flights(store::ARCHIVE_FLIGHT_BY_KEY, vec![key(icao), started_ms.into()])?.pop();
+                let track: Option<TrackRow> = match &old {
+                    Some(_) => {
+                        let sql = self.state.storage().sql();
+                        sql.exec(store::ARCHIVE_TRACK, vec![key(icao), started_ms.into()])?.to_array()?.pop()
+                    }
+                    None => None,
+                };
+                match old.and_then(|row| api::archive_flight(row, track.as_ref().map(|t| t.points.as_str()), now)) {
                     Some(body) => respond(200, &body),
                     None => respond(404, &json!({ "error": format!("no flight {icao}-{started_ms}") })),
                 }
@@ -417,11 +473,28 @@ impl DurableObject for Hub {
             Route::Board { airport, kind, limit } => {
                 respond(200, &api::board(&self.tracker.borrow(), airport, kind, limit, now))
             }
-            Route::CallsignFlights { callsigns, limit } => {
-                let mut binds: Vec<SqlStorageValue> = callsigns.iter().map(|c| c.as_str().into()).collect();
-                binds.push((limit as i64).into());
-                let rows = self.flights(&store::flights_of_callsigns(callsigns.len()), binds)?;
-                respond(200, &api::callsign_flights(&self.tracker.borrow(), &callsigns, rows, now))
+            Route::CallsignFlights { callsigns, limit, archive, before_ms } => {
+                let named = || callsigns.iter().map(|c| SqlStorageValue::from(c.as_str()));
+                let binds = || -> Vec<SqlStorageValue> {
+                    named().chain([before_ms.unwrap_or(i64::MAX).into(), more(limit)]).collect()
+                };
+                let rows = self.flights(&store::flights_of_callsigns(callsigns.len()), binds())?;
+                if !archive {
+                    let page = api::Page::cut(rows, Vec::new(), limit);
+                    let body = api::callsign_flights(&self.tracker.borrow(), &callsigns, page.heard, now);
+                    return respond(200, &api::with_next(body, page.next_before_ms));
+                }
+                let old = self.flights(&store::archive_flights_of_callsigns(callsigns.len()), binds())?;
+                let page = api::Page::cut(rows, old, limit);
+                let overlapping = match page.archive_span() {
+                    Some((from_ms, to_ms)) => self.flights(
+                        &store::flights_of_callsigns_between(callsigns.len()),
+                        named().chain([to_ms.into(), from_ms.into()]).collect(),
+                    )?,
+                    None => Vec::new(),
+                };
+                let t = self.tracker.borrow();
+                respond(200, &api::callsign_flights_with_archive(&t, &callsigns, page, overlapping, now))
             }
             Route::CallsignRoutes { callsigns } => {
                 respond(200, &api::callsign_routes(&self.tracker.borrow(), &callsigns, now))
@@ -430,11 +503,137 @@ impl DurableObject for Hub {
                 respond(200, &api::airport_routes(&self.tracker.borrow(), airport, limit, now))
             }
             Route::Stats => respond(200, &api::stats(&self.tracker.borrow(), now)),
+            Route::PredictionStats => respond(200, &api::prediction_stats(&self.tracker.borrow(), now)),
+            Route::Weather { airport } => {
+                let plan = self.weather.borrow_mut().plan(airport, now);
+                let plan = match plan {
+                    weather::Plan::Fetch(station) => match self.weather_body(station).await {
+                        Some(body) => self.weather.borrow_mut().fetched(airport, &body, now_ms()),
+                        None => self.weather.borrow_mut().failed(airport, now_ms()),
+                    },
+                    answer => answer,
+                };
+                match plan {
+                    weather::Plan::Answer(status, body) => respond(status, &body),
+                    weather::Plan::Fetch(_) => respond(503, &json!({ "error": "the weather source was not asked" })),
+                }
+            }
         }
     }
 }
 
+/// How many rows to read for a page of `limit`: one more.
+fn more(limit: usize) -> SqlStorageValue {
+    (limit as i64 + 1).into()
+}
+
+/// The packed track of an archive leg, as `store::ARCHIVE_TRACK` reads it.
+#[derive(serde::Deserialize)]
+struct TrackRow {
+    points: String,
+}
+
 impl Hub {
+    /// `POST /v1/archive/import`: stores a batch that `skytrace-archive` wrote. The route
+    /// exists only where `ARCHIVE_IMPORT_KEY` is set, and takes a batch only with that key in
+    /// `x-archive-key`. See `archive`.
+    async fn archive_import(&self, mut req: Request) -> Result<Response> {
+        let Some(key) = self.text("ARCHIVE_IMPORT_KEY") else {
+            return respond(404, &json!({ "error": "not found" }));
+        };
+        if req.method() != Method::Post {
+            return respond(405, &json!({ "error": "use POST" }));
+        }
+        let given = req.headers().get("x-archive-key")?.unwrap_or_default();
+        if !archive::key_matches(&given, &key) {
+            return respond(403, &json!({ "error": "x-archive-key is not the import key" }));
+        }
+        let (day, release, legs, manifest) = match archive::read_batch(&req.text().await?) {
+            Ok(batch) => batch,
+            Err(e) => return respond(400, &json!({ "error": e })),
+        };
+        let sql = self.state.storage().sql();
+        for leg in &legs {
+            let r = &leg.row;
+            sql.exec(
+                store::UPSERT_ARCHIVE_FLIGHT,
+                vec![
+                    r.icao.into(),
+                    r.started_ms.into(),
+                    r.callsign.clone().into(),
+                    r.reg.clone().into(),
+                    r.type_code.clone().into(),
+                    r.takeoff_ms.into(),
+                    r.landed_ms.into(),
+                    r.status.into(),
+                    r.origin.clone().into(),
+                    r.dest.clone().into(),
+                    r.max_alt_ft.into(),
+                    r.dist_km.into(),
+                    r.last_ms.into(),
+                    r.last_lat.into(),
+                    r.last_lon.into(),
+                    r.last_alt_ft.into(),
+                    r.touch_and_goes.into(),
+                    day.into(),
+                ],
+            )?;
+            // A leg imported without its track has no row there, and is served with no points.
+            if !leg.track.is_empty() {
+                let track = vec![r.icao.into(), r.started_ms.into(), leg.track.clone().into()];
+                sql.exec(store::UPSERT_ARCHIVE_TRACK, track)?;
+            }
+        }
+        if let Some(m) = &manifest {
+            sql.exec(
+                store::UPSERT_ARCHIVE_DAY,
+                vec![
+                    day.into(),
+                    release.as_str().into(),
+                    m.aircraft.into(),
+                    m.flights.into(),
+                    m.points.into(),
+                    m.track_bytes.into(),
+                    now_ms().into(),
+                ],
+            )?;
+        }
+        respond(200, &json!({ "day": archive::day_name(day), "stored": legs.len(), "listed": manifest.is_some() }))
+    }
+
+    /// `DELETE /v1/archive/days/{day}`: removes an imported day, its legs and their tracks.
+    /// Like the import route it exists only where `ARCHIVE_IMPORT_KEY` is set and takes that
+    /// key in `x-archive-key`. A day that was never imported answers with zeros.
+    fn archive_delete(&self, req: &Request, day: &str) -> Result<Response> {
+        let Some(key) = self.text("ARCHIVE_IMPORT_KEY") else {
+            return respond(404, &json!({ "error": "not found" }));
+        };
+        if req.method() != Method::Delete {
+            return respond(405, &json!({ "error": "use DELETE" }));
+        }
+        let given = req.headers().get("x-archive-key")?.unwrap_or_default();
+        if !archive::key_matches(&given, &key) {
+            return respond(403, &json!({ "error": "x-archive-key is not the import key" }));
+        }
+        let Some(day) = archive::parse_day(day) else {
+            return respond(400, &json!({ "error": "a day is like 2026-12-26" }));
+        };
+        let sql = self.state.storage().sql();
+        let held: Vec<Count> = sql.exec(store::COUNT_ARCHIVE_DAY, vec![day.into()])?.to_array()?;
+        let listed: Vec<api::ArchiveDayRow> = sql.exec(store::ARCHIVE_DAYS, None)?.to_array()?;
+        for delete in store::DELETE_ARCHIVE_DAY {
+            sql.exec(delete, vec![day.into()])?;
+        }
+        respond(
+            200,
+            &json!({
+                "day": archive::day_name(day),
+                "deleted": held.first().map_or(0, |c| c.n),
+                "listed": listed.iter().any(|d| d.day == day),
+            }),
+        )
+    }
+
     fn stays(&self, query: &str, bindings: Vec<SqlStorageValue>) -> Result<Vec<StayRow>> {
         self.state.storage().sql().exec(query, bindings)?.to_array()
     }
@@ -648,8 +847,38 @@ impl Hub {
         let stays = sql.exec(store::PURGE_STAYS, vec![(now - STAY_RETAIN_MS).into()])?.rows_written();
         let flights = sql.exec(store::PURGE_FLIGHTS, vec![(now - FLIGHT_RETAIN_MS).into()])?.rows_written();
         let learned = sql.exec(store::PURGE_ROUTES, vec![(now - routes::EXPIRE_MS).into()])?.rows_written();
-        self.tracker.borrow_mut().flights.routes.expire(now);
+        let mut tracker = self.tracker.borrow_mut();
+        tracker.flights.routes.expire(now);
+        // The tallies older than they are kept, and the misses that are no longer the latest.
+        let (day_ms, landed_ms) = tracker.flights.accuracy.expire(now);
+        // A failure here costs nothing else: the other purges are done and reported.
+        for (purge, before) in [(store::PURGE_SCORES, day_ms), (store::PURGE_MISSES, landed_ms)] {
+            if let Err(e) = sql.exec(purge, vec![before.into()]) {
+                unscored(&e);
+            }
+        }
         Ok(Some((segments, stays, flights, learned)))
+    }
+
+    /// The weather source's reply for one station, or `None` when it failed. A replay build
+    /// asks nobody, as with the feeds, so there the source always fails.
+    async fn weather_body(&self, station: &str) -> Option<String> {
+        #[cfg(feature = "replay")]
+        {
+            let _ = station;
+            None
+        }
+        #[cfg(not(feature = "replay"))]
+        {
+            let headers = Headers::new();
+            let _ = headers.set("user-agent", USER_AGENT);
+            let _ = headers.set("accept", "application/json");
+            let mut init = RequestInit::new();
+            init.with_method(Method::Get).with_headers(headers);
+            let req = Request::new_with_init(&weather::url(station), &init).ok()?;
+            // 204 is the source's "no report for this station", with an empty body.
+            fetch_text(req).await.ok().filter(|r| r.status == 200 || r.status == 204).map(|r| r.body)
+        }
     }
 
     /// Makes one call. Also returns what the reply said of the feed's quotas.
@@ -830,6 +1059,52 @@ fn apply(sql: &SqlStorage, writes: &[Write]) -> Result<usize> {
                 store::UPSERT_FEED_LAST,
                 vec![source.name().into(), mark.last_ms.into(), mark.hour_ms.into(), mark.fixes.into()],
             )?,
+            Write::UpsertScore { row: r } => match sql.exec(
+                store::UPSERT_SCORE,
+                vec![
+                    r.day_ms.into(),
+                    r.source.as_str().into(),
+                    r.bucket.into(),
+                    r.checkpoint.as_str().into(),
+                    r.n.into(),
+                    r.ok.into(),
+                    r.eta_n.into(),
+                    r.eta_5.into(),
+                    r.eta_10.into(),
+                    r.eta_20.into(),
+                    r.eta_abs_s.into(),
+                    r.eta_bias_s.into(),
+                ],
+            ) {
+                Ok(cursor) => cursor,
+                Err(e) => {
+                    unscored(&e);
+                    continue;
+                }
+            },
+            Write::InsertMiss { row: r } => match sql.exec(
+                store::INSERT_MISS,
+                vec![
+                    r.landed_ms.into(),
+                    r.icao.into(),
+                    r.checkpoint.as_str().into(),
+                    r.started_ms.into(),
+                    r.callsign.clone().into(),
+                    r.origin.clone().into(),
+                    r.predicted.as_str().into(),
+                    r.actual.clone().into(),
+                    r.source.as_str().into(),
+                    r.bucket.into(),
+                    r.at_ms.into(),
+                    r.eta_error_s.into(),
+                ],
+            ) {
+                Ok(cursor) => cursor,
+                Err(e) => {
+                    unscored(&e);
+                    continue;
+                }
+            },
             Write::UpsertSourceHour {
                 hour_ms,
                 source,
@@ -860,6 +1135,13 @@ fn apply(sql: &SqlStorage, writes: &[Write]) -> Result<usize> {
         rows += cursor.rows_written();
     }
     Ok(rows)
+}
+
+/// A tally or a miss that could not be written. The tallies are counts about the legs, so
+/// the tick's other rows, the legs among them, are written all the same, and memory goes on
+/// counting.
+fn unscored(e: &Error) {
+    console_error!("{}", json!({ "score_write_error": e.to_string() }));
 }
 
 /// All state lives in memory, and an idle Durable Object with nothing pending is

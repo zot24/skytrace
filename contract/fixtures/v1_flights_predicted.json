@@ -2,6 +2,7 @@
   "icao": "4ca6fb",
   "now_ms": 1800184800000,
   "count": 1,
+  "next_before_ms": null,
   "flights": [
     {
       "id": "4ca6fb-1800172800000",
@@ -31,10 +32,11 @@
           "lon": -73.7793
         },
         "source": "learned",
-        "confidence": 1.0,
+        "confidence": 0.75,
         "observations": 2,
+        "few_observations": true,
         "distance_remaining_km": 3361.7,
-        "eta_ms": 1800201360000
+        "eta_ms": 1800201540000
       },
       "max_alt_ft": 36000,
       "distance_km": 2375.8,

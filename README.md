@@ -26,7 +26,7 @@ It reads `https://skytrace.skylog.lat` unless told otherwise:
 - **Flight numbers.** A callsign or flight number such as `BA117` lists the flights heard under it over the last 30 days, grouped by day. It is offered in the search box, on the aircraft panel and on a flight.
 - **Search.** Flights, registrations, hex codes and airports, with the keyboard or a pointer. `/` focuses the box.
 - **Airports.** Click one for its board: the flights heard landing and leaving in the last 12 hours and the aircraft on the ground, as the backend recorded them. The backend has no schedules and cannot say where a flight in the air is going, so "likely on approach" is read from position, height and heading, and the panel says so.
-- **Emergencies and statistics.** A mark appears on the map while any aircraft squawks 7500, 7600 or 7700 or sends an emergency status, and opens the list. The statistics view shows aircraft tracked now, flights today, each feed's health and the busiest airports of the last hour.
+- **Emergencies and statistics.** A mark appears on the map while any aircraft squawks 7500, 7600 or 7700 or sends an emergency status, and opens the list. The statistics view shows aircraft tracked now, flights today, each feed's health and the busiest airports of the last hour. Under the expected destinations it says how often they were right, as the backend measured it on the flights it heard land: "Destination predicted for 82% of 5,020 flights heard to land in the last 7 days, right for 83% of those · arrival time within 10 min for 61%, half an hour out".
 - **Controls.** Dark, light and satellite maps, my location, filters by kind and altitude band, a legend, and a list of the aircraft in view for people who do not use a pointer.
 - **Links.** The address holds the map position and what is open, so a link reopens the same view. See [Links](#links).
 - **Install.** A manifest and a service worker make it installable. The worker keeps the page, its scripts, the icons and the airport list, and nothing else served from the same origin. It never stores aircraft data or map tiles. Each build has its own cache, and the one before is deleted when the new worker takes over.
@@ -35,16 +35,18 @@ It reads `https://skytrace.skylog.lat` unless told otherwise:
 
 A view that fits in a 250 nm circle asks `/v2/point/{lat}/{lon}/{nm}` every 5 s, which also lists parked aircraft. A wider view asks `/v1/aircraft?bbox=` every 30 s, without parked aircraft: that reply can hold thousands of aircraft, and the backend refreshes most of the world once a minute. A new place is asked for 350 ms after the map stops moving. After an error the wait doubles from 3 s up to 60 s, and `Retry-After` is honoured: until the time it names, moving the map asks for nothing, and neither do the once-a-minute track and the lookup of the selected aircraft. Nothing is asked while the tab is hidden. Selecting an aircraft reads `/v1/aircraft/{icao}/history` once a minute.
 
-Search uses `/v1/search`. A backend without that route answers 404; the app then asks `/v2/callsign`, `/v2/reg` and `/v2/hex`, which find only a whole callsign, registration or address of an aircraft flying now, and it says so under the results.
+Search uses `/v1/search` and nothing else. A backend from before that route answers 404, and the box then finds airports only.
 
-The flight routes are read only for what is open:
+The page asks no ADS-B feed for anything. Besides the backend it contacts `tiles.openfreemap.org` for the dark and light maps and the label fonts, `tiles.maps.eox.at` for satellite imagery, and its own origin for the page and the airport list. An airport's weather is read from the backend's `/v1/airports/{code}/weather`, which fetches and keeps the METAR, so the page asks `aviationweather.gov` for nothing. The credit under the report links there and opens in a new tab, as the credits link to the feeds' sites. A feed's host is never taken as the backend, from `?api=`, from `VITE_SKYTRACE_API` or under `npm run dev`.
+
+The flight routes are read only for what is open. `archive=1` asks for the flights of [adsb.lol's archive](backend/README.md#flights-from-adsblols-archive) too, which the app marks "adsb.lol archive" and shows with the notice its licence asks for. "Show earlier flights" under either list asks for the page before with `before_ms`, 20 flights of an aircraft or 40 of a flight number at a time, while the backend says there is one:
 
 | Route | When | What a 404 does |
 |---|---|---|
 | `/v1/emergencies` | at start, then once a minute | the mark and the list are never shown, and it is not asked again |
-| `/v1/aircraft/{icao}/flights?limit=8` | when an aircraft is selected, then every 5 minutes | "Recent flights" is hidden, the panel's times are read from the track, and it is not asked again |
+| `/v1/aircraft/{icao}/flights?limit=8&archive=1` | when an aircraft is selected, then every 5 minutes | "Recent flights" is hidden, the panel's times are read from the track, and it is not asked again |
 | `/v1/flights/{id}` | when a flight is opened, then once a minute while it is in the air | the panel closes and says the flight is not on the server |
-| `/v1/callsign/{callsign}/flights?limit=40` | when a flight number is opened | the panel closes, and flight numbers are no longer offered |
+| `/v1/callsign/{callsign}/flights?limit=40&archive=1` | when a flight number is opened | the panel closes, and flight numbers are no longer offered |
 | `/v1/airports/{code}/board?limit=50` | when an airport is opened, then once a minute | that airport shows the lists read from positions, as before. It is not asked at all once `/v1/emergencies` has answered 404 |
 | `/v1/stats` | when the statistics are opened, then once a minute | the panel closes and the button is hidden |
 
@@ -90,9 +92,9 @@ https://example.org/#3.50/47.0000/8.0000/alerts
 
 The app keeps the address current as the map moves and as things open and close, with `history.replaceState`, so it adds no history entries. "Copy link" on a panel copies it. `src/link.ts` parses and writes the fragment, and `test/basics.test.ts` holds the cases above.
 
-### Weather is left out
+### Weather comes through the backend
 
-The airport panel links to the METAR page on aviationweather.gov but does not show the report. Its data API sends no `Access-Control-Allow-Origin` header (checked on 24 December 2026), so a browser on another site cannot read it, and this app has no server to fetch it through.
+The airport panel shows the airport's latest METAR: temperature, weather or sky, wind, pressure, dew point and humidity, then the report whole and a credit to the NOAA Aviation Weather Center. The data API of aviationweather.gov sends no `Access-Control-Allow-Origin` header (checked on 24 December 2026), so a browser on another site cannot read it. The backend fetches it instead, decodes it and keeps it for every client: see "Airport weather" in `backend/README.md`. A report is asked for when an airport is opened and again after ten minutes. An airport whose station files none, and a backend from before the route, show no weather block.
 
 ### Checks
 
@@ -113,7 +115,7 @@ The old proxy Worker in `worker/` is gone. It fanned out to adsb.lol for `/api/p
 
 ## Backend
 
-`backend/` is a Rust Worker that polls OpenSky, adsb.fi, adsb.lol, and, when its key is set, FlyItalyADSB each minute. It aims each regional call where the served positions are stalest, serves one fused fix per aircraft, and records where aircraft park and where they flew. How to run it, its endpoints, and its cost estimates are in `backend/README.md`. The web app and the Android app both read it.
+`backend/` is a Rust Worker that polls OpenSky, adsb.fi, adsb.lol, and, when its key is set, FlyItalyADSB each minute. It aims each regional call where the served positions are stalest, serves one fused fix per aircraft, and records where aircraft park and where they flew. How to run it, its endpoints, and its cost estimates are in `backend/README.md`. The web app and the Android app both read it, and neither reads a feed: every aircraft position and fact reaches them through the backend.
 
 ## Data and licences
 
@@ -126,6 +128,6 @@ The code is MIT. The data is not, and it is not all licensed the same way.
 - **OurAirports** supplies the large and medium airports. The dataset is public domain, with no warranty.
 - The dark and light basemaps are **OpenFreeMap** styles. Its public instance is free without limits, and asks for the credit "OpenFreeMap © OpenMapTiles Data from OpenStreetMap". That credit and the feed credits stay visible under the map, and "All credits" lists every source with its licence.
 - **Satellite imagery (Android and web)** is EOxCloudless 2025 (Sentinel-2 cloudless) from EOX, licensed **CC BY-NC-SA 4.0: non-commercial use only**. The app shows EOX's required attribution while satellite is on. A paid or freemium tier would need a different imagery source or a commercial EOX licence.
-- **Routes (Android)** come from VRS standing data (CC0), bundled as a snapshot and refreshed from GitHub.
+- **Published routes** come from VRS standing data (CC0). The backend bundles a snapshot (`backend/data/vrs-routes.txt.gz`, rebuilt by `backend/scripts/update-vrs-routes.sh`) and serves it in `/v1/routes/{callsign}`. Neither app holds a copy or downloads one.
 
 The web app's aircraft symbols were drawn for Skytrace (`src/shapes.ts`) and are MIT like the code.

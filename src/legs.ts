@@ -36,7 +36,18 @@ export type Leg = {
   maxAlt: number | null;
   distanceKm: number;
   touchAndGoes: number;
+  /**
+   * Empty for a leg the backend heard itself. Otherwise where the leg was read from, such as
+   * "adsb.lol archive": a flight from before the backend began to record.
+   */
+  source: string;
 };
+
+/**
+ * What a reply says about the legs of adsb.lol's archive in it: the notice its licence, ODbL 1.0,
+ * asks to be shown with them, and how many of the legs listed are the archive's.
+ */
+export type ArchiveNotice = { source: string; licence: string; licenceUrl: string; url: string; notice: string; count: number };
 
 /**
  * The backend's guess at where a leg in the air will land. `learned`: this callsign was heard flying
@@ -47,6 +58,8 @@ export type Predicted = {
   source: 'learned' | 'standing';
   /** 0.5 to 1 for a learned route. Null for a published one: nothing measures it. */
   confidence: number | null;
+  /** The backend's word that a learned route was flown too few times for a percentage. False from a backend that does not say. */
+  few: boolean;
   /** How many legs the backend heard fly this route under the callsign since it first heard one. A route unflown for 30 days is forgotten. */
   observations: number;
   /** The great circle from the leg's last fix to the airport. */
@@ -76,7 +89,7 @@ export function parsePredicted(v: unknown): Predicted | null {
   const destination = parsePlace(p?.destination);
   const remainingKm = num(p?.distance_remaining_km);
   if (!p || !destination || remainingKm === null || (p.source !== 'learned' && p.source !== 'standing')) return null;
-  return { destination, source: p.source, confidence: p.source === 'learned' ? num(p.confidence) : null, observations: num(p.observations) ?? 0, remainingKm, eta: num(p.eta_ms) };
+  return { destination, source: p.source, confidence: p.source === 'learned' ? num(p.confidence) : null, few: p.source === 'learned' && p.few_observations === true, observations: num(p.observations) ?? 0, remainingKm, eta: num(p.eta_ms) };
 }
 
 export function parseLeg(v: unknown): Leg | null {
@@ -103,7 +116,16 @@ export function parseLeg(v: unknown): Leg | null {
     maxAlt: num(r.max_alt_ft),
     distanceKm: num(r.distance_km) ?? 0,
     touchAndGoes: num(r.touch_and_goes) ?? 0,
+    source: str(r.source),
   };
+}
+
+/** A reply's `archive`. Null when it has none, as from a backend older than the archive or a reply with no archive leg asked for. */
+export function parseArchive(body: unknown): ArchiveNotice | null {
+  const a = obj(obj(body)?.archive);
+  const notice = str(a?.notice);
+  if (!a || !notice) return null;
+  return { source: str(a.source), licence: str(a.licence), licenceUrl: str(a.licence_url), url: str(a.url), notice, count: num(a.count) ?? 0 };
 }
 
 function legList(v: unknown): Leg[] | null {
@@ -121,7 +143,36 @@ export function parseLegs(body: unknown): Leg[] | null {
   return legList(obj(body)?.flights);
 }
 
-export type CallsignLegs = { callsign: string; tried: string[]; legs: Leg[] };
+/**
+ * A reply's `next_before_ms`: what to send as `before_ms` for the flights before these. Null when
+ * these are the last, and from a backend older than the pages, which then shows no way to go on.
+ */
+export function parseNextBefore(body: unknown): number | null {
+  const next = num(obj(body)?.next_before_ms);
+  return next !== null && next > 0 ? next : null;
+}
+
+/**
+ * `newer` with the legs of `older` after them that began before the last of `newer` and are not
+ * among them. A page of earlier flights joins the list this way, and so do the earlier pages already
+ * shown when the first page is asked again. A backend that does not know `before_ms` answers with
+ * the first page once more, and nothing is added.
+ */
+export function joinLegs(newer: Leg[], older: Leg[]): Leg[] {
+  const last = newer[newer.length - 1];
+  const have = new Set(newer.map((leg) => leg.id));
+  return [...newer, ...older.filter((leg) => !have.has(leg.id) && (!last || leg.firstSeen < last.firstSeen))];
+}
+
+export type AircraftLegs = { legs: Leg[]; archive: ArchiveNotice | null; nextBefore: number | null };
+
+/** `/v1/aircraft/{icao}/flights` with the notice for the archive legs among them, and where the page before begins. */
+export function parseAircraftLegs(body: unknown): AircraftLegs | null {
+  const legs = parseLegs(body);
+  return legs && { legs, archive: parseArchive(body), nextBefore: parseNextBefore(body) };
+}
+
+export type CallsignLegs = { callsign: string; tried: string[]; legs: Leg[]; archive: ArchiveNotice | null; nextBefore: number | null };
 
 /** `/v1/callsign/{callsign}/flights`: the legs under a callsign, newest first, and what was looked up. */
 export function parseCallsignLegs(body: unknown): CallsignLegs | null {
@@ -129,10 +180,10 @@ export function parseCallsignLegs(body: unknown): CallsignLegs | null {
   const legs = legList(b?.flights);
   if (!b || !legs) return null;
   const tried = Array.isArray(b.tried) ? b.tried.filter((x): x is string => typeof x === 'string') : [];
-  return { callsign: str(b.callsign), tried, legs };
+  return { callsign: str(b.callsign), tried, legs, archive: parseArchive(b), nextBefore: parseNextBefore(b) };
 }
 
-export type LegTrack = { leg: Leg; points: TimedPoint[] };
+export type LegTrack = { leg: Leg; points: TimedPoint[]; archive: ArchiveNotice | null };
 
 /**
  * `/v1/flights/{id}`: one leg and its fixes `[t_ms, lat, lon, alt_ft, gs_kt, track]`, oldest first.
@@ -159,7 +210,7 @@ export function parseLegTrack(body: unknown): LegTrack | null {
     if (bridged.has(at)) point.bridged = true;
     points.push(point);
   }
-  return { leg, points };
+  return { leg, points, archive: parseArchive(b) };
 }
 
 /** An aircraft on the ground at an airport: parked in an open stay, or heard moving in the last minutes. */
@@ -249,7 +300,21 @@ export type BusyAirport = Place & { departures: number; arrivals: number; moveme
 
 /** How the predictions did since the backend started: legs that landed where expected, elsewhere, or whose prediction was dropped on the way. */
 export type Tally = { right: number; wrong: number; dropped: number };
-export type PredictionStats = { routes: number; airborne: { learned: number; standing: number; none: number }; learned: Tally; standing: Tally };
+/**
+ * How the predictions of the flights heard to land turned out, as the backend scored them: the first destination each was
+ * given, and the arrival time that stood half an hour before the landing. Counted over the days from `fromMs` on.
+ * `flights` and `right` count only the flights that were given a prediction: `landed` is every flight the backend
+ * heard land and `predictedShare` the share of them that were given one, both null from a backend that does not say.
+ */
+export type Accuracy = { fromMs: number; flights: number; right: number; etaFlights: number; etaWithin10: number; landed: number | null; predictedShare: number | null };
+export type PredictionStats = {
+  routes: number;
+  airborne: { learned: number; standing: number; none: number };
+  learned: Tally;
+  standing: Tally;
+  /** Null from a backend that does not score its predictions. */
+  accuracy: Accuracy | null;
+};
 
 export type Stats = {
   serverNow: number;
@@ -310,9 +375,15 @@ export function parseStats(body: unknown): Stats | null {
     const t = obj(v);
     return { right: num(t?.right) ?? 0, wrong: num(t?.wrong) ?? 0, dropped: num(t?.dropped) ?? 0 };
   };
+  const scored = obj(pred?.accuracy);
+  const first = obj(scored?.first);
+  const eta = obj(obj(scored?.half_hour)?.eta);
+  const accuracy: Accuracy | null = scored && first
+    ? { fromMs: num(scored.from_ms) ?? 0, flights: num(first.flights) ?? 0, right: num(first.right) ?? 0, etaFlights: num(eta?.flights) ?? 0, etaWithin10: num(eta?.within_10_min) ?? 0, landed: num(scored.flights), predictedShare: num(scored.predicted_share) }
+    : null;
   return {
     predictions: pred && flying
-      ? { routes: num(pred.routes) ?? 0, airborne: { learned: num(flying.learned) ?? 0, standing: num(flying.standing) ?? 0, none: num(flying.none) ?? 0 }, learned: tally(since?.learned), standing: tally(since?.standing) }
+      ? { routes: num(pred.routes) ?? 0, airborne: { learned: num(flying.learned) ?? 0, standing: num(flying.standing) ?? 0, none: num(flying.none) ?? 0 }, learned: tally(since?.learned), standing: tally(since?.standing), accuracy }
       : null,
     serverNow: num(b.now_ms) ?? 0,
     tracked,
@@ -425,9 +496,14 @@ const key = (text: string) => text.toUpperCase().replace(/[^A-Z0-9]/g, '');
 export const EMERGENCIES_PATH = '/v1/emergencies';
 export const STATS_PATH = '/v1/stats';
 export const historyPath = (hex: string) => `/v1/aircraft/${hex}/history`;
-export const flightsPath = (hex: string, limit = 8) => `/v1/aircraft/${hex}/flights?limit=${limit}`;
+const before = (ms: number | null) => (ms === null ? '' : `&before_ms=${ms}`);
+/**
+ * `archive=1` asks for the flights of adsb.lol's archive too, and `before_ms` for the page of flights
+ * that began before a time. A backend from before either ignores the word.
+ */
+export const flightsPath = (hex: string, limit = 8, beforeMs: number | null = null) => `/v1/aircraft/${hex}/flights?limit=${limit}&archive=1${before(beforeMs)}`;
 export const legPath = (id: string) => `/v1/flights/${encodeURIComponent(id)}`;
-export const callsignPath = (callsign: string, limit = 40) => `/v1/callsign/${key(callsign)}/flights?limit=${limit}`;
+export const callsignPath = (callsign: string, limit = 40, beforeMs: number | null = null) => `/v1/callsign/${key(callsign)}/flights?limit=${limit}&archive=1${before(beforeMs)}`;
 export const boardPath = (code: string, limit = 50) => `/v1/airports/${encodeURIComponent(code.toUpperCase())}/board?limit=${limit}`;
 
 export const callsignRoutesPath = (callsign: string) => `/v1/routes/${key(callsign)}`;

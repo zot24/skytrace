@@ -13,8 +13,16 @@ use crate::standing;
 
 const MIN_MS: i64 = 60_000;
 const DAY_MS: i64 = 24 * 3_600_000;
-/// A route is predicted only once it was flown this often.
-pub const MIN_OBSERVATIONS: u16 = 2;
+/// A route is predicted only once it was flown this often. It was 2 until 27 December 2026.
+/// Of 250 flight numbers sampled from the deployed backend that day, 102 legs had one
+/// earlier leg from the same airport, and all 102 landed where that one had: with 1, 64.5%
+/// of the 324 legs were predicted instead of 50.0%, and 97.6% of those rightly, not 96.9%.
+/// The sample was two days long, so it says nothing of a number that flies elsewhere on
+/// another day of the week: `score` counts the once-seen routes in a bucket of their own.
+pub const MIN_OBSERVATIONS: u16 = 1;
+/// A learned prediction that rests on fewer legs than this is marked `few_observations` in a
+/// reply, and the apps then say how often the route was flown instead of a percentage.
+pub const FEW_OBSERVATIONS: u16 = 5;
 /// A route is predicted only when it has at least this share of the weight of the callsign's
 /// routes from the same airport.
 pub const MIN_SHARE: f32 = 0.5;
@@ -220,10 +228,21 @@ pub struct Evidence {
     /// The route's share of the weight of the callsign's routes from this airport, from
     /// `MIN_SHARE` to 1.
     pub share: f32,
+    /// How sure the prediction is, from `MIN_SHARE` to under 1: see `confidence`.
+    pub confidence: f32,
     /// How many legs flew it.
     pub seen: u16,
     /// The typical seconds from take-off to landing, when any leg had both observed.
     pub typical_s: Option<u32>,
+}
+
+/// How sure a learned prediction is: the route's `share` of the callsign's `legs` from the
+/// airport, with one more leg counted that went there and one that did not. So one flight
+/// is 0.67 and not 1.0, five to the same place 0.86, twelve 0.93, and a share of a half
+/// stays a half however many legs there were. The share alone said 1.0 of a single flight.
+pub fn confidence(share: f32, legs: u32) -> f32 {
+    let n = legs as f32;
+    (share * n + 1.0) / (n + 2.0)
 }
 
 /// Every learned route, sorted by callsign, origin and destination.
@@ -349,7 +368,7 @@ impl Routes {
     /// Where the callsign's legs from `origin` say the next one goes, when they say it
     /// clearly enough:
     ///
-    /// 1. the route was flown at least `MIN_OBSERVATIONS` times,
+    /// 1. the route was flown at least `MIN_OBSERVATIONS` times, which is once,
     /// 2. it is where the callsign's latest leg from this airport went, and
     /// 3. it holds at least `MIN_SHARE` of the weight of the callsign's routes from here.
     ///
@@ -360,9 +379,11 @@ impl Routes {
         let latest = known().max_by_key(|r| (r.last_min, r.seen))?;
         let total: f32 = known().map(|r| r.weight_at(now_ms)).sum();
         let share = if total > 0.0 { latest.weight_at(now_ms) / total } else { 0.0 };
+        let legs: u32 = known().map(|r| u32::from(r.seen)).sum();
         (latest.seen >= MIN_OBSERVATIONS && share >= MIN_SHARE).then_some(Evidence {
             dest: latest.dest,
             share,
+            confidence: confidence(share, legs),
             seen: latest.seen,
             typical_s: latest.typical_duration_s(),
         })
@@ -461,6 +482,22 @@ mod tests {
     }
 
     #[test]
+    fn a_route_flown_a_few_times_is_not_certain() {
+        let round = |share, legs| (confidence(share, legs) * 100.0).round() as u16;
+        assert_eq!(
+            [round(1.0, 1), round(1.0, 2), round(1.0, 5), round(1.0, 12), round(1.0, 300)],
+            [67, 75, 86, 93, 100]
+        );
+        assert!(confidence(1.0, 60_000) < 1.0);
+        // A share of a half stays a half, so what `predict` names is never under `MIN_SHARE`.
+        assert_eq!([round(0.5, 2), round(0.5, 40), round(0.6, 10)], [50, 50, 58]);
+        let mut routes = Routes::default();
+        routes.learn(&leg("BAW117", "EGLL", "KJFK", T0));
+        let e = routes.predict(Callsign::parse("BAW117").unwrap(), airport("EGLL"), T0 + DAY_MS).unwrap();
+        assert_eq!((e.share, e.seen, (e.confidence * 100.0).round()), (1.0, 1, 67.0));
+    }
+
+    #[test]
     fn a_callsign_packs_into_37_bits_and_reads_back() {
         assert_eq!(size_of::<Route>(), 32);
         for cs in ["RYR922", "BAW1", "EZY12KP", "ZZZ9ZZZ", "AAA0", "IBE317"] {
@@ -477,14 +514,14 @@ mod tests {
     }
 
     #[test]
-    fn a_route_is_predicted_from_its_second_flight_on() {
+    fn a_route_is_predicted_from_its_first_flight_on() {
         let mut routes = Routes::default();
         assert_eq!(predicted(&routes, "RYR922", "EGLL", T0), None);
         let first = routes.learn(&leg("RYR922", "EGLL", "LEBL", T0));
         assert_eq!((first.seen, first.weight, first.prev_ms, first.days), (1, 1.0, None, 1 << 4));
         assert_eq!((first.callsign.as_str(), first.origin.as_str(), first.dest.as_str()), ("RYR922", "EGLL", "LEBL"));
-        // Once is not evidence.
-        assert_eq!(predicted(&routes, "RYR922", "EGLL", T0 + DAY_MS), None);
+        // Once is enough: see `MIN_OBSERVATIONS`.
+        assert_eq!(predicted(&routes, "RYR922", "EGLL", T0 + DAY_MS), Some(("LEBL", 100)));
         let second = routes.learn(&leg("RYR922", "EGLL", "LEBL", T0 + DAY_MS));
         assert_eq!((second.seen, second.prev_ms, second.days), (2, Some(T0 - T0.rem_euclid(MIN_MS)), 1 << 4 | 1 << 5));
         assert!((second.weight - (1.0 + 0.5f64.powf(1.0 / 7.0))).abs() < 1e-4, "{}", second.weight);
@@ -552,7 +589,11 @@ mod tests {
         let again = T0 + 4 * DAY_MS + EXPIRE_MS + DAY_MS;
         let row = routes.learn(&leg("RYR922", "EGLL", "LEBL", again));
         assert_eq!((row.seen, row.weight, row.prev_ms, row.dur_n), (1, 1.0, None, 1));
-        assert_eq!(predicted(&routes, "RYR922", "EGLL", again + DAY_MS), None, "once is not evidence");
+        assert_eq!(predicted(&routes, "RYR922", "EGLL", again + DAY_MS), Some(("LEBL", 100)));
+        assert_eq!(
+            routes.predict(Callsign::parse("RYR922").unwrap(), airport("EGLL"), again + DAY_MS).map(|e| e.seen),
+            Some(1)
+        );
         assert_eq!(routes.len(), 1);
     }
 

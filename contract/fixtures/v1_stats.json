@@ -29,6 +29,40 @@
         "wrong": 0,
         "dropped": 0
       }
+    },
+    "accuracy": {
+      "from_ms": 1799452800000,
+      "flights": 1,
+      "unpredicted": 1,
+      "predicted_share": 0.0,
+      "first": {
+        "flights": 0,
+        "right": 0,
+        "share": null,
+        "eta": {
+          "flights": 0,
+          "within_5_min": 0,
+          "within_10_min": 0,
+          "within_20_min": 0,
+          "within_10_min_share": null,
+          "mean_abs_error_s": null,
+          "mean_error_s": null
+        }
+      },
+      "half_hour": {
+        "flights": 0,
+        "right": 0,
+        "share": null,
+        "eta": {
+          "flights": 0,
+          "within_5_min": 0,
+          "within_10_min": 0,
+          "within_20_min": 0,
+          "within_10_min_share": null,
+          "mean_abs_error_s": null,
+          "mean_error_s": null
+        }
+      }
     }
   },
   "feeds": [

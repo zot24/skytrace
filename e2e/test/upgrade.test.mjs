@@ -156,7 +156,10 @@ describe('the deployed backend, this build on its database, and back again', () 
     assert.deepEqual([ezy.status, ezy.origin.icao, ezy.destination.icao, ezy.landed_ms], ['landed', 'EGKK', 'EGSS', at(62)]);
 
     await current.stop();
-    assert.deepEqual(tables(current), ['feed_last', 'flights', 'flights_callsign', 'replay_clock', 'routes', 'segments', 'source_hours', 'stays']);
+    assert.deepEqual(tables(current), ['archive_days', 'archive_flights', 'archive_flights_callsign', 'archive_tracks', 'feed_last', 'flights', 'flights_callsign', 'prediction_misses', 'prediction_scores', 'replay_clock', 'routes', 'segments', 'source_hours', 'stays']);
+    // The landing at Stansted was heard and scored: a flight nothing predicted.
+    seen.scores = sql(current, 'SELECT source, bucket, checkpoint, n, ok FROM prediction_scores ORDER BY source, checkpoint');
+    assert.deepEqual(seen.scores, [['none', 0, 'first', 1, 0]]);
     assert.deepEqual(columns(current, 'stays').slice(8), ['reg', 'type_code', 'category', 'expired']);
     assert.deepEqual(columns(current, 'segments').slice(4), ['simplifier']);
     assert.deepEqual(sql(current, `SELECT started_ms, simplifier FROM segments WHERE icao = ${parseInt(KLM, 16)} ORDER BY started_ms`), [[at(0), 0], [at(45), 1]]);
@@ -198,6 +201,8 @@ describe('the deployed backend, this build on its database, and back again', () 
     assert.deepEqual((await history(deployed, KLM)).segments.filter((s) => !s.open).map((s) => [s.started_ms, s.points.length]), [[at(0), 2], [at(45), 9], [at(80), 2]]);
     await deployed.stop();
 
+    // It never reads or writes the tallies of the predictions: they wait as they were left.
+    assert.deepEqual(sql(deployed, 'SELECT source, bucket, checkpoint, n, ok FROM prediction_scores ORDER BY source, checkpoint'), seen.scores);
     // What it wrote reads as its own: the first simplifier, and a stay with no registration.
     assert.deepEqual(sql(deployed, `SELECT started_ms, simplifier FROM segments WHERE icao = ${parseInt(KLM, 16)} ORDER BY started_ms`), [[at(0), 0], [at(45), 1], [at(80), 0]]);
     assert.deepEqual(sql(deployed, 'SELECT icao, started_ms, ended_ms, callsign, reg, expired FROM stays ORDER BY started_ms'), [
@@ -213,6 +218,10 @@ describe('the deployed backend, this build on its database, and back again', () 
     assert.deepEqual([health.tracked, health.stationary], [2, 2]);
     const parked = await stays(current);
     assert.deepEqual([parked[EZY].reg, parked[EZY].since_ms, parked[RYR].reg, parked[RYR].since_ms], ['G-EZTK', at(66), null, at(94)]);
+    // The tally from before the rollback is back. The leg that landed under the build that
+    // keeps no legs is not scored: nobody heard it land.
+    const scored = await current.get('/v1/stats/predictions');
+    assert.deepEqual([scored.week.unpredicted, scored.week.first.flights, scored.misses], [1, 0, []]);
 
     // The leg that was in the air at the rollback: its aircraft parked at Heathrow since,
     // under the build that keeps no legs. It landed there, and nobody heard when.

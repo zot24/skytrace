@@ -15,6 +15,7 @@ use crate::model::{
     EARTH_RADIUS_M, Fix, Icao, MPS_PER_KT, SourceId, Text, along_great_circle, bearing_deg, distance_m, great_circle_m,
 };
 use crate::routes::{Callsign, Observation, Routes, Undone};
+use crate::score::{self, Landing, Marks, Scores, Snap};
 use crate::standing;
 use crate::tracker::Write;
 
@@ -75,19 +76,28 @@ pub const RECEDE_M: f64 = 80_000.0;
 /// No arrival time is worked out below this ground speed: the aircraft is not on its way.
 const ETA_MIN_KT: f32 = 80.0;
 /// Below this altitude an aircraft that climbs is still gathering speed, and the time its
-/// present ground speed gives is far too long: 220 kt at 5,000 ft is half the cruise.
-const ETA_CLIMB_FT: i32 = 18_000;
+/// present ground speed gives is far too long: 220 kt at 5,000 ft is half the cruise. It was
+/// 18,000 ft until 27 December 2026: see `ETA_APPROACH_S`. Above it a climb is a step
+/// between cruise levels, and the arrival time stays.
+const ETA_CLIMB_FT: i32 = 30_000;
 /// A leg first heard in the air this far from a published destination, or nearer and
 /// climbing, is not on its way there when it points away from it. Nearer and not climbing
 /// it may be on a downwind or in a hold.
 const LEAVING_M: f64 = 100_000.0;
 /// What an arrival takes beyond the remaining distance at the present ground speed: the
 /// approach, and a minute for each `ETA_FT_PER_MIN` of altitude, since the descent is flown
-/// slower than the cruise. From 36,000 ft that is 9 minutes. Both are guesses: an airliner
-/// leaves 36,000 ft some 200 km out and takes about 24 minutes from there, where the cruise
-/// would cover it in 15. Neither was fitted to arrivals.
-const ETA_APPROACH_S: f64 = 120.0;
-const ETA_FT_PER_MIN: f64 = 5_000.0;
+/// slower than the cruise. From 36,000 ft that is 12.5 minutes.
+///
+/// Fitted to 150 legs heard to land on the deployed backend on 27 December 2026, by their
+/// stored tracks. They were 2 minutes and 5,000 ft before, and the arrival times were 5
+/// minutes early at the median, 30 to 60 minutes before the landing. These were fitted on
+/// half of the legs and checked on the other 74: within 10 minutes of the landing for 93%
+/// where it had been 78%, and over all 144 with a fix in that half hour for 89% where it
+/// had been 75%, within 5 minutes for 69% where it had been 49%. With `ETA_CLIMB_FT` at
+/// 30,000 ft the first arrival time a leg is given was within 10 minutes for 59% of 147
+/// where it had been 49%. One evening's flights, so `score` goes on measuring.
+const ETA_APPROACH_S: f64 = 480.0;
+const ETA_FT_PER_MIN: f64 = 8_000.0;
 
 /// An estimate begins once a leg at cruise has been silent this long. Fixes of one aircraft
 /// came 3 to 5 minutes apart inside coverage on 26 December 2026, and up to 13, so a shorter
@@ -146,8 +156,8 @@ impl Basis {
 struct Predicted {
     dest: AirportId,
     basis: Basis,
-    /// The route's share of the callsign's legs from this airport. `None` for a published
-    /// route: nothing here says how often those are right.
+    /// `routes::confidence` of the route. `None` for a published route: nothing here says
+    /// how often those are right.
     confidence: Option<f32>,
     /// How many legs this backend saw fly the route.
     observations: u16,
@@ -180,8 +190,9 @@ pub struct Prediction {
     pub remaining_km: f64,
     /// When it would land, to the minute: the remaining distance at the last ground speed, or
     /// at the speed the route usually averages when that is faster, and an allowance for the
-    /// descent and the approach. `None` when the aircraft is slow or has no speed, when it
-    /// is still climbing low on a route with no usual time, or when that time has passed.
+    /// descent and the approach. While it climbs low, the remaining distance at the route's
+    /// usual speed alone. `None` when the aircraft is slow or has no speed, when it is still
+    /// climbing low on a route with no usual time, or when that time has passed.
     pub eta_ms: Option<i64>,
 }
 
@@ -357,6 +368,13 @@ pub struct Flight {
     /// where it would be and did not return it, or it was estimated where no feed hears.
     /// See `Flight::coast`.
     left: bool,
+    /// What it predicted at the moments its landing is scored at, once it predicted
+    /// anything. See `score`.
+    marks: Option<Box<Marks>>,
+    /// Put back after a restart: what it predicted before is not known.
+    late: bool,
+    /// Its landing was heard and is not scored yet: it may still be a touch-and-go.
+    pending: bool,
 }
 
 impl Flight {
@@ -430,6 +448,9 @@ impl Flight {
             past: None,
             course: None,
             lost_to: None,
+            marks: None,
+            late: true,
+            pending: false,
         })
     }
 
@@ -451,7 +472,10 @@ impl Flight {
                 None => now_mps,
             };
             let alt_ft = f64::from(self.last_alt_ft.unwrap_or(0).clamp(0, MAX_ALT_FT));
-            let s = remaining_m / mps + ETA_APPROACH_S + alt_ft / ETA_FT_PER_MIN * 60.0;
+            // The usual speed is the whole flight's, its descent and approach included, so
+            // in the climb, where it is the faster one, nothing is added to it.
+            let allowance_s = if climbing_low { 0.0 } else { ETA_APPROACH_S + alt_ft / ETA_FT_PER_MIN * 60.0 };
+            let s = remaining_m / mps + allowance_s;
             let at = self.last_ms + (s / 60.0).round() as i64 * 60_000;
             Some(at - at.rem_euclid(60_000)).filter(|at| *at >= now_ms)
         });
@@ -618,7 +642,7 @@ impl Flight {
             Some(origin) => {
                 match (routes.predict(callsign, origin, now_ms), routes.latest_from(callsign, origin, now_ms)) {
                     (Some(e), _) => {
-                        Some((e.dest, Basis::Learned, Some(e.share), e.seen, usual(origin, e.dest, e.typical_s)))
+                        Some((e.dest, Basis::Learned, Some(e.confidence), e.seen, usual(origin, e.dest, e.typical_s)))
                     }
                     (None, latest) => {
                         standing::next_stop(text, origin).filter(|to| latest.is_none_or(|l| l.dest == *to)).map(|to| {
@@ -644,6 +668,47 @@ impl Flight {
         }
         self.predicted = Some(Predicted { dest, basis, confidence, observations, closest_m, usual_mps });
         None
+    }
+
+    /// Keeps what the leg predicts now, when this fix is one its landing will be scored at:
+    /// the first with a prediction, and the first of every `score::EVERY_MS` after it.
+    fn mark(&mut self) {
+        if self.status != Status::Airborne {
+            return;
+        }
+        let due = match &self.marks {
+            None => self.predicted.is_some(),
+            Some(m) => m.due(self.last_ms) || (m.wants_eta() && self.predicted.is_some()),
+        };
+        if !due {
+            return;
+        }
+        let snap = match self.prediction(self.last_ms) {
+            Some(p) => {
+                let bucket = score::bucket(p.basis, p.confidence, p.observations, self.origin.is_some());
+                Snap::of(self.last_ms, p.dest, p.basis, bucket, p.eta_ms)
+            }
+            None => Snap::nothing(self.last_ms),
+        };
+        let first = (!self.late).then_some(snap);
+        self.marks.get_or_insert_with(|| Box::new(Marks::new(first))).take(snap);
+    }
+
+    /// Scores the landing that was heard, once it can no longer be a touch-and-go.
+    fn settle(&mut self, scores: &mut Scores) {
+        let Some(landed_ms) = self.landed_ms.filter(|_| std::mem::take(&mut self.pending)) else { return };
+        let landing = Landing {
+            icao: self.icao.0,
+            started_ms: self.started_ms,
+            landed_ms,
+            callsign: self.callsign.as_deref(),
+            origin: self.origin,
+            dest: self.dest,
+            at: (self.last_lat, self.last_lon),
+            airline: self.callsign.as_deref().and_then(Callsign::parse).is_some(),
+            late: self.late,
+        };
+        scores.landed(&landing, self.marks.as_deref());
     }
 
     /// The write of the leg as it is now.
@@ -696,6 +761,9 @@ impl Flight {
             lost_to: None,
             last_source: None,
             left: false,
+            marks: None,
+            late: false,
+            pending: false,
         };
         flight.advance(fix);
         flight
@@ -845,6 +913,8 @@ pub struct Flights {
     pub routes: Routes,
     /// How the predictions turned out since the start, by `Basis::ALL`.
     scores: [Score; 2],
+    /// How the predictions of the legs heard to land turned out, by day. See `score`.
+    pub accuracy: Scores,
 }
 
 impl Flights {
@@ -875,6 +945,7 @@ impl Flights {
 
     /// A leg has ended with a destination: its route is learned, and its prediction scored.
     fn ended(routes: &mut Routes, scores: &mut [Score; 2], f: &mut Flight, out: &mut Vec<Write>) {
+        f.pending = f.landed_ms.is_some();
         if let (Some(p), Some(dest)) = (f.predicted.take(), f.dest) {
             let score = &mut scores[p.basis as usize];
             if p.dest == dest { score.right += 1 } else { score.wrong += 1 }
@@ -986,6 +1057,7 @@ impl Flights {
                 {
                     self.scores[basis as usize].dropped += 1;
                 }
+                f.mark();
                 if f.rename_due(fix.at_ms) {
                     out.push(f.write());
                 }
@@ -994,11 +1066,12 @@ impl Flights {
                 let f = self.current.get_mut(&fix.icao).expect("matched");
                 Self::went_on(&mut self.routes, f, out);
                 (f.status, f.landed_ms, f.dest, f.resumable) = (Status::Airborne, None, None, false);
-                f.lost_to = None;
+                (f.lost_to, f.pending) = (None, false);
                 f.touch_and_goes += u16::from(touch_and_go);
                 f.advance(fix);
                 f.name(who);
                 let _ = f.predict(&self.routes, fix.track_deg, fix.at_ms);
+                f.mark();
                 out.push(f.write());
             }
             Act::New if flying => {
@@ -1008,8 +1081,13 @@ impl Flights {
                     out.push(f.write());
                     Self::ended(&mut self.routes, &mut self.scores, f, out);
                 }
+                // The leg before is over for good: a landing heard on it is scored now.
+                if let Some(f) = self.current.get_mut(&fix.icao) {
+                    f.settle(&mut self.accuracy);
+                }
                 let mut flight = Flight::open(who, ground, fix);
                 let _ = flight.predict(&self.routes, fix.track_deg, fix.at_ms);
+                flight.mark();
                 out.push(flight.write());
                 self.count_opened(flight.started_ms);
                 if let Some(old) = self.current.insert(fix.icao, Box::new(flight))
@@ -1072,6 +1150,17 @@ impl Flights {
             out.push(f.write());
             Self::ended(&mut self.routes, &mut self.scores, f, out);
         }
+        // A landing is scored once it is too old to be a touch-and-go, in the order of the
+        // addresses, so the misses kept do not depend on the order of a hash table.
+        let settled = |f: &&mut Flight| f.pending && f.landed_ms.is_none_or(|l| now_ms - l > TOUCH_AND_GO_MS);
+        let mut landed: Vec<&mut Flight> = self.current.values_mut().map(|f| &mut **f).filter(settled).collect();
+        landed.sort_unstable_by_key(|f| f.icao);
+        for f in landed {
+            f.settle(&mut self.accuracy);
+        }
+        let (rows, misses) = self.accuracy.changed();
+        out.extend(rows.into_iter().map(|row| Write::UpsertScore { row: Box::new(row) }));
+        out.extend(misses.into_iter().map(|row| Write::InsertMiss { row: Box::new(row) }));
         self.current.retain(|_, f| f.status == Status::Airborne || now_ms - f.last_ms <= RECENT_MS);
         self.past.retain(|f| now_ms - f.last_ms <= RECENT_MS);
         // A leg estimated where no feed hears stays estimated when the estimate comes near
@@ -1120,6 +1209,7 @@ impl Flights {
 pub(crate) mod tests {
     use super::*;
     use crate::model::{FixKind, Report, SourceId, Telemetry, Text};
+    use crate::score::Checkpoint;
     use crate::store::{self, testing};
     use crate::tracker::{StayRow, Tracker};
 
@@ -1805,13 +1895,14 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_flight_number_flown_twice_is_predicted_the_third_time() {
+    fn a_flight_number_flown_once_is_predicted_the_next_time() {
         let mut sim = Sim::named(UNLISTED);
         for day in 0..2 {
             sim.taxi(HEATHROW, T0 + day * DAY);
             sim.fly(HEATHROW, BARCELONA, T0 + day * DAY, TRIP_MIN, 1..60);
-            // Nothing is said on the first day, and nothing after one flight.
-            assert_eq!(sim.predicted(T0 + day * DAY + 60 * MIN), None, "day {day}");
+            // Nothing is said on the first day. On the second, where it went on the first.
+            let want = [None, Some(("LEBL", "learned", Some(67), 1))][day as usize];
+            assert_eq!(sim.predicted(T0 + day * DAY + 60 * MIN), want, "day {day}");
             sim.fly(HEATHROW, BARCELONA, T0 + day * DAY, TRIP_MIN, 60..TRIP_MIN);
             sim.feed(fix(T0 + day * DAY + TRIP_MIN * MIN, BARCELONA, None, 120.0));
         }
@@ -1825,7 +1916,7 @@ pub(crate) mod tests {
         sim.taxi(HEATHROW, third);
         sim.fly(HEATHROW, BARCELONA, third, TRIP_MIN, 1..2);
         // From its first fix in the air, and the leg's own destination is still unknown.
-        assert_eq!(sim.predicted(third + 2 * MIN), Some(("LEBL", "learned", Some(100), 2)));
+        assert_eq!(sim.predicted(third + 2 * MIN), Some(("LEBL", "learned", Some(75), 2)));
         assert_eq!(sim.latest().dest, None);
         let direct = great_circle_m(HEATHROW.0, HEATHROW.1, BARCELONA.0, BARCELONA.1) / 1000.0;
         let mut left = direct;
@@ -1836,10 +1927,10 @@ pub(crate) mod tests {
             assert!(p.remaining_km < left, "{} km left at minute {minute}, {left} before", p.remaining_km);
             left = p.remaining_km;
             // It lands at minute 125, and keeps its cruise speed to the runway as no aircraft
-            // does, so the estimate is late by the allowance for the descent: 9 minutes from
-            // 36,000 ft, and less as it comes down. Whole minutes.
+            // does, so the estimate is late by the allowance for the descent and the approach:
+            // 12.5 minutes from 36,000 ft, and less as it comes down. Whole minutes.
             let late = (p.eta_ms.unwrap() - third) / MIN - TRIP_MIN;
-            assert!((0..=10).contains(&late), "at minute {minute} the ETA is {late} minutes after the landing");
+            assert!((0..=13).contains(&late), "at minute {minute} the ETA is {late} minutes after the landing");
             assert_eq!(p.eta_ms.unwrap() % MIN, 0);
         }
         assert!((left - direct * 5.0 / 125.0).abs() < 3.0, "{left} km left 5 minutes out");
@@ -1851,7 +1942,7 @@ pub(crate) mod tests {
             (Some("LEBL"), None)
         );
         let score = sim.t.flights.score(Basis::Learned);
-        assert_eq!((score.right, score.wrong, score.dropped), (1, 0, 0));
+        assert_eq!((score.right, score.wrong, score.dropped), (2, 0, 0), "the second day and the third");
         assert_eq!(sim.route_rows().last(), Some(&(UNLISTED, "EGLL", "LEBL", 3)));
     }
 
@@ -1863,7 +1954,7 @@ pub(crate) mod tests {
         let third = T0 + 2 * DAY;
         sim.taxi(HEATHROW, third);
         sim.fly(HEATHROW, BARCELONA, third, TRIP_MIN, 1..60);
-        assert_eq!(sim.predicted(third + 60 * MIN), Some(("LEBL", "learned", Some(100), 2)));
+        assert_eq!(sim.predicted(third + 60 * MIN), Some(("LEBL", "learned", Some(75), 2)));
         // It turns back for Paris at 14 km a minute. 5 minutes on it is under 80 km farther
         // from Barcelona, which a hold or a long downwind could be. 8 minutes on it is over
         // 80 km farther, and Barcelona is dropped.
@@ -1885,7 +1976,7 @@ pub(crate) mod tests {
         (19..=21).for_each(|m| back(&mut sim, m));
         sim.feed(fix(third + 100 * MIN, paris, None, 120.0));
         let score = sim.t.flights.score(Basis::Learned);
-        assert_eq!((score.right, score.wrong, score.dropped), (0, 0, 1));
+        assert_eq!((score.right, score.wrong, score.dropped), (1, 0, 1), "the second day's was right");
         assert_eq!(sim.route_rows().last(), Some(&(UNLISTED, "EGLL", "LFPG", 1)));
 
         // The next day nothing is said, since its latest flight went elsewhere. That one
@@ -1896,7 +1987,8 @@ pub(crate) mod tests {
         sim.feed(fix(third + DAY + TRIP_MIN * MIN, BARCELONA, None, 120.0));
         sim.taxi(HEATHROW, third + 2 * DAY);
         sim.fly(HEATHROW, BARCELONA, third + 2 * DAY, TRIP_MIN, 1..30);
-        assert_eq!(sim.predicted(third + 2 * DAY + 30 * MIN), Some(("LEBL", "learned", Some(74), 3)));
+        // Three of its four legs from Heathrow, the one to Paris among the newest.
+        assert_eq!(sim.predicted(third + 2 * DAY + 30 * MIN), Some(("LEBL", "learned", Some(66), 3)));
     }
 
     /// Two feeds that name the aircraft differently change its callsign at every fix.
@@ -1945,13 +2037,14 @@ pub(crate) mod tests {
         // It took off at minute 1 and the route takes 458 minutes.
         let after_takeoff = (p.eta_ms.unwrap() - (third + MIN)) / MIN;
         assert!((after_takeoff - 458).abs() <= 10, "expected to land {after_takeoff} minutes after take-off");
-        // In a hold 100 km out at the same speed, the way left is not an hour long.
+        // Low and slow 194 km out, the way left is not an hour long: 16 minutes at the route's
+        // usual speed and 9 for the approach, where 220 kt all the way would take 28.
         sim.fly(HEATHROW, KENNEDY, third, minutes, 4..445);
         let (lat, lon) = (sim.latest().last_lat, sim.latest().last_lon);
         sim.feed(fix(third + 446 * MIN, (lat, lon), Some(7_000), 220.0));
         let p = sim.latest().prediction(third + 446 * MIN).unwrap();
         let left = (p.eta_ms.unwrap() - (third + 446 * MIN)) / MIN;
-        assert!(p.remaining_km > 150.0 && (10..=20).contains(&left), "{} km and {left} minutes left", p.remaining_km);
+        assert!(p.remaining_km > 150.0 && (20..=28).contains(&left), "{} km and {left} minutes left", p.remaining_km);
     }
 
     #[test]
@@ -1974,8 +2067,99 @@ pub(crate) mod tests {
             said.push(sim.predicted(T0 + day * DAY + 60 * MIN).map(|p| (p.0, p.2.unwrap())));
             sim.feed(fix(T0 + day * DAY + TRIP_MIN * MIN, GIRONA, None, 120.0));
         }
-        // Nothing is said while the two routes are in doubt, then Girona with what share it has.
-        assert_eq!(said, [None, None, Some(("LEGE", 57)), Some(("LEGE", 65))]);
+        // Nothing is said while the two routes are in doubt, then Girona, a little surer each
+        // day: its share of the weight is 57% and then 65%, of 7 and then 8 legs.
+        assert_eq!(said, [None, None, Some(("LEGE", 56)), Some(("LEGE", 62))]);
+    }
+
+    /// A flight number VRS publishes from Heathrow to Kennedy.
+    const PUBLISHED: &str = "BAW117";
+
+    /// `(checkpoint, source, bucket, legs, right, with an arrival time)` of every tally.
+    fn tallies(sim: &Sim) -> Vec<(&'static str, &'static str, String, u32, u32, u32)> {
+        let row = |e: crate::score::Entry| {
+            let bucket = score::bucket_name(e.source, e.bucket);
+            (e.checkpoint.name(), e.source.name(), bucket, e.tally.n, e.tally.right, e.tally.eta_n)
+        };
+        sim.t.flights.accuracy.entries().map(row).collect()
+    }
+
+    #[test]
+    fn a_landing_is_scored_once_it_is_too_old_to_be_a_touch_and_go_and_survives_a_restart() {
+        let db = testing::open();
+        let mut sim = Sim::named(PUBLISHED);
+        sim.hop(T0, HEATHROW, KENNEDY, 460);
+        let down = T0 + 460 * MIN;
+        assert_eq!(tallies(&sim), [], "it may still fly on");
+        sim.silence(down + TOUCH_AND_GO_MS + MIN, down + TOUCH_AND_GO_MS + MIN);
+        let unseen = || "unseen".to_string();
+        assert_eq!(
+            tallies(&sim),
+            [("first", "standing", unseen(), 1, 1, 1), ("half_hour", "standing", unseen(), 1, 1, 1)]
+        );
+        sim.silence(down + 10 * MIN, down + 20 * MIN);
+        assert_eq!(tallies(&sim).len(), 2, "scored once");
+        let scores = sim.writes.iter().filter(|w| matches!(w, Write::UpsertScore { .. })).count();
+        assert_eq!(scores, 2, "and written once");
+
+        // A flight to Barcelona under the same number: New York was said first and taken
+        // away as the aircraft flew south, so nothing stood half an hour before the landing.
+        sim.hop(T0 + DAY, HEATHROW, BARCELONA, TRIP_MIN);
+        sim.silence(T0 + DAY + (TRIP_MIN + 5) * MIN, T0 + DAY + (TRIP_MIN + 5) * MIN);
+        let first = sim.t.flights.accuracy.total(T0 + DAY - T0.rem_euclid(DAY), |e| e.checkpoint == Checkpoint::First);
+        assert_eq!((first.n, first.right), (1, 0));
+        assert_eq!(sim.t.flights.accuracy.total(0, |e| e.checkpoint == Checkpoint::HalfHour).n, 1);
+        let misses: Vec<_> = sim.t.flights.accuracy.misses().cloned().collect();
+        assert_eq!(misses.len(), 1);
+        assert_eq!(
+            (misses[0].predicted.as_str(), misses[0].actual.as_deref(), misses[0].origin.as_deref()),
+            ("KJFK", Some("LEBL"), Some("EGLL"))
+        );
+        assert_eq!((misses[0].callsign.as_deref(), misses[0].checkpoint.as_str()), (Some(PUBLISHED), "first"));
+
+        // What a start reads is what memory held.
+        testing::apply(&db, &sim.writes);
+        let now = T0 + 2 * DAY;
+        let mut back = Scores::default();
+        back.restore(&testing::scores(&db, now - score::RETAIN_MS), testing::misses(&db, score::MISSES_MAX), now);
+        assert_eq!(back.entries().collect::<Vec<_>>(), sim.t.flights.accuracy.entries().collect::<Vec<_>>());
+        assert_eq!(back.misses().cloned().collect::<Vec<_>>(), misses);
+        // The daily purge takes the days older than they are kept and the misses before the bound.
+        assert_eq!(db.execute(store::PURGE_SCORES, [T0 - DAY]).unwrap(), 0);
+        assert_eq!(db.execute(store::PURGE_MISSES, [misses[0].landed_ms]).unwrap(), 0);
+        assert_eq!(db.execute(store::PURGE_MISSES, [misses[0].landed_ms + 1]).unwrap(), 1);
+        assert_eq!(db.execute(store::PURGE_SCORES, [T0]).unwrap(), 2, "the first day's two tallies");
+    }
+
+    #[test]
+    fn a_touch_and_go_is_not_scored_and_a_leg_never_predicted_counts_as_such() {
+        let mut sim = Sim::named(PUBLISHED);
+        sim.taxi(HEATHROW, T0);
+        sim.fly(HEATHROW, KENNEDY, T0, 460, 1..30);
+        // Wheels on the runway for a moment, by a bad bit or a go-around, and on it flies.
+        let at = (
+            HEATHROW.0 + 29.0 / 460.0 * (KENNEDY.0 - HEATHROW.0),
+            HEATHROW.1 + 29.0 / 460.0 * (KENNEDY.1 - HEATHROW.1),
+        );
+        sim.feed(fix(T0 + 30 * MIN, at, None, 150.0));
+        sim.fly(HEATHROW, KENNEDY, T0, 460, 31..460);
+        assert_eq!(tallies(&sim), []);
+        sim.feed(fix(T0 + 460 * MIN, KENNEDY, None, 120.0));
+        sim.taxi(KENNEDY, T0 + 465 * MIN);
+        assert_eq!(
+            tallies(&sim).iter().map(|t| (t.0, t.3, t.4)).collect::<Vec<_>>(),
+            [("first", 1, 1), ("half_hour", 1, 1)]
+        );
+
+        // An airline's flight that nothing predicts, and a private one, which is not counted.
+        let mut sim = Sim::named(UNLISTED);
+        sim.trip(T0, BARCELONA);
+        sim.silence(T0 + (TRIP_MIN + 5) * MIN, T0 + (TRIP_MIN + 5) * MIN);
+        assert_eq!(tallies(&sim), [("first", "none", "none".to_string(), 1, 0, 0)]);
+        let mut sim = Sim::named("GABCD");
+        sim.trip(T0, BARCELONA);
+        sim.silence(T0 + (TRIP_MIN + 5) * MIN, T0 + (TRIP_MIN + 5) * MIN);
+        assert_eq!(tallies(&sim), []);
     }
 
     #[test]
@@ -2111,7 +2295,8 @@ pub(crate) mod tests {
         sim.fly(hong_kong, liege, T0, minutes, 1..30);
         assert_eq!(sim.predicted(T0 + 30 * MIN), None);
 
-        // Seen once from Liège to Barcelona: the published route is no longer believed.
+        // Seen once from Liège to Barcelona: the published route is no longer believed, and
+        // Barcelona is expected the next time.
         let mut sim = Sim::named("AAE127");
         sim.taxi(liege, T0);
         sim.fly(liege, BARCELONA, T0, TRIP_MIN, 1..TRIP_MIN);
@@ -2120,7 +2305,7 @@ pub(crate) mod tests {
         sim.feed(fix(T0 + TRIP_MIN * MIN, BARCELONA, None, 120.0));
         sim.taxi(liege, T0 + DAY);
         sim.fly(liege, BARCELONA, T0 + DAY, TRIP_MIN, 1..3);
-        assert_eq!(sim.predicted(T0 + DAY + 3 * MIN), None);
+        assert_eq!(sim.predicted(T0 + DAY + 3 * MIN), Some(("LEBL", "learned", Some(67), 1)));
     }
 
     /// The last four fixes of a real leg before it went silent at cruise on 26 December 2026,

@@ -27,8 +27,7 @@ sealed interface AlertEvent {
 }
 
 /** Alerts run only when switched on, with something starred, against a server that keeps flights. */
-fun alertsWanted(enabled: Boolean, favourites: Set<String>, base: String): Boolean =
-    enabled && favourites.isNotEmpty() && feedName(base) == "skytrace"
+fun alertsWanted(enabled: Boolean, favourites: Set<String>): Boolean = enabled && favourites.isNotEmpty()
 
 /** What a background run does. */
 enum class AlertRun {

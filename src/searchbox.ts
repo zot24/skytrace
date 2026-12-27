@@ -1,7 +1,7 @@
-import { ApiError, getJson } from './api.ts';
+import { getJson } from './api.ts';
 import { $, h } from './dom.ts';
 import { ageText, altText, title } from './format.ts';
-import { fallbackPaths, flightNumberLike, hitsFromLookups, hitsFromSearch, searchable, searchAirports, searchKey, searchPath, type AircraftHit, type Airport } from './search.ts';
+import { flightNumberLike, hitsFromSearch, searchable, searchAirports, searchKey, searchPath, type AircraftHit, type Airport } from './search.ts';
 import type { Craft } from './traffic.ts';
 
 type Option = { kind: 'aircraft'; hit: AircraftHit } | { kind: 'airport'; airport: Airport } | { kind: 'callsign'; callsign: string };
@@ -18,9 +18,6 @@ export class SearchBox {
   private seq = 0;
   private timer = 0;
   private pending = false;
-  /** Set once the backend answers 404 for `/v1/search`: it is older, and only exact lookups work. */
-  private exactOnly = false;
-
   private api: string;
   private airports: () => Airport[];
   private on: Handlers;
@@ -48,19 +45,10 @@ export class SearchBox {
     });
   }
 
-  /** Aircraft matching `text`, from `/v1/search` or, on a backend without it, exact lookups. */
+  /** Aircraft matching `text`, from the backend's `/v1/search`. Nothing else is asked for them. */
   async remote(text: string): Promise<AircraftHit[]> {
     if (!searchable(text)) return [];
-    if (!this.exactOnly) {
-      try {
-        return hitsFromSearch(await getJson(this.api, searchPath(text)), Date.now());
-      } catch (error) {
-        if (!(error instanceof ApiError) || error.status !== 404) throw error;
-        this.exactOnly = true;
-      }
-    }
-    const bodies = await Promise.all(fallbackPaths(text).map((path) => getJson(this.api, path).catch(() => null)));
-    return hitsFromLookups(bodies, Date.now());
+    return hitsFromSearch(await getJson(this.api, searchPath(text)), Date.now());
   }
 
   private changed() {
@@ -69,10 +57,9 @@ export class SearchBox {
     window.clearTimeout(this.timer);
     this.hits = [];
     this.active = -1;
-    this.pending = searchable(text) && (!this.exactOnly || fallbackPaths(text).length > 0);
+    this.pending = searchable(text);
     this.render();
     if (!this.pending) return;
-    // Exact lookups cost up to three requests a query, so they wait for a longer pause in typing.
     this.timer = window.setTimeout(async () => {
       let hits: AircraftHit[] = [];
       try {
@@ -84,7 +71,7 @@ export class SearchBox {
       this.hits = hits;
       this.pending = false;
       this.render();
-    }, this.exactOnly ? 650 : 280);
+    }, 280);
   }
 
   private render() {
@@ -121,9 +108,6 @@ export class SearchBox {
     if (airports.length) rows.push(h('li', { role: 'presentation', class: 'group', text: 'Airports' }));
     for (const a of airports) option(a.iata || a.icao, [a.name, a.city].filter(Boolean).join(' · '), a.iata ? a.icao : '');
     if (!this.options.length && !this.pending) rows.push(h('li', { role: 'presentation', class: 'hint', text: `Nothing found for “${text}”.` }));
-    if (this.exactOnly && !this.pending) {
-      rows.push(h('li', { role: 'presentation', class: 'hint', text: 'This server finds aircraft by whole callsign, registration or hex code, and only while they are flying.' }));
-    }
     this.list.replaceChildren(...rows);
     this.list.hidden = false;
     this.input.setAttribute('aria-expanded', 'true');

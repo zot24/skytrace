@@ -1,6 +1,6 @@
 import { localClock, span, type Clock } from './flight.ts';
 import { distanceNm } from './geo.ts';
-import type { AirportRoutes, CallsignRoutes, Fact, FlownRoute, Leg, Place, Predicted, PublishedRoute, Tally } from './legs.ts';
+import type { Accuracy, AirportRoutes, CallsignRoutes, Fact, FlownRoute, Leg, Place, Predicted, PublishedRoute, Tally } from './legs.ts';
 
 /**
  * Words and geometry for what the backend predicts: where a flight in the air is expected to land,
@@ -34,9 +34,13 @@ export function progress(leg: Pick<Leg, 'origin' | 'distanceKm'>, destination: P
   return whole > 1 ? Math.max(0, Math.min(1, leg.distanceKm / whole)) : null;
 }
 
-/** "86% confidence". A published route has none: nothing measures how often it is right. */
-export function confidenceText(p: Predicted): string {
+/** "flown once before", "flown 3 times before": what stands in for a percentage where the backend says the flights were few. */
+const flownBefore = (p: Predicted, where = '') => `flown ${where}${p.observations === 1 ? 'once' : `${int(p.observations)} times`} before`;
+
+/** "86% confidence". A published route has none: nothing measures how often it is right. Null for a route flown too few times for one. */
+export function confidenceText(p: Predicted): string | null {
   if (p.source === 'standing') return 'confidence not measured';
+  if (p.few) return null;
   return p.confidence === null ? 'confidence not given' : `${Math.round(p.confidence * 100)}% confidence`;
 }
 
@@ -45,6 +49,7 @@ export function basisText(p: Predicted): string {
   const to = code(p.destination);
   const heard = `heard ${int(p.observations)} ${p.observations === 1 ? 'time' : 'times'}`;
   // The count is of every flight since the route was first heard, not of the last 30 days.
+  if (p.source === 'learned' && p.few) return `F${flownBefore(p).slice(1)} to ${to}`;
   if (p.source === 'learned') return `Usually flies to ${to}: ${heard}`;
   return `Route published for this flight number (VRS standing data), ${p.observations ? `${heard} here` : 'not heard here before'}`;
 }
@@ -74,18 +79,20 @@ export function expectFacts(p: Predicted, remainingKm: number, now: number, plac
     { label: 'Expected to', value: place(p.destination) },
     { label: 'Expected landing', value: etaText(p, now, clock) ?? 'no estimate' },
     { label: 'Still to fly', value: distanceText(remainingKm) },
-    { label: 'Based on', value: `${basisText(p)} · ${confidenceText(p)}` },
+    { label: 'Based on', value: [basisText(p), confidenceText(p)].filter(Boolean).join(' · ') },
   ];
 }
 
-/** For a row of a list: "expected JFK, 86%" or "expected JFK, published route". */
+/** For a row of a list: "expected JFK, 86%", "expected JFK, flown once before" or "expected JFK, published route". */
 export function expectShort(p: Predicted, name: string = code(p.destination)): string {
+  if (p.source === 'learned' && p.few) return `expected ${name}, ${flownBefore(p)}`;
   return `expected ${name}, ${p.source === 'learned' && p.confidence !== null ? `${Math.round(p.confidence * 100)}%` : p.source === 'learned' ? 'usual route' : 'published route'}`;
 }
 
 /** For a row of an airport's expected arrivals, where the destination is the airport itself. */
 export function inboundBasis(p: Predicted): string {
   if (p.source === 'standing') return 'published route';
+  if (p.few) return flownBefore(p, 'here ');
   return p.confidence === null ? 'usually flies here' : `usually flies here, ${Math.round(p.confidence * 100)}%`;
 }
 
@@ -94,6 +101,22 @@ export function tallyText(t: Tally): string | null {
   const landed = t.right + t.wrong;
   if (!landed) return null;
   return `${Math.round((t.right / landed) * 100)}% landed where expected (${int(t.right)} of ${int(landed)})${t.dropped ? `, ${int(t.dropped)} dropped on the way` : ''}`;
+}
+
+/**
+ * "Destination predicted for 64% of 6,430 flights heard to land in the last 7 days, right for 83% of those · arrival time
+ * within 10 min for 61%, half an hour out". The backend measured all three on the flights it heard land, and "right" is
+ * of the flights that were given a prediction, which the line says. Null when it has scored none yet.
+ */
+export function accuracyText(a: Accuracy): string | null {
+  if (!a.flights) return null;
+  const share = (part: number, of: number) => `${Math.round((part / of) * 100)}%`;
+  const flights = (n: number) => `${int(n)} ${n === 1 ? 'flight' : 'flights'}`;
+  const destination = a.landed !== null && a.predictedShare !== null
+    ? `Destination predicted for ${Math.round(a.predictedShare * 100)}% of ${flights(a.landed)} heard to land in the last 7 days, right for ${share(a.right, a.flights)} of those`
+    // A backend that does not say how many flights got no prediction: the line says whose share it is.
+    : `Destination right for ${share(a.right, a.flights)} of ${int(a.flights)} predicted ${a.flights === 1 ? 'flight' : 'flights'} in the last 7 days`;
+  return a.etaFlights ? `${destination} · arrival time within 10 min for ${share(a.etaWithin10, a.etaFlights)}, half an hour out` : destination;
 }
 
 const DAYS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];

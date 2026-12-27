@@ -11,7 +11,7 @@ import { launch } from './chromium.mjs';
 // Another checkout's run can hold the usual port: SKYTRACE_SMOKE_PORT picks another.
 const port = Number(process.env.SKYTRACE_SMOKE_PORT) || 4173;
 const base = `http://127.0.0.1:${port}`;
-const OLD_API = 'http://old-backend.test'; // answers 404 for /v1/search, as the backend on main does
+const OLD_API = 'http://old-backend.test'; // answers 404 for /v1/search and the flight routes, as a backend from before them does
 const NEW_API = 'http://new-backend.test';
 // The backend deployed before predictions: it has the flight routes, but no `predicted`, `inbound`, `bridged` or route lists.
 const MID_API = 'http://mid-backend.test';
@@ -116,6 +116,12 @@ const LEGS = [
   leg({ ...VLG, first_seen_ms: VLG_T0 - 24 * 60 * MIN, origin: place.LEMD, destination: place.LEBL }),
   leg({ ...VLG, first_seen_ms: VLG_T0 - 48 * 60 * MIN, takeoff_ms: null, takeoff_observed: false, status: 'lost', landed_ms: null, landing_observed: false, destination: null }),
 ];
+// The page before LEGS: two flights of the same aircraft that the backend did not hear, from adsb.lol's archive.
+const ARCHIVE = { source: 'adsb.lol archive', licence: 'ODbL-1.0', licence_url: 'https://opendatacommons.org/licenses/odbl/1-0/', url: 'https://github.com/adsblol', notice: 'Contains information from adsb.lol globe_history, which is made available here under the Open Database License (ODbL).' };
+const OLDER = [
+  leg({ ...VLG, callsign: 'VLG2204', first_seen_ms: VLG_T0 - 40 * 24 * 60 * MIN, origin: place.LEBL, destination: place.LIRF, source: ARCHIVE.source }),
+  leg({ ...VLG, callsign: 'VLG2203', first_seen_ms: VLG_T0 - 41 * 24 * 60 * MIN, origin: place.LIRF, destination: place.LEBL, source: ARCHIVE.source }),
+];
 const RYR = leg({ icao: '4ca6fb', callsign: 'RYR922', reg: 'EI-DYX', type: 'B738', first_seen_ms: START - 150 * MIN, landed_ms: START - 22 * MIN, last_seen_ms: START - 22 * MIN, origin: place.EGLL, destination: place.LEBL, distance_km: 1147.9 });
 const DEP = leg({ icao: 'aaa005', callsign: 'DEP123', reg: 'EC-DEP', type: 'B738', first_seen_ms: START - 4 * MIN, takeoff_ms: START - 3 * MIN, status: 'airborne', landed_ms: null, landing_observed: false, last_seen_ms: START, origin: place.LEBL, predicted: predicted(place.LEMD, { confidence: 0.9, observations: 21, distance_remaining_km: 471.2, eta_ms: START + 52 * MIN }) });
 // Expected at Barcelona only because VRS publishes that route for its flight number: no confidence, and too slow a report for a time.
@@ -168,14 +174,27 @@ function flightRoutes(url) {
     };
   }
   if ((m = path.match(/^\/v1\/aircraft\/([0-9a-f]{6})\/flights$/))) {
+    // The first page of the one aircraft with more says where the next begins, and before_ms brings it.
+    if (m[1] === '344099' && url.searchParams.get('before_ms') === String(LEGS[3].first_seen_ms)) {
+      return { icao: m[1], now_ms: now, count: 2, next_before_ms: null, flights: OLDER, archive: { ...ARCHIVE, count: 2 } };
+    }
     const flights = m[1] === '344099' ? LEGS : m[1] === '3420cc' ? [IBE] : [];
-    return { icao: m[1], now_ms: now, count: flights.length, flights };
+    return { icao: m[1], now_ms: now, count: flights.length, next_before_ms: m[1] === '344099' ? LEGS[3].first_seen_ms : null, flights };
   }
   if ((m = path.match(/^\/v1\/flights\/([0-9a-f]{6}-\d+)$/))) return legBody(m[1]);
   if ((m = path.match(/^\/v1\/callsign\/([A-Z0-9]+)\/flights$/))) {
     const tried = m[1] === 'VY1075' ? ['VY1075', 'VLG1075'] : [m[1]];
     const flights = LEGS.filter((l) => tried.includes(l.callsign));
     return { callsign: m[1], tried, now_ms: now, count: flights.length, flights };
+  }
+  if ((m = path.match(/^\/v1\/airports\/([A-Z0-9]+)\/weather$/))) {
+    if (m[1] !== 'LEBL') return null;
+    return {
+      now_ms: now, airport: place.LEBL, fetched_ms: now - 2 * MIN, observed_ms: now - 20 * MIN,
+      raw: 'METAR LEBL 271400Z 05012G25KT 9999 FEW020 14/08 Q1021 NOSIG', conditions: 'Few clouds', temp_c: 14, dewpoint_c: 8, humidity_pct: 67,
+      wind: { dir_deg: 50, variable: false, speed: 12, gust: 25, unit: 'kt' }, pressure: { value: 1021, unit: 'hPa' },
+      source: 'NOAA Aviation Weather Center', source_url: 'https://aviationweather.gov/',
+    };
   }
   if ((m = path.match(/^\/v1\/airports\/([A-Z0-9]+)\/board$/))) {
     if (m[1] !== 'LEBL') return null;
@@ -375,30 +394,26 @@ try {
   await page.keyboard.press('Enter');
   await page.waitForSelector('#v-airport:not([hidden])');
   text = await panelText(page);
-  for (const want of ['Barcelona', 'BCN / LEBL', 'Likely arriving', 'VLG1075', 'Likely departing', 'DEP123', 'On the ground', 'TAXI7', 'IBE04FR', 'METAR']) {
+  for (const want of ['Barcelona', 'BCN / LEBL', 'Likely arriving', 'VLG1075', 'Likely departing', 'DEP123', 'On the ground', 'TAXI7', 'IBE04FR']) {
     must(text.includes(want), `airport panel lacks "${want}": ${text.slice(0, 600)}`);
   }
   must(page.url().includes('/apt/LEBL'), `airport link is ${page.url()}`);
   must(!(await page.isVisible('#ap-tabs')), 'an older backend shows the tabs of the recorded board');
+  must(!(await page.isVisible('#ap-weather')), 'an older backend shows a weather block');
   await page.waitForFunction(() => (document.querySelector('#ap-note')?.textContent || '').startsWith('Arriving and departing are read'), null, { timeout: 10_000 });
   must(pointCalls().some((c) => Number(c.path.split('/').pop()) >= 40), 'the airport did not widen the request to cover its approaches');
   await shot(page, 'airport');
   ok('search by keyboard opens an airport with arriving, departing and ground lists');
 
-  // --- 5. Aircraft search falls back to exact lookups when /v1/search is missing
+  // --- 5. Aircraft search is the backend's /v1/search and nothing else: no exact lookup stands in for it
   await page.fill('#q', 'vlg1075');
-  await page.waitForFunction(() => [...document.querySelectorAll('#hits [role="option"] b')].some((b) => b.textContent === 'VLG1075'), null, { timeout: 10_000 });
-  must(calls.some((c) => c.path.startsWith('/v1/search')) && calls.some((c) => c.path === '/v2/callsign/VLG1075'), 'fallback lookups were not made');
+  await page.waitForFunction(() => (document.querySelector('#hits')?.textContent || '').includes('Nothing found'), null, { timeout: 10_000 });
+  must(calls.some((c) => c.path.startsWith('/v1/search')), '/v1/search was not asked');
+  must(!calls.some((c) => /^\/v2\/(callsign|reg)\//.test(c.path)), 'an exact lookup was made in place of /v1/search');
   must(!((await page.textContent('#hits')) || '').includes('Flight number'), 'an older backend offers a flight number history');
-  await page.click('#hits [role="option"]');
-  await page.waitForFunction(() => document.querySelector('#p-title')?.textContent === 'VLG1075');
-  const searchCalls = calls.filter((c) => c.path.startsWith('/v1/search')).length;
-  await page.fill('#q', 'ryr6tl');
-  await page.waitForFunction(() => [...document.querySelectorAll('#hits [role="option"] b')].some((b) => b.textContent === 'RYR6TL'), null, { timeout: 10_000 });
-  must(calls.filter((c) => c.path.startsWith('/v1/search')).length === searchCalls, '/v1/search was asked again after its 404');
   await page.keyboard.press('Escape');
   await page.keyboard.press('Escape');
-  ok('aircraft search falls back to /v2 lookups after a 404, and remembers it');
+  ok('aircraft search asks /v1/search only, and a backend without it finds no aircraft');
 
   // --- 6. Filters
   await page.click('#close');
@@ -633,6 +648,11 @@ try {
   await desk.waitForSelector('#ap-tab-routes:not([hidden])', { timeout: 10_000 });
   text = await panelText(desk);
   has(text, ['Arrivals 53', 'Departures 2', 'Ground 2', 'Routes 14', 'Expected7', 'VLG1075', 'usually flies here, 86% · from MAD · Madrid · A320', 'about ', 'BAW478', 'published route · from LHR · London · A320', '412 km out', 'and 5 more', 'is a prediction, not a schedule', 'Landed', 'RYR922', 'B738', 'and 51 more'], 'arrivals');
+  // The weather is the backend's report, decoded there, with the METAR whole and whose it is. The weather service is not asked.
+  await desk.waitForSelector('#ap-weather:not([hidden])', { timeout: 10_000 });
+  has(await panelText(desk), ['14°C', 'Few clouds', 'Report 20 min ago', '050° 12 kt, gusts 25', '1021 hPa', '8°C · 67% humidity', 'METAR LEBL 271400Z', 'NOAA Aviation Weather Center'], 'weather');
+  must(calls.some((c) => c.origin === NEW_API && c.path === '/v1/airports/LEBL/weather'), 'the weather was not asked of the backend');
+  must(!calls.some((c) => /aviationweather/.test(c.origin)), 'the weather service was asked by the page');
   // VLG1075 is low and pointed at the field too. It is listed once, as expected, not again as likely.
   must(!text.includes('Likely on approach') && (await desk.locator('#ap-board button[data-hex="344099"]').count()) === 0, 'an expected arrival is listed twice');
   must((await desk.locator('#ap-board .swatch.ring').count()) === 2, 'the expected rows are not marked apart from the landed ones');
@@ -696,6 +716,19 @@ try {
   // The row that says a prediction wraps, so its confidence is not cut off; the others stay one line.
   must((await desk.locator('#p-legs button.wrap').count()) === 1 && (await desk.locator('#p-legs button.wrap').textContent()).includes('86%'), 'the row with a prediction does not wrap');
   await shot(desk, 'aircraft-flights');
+  // Earlier flights: the page before these joins the list, its archive flights marked, with the licence notice.
+  must((await desk.isVisible('#p-legs-earlier')) && !(await desk.isVisible('#p-legs-archive')), 'a list with a page before it offers no earlier flights, or shows the archive notice with no archive flight');
+  await desk.click('#p-legs-earlier');
+  await desk.waitForFunction(() => document.querySelectorAll('#p-legs button').length === 6, null, { timeout: 10_000 });
+  has((await desk.textContent('#p-legs')) || '', ['MAD → —', 'contact lost', 'BCN → FCO', 'VLG2204 · adsb.lol archive', 'FCO → BCN', 'VLG2203 · adsb.lol archive'], 'earlier flights');
+  has((await desk.textContent('#p-legs-archive')) || '', ['were not heard by Skytrace', 'Open Database License (ODbL)', 'Database', 'ODbL-1.0'], 'archive notice');
+  must(!(await desk.isVisible('#p-legs-more')), 'the last page still offers earlier flights');
+  // The mark of an archive flight is the end of its row, so the row wraps and the mark is never cut off.
+  must((await desk.locator('#p-legs button.wrap').count()) === 3, 'an archive flight\'s row does not wrap');
+  const pages = calls.filter((c) => /before_ms=/.test(c.path)).length;
+  must(pages === 1, `earlier flights asked ${pages} times`);
+  await shot(desk, 'aircraft-earlier-flights');
+  ok('Show earlier flights adds the page before, marks its archive flights and shows the notice');
   const legId = LEGS[2].id;
   await desk.click(`#p-legs button[data-leg="${legId}"]`);
   await desk.waitForSelector('#g-body:not([hidden])', { timeout: 10_000 });

@@ -55,7 +55,7 @@ object SyntheticTraffic {
             val t = ((now - epoch + i * 75_000L) % 600_000L) / 1000.0
             val r = Random(10_000 + i)
             val phase = i % 3
-            // Airborne JFK traffic uses real airline callsigns found in the bundled VRS routes, pointed the right way,
+            // Airborne JFK traffic uses real airline callsigns the backend publishes a route for, pointed the right way,
             // so the flight sheet can show a scheduled route. Ground traffic keeps JFKnn, which has no route.
             val far = SYNTH_ROUTES.getOrNull(i / 3)
             val farEnd = far?.let { if (phase == 1) it.second else it.third }

@@ -1,0 +1,136 @@
+{
+  "now_ms": 1800184800000,
+  "tracked": 1,
+  "live": 1,
+  "airborne": 1,
+  "on_ground": 0,
+  "parked": 0,
+  "estimated": 0,
+  "flights": {
+    "today": 1,
+    "day_start_ms": 1800144000000,
+    "airborne": 1
+  },
+  "predictions": {
+    "routes": 1,
+    "airborne": {
+      "learned": 1,
+      "standing": 0,
+      "none": 0
+    },
+    "since_start": {
+      "learned": {
+        "right": 1,
+        "wrong": 0,
+        "dropped": 0
+      },
+      "standing": {
+        "right": 1,
+        "wrong": 0,
+        "dropped": 0
+      }
+    },
+    "accuracy": {
+      "from_ms": 1799625600000,
+      "flights": 2,
+      "unpredicted": 0,
+      "predicted_share": 1.0,
+      "first": {
+        "flights": 2,
+        "right": 2,
+        "share": 1.0,
+        "eta": {
+          "flights": 2,
+          "within_5_min": 1,
+          "within_10_min": 1,
+          "within_20_min": 2,
+          "within_10_min_share": 0.5,
+          "mean_abs_error_s": 690,
+          "mean_error_s": -690
+        }
+      },
+      "half_hour": {
+        "flights": 2,
+        "right": 2,
+        "share": 1.0,
+        "eta": {
+          "flights": 2,
+          "within_5_min": 0,
+          "within_10_min": 0,
+          "within_20_min": 2,
+          "within_10_min_share": 0.0,
+          "mean_abs_error_s": 960,
+          "mean_error_s": 960
+        }
+      }
+    }
+  },
+  "feeds": [
+    {
+      "src": "opensky",
+      "ok": false,
+      "last_ok_ms": null,
+      "failures": 0,
+      "last_error": null,
+      "last_error_ms": null,
+      "next_due_ms": 0,
+      "live": 0,
+      "hour": {
+        "hour_ms": 0,
+        "polls": 0,
+        "errors": 0,
+        "fixes": 0
+      }
+    },
+    {
+      "src": "adsb.fi",
+      "ok": false,
+      "last_ok_ms": null,
+      "failures": 0,
+      "last_error": null,
+      "last_error_ms": null,
+      "next_due_ms": 0,
+      "live": 1,
+      "hour": {
+        "hour_ms": 1800183600000,
+        "polls": 0,
+        "errors": 0,
+        "fixes": 120
+      }
+    },
+    {
+      "src": "adsb.lol",
+      "ok": false,
+      "last_ok_ms": null,
+      "failures": 0,
+      "last_error": null,
+      "last_error_ms": null,
+      "next_due_ms": 0,
+      "live": 0,
+      "hour": {
+        "hour_ms": 0,
+        "polls": 0,
+        "errors": 0,
+        "fixes": 0
+      }
+    },
+    {
+      "src": "flyitaly",
+      "ok": false,
+      "last_ok_ms": null,
+      "failures": 0,
+      "last_error": null,
+      "last_error_ms": null,
+      "next_due_ms": 0,
+      "live": 0,
+      "hour": {
+        "hour_ms": 0,
+        "polls": 0,
+        "errors": 0,
+        "fixes": 0
+      }
+    }
+  ],
+  "busiest_window_ms": 3600000,
+  "busiest_airports": []
+}

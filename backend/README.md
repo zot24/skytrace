@@ -42,7 +42,7 @@ curl 'http://127.0.0.1:8789/__scheduled?cron=*+*+*+*+*'
 curl 'http://127.0.0.1:8789/v1/aircraft?bbox=-1,51,1,52'
 ```
 
-`scripts/update-airports.sh` rebuilds `data/airports.tsv` from the web app's `public/airports.json`, and needs Node.
+`scripts/update-airports.sh` rebuilds `data/airports.tsv` from the web app's `public/airports.json`, and needs Node. `scripts/update-vrs-routes.sh` rebuilds `data/vrs-routes.txt.gz`, the routes table of VRS standing data that `build.rs` packs into the Worker, and needs git and network access to GitHub. The apps hold no copy of it: they ask `/v1/routes/{callsign}`.
 
 `scripts/live-check.sh [ticks]` does the same for a few ticks. For each tick it prints the calls per feed and how many distinct centres adsb.fi used. At the end it prints the per-feed counters, the live aircraft by feed with each feed's share, the p50 and p90 of fix age and `err_m`, and how many open stays lie within 3 km of an airport. Set `WRANGLER` to use a local Wrangler. Set `VIEW_BBOX=minLon,minLat,maxLon,maxLat` to request `/v1/aircraft` for that box every 10 s during the ticks. The script then says for each tick whether an adsb.fi centre lay within 463 km of the box's centre.
 
@@ -80,9 +80,12 @@ Every response of the API is JSON with `access-control-allow-origin: *` and `cac
 | `GET /v1/airports/{code}/board?kind=&limit=` | The legs that landed at and left an airport in the last 12 hours, the legs in the air predicted to land there, and the aircraft on the ground there. |
 | `GET /v1/routes/{callsign}` | The routes a callsign or flight number was seen to fly in the last 30 days, and the route published for it. See [Predicted destinations](#predicted-destinations) for this and the next. |
 | `GET /v1/airports/{code}/routes?limit=` | The destinations seen from an airport in the last 30 days, with counts. |
-| `GET /v1/stats` | Counts of aircraft and of today's legs, each feed's health, and the busiest airports of the last hour. |
+| `GET /v1/stats` | Counts of aircraft and of today's legs, each feed's health, the busiest airports of the last hour, and how often the predictions of the last 7 days were right. |
+| `GET /v1/stats/predictions` | How the predictions of the flights heard to land turned out: today, over 7 days and over the 90 days kept, by source and confidence, day by day, and the latest misses. See [How often the predictions are right](#how-often-the-predictions-are-right). |
+| `GET /v1/airports/{code}/weather` | The airport's latest METAR, decoded and whole, from the NOAA Aviation Weather Center, kept in memory for 5 minutes. See [Airport weather](#airport-weather). |
+| `GET /v1/archive` | The days of adsb.lol's archive this backend holds. The three flight routes above serve their flights with `archive=1`. See [Flights from adsb.lol's archive](#flights-from-adsblols-archive). |
 | `GET /v1/views` | `active_views`, how many places were requested in the last 30 s, and `cells`, the 100 most viewed 2° cells with their centre `lat` and `lon`, their view `weight`, and whether they are `active`, viewed in the last 30 s. It lists cells only, never the points requested, since a point can be where someone stands. |
-| `GET /health` | Aircraft counts and the last tick's log line. |
+| `GET /health` | Aircraft counts and the last tick's log line: `ok`, `now_ms`, `tracked`, `live`, `stationary`, `ticking`, `last_tick`. The Android app takes a server address only when it answers this with `ok` as a boolean, `now_ms`, `tracked` and `live`, so keep those four. |
 
 A transponder with no callsign set sends filler, and the feeds pass it on: `00000000`, spaces, `@@@@@@@@`, dashes. A callsign counts only when it has a letter or a digit other than 0. Anything else is read as no callsign, from every feed and from a stored stay, so no route serves it.
 
@@ -158,9 +161,44 @@ A stored stay, in the `stays` of `/v1/aircraft/{icao}` and `/v1/aircraft/{icao}/
 
 `fix_ms` is when the position was measured, not when it was fetched. `err_m` is the estimated error of the served fix at the time of the request, so it grows while the fix ages. `sources` counts the feeds that had a fix younger than 60 s, `agree` counts those that agree with the chosen one, and `conflict` is true when any feed disagreed.
 
+## Airport weather
+
+`GET /v1/airports/{code}/weather` gives the latest METAR of an airport, by its ICAO or IATA code. The apps ask this route and never the weather service: a browser cannot read that service, which sends no `Access-Control-Allow-Origin`, and one cache here serves every client.
+
+```json
+{"now_ms":1798380000000,"airport":{"icao":"EGLL","iata":"LHR","lat":51.4707,"lon":-0.4599},"fetched_ms":1798380000000,"observed_ms":1798379400000,
+ "raw":"METAR EGLL 271350Z COR AUTO 25013KT 9999 BKN023 11/07 Q1019 NOSIG","conditions":"Broken clouds","temp_c":11,"dewpoint_c":7,"humidity_pct":76,
+ "wind":{"dir_deg":250,"variable":false,"speed":13,"gust":null,"unit":"kt"},"pressure":{"value":1019.0,"unit":"hPa"},
+ "source":"NOAA Aviation Weather Center","source_url":"https://aviationweather.gov/"}
+```
+
+| Key | Type | Meaning |
+|---|---|---|
+| `raw` | string | the report as the station filed it, always whole |
+| `observed_ms`, `fetched_ms` | integer or null, integer | when it was observed, and when this backend got it. A report's age is `now_ms` less `observed_ms`. |
+| `conditions` | string or null | the weather when the report names some, such as `Light rain` or `Heavy snow`, or else the sky by its densest layer: `Clear`, `Few clouds`, `Scattered clouds`, `Broken clouds`, `Overcast`, `Sky obscured` |
+| `temp_c`, `dewpoint_c` | integer or null | in °C |
+| `humidity_pct` | integer or null | relative humidity from the two, by the Magnus formula |
+| `wind` | object or null | `dir_deg`, where it blows from, null when calm or variable; `variable`; `speed` and `gust`, null without gusts; `unit`, `kt` or `m/s` as the station reports |
+| `pressure` | object or null | `value` and `unit`: `hPa`, or `inHg` to two decimals, as the station reports |
+| `source`, `source_url` | string | who to credit beside the report |
+
+Any decoded key is null when the report lacks that group or it could not be read. Only the observation is read: remarks after `RMK` and a trend after `TEMPO` or `BECMG` are not.
+
+A `404` with `{"error": ...}` means the airport is unknown, has no ICAO code, or its station files no report. A `503` means the source did not answer and nothing recent is held: ask again in a minute.
+
+The source is the [data API of the NOAA Aviation Weather Center](https://aviationweather.gov/data/api/), `/api/data/metar?ids={icao}&format=json`. Its terms, read on 27 December 2026: "All requests are rate limited to 100 requests per minute", "Set a custom user agent to prevent automated filtering", "Consider product update frequency. For example most METARs update once per hour". The data is a work of the US government, in the public domain, and the page asks for no credit. The apps credit it anyway. What the backend does to keep to that:
+
+- One station is asked at a time, only when a client asks for that airport. The API's file of every station, `metars.cache.csv.gz`, was 261,662 bytes gzipped on that day and is rewritten each minute: far more than the few airports open at a time, and it would have to be inflated in the Worker.
+- A report is served from memory for 5 minutes, and "no report for this station", which the source says with a `204`, for 30 minutes.
+- At most 30 requests leave in any 60 s, whatever the clients ask. A request over that is answered from what is held.
+- When the source fails, the report held is served until it is 2 hours old, and the station is not asked again for 30 s.
+
+The cache is in the Durable Object's memory and is lost at a restart. A replay build asks nobody, so there the route answers `503`.
+
 ## adsb.lol URLs
 
-The app calls adsb.lol. These routes answer the same URLs in adsb.lol's shape, so the app can switch by changing only its base URL.
+These routes keep the URLs and the row format of adsb.lol, from the time the app called it. The apps call no feed now, and only this backend answers them: both ask `/v2/point` and `/v2/hex`, and neither asks `/v2/callsign` or `/v2/reg` any more, since `/v1/search` finds more.
 
 | Route | Returns |
 |---|---|
@@ -331,7 +369,7 @@ All times are Unix milliseconds. A leg in the air is read from memory, so it is 
 
 ### The routes
 
-`GET /v1/aircraft/{icao}/flights?limit=` lists an aircraft's legs, newest first. `limit` is 20 by default and at most 100. An aircraft with no leg gets `count` 0, not a `404`.
+`GET /v1/aircraft/{icao}/flights?limit=` lists an aircraft's legs, newest first. `limit` is 20 by default and at most 100. An aircraft with no leg gets `count` 0, not a `404`. `before_ms=` asks for the legs that began before that time: the reply's `next_before_ms` is the value to send for the page after it, and null when there is none. The callsign route below pages the same way.
 
 ```json
 {"icao":"4ca6fb","now_ms":1800007740000,"count":1,"flights":[leg, ...]}
@@ -370,42 +408,43 @@ A `ground` row's `state` is `parked`, in an open stay as in [Parked aircraft](#p
 {"now_ms":1800007740000,"tracked":30781,"live":7314,"airborne":6064,"on_ground":1250,"parked":17530,"flights":{"today":41250,"day_start_ms":1799971200000,"airborne":6040},"predictions":{"routes":61200,"airborne":{"learned":2950,"standing":2100,"none":990},"since_start":{"learned":{"right":8120,"wrong":310,"dropped":95},"standing":{"right":5210,"wrong":940,"dropped":410}}},"feeds":[{"src":"adsb.fi","ok":true,"last_ok_ms":1800007731000,"failures":0,"last_error":null,"last_error_ms":null,"next_due_ms":1800007740000,"live":6419,"hour":{"hour_ms":1800007200000,"polls":88,"errors":0,"fixes":13120}}],"busiest_window_ms":3600000,"busiest_airports":[{"icao":"EGLL","iata":"LHR","lat":51.4707,"lon":-0.4599,"departures":38,"arrivals":41,"movements":79}]}
 ```
 
-The numbers in this example are made up. `tracked` counts every aircraft held, `live` those whose served fix is at most 180 s old, `airborne` and `on_ground` split the live ones, and `parked` counts aircraft in an open ground stay heard in the last 7 days. `estimated`, a key after `parked` that the example lacks, counts the aircraft at an [estimated position](#estimated-positions): none of them is in `live` or `airborne`. `flights.today` counts the legs that started since `day_start_ms`, 00:00 UTC, and `flights.airborne` the legs in the air. `predictions` is described under [Predicted destinations](#predicted-destinations). `feeds` has one entry per feed, in the order `opensky`, `adsb.fi`, `adsb.lol`, `flyitaly`: `ok` is true when its last poll succeeded, `live` counts the live aircraft whose served fix is its own, and `hour` holds this hour's counters. A feed that was never polled, such as FlyItalyADSB without a key, has `ok` false and a null `last_ok_ms`. `busiest_airports` are the 10 airports with the most take-offs and landings in the last hour, by the legs' origins and destinations.
+The numbers in this example are made up. `tracked` counts every aircraft held, `live` those whose served fix is at most 180 s old, `airborne` and `on_ground` split the live ones, and `parked` counts aircraft in an open ground stay heard in the last 7 days. `estimated`, a key after `parked` that the example lacks, counts the aircraft at an [estimated position](#estimated-positions): none of them is in `live` or `airborne`. `flights.today` counts the legs that started since `day_start_ms`, 00:00 UTC, and `flights.airborne` the legs in the air. `predictions` is described under [Predicted destinations](#predicted-destinations), and its `accuracy`, which the example lacks, under [How often the predictions are right](#how-often-the-predictions-are-right). `feeds` has one entry per feed, in the order `opensky`, `adsb.fi`, `adsb.lol`, `flyitaly`: `ok` is true when its last poll succeeded, `live` counts the live aircraft whose served fix is its own, and `hour` holds this hour's counters. A feed that was never polled, such as FlyItalyADSB without a key, has `ok` false and a null `last_ok_ms`. `busiest_airports` are the 10 airports with the most take-offs and landings in the last hour, by the legs' origins and destinations.
 
 ### Predicted destinations
 
 These are predictions from past flights, not schedules. The backend knows no timetable, no delay and no cancellation. It knows what a callsign flew before, and what VRS standing data publishes for it. A prediction is never written into `destination`: it has its own object, `predicted`, on a leg and on the aircraft's row in `/v1/aircraft` and `/v1/aircraft/{icao}` (`live` and `last`), and a client must label it as expected, not as fact.
 
 ```json
-"predicted":{"destination":{"icao":"KJFK","iata":"JFK","lat":40.6394,"lon":-73.7793},"source":"learned","confidence":1.0,"observations":2,"distance_remaining_km":3361.7,"eta_ms":1800201360000}
+"predicted":{"destination":{"icao":"KJFK","iata":"JFK","lat":40.6394,"lon":-73.7793},"source":"learned","confidence":0.75,"observations":2,"few_observations":true,"distance_remaining_km":3361.7,"eta_ms":1800201540000}
 ```
 
 | Key | Type | Meaning |
 |---|---|---|
 | `destination` | object | `{"icao", "iata", "lat", "lon"}`, as a leg's `destination` |
 | `source` | `"learned"` or `"standing"` | `learned`: this backend saw the callsign fly there from the leg's origin. `standing`: VRS standing data publishes that route for the callsign. |
-| `confidence` | number from 0.5 to 1, two decimals, or null | for `learned`, the route's share of what the callsign flew from this origin, recent flights weighing more. Null for `standing`: nothing measures how often a published route is right for one flight. |
-| `observations` | integer | how many legs this backend saw fly this route under the callsign since it first saw one. A route not flown for 30 days is forgotten and counts from 1 again. At least 2 for `learned`, 0 or more for `standing`. |
+| `confidence` | number from 0.5 to under 1, two decimals, or null | for `learned`, the route's share of what the callsign flew from this origin, recent flights weighing more, pulled towards a half the fewer flights there were: 0.67 after one flight, 0.75 after two, 0.93 after twelve to the same place. [The formula](#when-a-learned-route-predicts) is below. Null for `standing`: nothing measures how often a published route is right for one flight. |
+| `observations` | integer | how many legs this backend saw fly this route under the callsign since it first saw one. A route not flown for 30 days is forgotten and counts from 1 again. At least 1 for `learned`, 0 or more for `standing`. |
+| `few_observations` | boolean | true for a `learned` route with fewer than 5 `observations`: too few for the confidence to be shown as a percentage. Both apps then say how often the route was flown, "flown once before to JFK", and no percentage. False for `standing`. A client from before the key shows the confidence. |
 | `distance_remaining_km` | number, one decimal | the great circle from the last fix to the airport |
-| `eta_ms` | integer or null | the expected landing, Unix milliseconds, to the minute. Null when the aircraft reports no ground speed or under 80 kt, when it is climbing below 18,000 ft on a route with no usual duration, and when the estimate is already past. |
+| `eta_ms` | integer or null | the expected landing, Unix milliseconds, to the minute. Null when the aircraft reports no ground speed or under 80 kt, when it is climbing below 30,000 ft on a route with no usual duration, and when the estimate is already past. |
 
 On a leg, `predicted` is null when there is none. On an aircraft's row the key is left out, as the other optional keys are.
 
 **What is learned.** When a leg ends as `landed` with an origin, a destination that differs from it, and an airline's callsign, its route gets one row in `routes`: the callsign, the two airports, how many legs flew it, when the last one left, and the typical duration, time of departure and days of the week. An airline's callsign is three letters, then 1 to 4 digits and letters that begin with a digit, such as `BAW117` or `EZY81RP`. Leading zeros are dropped, so `IBE0317` and `IBE317` are one. A registration flown as a callsign is not learned: an aircraft's own trips do not repeat as a flight number's do. A leg that goes on after a touch-and-go or a silence is taken back out. A route not flown for 30 days is forgotten, in memory at once and in storage at the daily purge.
 
-**When a learned route predicts.** For a leg in the air with a callsign and an origin, the route from that origin is predicted when all three hold:
+<a id="when-a-learned-route-predicts"></a>**When a learned route predicts.** For a leg in the air with a callsign and an origin, the route from that origin is predicted when all three hold:
 
-1. it was flown at least 2 times,
+1. it was flown at least once,
 2. it is where the callsign's latest leg from this origin went, and
 3. it holds at least half the weight of the callsign's routes from this origin, each leg counting half for every 7 days of its age.
 
-`confidence` is that share. So one diverted flight stops the prediction for the next flight only, and a flight number that moves to another route is predicted there once the new route outweighs the old: after 7 daily flights when the old one was flown daily for a month. The prediction is by callsign, not by aircraft, so another aircraft on the same flight number is predicted too.
+`confidence` is that share with two more legs counted, one that went there and one that did not: `(share × n + 1) / (n + 2)`, where `n` is how many legs the callsign was seen to fly from this origin on the routes still held. One flight is 0.67, not 1.0: the share alone called a single flight certain, and since one flight is enough to predict, most learned predictions rest on one. Five flights to the same place are 0.86, twelve 0.93, and a share of a half stays a half. It is a caution about small counts, not a measured rate: the [tallies](#how-often-the-predictions-are-right) say how often each tenth of it was right. So a flight number seen once is predicted where it went, one diverted flight stops the prediction of a route flown more often for the next flight only, and a flight number that moves to another route is predicted there once the new route outweighs the old: after 7 daily flights when the old one was flown daily for a month. Before the predictions were scored a route had to be flown twice. [What the sample showed](#what-was-measured-and-what-it-changed) is why once is enough. The prediction is by callsign, not by aircraft, so another aircraft on the same flight number is predicted too.
 
-**The published route.** When no learned route predicts, the leg gets the next stop after its origin on the route VRS standing data lists for the callsign, as `standing`, unless the callsign's latest leg from this origin went somewhere else. A leg with no origin, first heard in the air, gets the far end of a published direct route when the aircraft is no farther from it than the route is long plus 80 km, and is not leaving it: an aircraft whose track points more than 90° away from that airport, and that is climbing at 300 ft a minute or more or is over 100 km from it, has just left the route's far end and is flying the route the other way. The table is `apps/android/data/vrs-routes.txt.gz` from [vradarserver/standing-data](https://github.com/vradarserver/standing-data), CC0, which `build.rs` packs into 3,908,050 bytes: 647,282 steps of 1,489 airlines between airports of the backend's table, 6 bytes a step, searched in place. It is crowd-sourced and as old as the day it was fetched, which `standing_as_of` says.
+**The published route.** When no learned route predicts, the leg gets the next stop after its origin on the route VRS standing data lists for the callsign, as `standing`, unless the callsign's latest leg from this origin went somewhere else. A leg with no origin, first heard in the air, gets the far end of a published direct route when the aircraft is no farther from it than the route is long plus 80 km, and is not leaving it: an aircraft whose track points more than 90° away from that airport, and that is climbing at 300 ft a minute or more or is over 100 km from it, has just left the route's far end and is flying the route the other way. The table is `data/vrs-routes.txt.gz` from [vradarserver/standing-data](https://github.com/vradarserver/standing-data), CC0, which `build.rs` packs into 3,990,576 bytes: 660,545 steps of 1,510 airlines between 3,801 airports, 6 bytes a step, kept in each route's order and searched in place. A stop the backend's airports table lacks is kept by its ident, so a route can be listed whole, and predicts nothing. It is crowd-sourced and as old as the day it was fetched, which `standing_as_of` says.
 
 **Geometry.** The leg remembers how close it has been to the predicted airport. Once it is 80 km farther away than that, the prediction is dropped for the rest of the leg: a flight that turned back or diverted says nothing instead of something wrong. A leg that never gets closer is dropped after its first 80 km. 80 km allows a departure in the opposite direction and a hold. A prediction that was dropped stays dropped when the callsign changes and the leg is predicted anew, and the closest distance is kept across the change: two feeds that disagree about a callsign do not bring back the airport the flight turned away from.
 
-**The ETA** is the time of the last fix, plus the remaining great circle at a speed, plus 2 minutes, plus 1 minute for each 5,000 ft of altitude, rounded to the minute. The speed is the reported ground speed, or the route's usual speed when that is faster: the great circle between the airports over the learned route's `typical_duration_s`. A flight at 180 kt in the climb is not hours late, and the usual speed says so. A published route, and a learned one with no typical duration, have no usual speed, so there is no ETA while the aircraft climbs at 300 ft a minute or more below 18,000 ft. The two allowances stand for the slower descent and approach and are guesses, not fitted to data. It knows nothing of winds ahead, of the runway in use or of holding.
+**The ETA** is the time of the last fix, plus the remaining great circle at a speed, plus 8 minutes, plus 1 minute for each 8,000 ft of altitude, rounded to the minute. The speed is the reported ground speed, or the route's usual speed when that is faster: the great circle between the airports over the learned route's `typical_duration_s`. While the aircraft climbs at 300 ft a minute or more below 30,000 ft its ground speed says little: the ETA is then the remaining great circle at the usual speed with nothing added, since that speed is the whole flight's, and there is none when the route has no usual speed, as a published route and a learned one with no typical duration have none. The two allowances stand for the slower descent and the approach. They were 2 minutes and 5,000 ft, and guesses, until they were [fitted to 150 landings](#what-was-measured-and-what-it-changed). It knows nothing of winds ahead, of the runway in use or of holding.
 
 **After a restart** the routes come back from storage and each leg in the air is predicted again once it is heard. That it had flown away before the restart is not kept, so a dropped prediction can come back until the aircraft is 80 km farther again.
 
@@ -415,7 +454,9 @@ On a leg, `predicted` is null when there is none. On an aircraft's row the key i
 {"callsign":"BA117","tried":["BA117","BAW117","SHT117"],"now_ms":1800184800000,"window_ms":2592000000,"count":1,"routes":[
   {"callsign":"BAW117","origin":{"icao":"EGLL","iata":"LHR","lat":51.4707,"lon":-0.4599},"destination":{"icao":"KJFK","iata":"JFK","lat":40.6394,"lon":-73.7793},"observations":2,"last_seen_ms":1800086460000,"share":1.0,"predicts":true,"typical_duration_s":27540,"typical_departure_utc_min":481,"days_utc":[5,6],"distance_km":5539.8}],
  "standing_as_of":"2026-10-24","standing":[
-  {"callsign":"BAW117","origin":{"icao":"EGLL","iata":"LHR","lat":51.4707,"lon":-0.4599},"destination":{"icao":"KJFK","iata":"JFK","lat":40.6394,"lon":-73.7793},"distance_km":5539.8}]}
+  {"callsign":"BAW117","origin":{"icao":"EGLL","iata":"LHR","lat":51.4707,"lon":-0.4599},"destination":{"icao":"KJFK","iata":"JFK","lat":40.6394,"lon":-73.7793},"distance_km":5539.8}],
+ "standing_routes":[
+  {"callsign":"BAW117","stops":[{"icao":"EGLL","iata":"LHR","lat":51.4707,"lon":-0.4599},{"icao":"KJFK","iata":"JFK","lat":40.6394,"lon":-73.7793}]}]}
 ```
 
 | Key of a `routes` row | Type | Meaning |
@@ -431,7 +472,7 @@ On a leg, `predicted` is null when there is none. On an aircraft's row the key i
 | `days_utc` | array of integers | the UTC days of the week it left on, 1 for Monday to 7 for Sunday |
 | `distance_km` | number, one decimal | the great circle between the airports |
 
-`standing` holds each step VRS publishes for the callsigns tried, in the route's order, so `A-B-C` is two rows. `count` is the length of `routes`. An unknown callsign gets empty lists, not a `404`.
+The published route is given twice. `standing` holds each step VRS publishes for the callsigns tried, in the route's order, so `A-B-C` is two rows. A step to or from an airport the backend's table lacks is left out, and a step the route flies twice is listed once. `standing_routes` holds one row per callsign that has a route, with `stops`, every stop in the order VRS lists them: `KDFW-KATL-KDFW` is three stops. A stop the table lacks has its `icao` as VRS writes it and null `iata`, `lat` and `lon`. A client that shows the route as a chain of stops reads `stops` and joins nothing: joined from the steps, an out-and-back route can read the wrong way round, as 5,089 of the 34,812 routes with stops did before 27 December 2026, when the steps came sorted by airport. A backend older than that has no `standing_routes`. `count` is the length of `routes`. An unknown callsign gets empty lists, not a `404`.
 
 `GET /v1/airports/{code}/routes?limit=` lists where the legs that left an airport landed, on the routes flown in the last 30 days, from airline callsigns only. The order is by the flights of late: each leg counts half for every 7 days of its age, as in `share`, so a route flown daily last year and once this month comes after one flown daily this month. `limit` is 200 by default and at most 1,000. `count` is the number of destinations before the cut, and `observations` the legs over all of them, counted since each route was first seen.
 
@@ -442,7 +483,80 @@ On a leg, `predicted` is null when there is none. On an aircraft's row the key i
 
 `callsigns` is how many flight numbers flew there. Both routes are answered from memory.
 
-In `/v1/stats`, `predictions.routes` is how many routes are held, `airborne` splits the legs in the air by what predicts them, and `since_start` counts, since the process started, the legs that landed at a listed airport with a prediction still standing as `right` or `wrong`, and those whose prediction the geometry took away as `dropped`. These are the only measure of how good the predictions are. Read them on the deployed backend before trusting either source.
+In `/v1/stats`, `predictions.routes` is how many routes are held, `airborne` splits the legs in the air by what predicts them, and `since_start` counts, since the process started, the legs that landed at a listed airport with a prediction still standing as `right` or `wrong`, and those whose prediction the geometry took away as `dropped`. `since_start` flatters: it scores only the prediction that was still standing at the landing, and forgets everything at a restart. `accuracy` is the measure to read.
+
+### How often the predictions are right
+
+The backend scores itself. Every leg whose landing is heard is compared with what the leg predicted, and the result is added to a tally that is stored. `src/score.rs` holds the rules.
+
+**What is compared.** A prediction changes during a flight, so it is scored as it stood at two fixed moments:
+
+| Checkpoint | The prediction scored | What it says |
+|---|---|---|
+| `first` | The first destination the leg was predicted to, with the first arrival time that prediction was given. A published route has an arrival time only once the climb is over. | What someone who opens the flight early is told. A prediction that the geometry took away later still counts here, as wrong when the flight landed elsewhere. |
+| `half_hour` | What stood 30 minutes before the landing. The leg keeps what it predicts at the first fix of every 10 minutes, the last four of them, and the landing takes the newest that is 30 to 60 minutes old. | What someone waiting at the airport is told. A leg that predicted nothing then is not counted here, and neither is one shorter than 30 minutes or not heard for the hour before. |
+
+The destination is right when the leg landed at the predicted airport. A landing with no listed airport within 7 km is right only within 15 km of the predicted one, the far end of a long runway, and wrong otherwise. The arrival time is scored only when the destination was right: its error is `eta_ms` less `landed_ms`.
+
+**Which legs.** Those with `landing_observed` true, once the landing is 2 minutes old and so no touch-and-go. A leg that ends by silence, or is found on the ground later, is not scored: nobody heard when or where it came down. A leg under an airline's callsign that was never predicted anywhere is counted as `unpredicted`, so the share of flights that get a prediction can be read beside how good the predictions are. A leg put back after a restart is scored at `half_hour` only: what it was first told is not stored.
+
+**What is stored.** Two tables, both new with the scoring and neither read by older code:
+
+- `prediction_scores`: one row per UTC day of landing, source (`learned`, `standing` or `none`), confidence bucket and checkpoint, with how many legs were scored, how many were right, how many of those had an arrival time, how many of these were within 5, 10 and 20 minutes, and the sums of the errors with and without their signs. A few dozen rows a day at most, kept for 90 days. A tick writes the rows that changed in it.
+- `prediction_misses`: the latest 200 predictions that were wrong, to look at: a wrong airport at either checkpoint, or an arrival time over 20 minutes off at the half hour. Older ones go at the daily purge.
+
+Nothing else is kept per flight. In memory a leg that was ever predicted holds its five kept moments, 12 bytes each, and every leg a pointer to them.
+
+**Buckets.** A learned route's bucket is its `confidence` in tenths, rounded down, `"0.5"` to `"0.9"`, and `"once"` for a route flown once before, whatever its confidence. A published route has no confidence, so its bucket says what stands behind it: `"no_origin"` for a leg first heard in the air, `"unseen"` for a route from the leg's origin that this backend never saw the callsign fly, and `"seen"` for one its latest leg from there flew.
+
+`GET /v1/stats/predictions` takes no parameters:
+
+```json
+{"now_ms":1800201540000,"retain_ms":7776000000,"half_hour_ms":[1800000,3600000],
+ "today":{"from_ms":1800144000000,"flights":5330,"unpredicted":1210,"predicted_share":0.773,"first":tally,"half_hour":tally,"sources":[
+   {"source":"learned","first":tally,"half_hour":tally,"buckets":[{"bucket":"once","first":tally,"half_hour":tally}]},
+   {"source":"standing","first":tally,"half_hour":tally,"buckets":[{"bucket":"unseen","first":tally,"half_hour":tally}]}]},
+ "week":{...},"all":{...},
+ "days":[{"day_ms":1800144000000,"flights":5330,"unpredicted":1210,"predicted_share":0.773,"first":tally,"half_hour":tally,"sources":[{"source":"learned","first":tally,"half_hour":tally},{"source":"standing","first":tally,"half_hour":tally}]}],
+ "misses":[{"id":"4ca6fb-1800000000000","icao":"4ca6fb","callsign":"RYR922","checkpoint":"first","predicted_ms":1800000060000,"landed_ms":1800007500000,"source":"standing","bucket":"unseen","origin":{"icao":"EGLL","iata":"LHR","lat":51.4707,"lon":-0.4599},"predicted":{"icao":"LEGE","iata":"GRO","lat":41.901,"lon":2.7606},"actual":{"icao":"LEBL","iata":"BCN","lat":41.2971,"lon":2.0785},"eta_error_s":null}]}
+```
+
+A `tally` is:
+
+```json
+{"flights":4120,"right":3420,"share":0.83,"eta":{"flights":3300,"within_5_min":1500,"within_10_min":2013,"within_20_min":2900,"within_10_min_share":0.61,"mean_abs_error_s":540,"mean_error_s":-95}}
+```
+
+The numbers in both examples are made up. In a tally, `flights` are the legs scored at the checkpoint, `right` those that landed where predicted, and `share` their share to three decimals, null when none was scored. A tally counts only legs that were given a prediction. Beside the tallies of a period, `unpredicted` counts the legs under an airline's callsign that were given none, `flights` is those and the legs of `first` together, and `predicted_share` is the share of them that were given a prediction, to three decimals, null when there were none: what `first.share` is a share of. `eta.flights` are the right ones that had an arrival time. `mean_error_s` is above 0 when the times were too late. `today` counts the landings since 00:00 UTC, `week` today and the six days before, `all` everything kept. `days` lists up to 30 days, newest first, from the first day with a tally. `misses` are newest first: `id` is the leg's, `predicted_ms` when the prediction scored was made, `actual` null for a landing at no listed airport, and `eta_error_s` null for a wrong airport.
+
+`/v1/stats` carries the week without its sources, as `predictions.accuracy`: `{"from_ms", "flights", "unpredicted", "predicted_share", "first": tally, "half_hour": tally}`. Both apps show one line from it in their statistics, how many flights were given a destination by `predicted_share`, how many of those rightly by `first`, and the arrival time by `half_hour`: "Destination predicted for 77% of 5,330 flights heard to land in the last 7 days, right for 83% of those · arrival time within 10 min for 61%, half an hour out". They show nothing until a predicted flight was scored.
+
+#### What was measured, and what it changed
+
+This is one sample, reconstructed offline, not a count of live predictions. The backend deployed on 27 December 2026 kept no prediction on a leg that had landed, so what its predictions were worth was worked out from what it did keep. That day it held the legs of about two days, and 427 `GET` requests took from it: the 4,716 arrivals on the boards of 25 large airports over those two days, the legs of 250 of their flight numbers, and the tracks of 150 of those legs. The rules were then replayed on these offline: each row's "before" is what the rules of that backend would have said, and "after" what the changed rules would.
+
+| Question | Sample | Before | After |
+|---|---|---|---|
+| A published route from the origin: how often right? | 3,228 arrivals with an origin and an airline's callsign | Predicted 56.2%, of those 96.5% right (1,750 of 1,814) | not changed |
+| The same for a leg first heard in the air | 1,426 arrivals without an origin | 83.3% right (955 of 1,146) before the check that the aircraft is not leaving the airport. On the 24 such legs with a track, 20 of 24 before it and 20 of 20 after | not changed |
+| A route flown once before: where does the next flight from there go? | 102 legs with one earlier leg from the same airport, among 324 legs of 250 flight numbers | Not predicted from one flight. 50.0% of the 324 legs predicted, 96.9% of those right | The same place, 102 of 102, so one flight predicts: 64.5% predicted, 97.6% right |
+| A published route against where the number last went | 3 legs where the two differed | Nothing was said | The last flight was right all 3 times, and is now what is predicted |
+| The arrival time 30 to 60 minutes before landing | 144 legs with a fix then | 5.2 minutes early at the median. Within 5 minutes 48.6%, within 10 minutes 75.0% | 1.3 minutes early. Within 5 minutes 68.8%, within 10 minutes 88.9%. On the 74 legs the allowances were not fitted on: within 10 minutes 93.2%, where it had been 78.4% |
+| The first arrival time a leg is given, with no usual duration | 147 legs | Within 10 minutes 49.0%, within 20 minutes 65.3% | Within 10 minutes 58.5%, within 20 minutes 76.2% |
+| The same where the number flew the route before | 43 legs | Within 10 minutes 81.4% (35), within 20 minutes 97.7% | Within 10 minutes 76.7% (33), within 20 minutes 97.7%. At the half hour 90.2% within 10 minutes, where it had been 78.0% |
+
+So three rules changed: `MIN_OBSERVATIONS` in `src/routes.rs` from 2 to 1, the ETA's allowances from 2 minutes and 5,000 ft to 8 minutes and 8,000 ft, and the altitude below which a climbing aircraft gets no ETA from its ground speed from 18,000 to 30,000 ft. What the sample did not support was left alone: the published routes and the 80 km of the geometry. The confidence was changed for another reason, after the sample: with one flight enough to predict, a share of 1.0 on a single flight read as certainty, so it is now [pulled towards a half](#when-a-learned-route-predicts) where the flights are few. The sample says nothing about whether that number is calibrated.
+
+The live counters agree on the published routes: since its last start the deployed backend counted 26,856 right, 1,154 wrong and 1,939 dropped, 95.9% of those still standing at the landing.
+
+What the sample cannot say, and a week of tallies will:
+
+- **Days of the week.** Two days of a holiday week cannot show a flight number that goes elsewhere on Mondays. The `once` bucket holds exactly the predictions the new rule adds. If it reads well under the 97% of the others, `MIN_OBSERVATIONS` goes back to 2.
+- **Whether the confidence means anything.** No learned route had a share under 1.0 in two days. With a week each bucket from `0.5` to `0.9` has its own share right, which is what a calibrated confidence would be read from.
+- **The geometry.** How often a prediction is taken away in flight, and whether that was right, shows as the gap between `first` and `half_hour`. The replay could not apply the 80 km rule without every track.
+- **Every airport and hour.** The sample was 25 large airports over about two days of one holiday week. The tallies count every landing heard, at regional airports and overnight too.
+- **The real fixes.** The ETA was replayed on stored tracks, a point every few minutes with the climb rate worked out from the altitudes. The tallies use the rate the aircraft reports at the fix the prediction was made on.
+- **Long flights.** Few of the 150 tracks were heard hours before landing: 51 had a fix two hours out. The first ETA of a flight across an ocean is scored like any other from now on.
 
 ### Estimated positions
 
@@ -503,6 +617,155 @@ A start reads the `flights` table once to put the legs in the air and those of t
 
 On 24 December 2026, under `wrangler dev` 4.177.0 with no cron and no tick, a database seeded with four legs and one segment started with `restored_flights` 2, and all five routes answered from it as documented here. No tick ran there, so the leg writes ran only on the tests' SQLite, not in workerd.
 
+## Flights from adsb.lol's archive
+
+Skytrace knows a flight only if it heard it. adsb.lol publishes what its network heard, every day since 2024, and this backend can serve flights from those days: the same legs with the same tracks, each marked as the archive's. Nothing is imported unless the owner runs the two commands below. The apps ask the backend and nothing else.
+
+### What the archive is
+
+Checked on 27 December 2026 against the releases of 25 and 26 December 2026.
+
+- One release a day in `github.com/adsblol/globe_history_2024`, `_2025` and `_2026`, tagged `v2026.12.26-planes-readsb-prod-0`. The same day also has `-staging-0` and `-mlatonly-0` releases, which this importer reads only when `ARCHIVE_RELEASE` names one.
+- A release is one tar in two parts, `.tar.aa` of 2,000,000,000 bytes and `.tar.ab`. Together they were 3,115,541,504 bytes on 26 December and 2,277,426,176 bytes on 25 December.
+- The tar holds `./heatmap/NN.bin.ttf` first, about 0.75 GB, then `./traces/<last two hex digits>/trace_full_<icao>.json`, one file an aircraft. Each is gzip, whatever its name says. An address that starts with `~` is not an ICAO address.
+- A trace is readsb's: `{"icao", "r", "t", "desc", "timestamp", "trace": [...]}`. `timestamp` is 00:00 UTC of the day in seconds. A row of `trace` is seconds after it, latitude, longitude, barometric altitude in feet or `"ground"` or `null`, ground speed, track, flags (1 stale, 2 new leg), vertical rate, an object with `flight` or `null`, the kind of position, then geometric altitude and rate, IAS and roll.
+- One aircraft's day cannot be fetched alone. GitHub answers range requests, but the tar has no index and its folders are not in order, so finding one file means reading the tar until it comes. The importer reads a day whole.
+
+### The licence, and what Skytrace must show
+
+The three repositories are under ODbL 1.0: GitHub reports `ODbL-1.0`, and each README says "This database is made available under the Open Database License". The feeders' own data is CC0. What follows is a reading of the licence text, not legal advice.
+
+- **Notice (4.3).** A page or screen made from the archive must make anyone who sees it aware that its content came from the database and that the database is under ODbL. The backend sends the words with every reply that has an archive flight, and both apps show them with links: "Contains information from adsb.lol globe_history, which is made available here under the Open Database License (ODbL)." with `https://github.com/adsblol` and `https://opendatacommons.org/licenses/odbl/1-0/`.
+- **Share alike (4.4).** The tables the importer makes are a derivative database. Serving them to the public is a public use, so those tables are themselves under ODbL 1.0. A reply's `archive.licence` says so.
+- **Kept apart (4.5).** The archive's legs are in their own tables and are never merged into the rows made from adsb.fi, OpenSky or FlyItalyADSB, whose terms differ. Side by side they are a collective database, and ODbL then covers only the archive's tables.
+- **The method (4.6).** Whoever receives a reply made from the tables may ask for the tables or for the way they were made. The way is this repository: `src/archive.rs` and `src/bin/skytrace-archive.rs`, with the release named in `/v1/archive`. The repository must stay public for this to hold, or the tables must be offered.
+- **No locks (4.7).** Archive flights may not be put behind terms or technical measures that stop a recipient from reusing them. A paid tier can charge for the service, but cannot forbid reuse of what it serves from the archive.
+
+### How a day becomes legs
+
+`skytrace-archive` is a program of this crate, built with `--features import`, that runs on any machine and never in the Worker. It reads the tar from standard input, a tar file or a folder of trace files, and feeds each aircraft's fixes to the code the Worker runs on live fixes: `flight::Flights` opens and closes the legs and finds the airports with `airports::nearest`, and `track::simplify` thins each leg's track. So a take-off, a landing, a lost leg and a touch-and-go mean the same in an archive leg as in one the backend heard. Times are whole seconds, as the archive has them. A `~` address and a ground vehicle are skipped.
+
+Two rules are the importer's own, because it has the whole day in hand where the backend has only the last fix:
+
+- **Another flight number is another flight.** The backend takes a lost leg up again when the aircraft is heard within 12 hours, since it cannot tell an ocean crossing from a landing nobody heard. When the silence was 30 minutes or more and the first callsign heard within 10 minutes of its end is not the one before it, the importer ends the leg there and begins a new one. Under the same callsign the leg goes on, as in the backend.
+- **No leg of no distance.** A leg whose distance is 0 km is one fix or an aircraft that did not move, and is left out.
+
+`--no-tracks` writes the legs without their tracks. Such a leg is listed with its times and airports, `/v1/flights/{id}` answers with `points: []`, and both apps then say that it has no track.
+
+A leg's track is packed with `archive::encode`: varints of the differences in time, position, altitude, speed and track, about 11 bytes a point.
+
+**Midnight.** A day's file ends at 24:00 UTC with many aircraft in the air. The importer writes `OUT/carry.json`: for each aircraft whose latest leg is in the air, was lost less than 12 hours before, or landed less than 2 minutes before, the leg, its track so far and what the reducer knew. The next day's run reads it and goes on with the same leg, so a flight over midnight is one leg with one id and one track. A leg in the air at the end of the last day imported is in `carry.json` only, and is served once the next day is imported. Days must be run in order with the same `OUT`, each once: `carry.json` names the day it was written after, and the importer refuses any day but the next, because the same day again, or a day after a gap, would begin from the wrong flights and write a day with legs missing. To begin again at some day, remove `carry.json`: the flights in the air at that day's start are then left out.
+
+The importer writes `OUT/<day>/batch-NNNNN.json`, 2,000 legs each, and `manifest.json` last. A tar that ends early fails the run and leaves no manifest, and `archive-load.sh` refuses a day without one.
+
+### The routes
+
+| Route | Returns |
+|---|---|
+| `GET /v1/aircraft/{icao}/flights?limit=&archive=1&before_ms=` | As without `archive`, with the archive's legs of the aircraft among the others, newest first. Each archive leg has `"source": "adsb.lol archive"`. A leg the backend heard has no `source`. The body has `archive`: `{"source", "licence", "licence_url", "url", "notice", "count"}`, with `count` the archive legs in this reply. |
+| `GET /v1/callsign/{callsign}/flights?limit=&archive=1&before_ms=` | The same for a callsign or flight number. |
+| `GET /v1/flights/{id}` | An id the backend has no leg for is looked up in the archive. The reply then has `flight.source`, `archive` with the notice, and `bridged: []`. |
+| `GET /v1/archive` | The notice and `days`: each imported day with its `release`, `aircraft`, `flights`, `points`, `track_bytes` and `imported_ms`. |
+| `POST /v1/archive/import` | Takes one batch file. It exists only where `ARCHIVE_IMPORT_KEY` is set, and answers `404` otherwise. The key comes in the header `x-archive-key`. `403` for another key, `400` for a body that is not a batch. Replies `{"day", "stored", "listed"}`. |
+| `DELETE /v1/archive/days/{day}` | Removes an imported day: the legs its import brought, their tracks and its line in `/v1/archive`. Under the same key as the import, and `404` without one. `400` for a day that is not like `2026-12-26`. Replies `{"day", "deleted", "listed"}`, with `deleted` the legs removed and `listed` whether the day was listed. A day that was never imported answers with 0 and `false`. |
+
+Without `archive=1` no reply has an archive leg, so a client from before this change sees nothing new but the key `next_before_ms`. An archive leg that overlaps in time a leg of the same aircraft that the backend heard is left out: it is the same flight, and the backend's own is shown, on whichever page it is.
+
+**Pages.** The newest legs heard would fill any list, and an airliner's archive flights would never come. So both lists are paged. A reply holds the newest `limit` legs that began before `before_ms`, of those heard and those of the archive together, and `next_before_ms`: the start of its last leg when older ones exist, else null. A client asks again with that value as `before_ms` and so goes back through the legs heard and then the archive's, each once. A page is cut before a leg is withheld or left out as the same flight, so it can show fewer than `limit` legs, or none, and still have a page after it. A backend from before the pages ignores `before_ms` and sends no `next_before_ms`: the apps then offer no earlier flights, and add nothing twice if they ask.
+
+The feed switches of [Switching a feed off](#switching-a-feed-off) withhold rows by which feed gave them. They never read the archive's tables: an archive leg is served whatever `PERMITTED_FEEDS` and `DISABLED_FEEDS` say, and a leg the backend heard is withheld as before whatever the archive holds. The 30-day purge does not touch the archive either.
+
+A leg belongs to the day whose import brought it: the day it ended in, or the day after for a leg in the air at midnight that was never heard again. Deleting a day reads every leg of the archive once, and SQLite keeps the freed pages for the next import: the file does not shrink.
+
+Both apps list archive flights among the others, in an aircraft's "Recent flights" and a flight number's flights, each row ending in "adsb.lol archive", with the notice under a list that has one and in the open flight. Under each list "Show earlier flights" asks for the page before, while there is one. Both replay an archive flight like any other. Neither counts one as the flight an aircraft is on now, and the Android alerts never ask for the archive.
+
+### What a day costs
+
+Measured on the whole of 26 December 2026, release `v2026.12.26-planes-readsb-prod-0`, read on 27 December with `scripts/archive-day.sh` into an empty folder, so without the flights in the air when the day began. The earlier figures were six of the 256 folders multiplied by 256/6, and the last column says how far above the day they were.
+
+| | Six folders | Estimated from them | The whole day | Estimate over by |
+|---|---|---|---|---|
+| Trace files | 1,310 | 55,900 | 54,960 | 2% |
+| Compressed traces | 57.3 MB | 2.45 GB | 2.32 GB, in a tar of 3.1 GB | 6% |
+| Extracted JSON | 372 MB | 15.9 GB | 15.0 GB | 6% |
+| Aircraft with a leg | 1,169 | 49,900 | 47,662 | 5% |
+| Legs | 3,330 | 142,000 | 135,525 | 5% |
+| Flight hours | 5,342 | 228,000 | 199,608 | 14% |
+| Track points kept | 139,302 | 5.9 million | 5,508,088 | 7% |
+| Batch files | 4.2 MB | 178 MB | 166,749,721 bytes, 68 files | 7% |
+| SQLite, legs and tracks | 2,240,512 bytes | 96 MB | 91,144,192 bytes | 5% |
+| SQLite, legs alone | 405,504 bytes | 17 MB | 17,940,480 bytes | 5% under |
+
+The six-folder column is from a run that began with the carry file of the day before, so it holds the flights that crossed midnight. The same six folders read alone, as the whole day was, gave 3,317 legs of 1,165 aircraft, 137,393 points and 1,523,488 bytes of track. The whole-day column is the importer with the two rules of [How a day becomes legs](#how-a-day-becomes-legs): without them the day was 134,951 legs of 47,737 aircraft. 5,584 files were left out as not an aircraft's. The day's packed tracks are 61,130,988 bytes, 11.1 bytes a point.
+
+The SQLite sizes are the file of the Durable Object in a local workerd after the day was loaded and the Worker stopped: 673 bytes a leg with its track, 132 without.
+
+| Kept | A day | 30 days | A year | Days in 1 GB |
+|---|---|---|---|---|
+| Legs and tracks | 91 MB | 2.7 GB | 33 GB | 11 |
+| Legs alone | 18 MB | 0.5 GB | 6.5 GB | 55 |
+
+What the run took on this machine:
+
+| | Measured | Was estimated |
+|---|---|---|
+| `archive-day.sh`, download and importer in one pipe | 82 s | about 2 minutes |
+| The importer's share, one core | 81.6 s, 28 MB of gzip a second | 70 to 80 s |
+| The importer's peak memory | 82 MB | not estimated |
+| `carry.json` | 58 MB | 63 MB |
+| `archive-load.sh`, 68 batches into a local workerd | 7.9 s | a few seconds |
+| The same without tracks | 3.3 s | |
+| A start of the Worker with the day loaded | 75 ms | not measured |
+| `DELETE /v1/archive/days/2026-12-26` | 0.65 s | |
+
+And what a request took with the day loaded, over loopback, the median and the slowest of 200:
+
+| Request | Median | Slowest |
+|---|---|---|
+| An aircraft's list with `archive=1&limit=8`, the aircraft with most legs (55) | 1.1 ms | 9.9 ms |
+| The same without `archive` | 0.6 ms | 3.3 ms |
+| A flight number's list with `archive=1&limit=40`, the callsign with most legs (54) | 2.1 ms | 15.4 ms |
+| A leg with its track, the longest of the day, 2,503 points in 20,249 bytes | 4.0 ms | 16.9 ms |
+
+Paging that aircraft's list 8 at a time gave its 55 legs in 7 pages, each once.
+
+### On Umbrel
+
+The deployment has one Durable Object, and its SQLite file is the only storage. Under workerd on Umbrel that file has no size limit but the disk. So the smallest thing that works is the one built: the archive's tables in the same file. No object store and no second database are needed until the file is too large to back up or copy comfortably. At 91 MB a day, 90 days are 8.2 GB and a year 33 GB.
+
+If that is too much, the next smaller option is legs without tracks: 18 MB a day, the lists and the airports of every flight, and no replay. `ARCHIVE_NO_TRACKS=1 sh scripts/archive-day.sh ...` reads a day that way.
+
+One day was loaded, not many. The lists read by key and by the callsign index, so they should not slow as days are added, but that was not tried on a file of many gigabytes, and neither was a start of the Worker. Deleting a day reads every leg held, so it takes longer the more days there are.
+
+### The commands
+
+```sh
+cd backend
+# 1. Read a day into batch files. Sends nothing to any backend. Run days oldest first.
+sh scripts/archive-day.sh 2026-12-26 archive-out
+
+# 2. Set ARCHIVE_IMPORT_KEY on the backend to a long random value, restart it, then:
+ARCHIVE_IMPORT_KEY=... sh scripts/archive-load.sh archive-out/2026-12-26 https://skytrace.example
+```
+
+Posting a day twice changes nothing. To take a day out again:
+
+```sh
+printf 'header = "x-archive-key: %s"\n' "$ARCHIVE_IMPORT_KEY" | curl --config - -sS -X DELETE https://skytrace.example/v1/archive/days/2026-12-26
+```
+
+Unset `ARCHIVE_IMPORT_KEY` afterwards and both routes are gone again.
+
+`archive-day.sh` fails, removes the day's manifest and puts `carry.json` back as it was when the download fails or comes short, so a day cut off is never loaded.
+
+### Known limits of the archive legs
+
+- The legs are only as good as the reducer. Of the legs of 26 December 2026, 63% ended in an observed landing and 36% have both airports. 27% have neither, and most of those, 22% of all, were lost: aircraft crossing an ocean, or the edge of adsb.lol's coverage.
+- Before the importer's two rules, 549 of the day's 134,951 legs looked wrong: 91 from an airport back to itself that lasted 6 hours or more, in 81 of which the callsign changed over the longest silence, 1 of over 20 hours, and 457 of no distance. With the rules 4 of 135,525 do, all four from an airport back to itself in 6 to 8 hours, none over 20 hours and none of no distance. The case that showed it is in `tests/fixtures/archive/joined`: AFL1942 into Almaty and AFL1943 over Moscow 9 hours 35 minutes later were one leg.
+- Two flights flown under one callsign with a silence between them are still joined, as in the backend, and so is a round trip whose turn nobody heard.
+- adsb.lol heard less in 2024 than now, so older days hold fewer flights. Only two days of December 2026 were looked at.
+- The predicted destinations of [Predicted destinations](#predicted-destinations) do not learn from archive legs. They would be under ODbL if they did.
+
 ## The web app on the same origin
 
 The Worker serves the web app at `/`, so one origin has the site and the API, and a share link opens a real page. The self-hosted workerd this backend deploys to refuses a config with `[assets]` (its `workerd-deploy.mjs` host lists `assets` and `site` among the bindings it does not provide, and answers the deploy with a `400`). So the files are embedded instead: `build.rs` reads the folder named by `SKYTRACE_WEB_DIR`, which `scripts/build.sh` sets to the output of `vite build`, and compiles every file into the `.wasm` with a hash of its bytes as its entity tag. Without `SKYTRACE_WEB_DIR` nothing is embedded and every path outside the API is a JSON `404`, which is what `cargo test` and the lints build. A web build over 8 MiB is refused.
@@ -523,7 +786,7 @@ On 25 December 2026 the web build was 14 files and 2,195,970 bytes, and the rele
 
 ## End-to-end test
 
-`node e2e/run.mjs`, from the repository root, runs the release build in a local workerd and replays a scripted hour of feed replies through real ticks: aircraft depart, fly, land and park, one goes silent, one squawks 7700, the Worker restarts in mid-flight, and a database of the first schema is migrated. A second run keeps the Worker down for 15 minutes while aircraft land and take off. A third is the deployment itself: the commit deployed today, built unchanged, makes a database, this build starts on it, the deployed build starts again on what this build left, and this build once more. See [Upgrade and rollback](#upgrade-and-rollback). It asserts through the public routes only. It also checks the site and the API on one origin, and measures 20,000 aircraft. [`e2e/README.md`](../e2e/README.md) says how it works and why it cannot poll a feed.
+`node e2e/run.mjs`, from the repository root, runs the release build in a local workerd and replays a scripted hour of feed replies through real ticks: aircraft depart, fly, land and park, one goes silent, one squawks 7700, the Worker restarts in mid-flight, and a database of the first schema is migrated. A second run keeps the Worker down for 15 minutes while aircraft land and take off. A third is the first deployment: the commit first deployed, built unchanged, makes a database, this build starts on it, that build starts again on what this build left, and this build once more. A fourth does the same turn with the commit that is live today. See [Upgrade and rollback](#upgrade-and-rollback). It asserts through the public routes only. It also checks the site and the API on one origin, and measures 20,000 aircraft. [`e2e/README.md`](../e2e/README.md) says how it works and why it cannot poll a feed.
 
 The replies come in through `POST /replay/tick`, which exists only in a build with the cargo feature `replay`. A deployment never enables it, so the deployed `.wasm` has none of that code, and the test checks the deployed bundle for it.
 
@@ -581,7 +844,11 @@ The 51.6 MB is more than a deployed Worker would reach: the replay route holds t
 - **Rollback.** The deployed build starts on the migrated database with no step in between. It puts both open stays back, the one this build opened included, and lists them in `/v1/stationary` and `/v2/point` in the shape it had before. `/v1/aircraft/{icao}/history` returns this build's segments point for point. It then closes a stay this build had refreshed, which keeps the registration this build stored, opens a new stay, whose `reg` is null and `expired` 0, and stores a segment, whose `simplifier` reads 0. It never reads `flights`.
 - **Upgrade again.** A leg that was in the air at the rollback, and whose aircraft the deployed build then parked, came back as `airborne` and read `lost` 30 minutes later. A start now lands it at the first place the aircraft stood after the leg's last fix, when that was within 12 hours of it, and marks it `lost` otherwise. A leg that flew on through the rollback goes on as the same leg. An aircraft that took off under the deployed build gets a leg from its first fix under this one, with no origin.
 
-What a rollback loses: the legs and the `reg`, `type` and `category` of the stays opened while the older code runs, and `flights` rows are not purged meanwhile. What the test cannot show: the live database's size. `ALTER TABLE … ADD COLUMN` with a default changes the schema and rewrites no row, so it does not depend on the row count, but it was run here on a table of 2 rows.
+What a rollback loses: the legs and the `reg`, `type` and `category` of the stays opened while the older code runs, and `flights` rows are not purged meanwhile. The same test covers the two tables of the prediction tallies, against the build of `087f3ac` it is pinned to: this build creates them on that build's database and scores a landing, the older build runs on beside them and leaves the row as it was, and this build reads it back. The test asserts what that first build did, so it cannot simply be pointed at a later commit.
+
+`e2e/test/live.test.mjs` does the same turn against the build that is live, `main` of 27 December 2026 (`30378dc`), which `e2e/run.mjs` builds from its commit with the replay feature. On one database: the live build hears a flight and learns its route, this build predicts the next day's flight from that route and scores the landing, the live build starts on the database, serves both legs, lands a third flight and leaves the score row as it was, and this build reads the tally back and adds to it. Between the builds the test reads the schema: this build adds `prediction_scores` and `prediction_misses` and changes no table, index or column the live build made, and the live build changes nothing of either table. Move `LIVE_REF` in `run.mjs` at each deployment.
+
+A start reads the tallies in a step of its own. When they cannot be read, the error is logged as `restore_scores_error`, the tallies start empty, and the stays, routes and legs are restored all the same. A tally that cannot be written is logged as `score_write_error` and the tick's other rows are written. `e2e/test/misses.test.mjs` replaces the table with one of another shape and checks both. The landings heard while the older code runs are not scored, and neither is a leg that code's stay ended: nobody heard it land. What the test cannot show: the live database's size. `ALTER TABLE … ADD COLUMN` with a default changes the schema and rewrites no row, so it does not depend on the row count, but it was run here on a table of 2 rows.
 
 The first tick after the first deployment opens a leg for every aircraft in the air. With 8,000 in the air, all in one reply, that tick wrote 16,001 rows and took 100 to 120 ms in the Worker, where the next ticks with the same reply took 22 to 31 ms. So the legs are not spread over several ticks: it would save about 0.1 s once, and until its turn came a leg would be missing from `/v1/callsign/{callsign}/flights`, which reads the rows, and from memory after a restart. In production the fixes arrive over 45 calls, so the writes are already spread over the tick.
 
@@ -699,6 +966,8 @@ All state lives in memory in `Hub`. SQLite keeps only what must outlive the proc
 | `routes` | `callsign, origin, dest` | `seen`, `weight`, `last_ms`, `prev_ms`, `dur_s`, `dur_n`, `dep_min`, `days` | once when a leg lands with an airline's callsign and both airports, and once more if that leg then goes on. Routes not flown for 30 days are deleted once per UTC day. |
 | `source_hours` | `hour_ms, source` | `polls`, `errors`, `fixes`, `compared`, `outliers`, `dev_p50_m`, `dev_p90_m`, `age_p50_s` | each tick in which the feed's counters changed |
 | `feed_last` | `source` | `last_ms`, `hour_ms`, `fixes` | twice in each tick in which the feed answers: before its fixes are taken in, and at the tick's end. See [Switching a feed off](#switching-a-feed-off). |
+| `prediction_scores` | `day_ms, source, bucket, checkpoint` | `n`, `ok`, `eta_n`, `eta_5`, `eta_10`, `eta_20`, `eta_abs_s`, `eta_bias_s` | at a tick's end, each row that a landing changed in it. Rows of days over 90 days ago are deleted once per UTC day. See [How often the predictions are right](#how-often-the-predictions-are-right). |
+| `prediction_misses` | `landed_ms, icao, checkpoint` | `started_ms`, `callsign`, `origin`, `predicted`, `actual`, `source`, `bucket`, `at_ms`, `eta_error_s` | once for each prediction that was wrong. All but the latest 200 are deleted once per UTC day. |
 
 `icao` is the 24-bit address as an integer. On start, `Hub` creates the tables, adds the columns an older `stays` or `segments` table lacks, puts every open stay back in memory, puts back the learned routes of the last 30 days, then the flight legs in the air and those of the last 12 hours, and reloads the current hour's counters and when each feed last gave a fix.
 
@@ -848,6 +1117,7 @@ These are estimates. They assume the Workers Paid plan, where Durable Object SQL
 | Daily deletes of 30-day-old legs and their index entries | 140 a minute | 6 million |
 | Learned routes: one row for each leg that lands with an airline's callsign and both airports | at most 70 a minute | at most 3 million |
 | Daily deletes of routes not flown for 30 days | under 1 a minute | under 0.05 million |
+| Prediction tallies: the `prediction_scores` rows a tick's landings changed, and a row for each miss | about 20 a minute, a guess | under 1 million |
 | Total | | about 59 million |
 
 The rates are guesses for a busy hour, not measurements. A 10-minute local run against the real feeds wrote 867 rows, most of them the 566 stays that opened as the tracker first saw parked aircraft. That run was too short for any segment to reach 30 minutes.
@@ -870,7 +1140,7 @@ The other meters are small at this size:
 - Memory for the legs: every aircraft's latest and about 12 hours of earlier ones, perhaps 60,000. A leg is 216 bytes and its place in the table 9, as measured with 15,033 legs under [Memory](#memory), so about 14 MB. The count is an estimate.
 - The Worker's size: the release `.wasm` grew from 1,952,328 to 2,261,129 bytes, and from 521,397 to 630,278 gzipped, before `wasm-opt`. The airports table is 134,256 bytes of that, 69,869 gzipped. With names and cities it would have been 182,000 bytes more.
 - Learned routes: `routes` has no index and is read once at a start, 5,000 rows a page by its primary key, so a start never holds more than a page of rows beside the table it builds. A route is 32 bytes in memory, and memory holds 400,000 at most, 12.8 MB: at that many a start stops reading and logs `routes_full`, and a new route is not learned until the purge has made room, while the routes held go on counting. How many there are after 30 days was not measured: VRS lists 647,282 steps for the whole world, and the backend learns only what it sees land, so fewer. In the end-to-end test, four legs that landed over three days wrote 4 route rows among the 125 rows of 81 ticks.
-- The standing routes add 3,908,050 bytes to the `.wasm` and to the Worker's memory. The load test of 25 December 2026 read 5.6 MB of wasm memory empty, 26.0 MB holding 20,000 aircraft and 56.2 MB after six ticks of whole replies, where the figures under [Memory](#memory), from before the table, are 1.9, 21.4 and 51.6 MB. On 25 December 2026 the release `.wasm` without the web app was 5,235,947 bytes in the replay build, and 7,474,508 with the web app's 2,232,202 bytes. The deploy host accepts 40 MiB.
+- The standing routes add 3,990,576 bytes to the `.wasm` and to the Worker's memory, 82,526 more than when the figures of this paragraph were measured. The load test of 25 December 2026 read 5.6 MB of wasm memory empty, 26.0 MB holding 20,000 aircraft and 56.2 MB after six ticks of whole replies, where the figures under [Memory](#memory), from before the table, are 1.9, 21.4 and 51.6 MB. On 25 December 2026 the release `.wasm` without the web app was 5,235,947 bytes in the replay build, and 7,474,508 with the web app's 2,232,202 bytes. The deploy host accepts 40 MiB.
 - Rows read: the daily purge scans `segments` and `stays` once each, and each start scans `stays` for open rows. 30 days of stays are about 3 million rows, so a start reads well under a cent's worth. An index on open stays would save that read but add two written rows to every stay, about 6 million a month, which costs more.
 
 Check Cloudflare's current Durable Objects pricing before you rely on these numbers.
@@ -887,9 +1157,10 @@ Check Cloudflare's current Durable Objects pricing before you rely on these numb
 - A watched place gets its calls even when demand already keeps it fresh, as it did New York. Skipping a place while its served fixes are young would leave more calls to demand.
 - A tick takes about 50 s, mostly adsb.fi's 44 calls. If a round runs past a minute, the next cron tick gets a `409` and is skipped.
 - A parked aircraft that leaves where no feed sees it keeps an open stay, and `/v2/point` lists it as parked there, for up to 7 days. The stay closes at the first fix that arrives afterwards, which can be days later and far away, or expires. An aircraft that really stands silent for over 7 days drops off the parked list until it is heard again.
-- No schedule is behind the flights. A leg has a `destination` only once it has ended. Where it is expected is a prediction from past flights or from a crowd-sourced route table, so nothing is ever "delayed", "scheduled" or "on time", and a flight that has not taken off is not listed anywhere. The predictions were tested on scripted flights only. No run against several days of real traffic has measured how often they are right: `/v1/stats` counts it from the first day deployed.
+- No schedule is behind the flights. A leg has a `destination` only once it has ended. Where it is expected is a prediction from past flights or from a crowd-sourced route table, so nothing is ever "delayed", "scheduled" or "on time", and a flight that has not taken off is not listed anywhere. How often the predictions are right was worked out once, offline, from 4,716 arrivals at 25 airports over about two days, and is counted on every landing a build with the tallies hears, from its first start on. No such build was deployed when this was written, so no live tally exists yet: see [How often the predictions are right](#how-often-the-predictions-are-right).
 - A callsign that an airline uses for two destinations from one airport on different days is predicted by its latest flight, so wrongly on the day it changes. A flight with stops under one callsign is predicted leg by leg. A leg from or to an airport outside the table is neither learned nor predicted, and one first heard in the air with no origin gets only a published direct route.
-- The ETA assumes the present ground speed for the whole remaining great circle. It was checked against scripted flights, where it was 0 to 6 minutes late, not against real arrivals.
+- The ETA assumes the present ground speed for the whole remaining great circle. Its allowances were fitted to 150 real arrivals of one evening, and half an hour out it was within 10 minutes for 89% of them. Hours out it is looser: before the fit, 61% of the 51 legs with a fix two hours before landing were within 10 minutes, and that distance was not measured again after it.
+- A leg's first prediction and its kept moments live in memory only. After a restart the legs in the air are scored on what they predict from then on, at the half hour only.
 - Only large and medium airports are in the table, so a leg from or to a small airfield has no origin or destination, or, within 7 km of a listed airport, gets that one. The table has no elevations, so an end that was not heard on the ground is matched only below 5,000 ft barometric, which leaves out airports above about 4,000 ft.
 - The air/ground bit decides everything. An aircraft that never reports itself on the ground lands only by silence, and one that reports itself on the ground in flight under 200 kt ends its leg there.
 - A leg in the air at a restart keeps its take-off and origin when the backend was down for at most 10 minutes. How long it was down is taken from the newest fix of the stored legs, because a leg opens or closes every few seconds. After a longer stop, a leg goes on only if the aircraft is far enough from where its row was last written, which is usually the take-off, so a hold, a circuit or an out-and-back flight becomes two legs, the first closed as landed with no landing time. An aircraft first heard on the ground within those 10 minutes landed at that fix. Its track has a hole, because the open segment is lost, its distance bridges the hole with a straight line, and its highest altitude may be too low. `flights.today` counts from the first start with this code.

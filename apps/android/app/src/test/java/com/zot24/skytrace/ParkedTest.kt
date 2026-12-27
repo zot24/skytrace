@@ -95,18 +95,16 @@ class ParkedTest {
     }
 
     @Test
-    fun withoutParkedSinceAnOldGroundFixRestsAsBefore() {
-        // What a release without `parked_since` does with the backend's parked row, and what api.adsb.lol never sends.
+    fun withoutParkedSinceAnOldGroundFixRestsOnlyWhileItIsListed() {
+        // A row on the ground with an old fix and no `parked_since`: the backend has not parked it.
         val fleet = Fleet()
         val now = t0 + 3 * hour
         fleet.accept(listOf(parked("aaa111", t0, 0L), flying), now, fresh = true)
         val rest = fleet.one("aaa111", now)!!
         assertTrue(rest.resting)
         assertEquals(0L, rest.parkedSinceMs)
-        // Not listed any more, it stays where it was, as an aircraft seen landing does.
+        // Not listed any more, and not heard for longer than the backend takes to park an aircraft: it is not known to be there.
         fleet.accept(listOf(flying), now + 5_000L, fresh = true)
-        assertTrue(fleet.one("aaa111", now + 5_000L)!!.resting)
-        // Gone once its last signal is 18 hours old.
-        assertNull(fleet.one("aaa111", t0 + REST_KEEP_MS))
+        assertNull(fleet.one("aaa111", now + 5_000L))
     }
 }

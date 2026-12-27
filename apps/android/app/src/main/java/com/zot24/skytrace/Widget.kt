@@ -52,7 +52,7 @@ object WidgetSync {
         WorkManager.getInstance(context).enqueueUniquePeriodicWork("skytrace-widget", ExistingPeriodicWorkPolicy.KEEP, request)
     }
 
-    private val metarCache = java.util.concurrent.ConcurrentHashMap<String, Pair<Long, String>>()
+    private val weatherCache = java.util.concurrent.ConcurrentHashMap<String, Pair<Long, Weather>>()
     private val numbers = java.text.NumberFormat.getIntegerInstance(Locale.US)
 
     /** [planes] is the app's live fleet. Null means a background refresh that fetches the feed itself. */
@@ -63,13 +63,13 @@ object WidgetSync {
         val fleet: List<VisiblePlane> = when {
             favAircraft.isEmpty() && favAirports.isEmpty() -> emptyList()
             planes != null -> planes
-            else -> backgroundRows(context, prefs[keyUrl], prefs[keyDebugSynthetic] ?: 0, favAirports)
+            else -> backgroundRows(context, serverFor(prefs[keyUrl], prefs[keyServerVerdict]), prefs[keyDebugSynthetic] ?: 0, favAirports)
         }
         val lines = ArrayList<String>()
         if (favAirports.isNotEmpty()) {
             val airports = parseAirports(context.assets.open("airports.json").bufferedReader().use { it.readText() })
             for (airport in airports.filter { it.icao in favAirports }.take(3)) {
-                val weather = metar(airport.icao)?.let { decodeMetar(it) }
+                val weather = weather(serverFor(prefs[keyUrl], prefs[keyServerVerdict]), airport.icao)
                 val first = if (weather == null) "" else {
                     listOfNotNull(weather.temperatureC?.let { "$it°C" }, "wind ${weather.wind}").joinToString(" · ")
                 }
@@ -102,21 +102,23 @@ object WidgetSync {
         FavouritesWidget().updateAll(context)
     }
 
-    private fun metar(icao: String): String? {
+    /** The airport's weather, asked of the backend at [base] and kept for 10 minutes. */
+    private fun weather(base: String, icao: String): Weather? {
         val now = System.currentTimeMillis()
-        metarCache[icao]?.let { if (now - it.first < 10 * 60_000L) return it.second }
+        val url = weatherUrl(base, icao) ?: return null
+        weatherCache[url]?.let { if (now - it.first < 10 * 60_000L) return it.second }
         return try {
             val client = OkHttpClient.Builder().callTimeout(15, TimeUnit.SECONDS).build()
-            client.newCall(Request.Builder().url("https://aviationweather.gov/api/data/metar?ids=$icao&format=raw").build()).execute().use { response ->
-                val text = response.body?.string()?.trim().orEmpty()
-                if (response.isSuccessful && text.isNotBlank()) text.also { metarCache[icao] = now to it } else null
+            client.newCall(Request.Builder().url(url).header("Accept", "application/json").header("User-Agent", USER_AGENT).build()).execute().use { response ->
+                val text = response.body?.string().orEmpty()
+                if (response.isSuccessful) parseWeather(text)?.also { weatherCache[url] = now to it } else null
             }
         } catch (_: Exception) {
             null
         }
     }
 
-    private fun backgroundRows(context: Context, base: String?, synthetic: Int, favAirports: Set<String>): List<VisiblePlane> {
+    private fun backgroundRows(context: Context, base: String, synthetic: Int, favAirports: Set<String>): List<VisiblePlane> {
         val rows: List<PlaneRow> = if (BuildConfig.DEBUG && synthetic > 0) {
             SyntheticTraffic.planes = synthetic
             SyntheticTraffic.rows(System.currentTimeMillis())
@@ -126,10 +128,10 @@ object WidgetSync {
                     .firstOrNull { it.icao in favAirports }
                 val lat = home?.lat ?: BUSY_OPENING.lat
                 val lon = home?.lon ?: BUSY_OPENING.lon
-                val url = planesUrl(base?.ifBlank { null } ?: DEFAULT_BASE, lat - 4.0, lat + 4.0, lon - 5.0, lon + 5.0)
+                val url = planesUrl(base, lat - 4.0, lat + 4.0, lon - 5.0, lon + 5.0)
                 val client = OkHttpClient.Builder().callTimeout(20, TimeUnit.SECONDS).build()
                 client.newCall(Request.Builder().url(url).header("User-Agent", USER_AGENT).build()).execute().use { response ->
-                    parseFeed(response.body?.string().orEmpty())?.rows.orEmpty()
+                    parseFeed(response.body?.string().orEmpty())?.takeIf { it.ground != null }?.rows.orEmpty()
                 }
             } catch (_: Exception) {
                 emptyList()

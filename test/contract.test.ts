@@ -3,18 +3,19 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { countText, estimatedText, estimateFact, ESTIMATED_ALPHA, fade, parseTraffic, positionAt, Traffic } from '../src/traffic.ts';
 import { airportBoard } from '../src/board.ts';
-import { queryPath } from '../src/geo.ts';
+import { lookupPath, queryPath } from '../src/geo.ts';
 import { groundPoints, parseGround } from '../src/ground.ts';
-import { fallbackPaths, hitsFromLookups, hitsFromSearch, searchPath } from '../src/search.ts';
+import { hitsFromSearch, searchPath } from '../src/search.ts';
 import { latestFlight, parseHistory, splitAtGaps } from '../src/flight.ts';
 import {
-  airportRoutesPath, boardPath, callsignPath, callsignRoutesPath, EMERGENCIES_PATH, flightsPath, historyPath, legFacts, legPath, parseAirportRoutes, parseBoard, parseCallsignLegs,
+  airportRoutesPath, boardPath, callsignPath, callsignRoutesPath, EMERGENCIES_PATH, flightsPath, historyPath, joinLegs, legFacts, legPath, parseAircraftLegs, parseAirportRoutes, parseArchive, parseBoard, parseCallsignLegs,
   parseCallsignRoutes, parseEmergencies, parseLegs, parseLegTrack, parsePredicted, parseStats, routeText, STATS_PATH,
 } from '../src/legs.ts';
 import { airportRouteMap, callsignRouteMap, expectFacts, progress, publishedOnly } from '../src/expect.ts';
 import { estimateLine, trailLines } from '../src/trail.ts';
 import { replayAt } from '../src/replay.ts';
 import { formatLink, parseLink, type Link } from '../src/link.ts';
+import { dewpointText, parseWeather, pressureText, reportAge, weatherPath, windText } from '../src/weather.ts';
 
 // Replies the backend itself wrote: its `contract` test fails when one changes, until the files in
 // contract/fixtures are written again. A field the backend renames then fails here.
@@ -50,9 +51,9 @@ test('contract: both area replies count each airport\'s ground, and a lookup doe
 
 test('contract: /v2/hex gives the one aircraft a lookup asked for', () => {
   const now = 1_795_826_476_001;
-  const [hit] = hitsFromLookups([fixture('v2_hex')], now);
-  assert.equal(hit!.state, 'live');
-  const c = hit!.craft;
+  const c = parseTraffic(fixture('v2_hex'), now)[0]!;
+  assert.equal(c.parked, false);
+  assert.equal(c.estimated, undefined);
   assert.deepEqual([c.hex, c.callsign, c.reg, c.type, c.alt, c.gs, c.track, c.vrate], ['4ca6fb', 'RYR922', 'EI-DYX', 'B738', 32650, 484.5, 102.5, -1024]);
 });
 
@@ -121,6 +122,67 @@ test('contract: /v1/callsign/{callsign}/flights gives the same legs under a flig
   assert.equal(parseCallsignLegs({ error: 'not found' }), null);
 });
 
+test('contract: flights of adsb.lol\'s archive are marked, carry the licence notice, and replay through midnight', () => {
+  // 9H-VJN on 25 and 26 December 2026, from the two real traces in backend/tests/fixtures/archive.
+  const list = parseAircraftLegs(fixture('v1_flights_archive'))!;
+  assert.deepEqual(list.legs.map((leg) => [leg.id, leg.source, leg.status, routeText(leg)]), [
+    ['4d20f6-1798242037000', 'adsb.lol archive', 'landed', 'VNY → APA'],
+    ['4d20f6-1798156802000', 'adsb.lol archive', 'landed', '— → VNY'],
+  ]);
+  assert.deepEqual(list.archive, {
+    source: 'adsb.lol archive',
+    licence: 'ODbL-1.0',
+    licenceUrl: 'https://opendatacommons.org/licenses/odbl/1-0/',
+    url: 'https://github.com/adsblol',
+    notice: 'Contains information from adsb.lol globe_history, which is made available here under the Open Database License (ODbL).',
+    count: 2,
+  });
+  const byNumber = parseCallsignLegs(fixture('v1_callsign_flights_archive'))!;
+  assert.deepEqual([byNumber.callsign, byNumber.legs.length, byNumber.archive?.count], ['VJT861', 2, 2]);
+  assert.deepEqual(byNumber.legs, list.legs);
+
+  const { leg, points, archive } = parseLegTrack(fixture('v1_flight_archive'))!;
+  assert.deepEqual(leg, list.legs[0]);
+  assert.equal(archive?.licence, 'ODbL-1.0');
+  const midnight = Date.UTC(2026, 11, 26);
+  assert.deepEqual([points[0]!.t, points[points.length - 1]!.t], [leg.firstSeen, leg.lastSeen]);
+  assert.ok(leg.takeoff! < midnight && leg.landed! > midnight);
+  // adsb.lol heard it all the way: the replay runs over midnight with no silence.
+  assert.deepEqual(splitAtGaps(points).gaps, []);
+  const over = replayAt(points, midnight)!;
+  assert.ok(!over.silent && over.alt > 39_000 && over.gs > 400, JSON.stringify(over));
+
+  // A leg the backend heard itself has no source, and its replies no notice.
+  assert.equal(parseLegs(fixture('v1_flights'))![0]!.source, '');
+  assert.equal(parseAircraftLegs(fixture('v1_flights'))!.archive, null);
+  assert.equal(parseLegTrack(fixture('v1_flight'))!.archive, null);
+  assert.equal(parseCallsignLegs(fixture('v1_callsign_flights'))!.archive, null);
+  assert.equal(parseArchive(fixture('v1_archive'))?.source, 'adsb.lol archive');
+  assert.equal(parseAircraftLegs({ error: 'not found' }), null);
+});
+
+test('contract: a list of flights says where the page before it begins, and the pages join into one list', () => {
+  const all = parseAircraftLegs(fixture('v1_flights_archive'))!;
+  // Both flights fit the page: there is no way on.
+  assert.equal(all.nextBefore, null);
+  assert.equal(parseCallsignLegs(fixture('v1_callsign_flights_archive'))!.nextBefore, null);
+  // The same aircraft a flight at a time: the first page names the time the second begins before.
+  const first = parseAircraftLegs(fixture('v1_flights_archive_page'))!;
+  assert.deepEqual([first.legs.map((leg) => leg.id), first.nextBefore], [['4d20f6-1798242037000'], 1_798_242_037_000]);
+  assert.equal(flightsPath('4d20f6', 20, first.nextBefore), '/v1/aircraft/4d20f6/flights?limit=20&archive=1&before_ms=1798242037000');
+  const second = all.legs.slice(1);
+  assert.deepEqual(joinLegs(first.legs, second), all.legs);
+  // A backend from before the pages ignores before_ms and sends the first page again: nothing is added twice.
+  assert.deepEqual(joinLegs(first.legs, first.legs), first.legs);
+  assert.deepEqual(joinLegs(all.legs, all.legs), all.legs);
+  // The first page asked again, with one flight more: the earlier page already shown stays under it.
+  assert.deepEqual(joinLegs(first.legs, all.legs), all.legs);
+  assert.deepEqual(joinLegs([], second), second);
+  // A reply from before the pages has no cursor, and the app then offers no earlier flights.
+  assert.equal(parseAircraftLegs(fixture('v1_flights'))!.nextBefore, null);
+  assert.equal(parseCallsignLegs(fixture('v1_callsign_flights'))!.nextBefore, null);
+});
+
 test('contract: /v1/airports/{code}/board gives arrivals, departures and the aircraft on the ground', () => {
   const board = parseBoard(fixture('v1_board'))!;
   assert.deepEqual([board.serverNow, board.windowMs, board.counts], [1_800_007_740_000, 43_200_000, { arrivals: 1, inbound: 0, departures: 0, ground: 1 }]);
@@ -138,7 +200,7 @@ test('contract: /v1/airports/{code}/board gives arrivals, departures and the air
 
 test('contract: a leg in the air carries where it is expected, apart from where it landed', () => {
   const JFK = { icao: 'KJFK', iata: 'JFK', lat: 40.6394, lon: -73.7793 };
-  const expected = { destination: JFK, source: 'learned', confidence: 1, observations: 2, remainingKm: 3361.7, eta: 1_800_201_360_000 };
+  const expected = { destination: JFK, source: 'learned', confidence: 0.75, few: true, observations: 2, remainingKm: 3361.7, eta: 1_800_201_540_000 };
   const [leg] = parseLegs(fixture('v1_flights_predicted'))!;
   assert.deepEqual([leg!.status, leg!.destination, routeText(leg!)], ['airborne', null, 'LHR → —'], 'the prediction is never written into the destination');
   assert.deepEqual(leg!.predicted, expected);
@@ -148,9 +210,10 @@ test('contract: a leg in the air carries where it is expected, apart from where 
   const clock = (ms: number) => `@${(ms - 1_800_184_800_000) / 60_000}`;
   assert.deepEqual(expectFacts(leg!.predicted!, leg!.predicted!.remainingKm, 1_800_184_800_000, (p) => p.icao, clock), [
     { label: 'Expected to', value: 'KJFK' },
-    { label: 'Expected landing', value: 'about @276 · in 4 h 36 min' },
+    { label: 'Expected landing', value: 'about @279 · in 4 h 39 min' },
     { label: 'Still to fly', value: '3,362 km · 1,815 nm' },
-    { label: 'Based on', value: 'Usually flies to JFK: heard 2 times · 100% confidence' },
+    // Two flights: the backend marks them as few, and no percentage is made of them.
+    { label: 'Based on', value: 'Flown 2 times before to JFK' },
   ]);
   assert.ok(Math.abs(progress(leg!, JFK, leg!.predicted!.remainingKm)! - 0.393) < 0.005);
   // The legs from before the backend predicted have the key as null, and read as before.
@@ -161,7 +224,7 @@ test('contract: the board lists the flights expected in, each with its predictio
   const board = parseBoard(fixture('v1_board_inbound'))!;
   assert.deepEqual([board.predicts, board.counts, board.arrivals.length], [true, { arrivals: 0, inbound: 1, departures: 0, ground: 0 }, 0]);
   const [leg] = board.inbound;
-  assert.deepEqual([leg!.callsign, leg!.origin!.iata, leg!.destination, leg!.predicted!.destination.iata, leg!.predicted!.source, leg!.predicted!.eta], ['BAW117', 'LHR', null, 'JFK', 'learned', 1_800_201_360_000]);
+  assert.deepEqual([leg!.callsign, leg!.origin!.iata, leg!.destination, leg!.predicted!.destination.iata, leg!.predicted!.source, leg!.predicted!.eta], ['BAW117', 'LHR', null, 'JFK', 'learned', 1_800_201_540_000]);
   assert.deepEqual(parseBoard(fixture('v1_board'))!.inbound, []);
 });
 
@@ -178,6 +241,36 @@ test('contract: /v1/routes/{callsign} gives the routes heard and the ones publis
   assert.equal(callsignRouteMap(found).lines.features.length, 1);
   assert.equal(parseCallsignRoutes(fixture('v1_callsign_flights')), null);
   assert.equal(parseCallsignRoutes({ error: 'not found' }), null);
+});
+
+test('contract: a published route with stops lists its steps in the order flown', () => {
+  // Dallas to Atlanta and back. `standing_routes`, the stops as one list, is for the Android card and is not read here.
+  const found = parseCallsignRoutes(fixture('v1_routes_stops'))!;
+  assert.deepEqual(found.routes, []);
+  assert.deepEqual(found.standing.map((s) => [s.callsign, s.origin.icao, s.destination.icao]), [['AAL1008', 'KDFW', 'KATL'], ['AAL1008', 'KATL', 'KDFW']]);
+  assert.deepEqual(publishedOnly(found).map((s) => s.origin.iata), ['DFW', 'ATL']);
+});
+
+test('contract: /v1/airports/{code}/weather gives the report decoded, whole, and whose it is', () => {
+  // Heathrow on 27 December 2026, read 10 minutes after it was observed, on a device whose clock is an hour fast.
+  const received = 1_798_380_000_000 + 3_600_000;
+  const w = parseWeather(fixture('v1_airport_weather'), received)!;
+  assert.equal(w.raw, 'METAR EGLL 271350Z COR AUTO 25013KT 9999 BKN023 11/07 Q1019 NOSIG');
+  assert.deepEqual([w.conditions, w.tempC, w.dewpointC, w.humidityPct], ['Broken clouds', 11, 7, 76]);
+  assert.deepEqual([windText(w.wind), pressureText(w.pressure), dewpointText(w), reportAge(w, received)], ['250° 13 kt', '1019 hPa', '7°C · 76% humidity', '10 min ago']);
+  assert.deepEqual([w.source, w.sourceUrl], ['NOAA Aviation Weather Center', 'https://aviationweather.gov/']);
+  assert.equal(parseWeather(fixture('v1_board')), null, 'a board is not a weather report');
+  assert.equal(parseWeather({ error: 'no weather report for EGLL' }), null);
+  // Gusts in inches of mercury, a variable wind, calm air, a report with nothing decoded, and a link that is not one.
+  const bare = { now_ms: 2000, observed_ms: null, raw: 'KJFK', conditions: null, temp_c: null, dewpoint_c: null, humidity_pct: null, wind: null, pressure: null, source_url: 'javascript:alert(1)' };
+  const odd = parseWeather(bare)!;
+  assert.deepEqual([windText(odd.wind), pressureText(odd.pressure), dewpointText(odd), reportAge(odd), odd.sourceUrl], ['—', '', '', '', 'https://aviationweather.gov/']);
+  const blows = (wind: object) => windText(parseWeather({ ...bare, wind })!.wind);
+  assert.equal(blows({ dir_deg: 50, variable: false, speed: 12, gust: 25, unit: 'kt' }), '050° 12 kt, gusts 25');
+  assert.equal(blows({ dir_deg: null, variable: true, speed: 3, gust: null, unit: 'm/s' }), 'Variable 3 m/s');
+  assert.equal(blows({ dir_deg: null, variable: false, speed: 0, gust: null, unit: 'kt' }), 'Calm');
+  assert.equal(pressureText(parseWeather({ ...bare, pressure: { value: 29.92, unit: 'inHg' } })!.pressure), '29.92 inHg');
+  assert.equal(reportAge(parseWeather({ ...bare, now_ms: 9_000_000, observed_ms: 0 }, 9_000_000)!, 9_000_000), '2 h ago');
 });
 
 test('contract: /v1/airports/{code}/routes gives where the departures landed', () => {
@@ -224,6 +317,11 @@ test('contract: /v1/stats gives the counts, each feed and the busiest airports',
   assert.deepEqual([stats.feeds[1]!.lastOk, stats.feeds[1]!.live, stats.feeds[1]!.fixes], [1_800_007_740_000, 1, 38]);
   assert.deepEqual(stats.busiest, [{ icao: 'LEBL', iata: 'BCN', lat: 41.2971, lon: 2.0785, departures: 0, arrivals: 1, movements: 1 }]);
   assert.equal(parseStats(fixture('v1_board')), null);
+  // Nothing predicted has landed there. Where two flights have, both were scored.
+  assert.deepEqual(stats.predictions!.accuracy, { fromMs: 1_799_452_800_000, flights: 0, right: 0, etaFlights: 0, etaWithin10: 0, landed: 1, predictedShare: 0 });
+  const scored = parseStats(fixture('v1_stats_predicted'))!.predictions!.accuracy!;
+  assert.deepEqual([scored.flights, scored.right, scored.etaFlights, scored.landed, scored.predictedShare], [2, 2, 2, 2, 1]);
+  assert.ok(scored.etaWithin10 <= scored.etaFlights);
 });
 
 test('contract: /v1/search gives a live aircraft and a parked one', () => {
@@ -262,7 +360,6 @@ test('contract: search and the lookup by address give an estimated aircraft, mar
   assert.deepEqual([hex.ac, hex.total], [[], 0]);
   const looked = parseTraffic(hex, now);
   assert.deepEqual(looked, [area]);
-  assert.deepEqual(hitsFromLookups([hex, null, { ac: [] }], now).map((h) => [h.state, h.craft.hex, !!h.craft.estimated]), [['estimated', '400773', true]]);
   assert.deepEqual((fixture('v2_hex') as { estimated: unknown[] }).estimated, []);
   assert.deepEqual((fixture('v1_search') as { estimated: unknown[] }).estimated, []);
 });
@@ -298,17 +395,19 @@ test('contract: the paths the app builds are the ones the backend routes', () =>
     queryPath({ kind: 'point', lat: 51.47, lon: -0.45, radiusNm: 10 }),
     queryPath({ kind: 'bbox', bbox: [-12.3, 35.1, 30.5, 60.2] }),
     queryPath({ kind: 'bbox', bbox: null }),
-    ...fallbackPaths('4ca6fb'),
-    ...fallbackPaths('g-euyk'),
+    lookupPath('4ca6fb'),
     searchPath('fr 922'),
     historyPath('4ca6fb'),
     flightsPath('4ca6fb'),
+    flightsPath('4ca6fb', 20, 1_800_000_000_000),
     legPath('4ca6fb-1800000000000'),
     // Case and spaces are the backend's to ignore, and the app drops them too.
     callsignPath('ba 117'),
+    callsignPath('ba 117', 40, 1_800_000_000_000),
     boardPath('lebl'),
     callsignRoutesPath('ba 117'),
     airportRoutesPath('lebl'),
+    weatherPath('lebl'),
     EMERGENCIES_PATH,
     STATS_PATH,
   ];

@@ -14,7 +14,7 @@ pub const FLIGHT_RETAIN_MS: i64 = SEGMENT_RETAIN_MS;
 
 /// Creates the tables of a new database. An existing table keeps the columns it was made
 /// with, and `migrations` adds the rest.
-pub const SCHEMA: [&str; 7] = [
+pub const SCHEMA: [&str; 9] = [
     "CREATE TABLE IF NOT EXISTS stays (
         icao INTEGER NOT NULL, started_ms INTEGER NOT NULL, lat REAL NOT NULL, lon REAL NOT NULL,
         ground INTEGER NOT NULL, last_seen_ms INTEGER NOT NULL, ended_ms INTEGER, callsign TEXT,
@@ -53,7 +53,111 @@ pub const SCHEMA: [&str; 7] = [
     "CREATE TABLE IF NOT EXISTS feed_last (
         source TEXT NOT NULL PRIMARY KEY, last_ms INTEGER NOT NULL, hour_ms INTEGER NOT NULL,
         fixes INTEGER NOT NULL) WITHOUT ROWID",
+    // How the predictions of the legs heard to land turned out: one row per UTC day, source,
+    // confidence bucket and checkpoint, some 20 a day. See `score`. Code from before it never
+    // reads or writes it, so a rollback needs nothing and the counts wait for the next upgrade.
+    "CREATE TABLE IF NOT EXISTS prediction_scores (
+        day_ms INTEGER NOT NULL, source TEXT NOT NULL, bucket INTEGER NOT NULL, checkpoint TEXT NOT NULL,
+        n INTEGER NOT NULL, ok INTEGER NOT NULL, eta_n INTEGER NOT NULL, eta_5 INTEGER NOT NULL,
+        eta_10 INTEGER NOT NULL, eta_20 INTEGER NOT NULL, eta_abs_s INTEGER NOT NULL, eta_bias_s INTEGER NOT NULL,
+        PRIMARY KEY (day_ms, source, bucket, checkpoint)) WITHOUT ROWID",
+    // The latest predictions that were wrong, to look at: `score::MISSES_MAX` of them, and
+    // those of the day until the daily purge.
+    "CREATE TABLE IF NOT EXISTS prediction_misses (
+        landed_ms INTEGER NOT NULL, icao INTEGER NOT NULL, checkpoint TEXT NOT NULL, started_ms INTEGER NOT NULL,
+        callsign TEXT, origin TEXT, predicted TEXT NOT NULL, actual TEXT, source TEXT NOT NULL,
+        bucket INTEGER NOT NULL, at_ms INTEGER NOT NULL, eta_error_s INTEGER,
+        PRIMARY KEY (landed_ms, icao, checkpoint)) WITHOUT ROWID",
 ];
+
+/// The tables of adsb.lol's archive, apart from what this backend heard itself: the licence of
+/// the archive (ODbL 1.0) then covers these tables and no other, and the feed switches, which
+/// withhold rows of the tables above, never read them. See `archive`.
+///
+/// A leg is a row of `archive_flights`, with the columns of `flights`, and its track a row of
+/// `archive_tracks`, packed by `archive::encode`, so that a list of legs does not read
+/// tracks. `archive_tracks` is an ordinary rowid table, unlike the others: a table WITHOUT
+/// ROWID moves a blob of a few hundred bytes to overflow pages and wastes most of each, which
+/// on a sample of a real day cost 900 bytes a leg where this costs 672. `archive_days` has a
+/// row for each day whose import was finished.
+pub const ARCHIVE_SCHEMA: [&str; 4] = [
+    "CREATE TABLE IF NOT EXISTS archive_flights (
+        icao INTEGER NOT NULL, started_ms INTEGER NOT NULL, callsign TEXT, reg TEXT, type_code TEXT,
+        takeoff_ms INTEGER, landed_ms INTEGER, status INTEGER NOT NULL, origin TEXT, dest TEXT,
+        max_alt_ft INTEGER, dist_km REAL NOT NULL, last_ms INTEGER NOT NULL, last_lat REAL NOT NULL,
+        last_lon REAL NOT NULL, last_alt_ft INTEGER, touch_and_goes INTEGER NOT NULL DEFAULT 0,
+        day INTEGER NOT NULL,
+        PRIMARY KEY (icao, started_ms)) WITHOUT ROWID",
+    "CREATE INDEX IF NOT EXISTS archive_flights_callsign ON archive_flights (callsign, started_ms)
+        WHERE callsign IS NOT NULL",
+    "CREATE TABLE IF NOT EXISTS archive_tracks (
+        icao INTEGER NOT NULL, started_ms INTEGER NOT NULL, points BLOB NOT NULL,
+        PRIMARY KEY (icao, started_ms))",
+    "CREATE TABLE IF NOT EXISTS archive_days (
+        day INTEGER NOT NULL PRIMARY KEY, release TEXT NOT NULL, aircraft INTEGER NOT NULL,
+        flights INTEGER NOT NULL, points INTEGER NOT NULL, track_bytes INTEGER NOT NULL,
+        imported_ms INTEGER NOT NULL) WITHOUT ROWID",
+];
+
+/// Writes an archive leg. Binds `FLIGHT_COLUMNS` in order, then the day since 1970 whose import
+/// brought it: the day it ended in, or the day after for a leg that day never heard again. A
+/// leg that was imported before is replaced whole: the importer hands a leg on again only when
+/// it went on into the next day.
+pub const UPSERT_ARCHIVE_FLIGHT: &str = "INSERT OR REPLACE INTO archive_flights \
+    (icao, started_ms, callsign, reg, type_code, takeoff_ms, landed_ms, status, origin, dest, max_alt_ft, \
+    dist_km, last_ms, last_lat, last_lon, last_alt_ft, touch_and_goes, day) \
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
+
+/// How many legs a day's import brought, under `n`. Binds the day since 1970. It reads every
+/// leg of the archive.
+pub const COUNT_ARCHIVE_DAY: &str = "SELECT count(*) AS n FROM archive_flights WHERE day = ?";
+
+/// Deletes an imported day, in this order: the tracks of its legs, its legs, its listing. Each
+/// binds the day since 1970. The first two read every leg of the archive: no index is kept
+/// for something done by hand, once.
+pub const DELETE_ARCHIVE_DAY: [&str; 3] = [
+    "DELETE FROM archive_tracks WHERE (icao, started_ms) IN \
+        (SELECT icao, started_ms FROM archive_flights WHERE day = ?)",
+    "DELETE FROM archive_flights WHERE day = ?",
+    "DELETE FROM archive_days WHERE day = ?",
+];
+
+/// Writes an archive leg's packed track. Binds the address, `started_ms` and the bytes.
+pub const UPSERT_ARCHIVE_TRACK: &str =
+    "INSERT OR REPLACE INTO archive_tracks (icao, started_ms, points) VALUES (?, ?, ?)";
+
+/// Lists a day as imported. Binds the day since 1970, the release, the aircraft, legs, points
+/// and track bytes of its manifest, and when.
+pub const UPSERT_ARCHIVE_DAY: &str = "INSERT OR REPLACE INTO archive_days \
+    (day, release, aircraft, flights, points, track_bytes, imported_ms) VALUES (?, ?, ?, ?, ?, ?, ?)";
+
+/// The days imported, oldest first.
+pub const ARCHIVE_DAYS: &str =
+    "SELECT day, release, aircraft, flights, points, track_bytes, imported_ms FROM archive_days ORDER BY day";
+
+/// An aircraft's archive legs that began before a time, newest first. Binds the address, the
+/// time and how many.
+pub const ARCHIVE_FLIGHTS_OF_AIRCRAFT: &str = "SELECT icao, started_ms, callsign, reg, type_code, takeoff_ms, \
+    landed_ms, status, origin, dest, max_alt_ft, dist_km, last_ms, last_lat, last_lon, last_alt_ft, touch_and_goes \
+    FROM archive_flights WHERE icao = ? AND started_ms < ? ORDER BY started_ms DESC LIMIT ?";
+
+/// One archive leg. Binds the address and `started_ms`.
+pub const ARCHIVE_FLIGHT_BY_KEY: &str = "SELECT icao, started_ms, callsign, reg, type_code, takeoff_ms, landed_ms, \
+    status, origin, dest, max_alt_ft, dist_km, last_ms, last_lat, last_lon, last_alt_ft, touch_and_goes \
+    FROM archive_flights WHERE icao = ? AND started_ms = ?";
+
+/// One archive leg's packed track, as hex digits. Binds the address and `started_ms`.
+pub const ARCHIVE_TRACK: &str = "SELECT hex(points) AS points FROM archive_tracks WHERE icao = ? AND started_ms = ?";
+
+/// The archive legs flown under any of `callsigns` callsigns that began before a time, newest
+/// first, through the callsign index. Binds each callsign, then the time and how many.
+pub fn archive_flights_of_callsigns(callsigns: usize) -> String {
+    let marks = vec!["?"; callsigns.max(1)].join(", ");
+    format!(
+        "SELECT {FLIGHT_COLUMNS} FROM archive_flights WHERE callsign IN ({marks}) AND started_ms < ? \
+         ORDER BY started_ms DESC, icao LIMIT ?"
+    )
+}
 
 /// A table that gained columns after its first schema.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -143,10 +247,28 @@ pub fn upsert_flight(renamed: bool) -> String {
     if renamed { format!("{INSERT_FLIGHT}, callsign = excluded.callsign") } else { INSERT_FLIGHT.to_string() }
 }
 
-/// An aircraft's legs, newest first. Binds the address and how many.
+/// An aircraft's legs that began before a time, newest first. Binds the address, the time and
+/// how many.
 pub const FLIGHTS_OF_AIRCRAFT: &str = "SELECT icao, started_ms, callsign, reg, type_code, takeoff_ms, landed_ms, \
     status, origin, dest, max_alt_ft, dist_km, last_ms, last_lat, last_lon, last_alt_ft, touch_and_goes \
-    FROM flights WHERE icao = ? ORDER BY started_ms DESC LIMIT ?";
+    FROM flights WHERE icao = ? AND started_ms < ? ORDER BY started_ms DESC LIMIT ?";
+
+/// An aircraft's legs that may overlap a span of time: begun by its end, and in the air or
+/// last heard since its start. Binds the address, the end and the start of the span.
+pub const FLIGHTS_OF_AIRCRAFT_BETWEEN: &str = "SELECT icao, started_ms, callsign, reg, type_code, takeoff_ms, \
+    landed_ms, status, origin, dest, max_alt_ft, dist_km, last_ms, last_lat, last_lon, last_alt_ft, touch_and_goes \
+    FROM flights WHERE icao = ? AND started_ms <= ? AND (last_ms >= ? OR status = 0) \
+    ORDER BY started_ms DESC LIMIT 500";
+
+/// The same for the legs flown under any of `callsigns` callsigns. Binds each callsign, then
+/// the end and the start of the span.
+pub fn flights_of_callsigns_between(callsigns: usize) -> String {
+    let marks = vec!["?"; callsigns.max(1)].join(", ");
+    format!(
+        "SELECT {FLIGHT_COLUMNS} FROM flights WHERE callsign IN ({marks}) AND started_ms <= ? \
+         AND (last_ms >= ? OR status = 0) ORDER BY started_ms DESC, icao LIMIT 500"
+    )
+}
 
 /// One leg. Binds the address and `started_ms`.
 pub const FLIGHT_BY_KEY: &str = "SELECT icao, started_ms, callsign, reg, type_code, takeoff_ms, landed_ms, \
@@ -154,10 +276,13 @@ pub const FLIGHT_BY_KEY: &str = "SELECT icao, started_ms, callsign, reg, type_co
     FROM flights WHERE icao = ? AND started_ms = ?";
 
 /// The legs flown under any of `callsigns` callsigns, newest first, through the callsign
-/// index. Binds each callsign, then how many.
+/// index, those that began before a time. Binds each callsign, then the time and how many.
 pub fn flights_of_callsigns(callsigns: usize) -> String {
     let marks = vec!["?"; callsigns.max(1)].join(", ");
-    format!("SELECT {FLIGHT_COLUMNS} FROM flights WHERE callsign IN ({marks}) ORDER BY started_ms DESC, icao LIMIT ?")
+    format!(
+        "SELECT {FLIGHT_COLUMNS} FROM flights WHERE callsign IN ({marks}) AND started_ms < ? \
+         ORDER BY started_ms DESC, icao LIMIT ?"
+    )
 }
 
 /// The legs to put back in memory at a start: those in the air, and those whose last fix
@@ -248,6 +373,39 @@ pub const UPSERT_FEED_LAST: &str = "INSERT INTO feed_last (source, last_ms, hour
     ON CONFLICT (source) DO UPDATE SET last_ms = excluded.last_ms, hour_ms = excluded.hour_ms, \
     fixes = excluded.fixes";
 
+pub const SCORE_COLUMNS: &str =
+    "day_ms, source, bucket, checkpoint, n, ok, eta_n, eta_5, eta_10, eta_20, eta_abs_s, eta_bias_s";
+
+/// Writes a day's tally as memory holds it. Binds `SCORE_COLUMNS` in order.
+pub const UPSERT_SCORE: &str = "INSERT INTO prediction_scores \
+    (day_ms, source, bucket, checkpoint, n, ok, eta_n, eta_5, eta_10, eta_20, eta_abs_s, eta_bias_s) \
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (day_ms, source, bucket, checkpoint) DO UPDATE SET \
+    n = excluded.n, ok = excluded.ok, eta_n = excluded.eta_n, eta_5 = excluded.eta_5, \
+    eta_10 = excluded.eta_10, eta_20 = excluded.eta_20, eta_abs_s = excluded.eta_abs_s, \
+    eta_bias_s = excluded.eta_bias_s";
+
+/// The tallies to put back in memory at a start. Binds the first day wanted.
+pub const RESTORE_SCORES: &str = "SELECT day_ms, source, bucket, checkpoint, n, ok, eta_n, eta_5, eta_10, eta_20, \
+    eta_abs_s, eta_bias_s FROM prediction_scores WHERE day_ms >= ? ORDER BY day_ms";
+
+/// Binds the day before which a tally is old: now less `score::RETAIN_MS`.
+pub const PURGE_SCORES: &str = "DELETE FROM prediction_scores WHERE day_ms < ?";
+
+pub const MISS_COLUMNS: &str =
+    "landed_ms, icao, checkpoint, started_ms, callsign, origin, predicted, actual, source, bucket, at_ms, eta_error_s";
+
+/// Binds `MISS_COLUMNS` in order. A miss is written once and never changes.
+pub const INSERT_MISS: &str = "INSERT INTO prediction_misses \
+    (landed_ms, icao, checkpoint, started_ms, callsign, origin, predicted, actual, source, bucket, at_ms, \
+    eta_error_s) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (landed_ms, icao, checkpoint) DO NOTHING";
+
+/// The latest misses, newest first. Binds how many: `score::MISSES_MAX`.
+pub const RESTORE_MISSES: &str = "SELECT landed_ms, icao, checkpoint, started_ms, callsign, origin, predicted, actual, \
+    source, bucket, at_ms, eta_error_s FROM prediction_misses ORDER BY landed_ms DESC, icao DESC LIMIT ?";
+
+/// Binds the landing before which a miss is no longer among those kept.
+pub const PURGE_MISSES: &str = "DELETE FROM prediction_misses WHERE landed_ms < ?";
+
 /// Binds the time before which a segment's end makes it old: now less `SEGMENT_RETAIN_MS`.
 pub const PURGE_SEGMENTS: &str = "DELETE FROM segments WHERE ended_ms < ?";
 /// Binds the time before which a stay's end makes it old: now less `STAY_RETAIN_MS`. An
@@ -266,14 +424,60 @@ pub mod testing {
     use crate::flight::FlightRow;
     use crate::model::SourceId;
     use crate::routes::RouteRow;
+    use crate::score::{MissRow, ScoreRow};
     use crate::tracker::{FeedLastRow, FeedMark, SourceHourRow, StandRow, Write};
 
     pub fn open() -> Connection {
         let db = Connection::open_in_memory().unwrap();
-        for ddl in SCHEMA {
+        for ddl in SCHEMA.into_iter().chain(ARCHIVE_SCHEMA) {
             db.execute(ddl, []).unwrap();
         }
         db
+    }
+
+    /// Stores archive legs and lists a day, as the import route does.
+    pub fn archive_store(
+        db: &Connection,
+        legs: &[crate::archive::Stored],
+        on: i64,
+        day: Option<(i64, &str, [i64; 4])>,
+    ) {
+        for leg in legs {
+            let r = &leg.row;
+            db.execute(
+                UPSERT_ARCHIVE_FLIGHT,
+                params![
+                    r.icao,
+                    r.started_ms,
+                    r.callsign,
+                    r.reg,
+                    r.type_code,
+                    r.takeoff_ms,
+                    r.landed_ms,
+                    r.status,
+                    r.origin,
+                    r.dest,
+                    r.max_alt_ft,
+                    r.dist_km,
+                    r.last_ms,
+                    r.last_lat,
+                    r.last_lon,
+                    r.last_alt_ft,
+                    r.touch_and_goes,
+                    on
+                ],
+            )
+            .unwrap();
+            db.execute(UPSERT_ARCHIVE_TRACK, params![r.icao, r.started_ms, leg.track]).unwrap();
+        }
+        if let Some((day, release, [aircraft, flights, points, track_bytes])) = day {
+            db.execute(UPSERT_ARCHIVE_DAY, params![day, release, aircraft, flights, points, track_bytes, 0]).unwrap();
+        }
+    }
+
+    /// An archive leg's packed track as the shell reads it: hex digits.
+    pub fn archive_track(db: &Connection, icao: i64, started_ms: i64) -> Option<String> {
+        db.query_row(ARCHIVE_TRACK, params![icao, started_ms], |r| r.get(0)).ok()
     }
 
     /// What a start reads of each feed, as the shell reads it. `told` is `FEED_LAST_FIX_MS`.
@@ -393,9 +597,93 @@ pub mod testing {
                     )
                     .unwrap();
                 }
+                Write::UpsertScore { row: r } => {
+                    db.execute(
+                        UPSERT_SCORE,
+                        params![
+                            r.day_ms,
+                            r.source,
+                            r.bucket,
+                            r.checkpoint,
+                            r.n,
+                            r.ok,
+                            r.eta_n,
+                            r.eta_5,
+                            r.eta_10,
+                            r.eta_20,
+                            r.eta_abs_s,
+                            r.eta_bias_s
+                        ],
+                    )
+                    .unwrap();
+                }
+                Write::InsertMiss { row: r } => {
+                    db.execute(
+                        INSERT_MISS,
+                        params![
+                            r.landed_ms,
+                            r.icao,
+                            r.checkpoint,
+                            r.started_ms,
+                            r.callsign,
+                            r.origin,
+                            r.predicted,
+                            r.actual,
+                            r.source,
+                            r.bucket,
+                            r.at_ms,
+                            r.eta_error_s
+                        ],
+                    )
+                    .unwrap();
+                }
                 _ => {}
             }
         }
+    }
+
+    /// The tallies of the days from `since_ms` on, as a start reads them.
+    pub fn scores(db: &Connection, since_ms: i64) -> Vec<ScoreRow> {
+        let mut q = db.prepare(RESTORE_SCORES).unwrap();
+        let row = |r: &Row| {
+            Ok(ScoreRow {
+                day_ms: r.get("day_ms")?,
+                source: r.get("source")?,
+                bucket: r.get("bucket")?,
+                checkpoint: r.get("checkpoint")?,
+                n: r.get("n")?,
+                ok: r.get("ok")?,
+                eta_n: r.get("eta_n")?,
+                eta_5: r.get("eta_5")?,
+                eta_10: r.get("eta_10")?,
+                eta_20: r.get("eta_20")?,
+                eta_abs_s: r.get("eta_abs_s")?,
+                eta_bias_s: r.get("eta_bias_s")?,
+            })
+        };
+        q.query_map([since_ms], row).unwrap().map(Result::unwrap).collect()
+    }
+
+    /// The latest `limit` misses, as a start reads them.
+    pub fn misses(db: &Connection, limit: usize) -> Vec<MissRow> {
+        let mut q = db.prepare(RESTORE_MISSES).unwrap();
+        let row = |r: &Row| {
+            Ok(MissRow {
+                landed_ms: r.get("landed_ms")?,
+                icao: r.get("icao")?,
+                checkpoint: r.get("checkpoint")?,
+                started_ms: r.get("started_ms")?,
+                callsign: r.get("callsign")?,
+                origin: r.get("origin")?,
+                predicted: r.get("predicted")?,
+                actual: r.get("actual")?,
+                source: r.get("source")?,
+                bucket: r.get("bucket")?,
+                at_ms: r.get("at_ms")?,
+                eta_error_s: r.get("eta_error_s")?,
+            })
+        };
+        q.query_map([limit as i64], row).unwrap().map(Result::unwrap).collect()
     }
 
     /// The stored routes flown since `since_ms`, as a start reads them: page by page.
@@ -727,7 +1015,7 @@ mod tests {
         closed.callsign = None;
         write(&leg(0x4ca6fb, 500, None, 2, 700), false);
         assert_eq!(
-            testing::flights(&db, FLIGHTS_OF_AIRCRAFT, &[&0x4ca6fb, &1]),
+            testing::flights(&db, FLIGHTS_OF_AIRCRAFT, &[&0x4ca6fb, &i64::MAX, &1]),
             [testing::flights(&db, &all, &[])[1].clone()]
         );
         assert_eq!(testing::flights(&db, FLIGHT_BY_KEY, &[&0x4ca6fb, &500]).len(), 1);
@@ -743,18 +1031,29 @@ mod tests {
             testing::apply(&db, &[Write::UpsertFlight { row: Box::new(row), renamed: false }]);
         }
         let two = flights_of_callsigns(2);
-        let found = testing::flights(&db, &two, &[&"BAW117", &"SHT117", &10]);
+        let found = testing::flights(&db, &two, &[&"BAW117", &"SHT117", &i64::MAX, &10]);
         assert_eq!(found.iter().map(|f| f.started_ms).collect::<Vec<_>>(), [4_000, 1_000]);
         let one = flights_of_callsigns(1);
-        assert_eq!(testing::flights(&db, &one, &[&"RYR922", &1])[0].started_ms, 3_000);
+        assert_eq!(testing::flights(&db, &one, &[&"RYR922", &i64::MAX, &1])[0].started_ms, 3_000);
+        // A page: what began before a time.
+        assert_eq!(testing::flights(&db, &one, &[&"RYR922", &3_000, &5])[0].started_ms, 0);
+        assert_eq!(testing::flights(&db, FLIGHTS_OF_AIRCRAFT, &[&0x400003, &3_000, &5]).len(), 0);
+        // The legs that may overlap a span: begun by its end and heard since its start.
+        let between = flights_of_callsigns_between(2);
+        let started = |rows: Vec<crate::flight::FlightRow>| rows.iter().map(|f| f.started_ms).collect::<Vec<_>>();
+        assert_eq!(started(testing::flights(&db, &between, &[&"BAW117", &"SHT117", &3_999, &0])), [1_000]);
+        assert_eq!(started(testing::flights(&db, &between, &[&"BAW117", &"SHT117", &9_000, &5_001])), [0i64; 0]);
+        assert_eq!(started(testing::flights(&db, FLIGHTS_OF_AIRCRAFT_BETWEEN, &[&0x400001, &1_000, &5_000])), [1_000]);
+        assert_eq!(started(testing::flights(&db, FLIGHTS_OF_AIRCRAFT_BETWEEN, &[&0x400001, &999, &0])), [0i64; 0]);
         for (sql, plan) in [
-            (two.as_str(), testing::plan(&db, &two, &[&"BAW117", &"SHT117", &10])),
-            (one.as_str(), testing::plan(&db, &one, &[&"RYR922", &1])),
+            (two.as_str(), testing::plan(&db, &two, &[&"BAW117", &"SHT117", &i64::MAX, &10])),
+            (one.as_str(), testing::plan(&db, &one, &[&"RYR922", &i64::MAX, &1])),
+            (between.as_str(), testing::plan(&db, &between, &[&"BAW117", &"SHT117", &1, &1])),
         ] {
             assert!(plan.contains("USING INDEX flights_callsign"), "{sql}: {plan}");
         }
-        let plan = testing::plan(&db, FLIGHTS_OF_AIRCRAFT, &[&1, &1]);
-        assert!(plan.contains("SEARCH flights USING PRIMARY KEY (icao=?)"), "{plan}");
+        let plan = testing::plan(&db, FLIGHTS_OF_AIRCRAFT, &[&1, &i64::MAX, &1]);
+        assert!(plan.contains("SEARCH flights USING PRIMARY KEY (icao=? AND started_ms<?)"), "{plan}");
         // A start reads the legs in the air and the recent ones, and counts today's.
         assert_eq!(testing::flights(&db, RESTORE_FLIGHTS, &[&5_001]).len(), 0);
         assert_eq!(testing::flights(&db, RESTORE_FLIGHTS, &[&5_000]).len(), 5);
@@ -825,6 +1124,88 @@ mod tests {
         // Each page starts where the last ended, by the key, and sorts nothing.
         let plan = testing::plan(&db, RESTORE_ROUTES_PAGE, &[&"RYR903", &"EGLL", &"KJFK", &1_000, &5]);
         assert!(plan.contains("SEARCH routes USING PRIMARY KEY") && !plan.contains("B-TREE"), "{plan}");
+    }
+
+    /// The archive tables on a real SQLite, with the two days of `tests/fixtures/archive`.
+    #[test]
+    fn archive_legs_are_stored_apart_and_found_by_aircraft_and_callsign() {
+        use crate::archive::tests::{CROSSING_MS, two_days};
+        use crate::archive::{Stored, decode, encode, from_hex};
+        let db = testing::open();
+        let (first, second) = two_days();
+        let stored = |legs: &[crate::archive::Leg]| -> Vec<Stored> {
+            legs.iter().map(|l| Stored { row: l.row.clone(), track: encode(&l.points) }).collect()
+        };
+        testing::archive_store(
+            &db,
+            &stored(&first),
+            20_812,
+            Some((20_812, "v2026.12.25-planes-readsb-prod-0", [1, 1, 34, 399])),
+        );
+        // Before the next day comes, the flight in the air at midnight is in no table.
+        let of_aircraft =
+            |db: &Connection| testing::flights(db, ARCHIVE_FLIGHTS_OF_AIRCRAFT, &[&0x4d20f6, &i64::MAX, &20]);
+        assert_eq!(of_aircraft(&db), vec![first[0].row.clone()]);
+        testing::archive_store(
+            &db,
+            &stored(&second),
+            20_813,
+            Some((20_813, "v2026.12.26-planes-readsb-prod-0", [1, 1, 59, 669])),
+        );
+        // Twice is once: a leg that is imported again replaces itself.
+        testing::archive_store(&db, &stored(&second), 20_813, None);
+        assert_eq!(of_aircraft(&db), vec![second[0].row.clone(), first[0].row.clone()]);
+        assert_eq!(
+            testing::flights(&db, ARCHIVE_FLIGHT_BY_KEY, &[&0x4d20f6, &CROSSING_MS]),
+            vec![second[0].row.clone()]
+        );
+        let by_callsign = archive_flights_of_callsigns(2);
+        assert_eq!(
+            testing::flights(&db, &by_callsign, &[&"VJT861", &"VJT0861", &i64::MAX, &1]),
+            vec![second[0].row.clone()]
+        );
+        let plan = testing::plan(&db, &by_callsign, &[&"VJT861", &"VJT0861", &i64::MAX, &1]);
+        assert!(plan.contains("USING INDEX archive_flights_callsign"), "{plan}");
+        let plan = testing::plan(&db, ARCHIVE_FLIGHTS_OF_AIRCRAFT, &[&1, &i64::MAX, &1]);
+        assert!(plan.contains("SEARCH archive_flights USING PRIMARY KEY (icao=? AND started_ms<?)"), "{plan}");
+        // The track comes back as hex digits and unpacks to the points that went in.
+        let hex = testing::archive_track(&db, 0x4d20f6, CROSSING_MS).expect("a track");
+        assert_eq!(from_hex(&hex).and_then(|b| decode(&b)).map(|p| p.len()), Some(second[0].points.len()));
+        assert_eq!(testing::archive_track(&db, 0x4d20f6, CROSSING_MS + 1), None);
+        let days: Vec<(i64, String, i64)> = db
+            .prepare(ARCHIVE_DAYS)
+            .unwrap()
+            .query_map([], |r| Ok((r.get("day")?, r.get("release")?, r.get("flights")?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(
+            days,
+            [
+                (20_812, "v2026.12.25-planes-readsb-prod-0".to_string(), 1),
+                (20_813, "v2026.12.26-planes-readsb-prod-0".to_string(), 1)
+            ]
+        );
+        // What this backend heard is in other tables, and its purges never reach the archive.
+        assert!(testing::flights(&db, FLIGHTS_OF_AIRCRAFT, &[&0x4d20f6, &i64::MAX, &20]).is_empty());
+        for purge in [PURGE_FLIGHTS, PURGE_SEGMENTS, PURGE_STAYS] {
+            assert_eq!(db.execute(purge, [i64::MAX]).unwrap(), 0, "{purge}");
+        }
+        assert_eq!(of_aircraft(&db).len(), 2);
+        // A page of the archive: what began before a time.
+        let before = testing::flights(&db, ARCHIVE_FLIGHTS_OF_AIRCRAFT, &[&0x4d20f6, &CROSSING_MS, &20]);
+        assert_eq!(before, vec![first[0].row.clone()]);
+        // Deleting a day takes its legs, their tracks and its listing, and leaves the other day.
+        let n: i64 = db.query_row(COUNT_ARCHIVE_DAY, [20_813], |r| r.get("n")).unwrap();
+        assert_eq!(n, 1);
+        let deleted: Vec<usize> = DELETE_ARCHIVE_DAY.iter().map(|sql| db.execute(sql, [20_813]).unwrap()).collect();
+        assert_eq!(deleted, [1, 1, 1]);
+        assert_eq!(of_aircraft(&db), vec![first[0].row.clone()]);
+        assert_eq!(testing::archive_track(&db, 0x4d20f6, CROSSING_MS), None);
+        assert!(testing::archive_track(&db, 0x4d20f6, first[0].row.started_ms).is_some());
+        let left: i64 = db.query_row("SELECT count(*) FROM archive_days", [], |r| r.get(0)).unwrap();
+        assert_eq!(left, 1);
+        assert_eq!(db.execute(DELETE_ARCHIVE_DAY[1], [20_813]).unwrap(), 0);
     }
 
     #[test]

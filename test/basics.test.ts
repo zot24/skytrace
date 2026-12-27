@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { apiBase, cleanBase, DEFAULT_API, isLocal } from '../src/config.ts';
+import { apiBase, cleanBase, DEFAULT_API, isFeedHost, isLocal } from '../src/config.ts';
 import { angleBetween, bearing, deadReckon, distanceNm, queryPath, viewQuery } from '../src/geo.ts';
 import { categoryKind, groupOf, kindFor } from '../src/kinds.ts';
 import { altitudeRgb, bandOf } from '../src/altitude.ts';
@@ -32,6 +32,14 @@ test('api base: a link cannot name a backend on another machine', () => {
   }
   // `npm run dev` takes any.
   assert.equal(apiBase('?api=https://staging.example', undefined, true), 'https://staging.example');
+  // An ADS-B feed is never the backend: not from a link, not from the build, not under `npm run dev`.
+  for (const feed of ['https://api.adsb.lol', 'https://opendata.adsb.fi/api', 'https://api.airplanes.live', 'https://opensky-network.org/api', 'https://api.flyitalyadsb.com', 'https://API.ADSB.LOL.']) {
+    assert.equal(isFeedHost(feed), true, feed);
+    assert.equal(apiBase(`?api=${encodeURIComponent(feed)}`, undefined, true), DEFAULT_API, feed);
+    assert.equal(apiBase('', feed), DEFAULT_API, feed);
+    assert.equal(apiBase(`?api=${encodeURIComponent(feed)}`, 'https://b.example', true), 'https://b.example', feed);
+  }
+  for (const own of [DEFAULT_API, 'https://notadsb.lol.example', 'http://127.0.0.1:8789', 'https://sky.example/adsb.lol']) assert.equal(isFeedHost(own), false, own);
 });
 
 test('api base drops credentials, query and fragment', () => {

@@ -6,12 +6,14 @@ use serde_json::{Map, Value, json};
 
 use crate::aim::{ACTIVE_MS, Circle, ViewedCell};
 use crate::airports::{self, Airport, AirportId};
+use crate::archive;
 use crate::feeds;
 use crate::flight::{self, Basis, Flight, FlightRow, GROUND_AIRPORT_KM, Prediction, RECENT_MS, Status};
 use crate::fuse;
 use crate::model::{Bbox, Class, EARTH_RADIUS_M, Fix, Icao, SourceId, Squawk, Telemetry, distance_m, great_circle_m};
 use crate::motion::Motion;
 use crate::routes::{self, Callsign};
+use crate::score::{self, Checkpoint, Entry, Scores, Source, Tally};
 use crate::search::{self, Found, Key, Query};
 use crate::standing;
 use crate::track::{self, Point};
@@ -107,9 +109,13 @@ pub enum Route {
         vehicles: bool,
     },
     Emergencies,
+    /// `archive` is true when the request asks for the legs of adsb.lol's archive too.
+    /// `before_ms` asks for the legs that began before a time: the next page.
     AircraftFlights {
         icao: Icao,
         limit: usize,
+        archive: bool,
+        before_ms: Option<i64>,
     },
     /// One leg, by the two halves of its id.
     Flight {
@@ -126,7 +132,11 @@ pub enum Route {
     CallsignFlights {
         callsigns: Vec<String>,
         limit: usize,
+        archive: bool,
+        before_ms: Option<i64>,
     },
+    /// The days of adsb.lol's archive that were imported, and its licence.
+    Archive,
     /// The learned and the published routes of the callsign asked for and of those its
     /// flight number stands for.
     CallsignRoutes {
@@ -137,7 +147,13 @@ pub enum Route {
         airport: AirportId,
         limit: usize,
     },
+    /// The airport's latest weather report: see `weather`.
+    Weather {
+        airport: AirportId,
+    },
     Stats,
+    /// How often the predictions were right.
+    PredictionStats,
 }
 
 impl Route {
@@ -198,7 +214,10 @@ pub fn route(method: &str, path: &str, query: &[(String, String)], now_ms: i64) 
         ["v1", "aircraft", icao, "flights"] => Route::AircraftFlights {
             icao: parse_icao(icao)?,
             limit: parse_limit(param("limit"), FLIGHTS_DEFAULT, FLIGHTS_MAX)?,
+            archive: parse_flag("archive", param("archive"))?,
+            before_ms: parse_ms("before_ms", param("before_ms"))?,
         },
+        ["v1", "archive"] => Route::Archive,
         ["v1", "flights", id] => {
             let key = id.split_once('-').and_then(|(icao, started)| {
                 Some((Icao::parse(icao)?, started.parse::<i64>().ok().filter(|ms| *ms >= 0)?))
@@ -221,12 +240,16 @@ pub fn route(method: &str, path: &str, query: &[(String, String)], now_ms: i64) 
             let limit = parse_limit(param("limit"), AIRPORT_ROUTES_DEFAULT, AIRPORT_ROUTES_MAX)?;
             Route::AirportRoutes { airport: parse_airport(code)?, limit }
         }
+        ["v1", "airports", code, "weather"] => Route::Weather { airport: parse_airport(code)? },
         ["v1", "callsign", callsign, "flights"] => Route::CallsignFlights {
             callsigns: parse_callsigns(callsign)?,
             limit: parse_limit(param("limit"), FLIGHTS_DEFAULT, FLIGHTS_MAX)?,
+            archive: parse_flag("archive", param("archive"))?,
+            before_ms: parse_ms("before_ms", param("before_ms"))?,
         },
         ["v1", "routes", callsign] => Route::CallsignRoutes { callsigns: parse_callsigns(callsign)? },
         ["v1", "stats"] => Route::Stats,
+        ["v1", "stats", "predictions"] => Route::PredictionStats,
         ["v2", "point", lat, lon, radius] => parse_point(lat, lon, radius, parse_vehicles(param("vehicles"))?)?,
         ["v2", "hex", list] => {
             let mut icaos: Vec<Icao> = Vec::new();
@@ -311,10 +334,14 @@ pub fn parse_bbox(v: Option<&str>) -> Result<Vec<Bbox>, ApiError> {
 /// `vehicles=1` asks for parked surface vehicles and fixed transmitters too. Without it,
 /// or with `vehicles=0`, a parked listing holds aircraft only.
 fn parse_vehicles(v: Option<&str>) -> Result<bool, ApiError> {
+    parse_flag("vehicles", v)
+}
+
+fn parse_flag(name: &str, v: Option<&str>) -> Result<bool, ApiError> {
     match v {
         None | Some("0") => Ok(false),
         Some("1") => Ok(true),
-        Some(_) => Err(bad("vehicles must be 0 or 1")),
+        Some(_) => Err(bad(format!("{name} must be 0 or 1"))),
     }
 }
 
@@ -476,9 +503,12 @@ struct PredictedRow {
     destination: AirportRow,
     /// `learned` or `standing`.
     source: &'static str,
-    /// From 0.5 to 1 for `learned`, null for `standing`.
+    /// From 0.5 to under 1 for `learned`, null for `standing`.
     confidence: Option<f64>,
     observations: u16,
+    /// A learned route flown fewer than `routes::FEW_OBSERVATIONS` times: too few for the
+    /// confidence to be shown as a percentage.
+    few_observations: bool,
     distance_remaining_km: f64,
     eta_ms: Option<i64>,
 }
@@ -490,6 +520,7 @@ impl PredictedRow {
             source: p.basis.name(),
             confidence: p.confidence.map(|c| (f64::from(c) * 100.0).round() / 100.0),
             observations: p.observations,
+            few_observations: p.basis == Basis::Learned && p.observations < routes::FEW_OBSERVATIONS,
             distance_remaining_km: p.remaining_km,
             eta_ms: p.eta_ms,
         }
@@ -800,6 +831,20 @@ pub fn stationary(t: &Tracker, boxes: &[Bbox], vehicles: bool, now_ms: i64) -> V
         .collect();
     rows.sort_unstable_by_key(|r| r.icao);
     json!({ "now_ms": now_ms, "count": rows.len(), "stays": rows })
+}
+
+/// `GET /health`: the counts and the last tick's log line. The apps take a server address only
+/// when it answers this: `ok` as a boolean, `now_ms`, and the counts `tracked` and `live`.
+pub fn health(t: &Tracker, ticking: bool, last_tick: &Value, now_ms: i64) -> Value {
+    json!({
+        "ok": true,
+        "now_ms": now_ms,
+        "tracked": t.crafts().count(),
+        "live": live_count(t, now_ms),
+        "stationary": open_stay_count(t),
+        "ticking": ticking,
+        "last_tick": last_tick,
+    })
 }
 
 pub fn open_stay_count(t: &Tracker) -> usize {
@@ -1465,9 +1510,10 @@ fn legs(t: &Tracker, rows: Vec<FlightRow>, now_ms: i64) -> Vec<Value> {
 }
 
 /// `/v1/aircraft/{icao}/flights`: the stored legs of one aircraft, newest first.
+/// `next_before_ms` is null here: `with_next` sets it for a page with another after it.
 pub fn aircraft_flights(t: &Tracker, icao: Icao, rows: Vec<FlightRow>, now_ms: i64) -> Value {
     let flights = legs(t, rows, now_ms);
-    json!({ "icao": icao, "now_ms": now_ms, "count": flights.len(), "flights": flights })
+    json!({ "icao": icao, "now_ms": now_ms, "count": flights.len(), "next_before_ms": null, "flights": flights })
 }
 
 /// `/v1/callsign/{cs}/flights`: the stored legs flown under a callsign, newest first.
@@ -1479,8 +1525,212 @@ pub fn callsign_flights(t: &Tracker, callsigns: &[String], rows: Vec<FlightRow>,
         "tried": callsigns,
         "now_ms": now_ms,
         "count": flights.len(),
+        "next_before_ms": null,
         "flights": flights,
     })
+}
+
+/// What a reply that holds legs of adsb.lol's archive says about them, under `archive`: the
+/// source every such leg names, and the notice its licence asks for.
+fn archive_notice() -> Map<String, Value> {
+    let Value::Object(notice) = json!({
+        "source": archive::SOURCE,
+        "licence": archive::LICENCE,
+        "licence_url": archive::LICENCE_URL,
+        "url": archive::DATABASE_URL,
+        "notice": archive::NOTICE,
+    }) else {
+        unreachable!("an object")
+    };
+    notice
+}
+
+/// An archive leg in the shape of every other leg, with `source`. `None` for a row this
+/// code does not know, and for one that has not ended: the importer hands on none.
+fn archive_leg(row: FlightRow, now_ms: i64) -> Option<(Flight, Value)> {
+    let f = Flight::from_row(row, now_ms).filter(|f| f.status != Status::Airborne)?;
+    let mut json = flight_json(&f, now_ms);
+    json["source"] = json!(archive::SOURCE);
+    Some((f, json))
+}
+
+/// One page of a flight list: the newest `limit` legs of those this backend heard and those of
+/// the archive together, and where the next page begins.
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct Page {
+    /// The legs of the page this backend heard, newest first.
+    pub heard: Vec<FlightRow>,
+    /// The legs of the page from the archive, newest first.
+    pub archive: Vec<FlightRow>,
+    /// `before_ms` of the request for the page after this one. `None` when this is the last.
+    pub next_before_ms: Option<i64>,
+}
+
+impl Page {
+    /// Cuts a page from what the two tables hold before the cursor. Each list is that table's
+    /// newest legs, newest first, read with one more than `limit`, so that a list which has
+    /// more says so. The page is cut before anything is withheld or left out as the same
+    /// flight: it may then show fewer than `limit` legs, and the cursor still moves past
+    /// every leg it held.
+    pub fn cut(mut heard: Vec<FlightRow>, mut archive: Vec<FlightRow>, limit: usize) -> Page {
+        let mut starts: Vec<i64> = heard.iter().chain(&archive).map(|r| r.started_ms).collect();
+        starts.sort_unstable_by_key(|ms| std::cmp::Reverse(*ms));
+        if starts.len() <= limit {
+            return Page { heard, archive, next_before_ms: None };
+        }
+        // Legs that began in the same millisecond as the last of the page come with it: the
+        // next page begins before that time.
+        let last = starts[limit.max(1) - 1];
+        heard.retain(|r| r.started_ms >= last);
+        archive.retain(|r| r.started_ms >= last);
+        let more = starts.iter().any(|ms| *ms < last);
+        Page { heard, archive, next_before_ms: more.then_some(last) }
+    }
+
+    /// The time the page's archive legs cover, first start to last end: the legs this backend
+    /// heard in it are read to tell which archive legs are the same flights. `None` for a
+    /// page without an archive leg.
+    pub fn archive_span(&self) -> Option<(i64, i64)> {
+        let from = self.archive.iter().map(|r| r.started_ms).min()?;
+        Some((from, self.archive.iter().map(|r| r.last_ms).max()?))
+    }
+}
+
+/// A flight list without the archive, with the cursor of its page: `before_ms` of the request
+/// for the page after it, or null.
+pub fn with_next(mut body: Value, next_before_ms: Option<i64>) -> Value {
+    body["next_before_ms"] = json!(next_before_ms);
+    body
+}
+
+/// The legs of a page in one list, newest first, and how many of them are the archive's. An
+/// archive leg that overlaps a leg of the same aircraft that this backend heard is left out:
+/// it is the same flight. `overlapping` are the legs this backend heard in the page's
+/// `archive_span`, whichever page lists them.
+fn with_archive(t: &Tracker, page: Page, overlapping: Vec<FlightRow>, now_ms: i64) -> (Vec<Value>, usize) {
+    let known: Vec<Flight> = overlapping.into_iter().filter_map(|r| leg(t, r, now_ms)).collect();
+    let same =
+        |a: &Flight| known.iter().any(|h| h.icao == a.icao && h.started_ms <= a.last_ms && a.started_ms <= h.last_ms);
+    let mut all: Vec<(i64, bool, Value)> = page
+        .archive
+        .into_iter()
+        .filter_map(|r| archive_leg(r, now_ms))
+        .filter(|(a, _)| !same(a))
+        .map(|(a, json)| (a.started_ms, true, json))
+        .collect();
+    let heard = page.heard.into_iter().filter_map(|r| leg(t, r, now_ms));
+    all.extend(heard.map(|h| (h.started_ms, false, flight_json(&h, now_ms))));
+    all.sort_by_key(|(started_ms, ..)| std::cmp::Reverse(*started_ms));
+    let count = all.iter().filter(|(_, archived, _)| *archived).count();
+    (all.into_iter().map(|(.., json)| json).collect(), count)
+}
+
+fn put_archive(body: &mut Value, count: usize) {
+    let mut notice = archive_notice();
+    notice.insert("count".into(), json!(count));
+    body["archive"] = Value::Object(notice);
+}
+
+/// `/v1/aircraft/{icao}/flights?archive=1`: a page of the aircraft's legs with those of the
+/// archive among them, each of those with `source`, `archive` with the notice, and
+/// `next_before_ms` for the page after it.
+pub fn aircraft_flights_with_archive(
+    t: &Tracker,
+    icao: Icao,
+    page: Page,
+    overlapping: Vec<FlightRow>,
+    now_ms: i64,
+) -> Value {
+    let next = page.next_before_ms;
+    let (flights, count) = with_archive(t, page, overlapping, now_ms);
+    let mut body = json!({
+        "icao": icao,
+        "now_ms": now_ms,
+        "count": flights.len(),
+        "next_before_ms": next,
+        "flights": flights,
+    });
+    put_archive(&mut body, count);
+    body
+}
+
+/// `/v1/callsign/{cs}/flights?archive=1`, as above.
+pub fn callsign_flights_with_archive(
+    t: &Tracker,
+    callsigns: &[String],
+    page: Page,
+    overlapping: Vec<FlightRow>,
+    now_ms: i64,
+) -> Value {
+    let next = page.next_before_ms;
+    let (flights, count) = with_archive(t, page, overlapping, now_ms);
+    let mut body = json!({
+        "callsign": callsigns.first(),
+        "tried": callsigns,
+        "now_ms": now_ms,
+        "count": flights.len(),
+        "next_before_ms": next,
+        "flights": flights,
+    });
+    put_archive(&mut body, count);
+    body
+}
+
+/// `/v1/flights/{id}` for a leg of the archive: the leg with `source`, its track as it was
+/// imported, and `archive` with the notice. `track` is the packed track as hex digits. No
+/// step is `bridged`: the importer cuts with the simplifier that keeps a point every 5
+/// minutes, so a longer step is a time adsb.lol did not hear the aircraft.
+pub fn archive_flight(row: FlightRow, track: Option<&str>, now_ms: i64) -> Option<Value> {
+    let (_, flight) = archive_leg(row, now_ms)?;
+    let points = track.and_then(archive::from_hex).and_then(|bytes| archive::decode(&bytes)).unwrap_or_default();
+    Some(json!({
+        "now_ms": now_ms,
+        "flight": flight,
+        "points": points,
+        "bridged": [],
+        "archive": archive_notice(),
+    }))
+}
+
+/// A row of `archive_days`.
+#[derive(Clone, PartialEq, Debug, serde::Deserialize)]
+pub struct ArchiveDayRow {
+    pub day: i64,
+    pub release: String,
+    pub aircraft: i64,
+    pub flights: i64,
+    pub points: i64,
+    pub track_bytes: i64,
+    pub imported_ms: i64,
+}
+
+/// `/v1/archive`: which days of adsb.lol's archive were imported, oldest first, and the
+/// notice. `from` and `to` are the first and the last day, null when there is none.
+pub fn archive_days(rows: &[ArchiveDayRow], now_ms: i64) -> Value {
+    let days: Vec<Value> = rows
+        .iter()
+        .map(|r| {
+            json!({
+                "day": archive::day_name(r.day),
+                "release": r.release,
+                "aircraft": r.aircraft,
+                "flights": r.flights,
+                "points": r.points,
+                "track_bytes": r.track_bytes,
+                "imported_ms": r.imported_ms,
+            })
+        })
+        .collect();
+    let mut body = json!({
+        "now_ms": now_ms,
+        "from": rows.first().map(|r| archive::day_name(r.day)),
+        "to": rows.last().map(|r| archive::day_name(r.day)),
+        "count": days.len(),
+        "flights": rows.iter().map(|r| r.flights).sum::<i64>(),
+        "days": days,
+    });
+    body["archive"] = Value::Object(archive_notice());
+    body
 }
 
 /// The times between which the stored track of a leg lies: from its first fix to its last,
@@ -1675,13 +1925,20 @@ fn km_between(a: AirportId, b: AirportId) -> f64 {
 }
 
 /// `/v1/routes/{callsign}`: the routes this backend saw the callsign fly in the last 30 days,
-/// newest first, each with the legs counted since it was first learned, and what VRS standing data publishes for it. `callsigns` are the one asked
-/// for and those its flight number stands for. A route is what was flown, not a schedule.
+/// newest first, each with the legs counted since it was first learned, and what VRS standing
+/// data publishes for it. `callsigns` are the one asked for and those its flight number
+/// stands for. A route is what was flown, not a schedule.
+///
+/// The published route is given twice. `standing` has one row per step between two airports
+/// of the table, in the route's order. `standing_routes` has one row per callsign with every
+/// stop in order, the ones the table lacks by their ident alone: a client that draws the
+/// route as `A → B → A` reads it from there and joins nothing.
 pub fn callsign_routes(t: &Tracker, callsigns: &[String], now_ms: i64) -> Value {
     let learned = &t.flights.routes;
     let mut seen: Vec<Callsign> = Vec::new();
     let mut rows: Vec<Value> = Vec::new();
     let mut published: Vec<Value> = Vec::new();
+    let mut whole: Vec<Value> = Vec::new();
     for callsign in callsigns.iter().filter_map(|c| Callsign::parse(c)) {
         if seen.contains(&callsign) {
             continue;
@@ -1717,6 +1974,17 @@ pub fn callsign_routes(t: &Tracker, callsigns: &[String], now_ms: i64) -> Value 
                 "distance_km": km_between(from, to),
             }));
         }
+        let stops = standing::stops(&text);
+        if !stops.is_empty() {
+            let stops: Vec<Value> = stops
+                .iter()
+                .map(|s| match s.airport {
+                    Some(id) => airport_json(id),
+                    None => json!({ "icao": s.ident, "iata": null, "lat": null, "lon": null }),
+                })
+                .collect();
+            whole.push(json!({ "callsign": text, "stops": stops }));
+        }
     }
     json!({
         "callsign": callsigns.first(),
@@ -1727,6 +1995,7 @@ pub fn callsign_routes(t: &Tracker, callsigns: &[String], now_ms: i64) -> Value 
         "routes": rows,
         "standing_as_of": standing::as_of(),
         "standing": published,
+        "standing_routes": whole,
     })
 }
 
@@ -1859,10 +2128,160 @@ pub fn stats(t: &Tracker, now_ms: i64) -> Value {
                 "learned": t.flights.score(Basis::Learned),
                 "standing": t.flights.score(Basis::Standing),
             },
+            "accuracy": accuracy_json(&t.flights.accuracy, week_start(now_ms), |_| true),
         },
         "feeds": feeds,
         "busiest_window_ms": BUSIEST_WINDOW_MS,
         "busiest_airports": busiest,
+    })
+}
+
+/// The days `predictions.accuracy` of `/v1/stats` covers: today and the six before.
+pub const ACCURACY_WINDOW_MS: i64 = 7 * DAY_MS;
+/// How many days `/v1/stats/predictions` lists one by one.
+const ACCURACY_DAYS: i64 = 30;
+
+/// 00:00 UTC six days before today.
+fn week_start(now_ms: i64) -> i64 {
+    now_ms - now_ms.rem_euclid(DAY_MS) - (ACCURACY_WINDOW_MS - DAY_MS)
+}
+
+fn share(part: u32, of: u32) -> Value {
+    if of == 0 { Value::Null } else { json!((f64::from(part) / f64::from(of) * 1000.0).round() / 1000.0) }
+}
+
+/// One tally: how many legs were scored, how many landed where predicted, and how far the
+/// arrival times of those were from the landing.
+fn tally_json(t: &Tally) -> Value {
+    let mean = |sum: f64| if t.eta_n == 0 { Value::Null } else { json!((sum / f64::from(t.eta_n)).round() as i64) };
+    json!({
+        "flights": t.n,
+        "right": t.right,
+        "share": share(t.right, t.n),
+        "eta": {
+            "flights": t.eta_n,
+            "within_5_min": t.eta_5,
+            "within_10_min": t.eta_10,
+            "within_20_min": t.eta_20,
+            "within_10_min_share": share(t.eta_10, t.eta_n),
+            "mean_abs_error_s": mean(t.eta_abs_s as f64),
+            "mean_error_s": mean(t.eta_bias_s as f64),
+        },
+    })
+}
+
+/// The tallies of the days from `from_ms` on that `keep` takes, at each checkpoint, and the
+/// legs that were never predicted. `first` counts only the legs that were given a prediction,
+/// so `flights` is those and the unpredicted together, and `predicted_share` the share of
+/// them that were given one: what "right for 97%" is 97% of.
+fn accuracy_json(scores: &Scores, from_ms: i64, keep: impl Fn(&Entry) -> bool) -> Value {
+    let at = |c: Checkpoint| scores.total(from_ms, |e| e.checkpoint == c && e.source != Source::None && keep(e));
+    let unpredicted = scores.total(from_ms, |e| e.source == Source::None && keep(e)).n;
+    let first = at(Checkpoint::First);
+    json!({
+        "from_ms": from_ms,
+        "flights": first.n + unpredicted,
+        "unpredicted": unpredicted,
+        "predicted_share": share(first.n, first.n + unpredicted),
+        "first": tally_json(&first),
+        "half_hour": tally_json(&at(Checkpoint::HalfHour)),
+    })
+}
+
+/// `accuracy_json` with each source apart, and under it each confidence bucket.
+fn accuracy_by_source(scores: &Scores, from_ms: i64, buckets: bool, keep: impl Fn(&Entry) -> bool) -> Value {
+    let mut body = accuracy_json(scores, from_ms, &keep);
+    let sources: Vec<Value> = [Source::Learned, Source::Standing]
+        .into_iter()
+        .map(|source| {
+            let mut row = accuracy_json(scores, from_ms, |e| e.source == source && keep(e));
+            let o = row.as_object_mut().expect("an object");
+            for key in ["from_ms", "flights", "unpredicted", "predicted_share"] {
+                o.remove(key);
+            }
+            let mut out = json!({ "source": source.name() });
+            out.as_object_mut().expect("an object").append(o);
+            if buckets {
+                let mut held: Vec<u8> = scores
+                    .entries()
+                    .filter(|e| e.day_ms >= from_ms && e.source == source && keep(e))
+                    .map(|e| e.bucket)
+                    .collect();
+                held.sort_unstable();
+                held.dedup();
+                let rows: Vec<Value> = held
+                    .into_iter()
+                    .map(|b| {
+                        let at = |c: Checkpoint| {
+                            scores
+                                .total(from_ms, |e| e.checkpoint == c && e.source == source && e.bucket == b && keep(e))
+                        };
+                        json!({
+                            "bucket": score::bucket_name(source, b),
+                            "first": tally_json(&at(Checkpoint::First)),
+                            "half_hour": tally_json(&at(Checkpoint::HalfHour)),
+                        })
+                    })
+                    .collect();
+                out["buckets"] = json!(rows);
+            }
+            out
+        })
+        .collect();
+    body["sources"] = json!(sources);
+    body
+}
+
+/// `/v1/stats/predictions`: how the predictions of the legs heard to land turned out, today,
+/// over the last 7 days and over everything kept, by source and confidence bucket, then day
+/// by day, and the latest misses. See `score`.
+pub fn prediction_stats(t: &Tracker, now_ms: i64) -> Value {
+    let scores = &t.flights.accuracy;
+    let today = now_ms - now_ms.rem_euclid(DAY_MS);
+    let first_day = scores.entries().map(|e| e.day_ms).min().unwrap_or(today);
+    let days: Vec<Value> = (0..ACCURACY_DAYS)
+        .map(|back| today - back * DAY_MS)
+        .filter(|day| *day >= first_day)
+        .map(|day| {
+            let mut row = accuracy_by_source(scores, day, false, |e| e.day_ms == day);
+            let o = row.as_object_mut().expect("an object");
+            o.remove("from_ms");
+            let mut out = json!({ "day_ms": day });
+            out.as_object_mut().expect("an object").append(o);
+            out
+        })
+        .collect();
+    let airport = |ident: &Option<String>| ident.as_deref().and_then(airports::find_ident).map(airport_json);
+    let misses: Vec<Value> = scores
+        .misses()
+        .map(|m| {
+            let icao = Icao(u32::try_from(m.icao).unwrap_or(0));
+            let source = [Source::Learned, Source::Standing].into_iter().find(|s| s.name() == m.source);
+            json!({
+                "id": format!("{icao}-{}", m.started_ms),
+                "icao": icao,
+                "callsign": m.callsign,
+                "checkpoint": m.checkpoint,
+                "predicted_ms": m.at_ms,
+                "landed_ms": m.landed_ms,
+                "source": m.source,
+                "bucket": source.map(|s| score::bucket_name(s, u8::try_from(m.bucket).unwrap_or(0))),
+                "origin": airport(&m.origin),
+                "predicted": airport(&Some(m.predicted.clone())),
+                "actual": airport(&m.actual),
+                "eta_error_s": m.eta_error_s,
+            })
+        })
+        .collect();
+    json!({
+        "now_ms": now_ms,
+        "retain_ms": score::RETAIN_MS,
+        "half_hour_ms": [score::BEFORE_MS, score::BEFORE_MAX_MS],
+        "today": accuracy_by_source(scores, today, true, |_| true),
+        "week": accuracy_by_source(scores, week_start(now_ms), true, |_| true),
+        "all": accuracy_by_source(scores, first_day, true, |_| true),
+        "days": days,
+        "misses": misses,
     })
 }
 
@@ -2982,8 +3401,14 @@ mod tests {
         let ok = |path: &str, query: &[(&str, &str)]| route("GET", path, &q(query), now).unwrap();
         let err = |path: &str, query: &[(&str, &str)]| route("GET", path, &q(query), now).unwrap_err();
         let icao = Icao(0x4ca6fb);
-        assert_eq!(ok("/v1/aircraft/4CA6FB/flights", &[]), Route::AircraftFlights { icao, limit: 20 });
-        assert_eq!(ok("/v1/aircraft/4ca6fb/flights", &[("limit", "100")]), Route::AircraftFlights { icao, limit: 100 });
+        assert_eq!(
+            ok("/v1/aircraft/4CA6FB/flights", &[]),
+            Route::AircraftFlights { icao, limit: 20, archive: false, before_ms: None }
+        );
+        assert_eq!(
+            ok("/v1/aircraft/4ca6fb/flights", &[("limit", "100")]),
+            Route::AircraftFlights { icao, limit: 100, archive: false, before_ms: None }
+        );
         assert_eq!(
             err("/v1/aircraft/4ca6fb/flights", &[("limit", "101")]).message,
             "limit must be a whole number from 1 to 100"
@@ -3016,12 +3441,17 @@ mod tests {
         let callsigns = |list: &[&str]| list.iter().map(|c| c.to_string()).collect::<Vec<_>>();
         assert_eq!(
             ok("/v1/callsign/ryr922/flights", &[("limit", "5")]),
-            Route::CallsignFlights { callsigns: callsigns(&["RYR922"]), limit: 5 }
+            Route::CallsignFlights { callsigns: callsigns(&["RYR922"]), limit: 5, archive: false, before_ms: None }
         );
         // A flight number is also read as the callsign of each airline with its IATA code.
         assert_eq!(
             ok("/v1/callsign/BA117/flights", &[]),
-            Route::CallsignFlights { callsigns: callsigns(&["BA117", "BAW117", "SHT117"]), limit: 20 }
+            Route::CallsignFlights {
+                callsigns: callsigns(&["BA117", "BAW117", "SHT117"]),
+                limit: 20,
+                archive: false,
+                before_ms: None
+            }
         );
         assert_eq!(err("/v1/callsign/x/flights", &[]).message, "a callsign has 2 to 16 letters and digits");
         assert_eq!(
@@ -3037,6 +3467,7 @@ mod tests {
         assert_eq!(err("/v1/airports/LEBL/routes", &[("limit", "1001")]).status, 400);
         assert_eq!(err("/v1/airports/XXXX/routes", &[]).status, 404);
         assert_eq!(ok("/v1/stats", &[]), Route::Stats);
+        assert_eq!(ok("/v1/stats/predictions", &[]), Route::PredictionStats);
         assert_eq!(route("POST", "/v1/stats", &[], now).unwrap_err().status, 405);
     }
 
@@ -3586,6 +4017,7 @@ mod tests {
             }
             if want.is_some() {
                 assert_eq!((&said["source"], &said["confidence"]), (&json!("standing"), &Value::Null), "{callsign}");
+                assert_eq!(said["few_observations"], false, "{callsign}");
             }
         }
     }
@@ -3600,9 +4032,22 @@ mod tests {
         assert_eq!((&leg["status"], &leg["destination"]), (&json!("airborne"), &Value::Null));
         let p = &leg["predicted"];
         let keys: Vec<&str> = p.as_object().unwrap().keys().map(String::as_str).collect();
-        assert_eq!(keys, ["destination", "source", "confidence", "observations", "distance_remaining_km", "eta_ms"]);
+        assert_eq!(
+            keys,
+            [
+                "destination",
+                "source",
+                "confidence",
+                "observations",
+                "few_observations",
+                "distance_remaining_km",
+                "eta_ms"
+            ]
+        );
         assert_eq!(p["destination"], json!({ "icao": "KJFK", "iata": "JFK", "lat": 40.6394, "lon": -73.7793 }));
-        assert_eq!((&p["source"], &p["confidence"], &p["observations"]), (&json!("learned"), &json!(1.0), &json!(2)));
+        // Two flights to the same place are not certainty: (2 + 1) / (2 + 2), and marked as few.
+        assert_eq!((&p["source"], &p["confidence"], &p["observations"]), (&json!("learned"), &json!(0.75), &json!(2)));
+        assert_eq!(p["few_observations"], true);
         let left = p["distance_remaining_km"].as_f64().unwrap();
         assert!((3_300.0..3_400.0).contains(&left), "{left} km to go of 5,540");
         // 260 minutes of flight are left, and 9 are allowed for the descent. The scripted
@@ -3628,18 +4073,75 @@ mod tests {
         assert_eq!(at_egll["departures"][0]["predicted"]["destination"]["icao"], "KJFK");
 
         let s = stats(&sim.t, now);
+        let mut predictions = s["predictions"].clone();
+        let accuracy = predictions.as_object_mut().unwrap().remove("accuracy").unwrap();
         assert_eq!(
-            s["predictions"],
+            predictions,
             json!({
                 "routes": 1,
                 "airborne": { "learned": 1, "standing": 0, "none": 0 },
-                // On the first two days only the published route said New York, and was right.
+                // On the first day only the published route said New York. On the second
+                // the first day's flight did. Both were right.
                 "since_start": {
-                    "learned": { "right": 0, "wrong": 0, "dropped": 0 },
-                    "standing": { "right": 2, "wrong": 0, "dropped": 0 },
+                    "learned": { "right": 1, "wrong": 0, "dropped": 0 },
+                    "standing": { "right": 1, "wrong": 0, "dropped": 0 },
                 },
             })
         );
+        // Both were heard to land in New York, as their first prediction said and as the one
+        // of half an hour before did. The published arrival times came once the climb was over.
+        let keys: Vec<&str> = accuracy.as_object().unwrap().keys().map(String::as_str).collect();
+        assert_eq!(keys, ["from_ms", "flights", "unpredicted", "predicted_share", "first", "half_hour"]);
+        assert_eq!(
+            (&accuracy["from_ms"], &accuracy["unpredicted"]),
+            (&json!(now - now % DAY_MS - 6 * DAY_MS), &json!(0))
+        );
+        // Both were given a prediction, so "right" is said of every flight heard to land.
+        assert_eq!((&accuracy["flights"], &accuracy["predicted_share"]), (&json!(2), &json!(1.0)));
+        for checkpoint in ["first", "half_hour"] {
+            let t = &accuracy[checkpoint];
+            assert_eq!((&t["flights"], &t["right"], &t["share"]), (&json!(2), &json!(2), &json!(1.0)), "{checkpoint}");
+            assert_eq!(t["eta"]["flights"], 2, "{checkpoint}");
+        }
+        let keys: Vec<&str> = accuracy["first"]["eta"].as_object().unwrap().keys().map(String::as_str).collect();
+        assert_eq!(
+            keys,
+            [
+                "flights",
+                "within_5_min",
+                "within_10_min",
+                "within_20_min",
+                "within_10_min_share",
+                "mean_abs_error_s",
+                "mean_error_s"
+            ]
+        );
+        assert_eq!(accuracy["half_hour"]["eta"]["within_20_min"], 2);
+
+        let body = prediction_stats(&sim.t, now);
+        let keys: Vec<&str> = body.as_object().unwrap().keys().map(String::as_str).collect();
+        assert_eq!(keys, ["now_ms", "retain_ms", "half_hour_ms", "today", "week", "all", "days", "misses"]);
+        assert_eq!(body["today"]["first"]["flights"], 0, "the third flight is in the air");
+        assert_eq!(body["week"]["first"], accuracy["first"]);
+        let week = body["week"]["sources"].as_array().unwrap();
+        assert_eq!(week.iter().map(|s| s["source"].as_str().unwrap()).collect::<Vec<_>>(), ["learned", "standing"]);
+        // The first flight's route was only published. The second had been flown once.
+        let buckets = |source: &Value| -> Vec<(String, u64)> {
+            let rows = source["buckets"].as_array().unwrap().iter();
+            rows.map(|b| (b["bucket"].as_str().unwrap().to_string(), b["first"]["right"].as_u64().unwrap())).collect()
+        };
+        assert_eq!(buckets(&week[0]), [("once".to_string(), 1)]);
+        assert_eq!(buckets(&week[1]), [("unseen".to_string(), 1)]);
+        let days = body["days"].as_array().unwrap();
+        assert_eq!(days.len(), 3);
+        assert_eq!(
+            days.iter().map(|d| d["first"]["flights"].as_u64().unwrap()).collect::<Vec<_>>(),
+            [0, 1, 1],
+            "newest first"
+        );
+        assert_eq!(days[1]["sources"][0]["half_hour"]["right"], 1, "the second day: learned");
+        assert_eq!(body["misses"], json!([]));
+
         // A row without a prediction has no such key, and a landed leg's is null.
         let (flown, down) = flown();
         assert!(aircraft(&flown.t, &[WORLD], down)["aircraft"][0].get("predicted").is_none());
@@ -3652,7 +4154,20 @@ mod tests {
         let tried = ["BA117".to_string(), "BAW117".to_string(), "SHT117".to_string()];
         let body = callsign_routes(&sim.t, &tried, now);
         let keys: Vec<&str> = body.as_object().unwrap().keys().map(String::as_str).collect();
-        assert_eq!(keys, ["callsign", "tried", "now_ms", "window_ms", "count", "routes", "standing_as_of", "standing"]);
+        assert_eq!(
+            keys,
+            [
+                "callsign",
+                "tried",
+                "now_ms",
+                "window_ms",
+                "count",
+                "routes",
+                "standing_as_of",
+                "standing",
+                "standing_routes"
+            ]
+        );
         assert_eq!(
             (&body["callsign"], &body["count"], &body["window_ms"]),
             (&json!("BA117"), &json!(1), &json!(30 * DAY_MS))
@@ -3681,9 +4196,27 @@ mod tests {
             body["standing"],
             json!([{ "callsign": "BAW117", "origin": egll, "destination": kjfk, "distance_km": 5_539.8 }])
         );
+        assert_eq!(body["standing_routes"], json!([{ "callsign": "BAW117", "stops": [egll, kjfk] }]));
         assert_eq!(body["standing_as_of"].as_str().map(str::len), Some(10));
         let none = callsign_routes(&sim.t, &["GABCD".to_string()], now);
         assert_eq!((&none["count"], &none["routes"], &none["standing"]), (&json!(0), &json!([]), &json!([])));
+        assert_eq!(none["standing_routes"], json!([]));
+
+        // Out and back, Dallas to Atlanta to Dallas: three stops in the order flown, and the
+        // two steps in that order too. Sorted by airport they read Atlanta, Dallas, Atlanta.
+        let there = callsign_routes(&sim.t, &["AAL1008".to_string()], now);
+        let icaos = |v: &Value, key: &str| -> Vec<String> {
+            v.as_array().unwrap().iter().map(|a| a[key]["icao"].as_str().unwrap_or_default().to_string()).collect()
+        };
+        let stops: Vec<&str> = there["standing_routes"][0]["stops"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a["icao"].as_str().unwrap())
+            .collect();
+        assert_eq!(stops, ["KDFW", "KATL", "KDFW"]);
+        assert_eq!(icaos(&there["standing"], "origin"), ["KDFW", "KATL"]);
+        assert_eq!(icaos(&there["standing"], "destination"), ["KATL", "KDFW"]);
 
         let map = airport_routes(&sim.t, airports::find("LHR").unwrap(), 200, now);
         let keys: Vec<&str> = map.as_object().unwrap().keys().map(String::as_str).collect();
@@ -3944,7 +4477,7 @@ mod contract {
     use crate::flight::tests::{BARCELONA, ICAO, T0, fix};
     use serde_json::json;
 
-    fn fixture(name: &str, body: &Value) {
+    pub(super) fn fixture(name: &str, body: &Value) {
         let path = format!("{}/../contract/fixtures/{name}.json", env!("CARGO_MANIFEST_DIR"));
         if std::env::var_os("SKYTRACE_WRITE_FIXTURES").is_some() {
             std::fs::write(&path, serde_json::to_string_pretty(body).unwrap() + "\n").unwrap();
@@ -3966,6 +4499,7 @@ mod contract {
         let (mut t, now) = london();
         fixture("v2_point", &v2_point(&t, 51.47, -0.4543, 10.0, false, now));
         fixture("v2_hex", &v2_hex(&t, &[Icao(0x4ca6fb)], now));
+        fixture("health", &health(&t, true, &Value::Null, now));
         let later = now + 5_000;
         let declared = json!({ "now": later, "ac": [
             { "hex": "4ca001", "flight": "EIN1AB", "r": "EI-DVM", "t": "A320", "lat": 53.0, "lon": -6.0, "seen_pos": 1.0,
@@ -4033,7 +4567,19 @@ mod contract {
         fixture("v1_board_inbound", &board(&ahead.t, airports::find("KJFK").unwrap(), None, 20, at));
         let tried = ["BA117".to_string(), "BAW117".to_string(), "SHT117".to_string()];
         fixture("v1_routes", &callsign_routes(&ahead.t, &tried, at));
+        fixture("v1_routes_stops", &callsign_routes(&ahead.t, &["AAL1008".to_string()], at));
         fixture("v1_airport_routes", &airport_routes(&ahead.t, airports::find("EGLL").unwrap(), 200, at));
+        // The same backend's statistics, with two landings scored, and the whole of the scores.
+        fixture("v1_stats_predicted", &stats(&ahead.t, at));
+        fixture("v1_stats_predictions", &prediction_stats(&ahead.t, at));
+        // The weather of Heathrow, from the source's reply of 27 December 2026, asked 10 minutes after it was observed.
+        let mut weather = crate::weather::Cache::default();
+        let (egll, seen) = (airports::find("EGLL").unwrap(), 1_798_380_000_000);
+        assert_eq!(weather.plan(egll, seen), crate::weather::Plan::Fetch("EGLL"));
+        match weather.fetched(egll, crate::weather::tests::EGLL, seen) {
+            crate::weather::Plan::Answer(200, body) => fixture("v1_airport_weather", &body),
+            other => panic!("{other:?}"),
+        }
         // BAW176A as it was heard on 26 December 2026, then silent for 1 h 12 min: where it is
         // estimated to be, 250 nm around that place and in the whole world.
         let (mut over, last) = crate::flight::tests::heard(&crate::flight::tests::BAW176A);
@@ -4090,10 +4636,292 @@ mod contract {
                 seen += 1;
             }
         }
-        assert_eq!(seen, 30);
+        assert_eq!(seen, 32);
         // The decoded query is what the route holds.
         let (path, query) = split("/v1/search?q=fr+922&limit=8");
         let expected = Route::Search { query: Query::parse("fr 922").unwrap(), limit: 8, vehicles: false };
         assert_eq!(route("GET", path, &query, now), Ok(expected));
+    }
+}
+
+/// The archive routes, on the two days of one aircraft in `tests/fixtures/archive`.
+#[cfg(test)]
+mod archived {
+    use super::contract::fixture;
+    use super::*;
+    use crate::archive::tests::{CROSSING_MS, DAY_26, two_days};
+    use crate::archive::{Leg, encode, to_hex};
+
+    const VJT: Icao = Icao(0x4d20f6);
+    const NOW: i64 = DAY_26 + 3 * DAY_MS;
+
+    /// The aircraft's two legs as the archive tables hand them back: newest first.
+    fn stored() -> (Vec<FlightRow>, Leg) {
+        let (first, second) = two_days();
+        (vec![second[0].row.clone(), first[0].row.clone()], second[0].clone())
+    }
+
+    /// A leg this backend heard itself, from `from_ms` for an hour.
+    fn heard(icao: Icao, from_ms: i64) -> FlightRow {
+        let (crossing, _) = stored();
+        FlightRow {
+            icao: i64::from(icao.0),
+            started_ms: from_ms,
+            takeoff_ms: None,
+            landed_ms: None,
+            last_ms: from_ms + 3_600_000,
+            ..crossing[0].clone()
+        }
+    }
+
+    /// The list of an aircraft as the shell makes it: a page cut from both tables, and the
+    /// legs heard as those that may be the same flights.
+    fn of_aircraft(t: &Tracker, heard: Vec<FlightRow>, archive: Vec<FlightRow>, limit: usize) -> Value {
+        aircraft_flights_with_archive(t, VJT, Page::cut(heard.clone(), archive, limit), heard, NOW)
+    }
+
+    fn of_callsign(t: &Tracker, heard: Vec<FlightRow>, archive: Vec<FlightRow>, limit: usize) -> Value {
+        let tried = ["VJT861".to_string()];
+        callsign_flights_with_archive(t, &tried, Page::cut(heard.clone(), archive, limit), heard, NOW)
+    }
+
+    fn ids(body: &Value) -> Vec<(&str, Option<&str>)> {
+        let legs = body["flights"].as_array().unwrap();
+        legs.iter().map(|l| (l["id"].as_str().unwrap(), l["source"].as_str())).collect()
+    }
+
+    #[test]
+    fn the_routes_take_the_archive_flag() {
+        let query =
+            |pairs: &[(&str, &str)]| pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<Vec<_>>();
+        let get = |path: &str, pairs: &[(&str, &str)]| route("GET", path, &query(pairs), NOW);
+        assert_eq!(
+            get("/v1/aircraft/4d20f6/flights", &[("archive", "1")]),
+            Ok(Route::AircraftFlights { icao: VJT, limit: 20, archive: true, before_ms: None })
+        );
+        assert_eq!(
+            get("/v1/aircraft/4d20f6/flights", &[("archive", "0"), ("limit", "3")]),
+            Ok(Route::AircraftFlights { icao: VJT, limit: 3, archive: false, before_ms: None })
+        );
+        assert_eq!(
+            get("/v1/callsign/vjt861/flights", &[("archive", "1")]),
+            Ok(Route::CallsignFlights { callsigns: vec!["VJT861".into()], limit: 20, archive: true, before_ms: None })
+        );
+        assert_eq!(get("/v1/archive", &[]), Ok(Route::Archive));
+        let refused = get("/v1/aircraft/4d20f6/flights", &[("archive", "yes")]).unwrap_err();
+        assert_eq!((refused.status, refused.message.as_str()), (400, "archive must be 0 or 1"));
+        // The import is not a route of the API: the shell answers it before this, by its key.
+        assert_eq!(route("POST", "/v1/archive", &[], NOW).unwrap_err().status, 405);
+    }
+
+    #[test]
+    fn archive_legs_are_listed_with_their_source_and_the_notice() {
+        let t = Tracker::new();
+        let (rows, _) = stored();
+        let body = of_aircraft(&t, Vec::new(), rows.clone(), 20);
+        assert_eq!(body["next_before_ms"], Value::Null);
+        let crossing = format!("4d20f6-{CROSSING_MS}");
+        assert_eq!(body["count"], 2);
+        assert_eq!(ids(&body)[0], (crossing.as_str(), Some("adsb.lol archive")));
+        assert!(ids(&body).iter().all(|(_, source)| *source == Some("adsb.lol archive")));
+        let leg = &body["flights"][0];
+        assert_eq!(
+            (&leg["status"], &leg["origin"]["icao"], &leg["destination"]["iata"]),
+            (&json!("landed"), &json!("KVNY"), &json!("APA"))
+        );
+        assert_eq!(
+            (&leg["takeoff_observed"], &leg["landing_observed"], &leg["predicted"]),
+            (&json!(true), &json!(true), &Value::Null)
+        );
+        assert_eq!((&leg["callsign"], &leg["reg"], &leg["type"]), (&json!("VJT861"), &json!("9H-VJN"), &json!("GLEX")));
+        let notice = &body["archive"];
+        assert_eq!(
+            (&notice["count"], &notice["source"], &notice["licence"]),
+            (&json!(2), &json!("adsb.lol archive"), &json!("ODbL-1.0"))
+        );
+        assert_eq!(notice["licence_url"], "https://opendatacommons.org/licenses/odbl/1-0/");
+        assert!(notice["notice"].as_str().unwrap().contains("Open Database License"));
+        // Without the flag nothing of the archive is in the reply, as before it existed.
+        let plain = aircraft_flights(&t, VJT, Vec::new(), NOW);
+        assert_eq!((&plain["count"], plain.get("archive")), (&json!(0), None));
+        // By flight number, the same legs.
+        let by_callsign = of_callsign(&t, Vec::new(), rows, 1);
+        assert_eq!(by_callsign["next_before_ms"], json!(CROSSING_MS));
+        assert_eq!(
+            (ids(&by_callsign), &by_callsign["archive"]["count"]),
+            (vec![(crossing.as_str(), Some("adsb.lol archive"))], &json!(1))
+        );
+    }
+
+    #[test]
+    fn a_leg_this_backend_heard_wins_over_the_same_flight_in_the_archive() {
+        let t = Tracker::new();
+        let (rows, _) = stored();
+        // Heard by this backend during the flight across midnight, and a day later.
+        let (same, later) = (heard(VJT, CROSSING_MS + 600_000), heard(VJT, CROSSING_MS + DAY_MS));
+        let body = of_aircraft(&t, vec![later.clone(), same.clone()], rows.clone(), 20);
+        let listed = ids(&body);
+        let (later_id, same_id) = (format!("4d20f6-{}", later.started_ms), format!("4d20f6-{}", same.started_ms));
+        // Newest first: the two heard, then the archive's leg of the morning before.
+        assert_eq!(listed.len(), 3, "{listed:?}");
+        assert_eq!((listed[0], listed[1]), ((later_id.as_str(), None), (same_id.as_str(), None)));
+        assert_eq!(listed[2].1, Some("adsb.lol archive"));
+        assert_eq!(body["archive"]["count"], 1);
+        // Another aircraft's leg at the same time hides nothing.
+        let other = of_callsign(&t, vec![heard(Icao(0x4ca6fb), CROSSING_MS)], rows.clone(), 20);
+        assert_eq!((&other["count"], &other["archive"]["count"]), (&json!(3), &json!(2)));
+        // The limit cuts the merged list, and the notice counts what is left in it.
+        let cut = of_aircraft(&t, vec![later.clone(), same.clone()], rows.clone(), 2);
+        assert_eq!((&cut["count"], &cut["archive"]["count"]), (&json!(2), &json!(0)));
+        assert_eq!(cut["next_before_ms"], json!(same.started_ms));
+        // The page after it holds no leg this backend heard. The archive's leg across midnight
+        // is still the flight heard on the page before, and only the older leg is listed.
+        let page = Page::cut(Vec::new(), rows.clone(), 2);
+        assert_eq!(page.archive_span(), Some((rows[1].started_ms, rows[0].last_ms)));
+        let second = aircraft_flights_with_archive(&t, VJT, page, vec![same], NOW);
+        let older = format!("4d20f6-{}", rows[1].started_ms);
+        assert_eq!(ids(&second), [(older.as_str(), Some("adsb.lol archive"))]);
+        assert_eq!(second["next_before_ms"], Value::Null);
+    }
+
+    /// The reviewer's case: an aircraft with more legs heard than a page holds, and older ones
+    /// in the archive. Each page begins where the last ended, and the archive's legs come.
+    #[test]
+    fn pages_go_back_through_the_legs_heard_and_then_the_archive() {
+        let t = Tracker::new();
+        let (archive, _) = stored();
+        // Twelve legs heard, a day apart, all after the archive's two.
+        let heard: Vec<FlightRow> = (1..=12).rev().map(|n| heard(VJT, CROSSING_MS + n * DAY_MS)).collect();
+        let limit = 8;
+        // What the two tables hand back for a page: one more than the limit, before the cursor.
+        let read = |rows: &[FlightRow], before: i64| -> Vec<FlightRow> {
+            rows.iter().filter(|r| r.started_ms < before).take(limit + 1).cloned().collect()
+        };
+        let (mut before, mut seen, mut pages) = (i64::MAX, Vec::new(), Vec::new());
+        loop {
+            let page = Page::cut(read(&heard, before), read(&archive, before), limit);
+            let body = aircraft_flights_with_archive(&t, VJT, page, heard.clone(), NOW);
+            seen.extend(ids(&body).into_iter().map(|(id, source)| (id.to_string(), source.is_some())));
+            pages.push((body["count"].as_u64().unwrap(), body["archive"]["count"].as_u64().unwrap()));
+            match body["next_before_ms"].as_i64() {
+                Some(next) => before = next,
+                None => break,
+            }
+        }
+        assert_eq!(pages, [(8, 0), (6, 2)]);
+        let mut expected: Vec<(String, bool)> =
+            heard.iter().map(|r| (format!("4d20f6-{}", r.started_ms), false)).collect();
+        expected.extend(archive.iter().map(|r| (format!("4d20f6-{}", r.started_ms), true)));
+        assert_eq!(seen, expected, "every leg once, newest first");
+        // A list that ends exactly at the limit has no next page.
+        let exact = Page::cut(read(&heard, i64::MAX)[..8].to_vec(), Vec::new(), 8);
+        assert_eq!((exact.heard.len(), exact.next_before_ms), (8, None));
+        // Two legs that began in the same millisecond are never split by a page.
+        let twin = FlightRow { icao: 0x4ca6fb, ..heard[1].clone() };
+        let tied = Page::cut(vec![heard[0].clone(), heard[1].clone(), twin, heard[2].clone()], Vec::new(), 2);
+        assert_eq!((tied.heard.len(), tied.next_before_ms), (3, Some(heard[1].started_ms)));
+        // Without the archive the cursor is the same.
+        let plain = with_next(aircraft_flights(&t, VJT, Vec::new(), NOW), Some(5));
+        assert_eq!((&plain["next_before_ms"], plain.get("archive")), (&json!(5), None));
+    }
+
+    #[test]
+    fn before_ms_is_a_time_or_refused() {
+        let get = |path: &str, q: &[(&str, &str)]| {
+            let query: Vec<(String, String)> = q.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+            route("GET", path, &query, NOW)
+        };
+        assert_eq!(
+            get("/v1/aircraft/4d20f6/flights", &[("archive", "1"), ("before_ms", "1798242037000")]),
+            Ok(Route::AircraftFlights { icao: VJT, limit: 20, archive: true, before_ms: Some(CROSSING_MS) })
+        );
+        assert_eq!(
+            get("/v1/callsign/vjt861/flights", &[("before_ms", "7")]),
+            Ok(Route::CallsignFlights {
+                callsigns: vec!["VJT861".into()],
+                limit: 20,
+                archive: false,
+                before_ms: Some(7)
+            })
+        );
+        let refused = get("/v1/aircraft/4d20f6/flights", &[("before_ms", "yesterday")]).unwrap_err();
+        assert_eq!((refused.status, refused.message.as_str()), (400, "before_ms must be a unix time in milliseconds"));
+    }
+
+    #[test]
+    fn an_archive_leg_is_served_with_its_track_through_midnight() {
+        let (rows, leg) = stored();
+        let track = to_hex(&encode(&leg.points));
+        let body = archive_flight(rows[0].clone(), Some(&track), NOW).unwrap();
+        assert_eq!(
+            (&body["flight"]["id"], &body["flight"]["source"]),
+            (&json!(format!("4d20f6-{CROSSING_MS}")), &json!("adsb.lol archive"))
+        );
+        let points = body["points"].as_array().unwrap();
+        assert_eq!(points.len(), leg.points.len());
+        assert_eq!(points[0], json!([CROSSING_MS, 34.21451, -118.49085, 0, 99.0, 174.4]));
+        let times: Vec<i64> = points.iter().map(|p| p[0].as_i64().unwrap()).collect();
+        assert!(times.windows(2).all(|w| w[0] < w[1] && w[1] - w[0] <= flight::GAP_MS));
+        assert!(times[0] < DAY_26 && *times.last().unwrap() > DAY_26);
+        assert_eq!((&body["bridged"], &body["archive"]["licence"]), (&json!([]), &json!("ODbL-1.0")));
+        assert_eq!(body["archive"].get("count"), None);
+        // A leg whose track was not stored, or does not unpack, is still a leg.
+        for track in [None, Some("zz"), Some("09")] {
+            assert_eq!(archive_flight(rows[0].clone(), track, NOW).unwrap()["points"], json!([]));
+        }
+        // The importer hands on no leg in the air, and none is served as one.
+        assert_eq!(archive_flight(FlightRow { status: 0, ..rows[0].clone() }, Some(&track), NOW), None);
+    }
+
+    #[test]
+    fn the_days_imported_are_listed_with_the_notice() {
+        let day = |day: i64, flights: i64| ArchiveDayRow {
+            day,
+            release: format!("v{}-planes-readsb-prod-0", archive::day_name(day).replace('-', ".")),
+            aircraft: 49_877,
+            flights,
+            points: 5_943_552,
+            track_bytes: 65_912_021,
+            imported_ms: NOW - 60_000,
+        };
+        let body = archive_days(&[day(20_812, 98_000), day(20_813, 142_080)], NOW);
+        assert_eq!(
+            (&body["from"], &body["to"], &body["count"], &body["flights"]),
+            (&json!("2026-12-25"), &json!("2026-12-26"), &json!(2), &json!(240_080))
+        );
+        assert_eq!(body["days"][1]["release"], "v2026.12.26-planes-readsb-prod-0");
+        assert_eq!(body["archive"]["source"], "adsb.lol archive");
+        let none = archive_days(&[], NOW);
+        assert_eq!(
+            (&none["from"], &none["to"], &none["count"], &none["days"]),
+            (&Value::Null, &Value::Null, &json!(0), &json!([]))
+        );
+        assert!(none["archive"]["notice"].is_string());
+    }
+
+    #[test]
+    fn archive_replies_are_the_stored_contract_fixtures() {
+        let t = Tracker::new();
+        let (rows, leg) = stored();
+        fixture("v1_flights_archive", &of_aircraft(&t, Vec::new(), rows.clone(), 20));
+        // A first page with another after it: the older leg comes with before_ms.
+        fixture("v1_flights_archive_page", &of_aircraft(&t, Vec::new(), rows.clone(), 1));
+        let tried = ["VJT861".to_string()];
+        fixture(
+            "v1_callsign_flights_archive",
+            &callsign_flights_with_archive(&t, &tried, Page::cut(Vec::new(), rows.clone(), 20), Vec::new(), NOW),
+        );
+        let track = to_hex(&encode(&leg.points));
+        fixture("v1_flight_archive", &archive_flight(rows[0].clone(), Some(&track), NOW).unwrap());
+        let day = ArchiveDayRow {
+            day: 20_813,
+            release: "v2026.12.26-planes-readsb-prod-0".into(),
+            aircraft: 1,
+            flights: 1,
+            points: leg.points.len() as i64,
+            track_bytes: encode(&leg.points).len() as i64,
+            imported_ms: NOW - 60_000,
+        };
+        fixture("v1_archive", &archive_days(&[day], NOW));
     }
 }

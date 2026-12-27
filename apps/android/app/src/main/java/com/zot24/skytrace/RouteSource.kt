@@ -1,13 +1,9 @@
 package com.zot24.skytrace
 
-import android.content.Context
-import android.util.Log
 import okhttp3.OkHttpClient
 import okhttp3.Request
-import org.json.JSONArray
-import java.io.File
-import java.io.RandomAccessFile
-import java.util.concurrent.TimeUnit
+import org.json.JSONObject
+import java.util.Locale
 import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.sin
@@ -50,134 +46,132 @@ data class FlightRoute(
 )
 
 /**
- * Callsign to scheduled route.
+ * A callsign as the backend keys a published route: letters and digits only, upper case, and for an airline's
+ * callsign the leading zeros of its number dropped, so `IBE0317` is `IBE317`.
+ */
+internal fun routeKey(callsign: String): String {
+    val id = callsign.uppercase(Locale.US).filter { it in 'A'..'Z' || it in '0'..'9' }
+    if (id.length < 4 || !id.take(3).all { it in 'A'..'Z' }) return id
+    val rest = id.drop(3)
+    val zeros = rest.takeWhile { it == '0' }.length
+    val keep = if (rest.getOrNull(zeros)?.isDigit() == true) zeros else (zeros - 1).coerceAtLeast(0)
+    return id.take(3) + rest.drop(keep)
+}
+
+/** `/v1/routes/{callsign}` of the backend. Null for a callsign too short to be a flight's. */
+fun routesUrl(base: String, callsign: String): String? {
+    val id = callsign.uppercase(Locale.US).filter { it in 'A'..'Z' || it in '0'..'9' }
+    return if (id.length < 4) null else "%s/v1/routes/%s".format(Locale.US, base.trimEnd('/'), id)
+}
+
+/** What the backend publishes for a callsign: the stops in order, empty when it lists none, and its snapshot's date. */
+data class PublishedRoute(val stops: List<String>, val asOf: String)
+
+/**
+ * The published route of a `/v1/routes/{callsign}` reply. `standing_routes` lists the callsign's stops in the
+ * order VRS standing data gives them, every one, so `KDFW-KATL-KDFW` is read as it is written. A backend from
+ * before that key has only `standing`, one row per step between airports it knows, and the steps are joined by
+ * [chainStops]. Only the rows of [callsign] itself are read: a reply can also list the airlines an IATA flight
+ * number may mean. Null when the body is not such a reply.
+ */
+fun parsePublishedRoute(text: String, callsign: String): PublishedRoute? {
+    val body = try {
+        JSONObject(text)
+    } catch (_: Exception) {
+        return null
+    }
+    val rows = body.optJSONArray("standing") ?: return null
+    val want = routeKey(callsign)
+    val asOf = if (body.isNull("standing_as_of")) "" else body.optString("standing_as_of").trim()
+    body.optJSONArray("standing_routes")?.let { routes ->
+        for (i in 0 until routes.length()) {
+            val route = routes.optJSONObject(i) ?: continue
+            if (routeKey(route.optString("callsign")) != want) continue
+            val listed = route.optJSONArray("stops") ?: continue
+            val stops = (0 until listed.length()).mapNotNull { at ->
+                listed.optJSONObject(at)?.takeUnless { it.isNull("icao") }?.optString("icao")?.trim()?.ifEmpty { null }
+            }
+            // A stop the reply could not name would join two airports the route does not join.
+            return PublishedRoute(if (stops.size == listed.length()) stops else emptyList(), asOf)
+        }
+        return PublishedRoute(emptyList(), asOf)
+    }
+    val steps = ArrayList<Pair<String, String>>(rows.length())
+    for (i in 0 until rows.length()) {
+        val row = rows.optJSONObject(i) ?: continue
+        if (routeKey(row.optString("callsign")) != want) continue
+        val from = row.optJSONObject("origin")?.optString("icao").orEmpty().trim()
+        val to = row.optJSONObject("destination")?.optString("icao").orEmpty().trim()
+        if (from.isNotEmpty() && to.isNotEmpty()) steps.add(from to to)
+    }
+    return PublishedRoute(chainStops(steps), asOf)
+}
+
+/**
+ * The steps of a route joined into its stops: `A-B` and `B-C` are `A, B, C`. It starts at the stop no step
+ * arrives at, or at the first step of a round trip, and follows the steps from there. A step that does not join on,
+ * because the backend left out a stop it has no airport for, is dropped.
+ */
+internal fun chainStops(steps: List<Pair<String, String>>): List<String> {
+    val left = steps.distinct().toMutableList()
+    val start = left.firstOrNull { (from, _) -> left.none { it.second == from } } ?: left.firstOrNull() ?: return emptyList()
+    val stops = arrayListOf(start.first)
+    while (true) {
+        val next = left.firstOrNull { it.first == stops.last() } ?: break
+        left.remove(next)
+        stops.add(next.second)
+    }
+    return stops
+}
+
+/**
+ * Callsign to published route, asked of the Skytrace backend, which bundles VRS standing data (CC0) and answers
+ * `/v1/routes/{callsign}` from memory. The app holds no copy of that data and downloads none.
  *
- * Default: VRS standing data (CC0). A snapshot of the routes table ships in the APK
- * (data/vrs-routes.txt.gz, built by tools/update-vrs-routes.sh). The airline block a lookup needs
- * is refreshed from raw.githubusercontent.com/vradarserver/standing-data at most once a week.
- *
- * VRS is the only route source. Other route sets were checked and left out on licence grounds.
+ * An answer is kept in memory for [KEEP_MS], so a favourite's sighting every few minutes is not a request each.
+ * A request that failed is not kept, and is made again at the next lookup.
  */
 object RouteSource {
-    private const val TAG = "skytrace-route"
-    private const val VRS_RAW = "https://raw.githubusercontent.com/vradarserver/standing-data/main/routes/schema-01"
-    private const val VRS_LIST = "https://api.github.com/repos/vradarserver/standing-data/contents/routes/schema-01"
-    private const val WEEK_MS = 7L * 24 * 3600_000L
+    private const val KEEP_MS = 6L * 3600_000L
+    private const val KEEP = 256
+    /** Request timeout, too early, too many requests: answers about the moment, not about the callsign. */
+    private val RETRY_CODES = setOf(408, 425, 429)
 
+    /** The date of the backend's snapshot, such as `2026-10-24`. Blank until a lookup has answered. */
     @Volatile var snapshotLabel: String = ""
-    private var snapshotMs = 0L
 
-    private val client by lazy { OkHttpClient.Builder().callTimeout(20, TimeUnit.SECONDS).build() }
-    private var dir: File? = null
-    private var bundle: File? = null
-    private val index = HashMap<String, LongArray>()
-    private val blocks = object : LinkedHashMap<String, Map<String, String>>(32, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Map<String, String>>?) = size > 48
-    }
-    private val tried = HashMap<String, Long>()
-
-    /** Unpacks the bundled snapshot once and indexes it by callsign prefix. Call off the main thread. */
-    @Synchronized
-    fun init(context: Context) {
-        if (bundle != null) return
-        val started = System.nanoTime()
-        val root = File(context.filesDir, "routes").apply { mkdirs() }
-        val unpacked = File(root, "vrs-routes.txt")
-        val stamp = File(root, "vrs-routes.version")
-        val apkVersion = context.packageManager.getPackageInfo(context.packageName, 0).lastUpdateTime.toString()
-        if (!unpacked.exists() || stamp.takeIf { it.exists() }?.readText() != apkVersion) {
-            // The build ships data/vrs-routes.txt.gz; AGP stores it inflated as assets/vrs-routes.txt (deflated in the APK).
-            context.assets.open("vrs-routes.txt").use { input -> unpacked.outputStream().use { input.copyTo(it) } }
-            stamp.writeText(apkVersion)
-        }
-        RandomAccessFile(unpacked, "r").use { file ->
-            val bytes = ByteArray(file.length().toInt())
-            file.readFully(bytes)
-            var lineStart = 0
-            var current: String? = null
-            var blockStart = 0L
-            for (i in bytes.indices) {
-                if (bytes[i] != '\n'.code.toByte()) continue
-                if (bytes[lineStart] == '='.code.toByte()) {
-                    current?.let { index[it] = longArrayOf(blockStart, lineStart - blockStart) }
-                    current = String(bytes, lineStart + 1, i - lineStart - 1)
-                    blockStart = (i + 1).toLong()
-                } else if (bytes[lineStart] == '#'.code.toByte()) {
-                    val parts = String(bytes, lineStart, i - lineStart).split(' ')
-                    snapshotLabel = parts.getOrNull(2)?.take(10).orEmpty()
-                    snapshotMs = runCatching { java.time.OffsetDateTime.parse(parts[2]).toInstant().toEpochMilli() }.getOrDefault(0L)
-                }
-                lineStart = i + 1
-            }
-            current?.let { index[it] = longArrayOf(blockStart, bytes.size - blockStart) }
-        }
-        dir = root
-        bundle = unpacked
-        Log.i(TAG, "vrs snapshot=$snapshotLabel prefixes=${index.size} initMs=${(System.nanoTime() - started) / 1_000_000}")
+    private val answers = object : LinkedHashMap<String, Pair<Long, RouteResult?>>(64, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Pair<Long, RouteResult?>>?) = size > KEEP
     }
 
-    /** Blocking lookup, call off the main thread. */
-    fun lookup(callsign: String): RouteResult? {
-        val cs = callsign.trim().uppercase()
-        if (cs.length < 4 || bundle == null) return null
-        val prefix = cs.take(3)
-        refreshIfStale(prefix)
-        val codes = block(prefix)[cs.drop(3)]
-        return codes?.let { RouteResult(it.split('-'), RouteCredit.VRS) }
-    }
-
-    @Synchronized
-    private fun block(prefix: String): Map<String, String> {
-        blocks[prefix]?.let { return it }
-        val live = File(dir, "live-$prefix.txt")
-        val text = if (live.exists()) live.readText() else {
-            val at = index[prefix] ?: return emptyMap<String, String>().also { blocks[prefix] = it }
-            RandomAccessFile(bundle, "r").use { f -> ByteArray(at[1].toInt()).also { f.seek(at[0]); f.readFully(it) } }.toString(Charsets.UTF_8)
-        }
-        val map = HashMap<String, String>()
-        for (line in text.lineSequence()) {
-            val comma = line.indexOf(',')
-            if (comma > 0) map[line.substring(0, comma)] = line.substring(comma + 1)
-        }
-        blocks[prefix] = map
-        return map
-    }
-
-    /** Re-fetches one airline's VRS files from GitHub when the local copy is over a week old. */
-    private fun refreshIfStale(prefix: String) {
-        val live = File(dir, "live-$prefix.txt")
-        val now = System.currentTimeMillis()
-        val bundledFresh = index.containsKey(prefix) && snapshotMs > now - WEEK_MS
-        if (bundledFresh || (live.exists() && live.lastModified() > now - WEEK_MS)) return
-        synchronized(tried) {
-            if ((tried[prefix] ?: 0L) > now - 3600_000L) return
-            tried[prefix] = now
-        }
-        try {
-            val listing = client.newCall(Request.Builder().url("$VRS_LIST/${prefix[0]}").header("Accept", "application/vnd.github+json").build()).execute().use {
-                if (!it.isSuccessful) return
-                JSONArray(it.body?.string().orEmpty())
-            }
-            val out = StringBuilder()
-            for (i in 0 until listing.length()) {
-                val name = listing.getJSONObject(i).optString("name")
-                if (!name.startsWith("$prefix-") || !name.endsWith(".csv")) continue
-                client.newCall(Request.Builder().url("$VRS_RAW/${prefix[0]}/$name").build()).execute().use { response ->
-                    if (!response.isSuccessful) return
-                    response.body?.string().orEmpty().lineSequence().drop(1).forEach { row ->
-                        val f = row.split(',')
-                        if (f.size >= 5 && f[0].length > 3 && f[0].startsWith(prefix)) out.append(f[0].drop(3)).append(',').append(f[4]).append('\n')
-                    }
+    /** Blocking lookup, call off the main thread. Null when nothing is published for [callsign], or nothing answered. */
+    fun lookup(http: OkHttpClient, base: String, callsign: String, now: Long = System.currentTimeMillis()): RouteResult? {
+        val url = routesUrl(base, callsign) ?: return null
+        synchronized(answers) { answers[url]?.takeIf { now - it.first < KEEP_MS }?.let { return it.second } }
+        val found = try {
+            val request = Request.Builder().url(url).header("Accept", "application/json").header("User-Agent", USER_AGENT).build()
+            http.newCall(request).execute().use { response ->
+                val text = response.body?.string().orEmpty()
+                when {
+                    response.isSuccessful -> parsePublishedRoute(text, callsign)
+                    // A request the server had no time for says nothing about the route, and is made again.
+                    response.code in RETRY_CODES -> null
+                    // A backend from before this route says so once, and is not asked for every callsign again and again.
+                    response.code in 400..499 -> PublishedRoute(emptyList(), "")
+                    else -> null
                 }
             }
-            if (out.isEmpty()) return
-            live.writeText(out.toString())
-            synchronized(this) { blocks.remove(prefix) }
-            Log.i(TAG, "vrs refreshed prefix=$prefix bytes=${out.length}")
-        } catch (e: Exception) {
-            Log.w(TAG, "vrs refresh failed prefix=$prefix ${e.message}")
-        }
+        } catch (_: Exception) {
+            null
+        } ?: return null
+        if (found.asOf.isNotEmpty()) snapshotLabel = found.asOf
+        val route = found.stops.takeIf { it.size >= 2 }?.let { RouteResult(it, RouteCredit.VRS) }
+        synchronized(answers) { answers[url] = now to route }
+        return route
     }
+
+    /** Forgets every answer, as a test between two backends does. */
+    internal fun clear() = synchronized(answers) { answers.clear() }
 }
 
 /**
@@ -229,13 +223,14 @@ fun publishedLeg(stops: List<String>, from: String?, to: String?): List<String>?
  *    never replaced: a landing somewhere else than planned is shown where it happened.
  * 2. **Learned.** While the flight is in the air, the backend may expect it where the same flight number landed
  *    before from the same origin ([Predicted], source LEARNED: at least two flights heard, and at least half of
- *    what it flew). That is evidence about this flight number now, so it wins over the phone's schedule where the
+ *    what it flew). That is evidence about this flight number now, so it wins over the schedule where the
  *    two name different airports. Where they name the same one, the schedule is shown and says it is usually flown.
- * 3. **Scheduled.** [scheduled] is the route VRS standing data lists for the callsign, from the phone's own copy.
+ * 3. **Scheduled.** [scheduled] is the route VRS standing data lists for the callsign, as the backend's
+ *    `/v1/routes/{callsign}` gives it: see [RouteSource].
  *    It is shown when it fits what was observed, with progress and an arrival estimate from the aircraft's position.
  *    Of a route with stops, only the leg the flight is on is shown: see [publishedLeg].
- * 4. **Published.** The backend's prediction from the same VRS data (source STANDING) says nothing the phone's
- *    schedule does not, so it is used only when the phone has no schedule that fits: the lookup found none, or
+ * 4. **Published.** The backend's prediction from the same VRS data (source STANDING) says nothing the schedule
+ *    does not, so it is used only when there is no schedule that fits: the lookup found none or did not answer, or
  *    the flight left from somewhere else.
  *
  * A flight seen to leave an airport the schedule does not leave is not the flight the schedule names: nothing of
@@ -273,7 +268,7 @@ fun flightRoute(
     // What the flight number was heard to do lately wins over a schedule that names another airport.
     val learnedElsewhere = predicted != null && predicted.source == PredictedSource.LEARNED && !agrees
     if (predicted != null && (learnedElsewhere || !fits)) return expectedRoute(leg!!, from, predicted, planned, airports, plane, now, zone)
-    val usual = if (agrees && predicted?.source == PredictedSource.LEARNED) " · usually flown, ${confidenceLabel(predicted)}" else ""
+    val usual = if (agrees && predicted?.source == PredictedSource.LEARNED) (if (predicted.few) " · ${flownBefore(predicted)}" else " · usually flown, ${confidenceLabel(predicted)}") else ""
     if (from == null && to == null) {
         if (fitted == null) return null
         return describeRoute(fitted, airports, plane, onGround, now).copy(basis = ("Scheduled route$usual").takeIf { stops.size >= 2 }, stops = stops)
@@ -337,7 +332,7 @@ private fun expectedRoute(
         }
     }
     val why = when (predicted.source) {
-        PredictedSource.LEARNED -> {
+        PredictedSource.LEARNED -> if (predicted.few) "Expected · ${flownBefore(predicted)} to ${to.code}" else {
             val sure = predicted.confidence?.let { " · ${confidenceLabel(predicted)} confidence" }.orEmpty()
             // Every flight since the route was first heard, not those of the last 30 days.
             "Expected · usually flies to ${to.code}$sure · ${predicted.observations} ${if (predicted.observations == 1) "flight" else "flights"} heard"

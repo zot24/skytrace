@@ -89,6 +89,11 @@ export function queryPath(q: ViewQuery): string {
   return q.bbox ? `/v1/aircraft?bbox=${q.bbox.join(',')}` : '/v1/aircraft';
 }
 
+/** One aircraft by its address, from the backend. */
+export function lookupPath(hex: string): string {
+  return `/v2/hex/${hex}`;
+}
+
 function round(value: number, places: number): number {
   const k = 10 ** places;
   return Math.round(value * k) / k;

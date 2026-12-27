@@ -164,14 +164,14 @@ class ContractTest {
         assertEquals(LegStatus.AIRBORNE, leg.status)
         assertNull(leg.destination)
         assertEquals(
-            Predicted(LegAirport("KJFK", "JFK", 40.6394, -73.7793), PredictedSource.LEARNED, 1.0, 2, 3361.7, 1_800_201_360_000L),
+            Predicted(LegAirport("KJFK", "JFK", 40.6394, -73.7793), PredictedSource.LEARNED, 0.75, 2, 3361.7, 1_800_201_540_000L, few = true),
             leg.predicted,
         )
         val board = parseBoard(fixture("v1_board_inbound"), "KJFK")!!
         assertTrue(board.predicts)
         assertEquals(1, board.inboundCount)
         assertEquals(leg, board.inbound.single())
-        assertEquals(BoardRow("4ca6fb", "BAW117", "B738", "from LHR · 100%", "~15:56", expected = true), inboundRow(board.inbound.single(), java.util.TimeZone.getTimeZone("UTC"), 0L))
+        assertEquals(BoardRow("4ca6fb", "BAW117", "B738", "from LHR · flown 2 times before", "~15:59", expected = true), inboundRow(board.inbound.single(), java.util.TimeZone.getTimeZone("UTC"), 0L))
         // The boards from before predictions say so, and list nobody as expected.
         val before = parseBoard(fixture("v1_board"), "LEBL")!!
         assertTrue(before.inbound.isEmpty())
@@ -198,6 +198,72 @@ class ContractTest {
         val legs = parseFlights(fixture("v1_callsign_flights"))!!
         assertTheFlight(legs.single())
         assertEquals(parseFlights(fixture("v1_flights")), legs)
+    }
+
+    @Test
+    fun flightsOfTheArchiveAreMarkedAndReplayThroughMidnight() {
+        // 9H-VJN on 25 and 26 December 2026, from the two real traces in backend/tests/fixtures/archive.
+        val all = parseFlights(fixture("v1_flights_archive"))!!
+        assertEquals(listOf("4d20f6-1798242037000", "4d20f6-1798156802000"), all.map { it.id })
+        assertEquals(listOf(ARCHIVE_NAME, ARCHIVE_NAME), all.map { it.source })
+        assertEquals(emptyList<FlightLeg>(), heardFlights(all))
+        assertTrue(all.all { it.archived })
+        val leg = all.first()
+        assertEquals(listOf("VJT861", "9H-VJN", "GLEX", "KVNY", "KAPA"), listOf(leg.callsign, leg.reg, leg.type, leg.origin?.icao, leg.destination?.icao))
+        assertEquals(LegStatus.LANDED, leg.status)
+        // The notice the app shows is the one the backend sends.
+        val sent = org.json.JSONObject(fixture("v1_flights_archive")).getJSONObject("archive")
+        assertEquals(sent.getString("notice"), ARCHIVE_NOTICE)
+        assertEquals(sent.getString("source"), ARCHIVE_NAME)
+        assertEquals(all, parseFlights(fixture("v1_callsign_flights_archive")))
+
+        val track = parseLegTrack(fixture("v1_flight_archive"))!!
+        assertEquals(leg, track.leg)
+        val midnight = 1_798_243_200_000L
+        assertTrue(leg.takeoffMs!! < midnight && leg.landedMs!! > midnight)
+        assertEquals(leg.firstSeenMs, track.points.first().tMs)
+        assertEquals(leg.lastSeenMs, track.points.last().tMs)
+        assertTrue(track.points.any { it.tMs < midnight } && track.points.any { it.tMs > midnight })
+        // adsb.lol heard it all the way: no step of the replay is a silence.
+        assertTrue(splitAtGaps(track.points).gaps.isEmpty())
+
+        // What the backend heard itself has no source, and is all of what the sheet builds on.
+        val heard = parseFlights(fixture("v1_flights"))!!
+        assertEquals(listOf(""), heard.map { it.source })
+        assertEquals(heard, heardFlights(heard))
+        assertFalse(heard.any { it.archived })
+        assertTrue(ARCHIVE_CAPTION.endsWith(sent.getString("notice")))
+        assertNull(heardFlights(null))
+        // A favourite's alerts never ask for the archive: an old flight is no take-off or landing now.
+        assertEquals("https://backend.test/v1/aircraft/4ca6fb/flights?limit=3", flightsUrl("https://backend.test/", "4CA6FB", limit = 3))
+    }
+
+    @Test
+    fun aListOfFlightsSaysWhereThePageBeforeItBeginsAndThePagesJoinIntoOneList() {
+        val all = parseFlightPage(fixture("v1_flights_archive"))!!
+        // Both flights fit the page: there is no way on.
+        assertNull(all.nextBeforeMs)
+        assertNull(parseFlightPage(fixture("v1_callsign_flights_archive"))!!.nextBeforeMs)
+        // The same aircraft a flight at a time: the first page names the time the second begins before.
+        val first = parseFlightPage(fixture("v1_flights_archive_page"))!!
+        assertEquals(listOf("4d20f6-1798242037000"), first.legs.map { it.id })
+        assertEquals(1_798_242_037_000L, first.nextBeforeMs)
+        assertEquals(
+            "https://backend.test/v1/aircraft/4d20f6/flights?limit=12&archive=1&before_ms=1798242037000",
+            sheetFlightsUrl("https://backend.test/", "4D20F6", first.nextBeforeMs),
+        )
+        val second = all.legs.drop(1)
+        assertEquals(all.legs, joinFlights(first.legs, second))
+        // A backend from before the pages ignores before_ms and sends the first page again: nothing is added twice.
+        assertEquals(first.legs, joinFlights(first.legs, first.legs))
+        assertEquals(all.legs, joinFlights(all.legs, all.legs))
+        // The first page asked again: the earlier page already shown stays under it.
+        assertEquals(all.legs, joinFlights(first.legs, all.legs))
+        assertEquals(second, joinFlights(emptyList(), second))
+        // A reply from before the pages has no cursor, and the app then offers no earlier flights.
+        assertNull(parseFlightPage(fixture("v1_flights"))!!.nextBeforeMs)
+        assertNull(parseFlightPage("""{"flights":[]}""")!!.nextBeforeMs)
+        assertNull(parseFlightPage("Not Found"))
     }
 
     @Test
@@ -236,6 +302,15 @@ class ContractTest {
     @Test
     fun aStatsReplyGivesTheCountsAndEachFeed() {
         val stats = parseStats(fixture("v1_stats"))!!
+        // Nothing predicted has landed there. Where two flights have, both were scored, and the card says so.
+        assertEquals(PredictionAccuracy(1_799_452_800_000L, 0, 0, 0, 0, 1, 0.0), stats.accuracy)
+        assertNull(accuracyText(stats.accuracy!!))
+        val scored = parseStats(fixture("v1_stats_predicted"))!!.accuracy!!
+        assertEquals(PredictionAccuracy(1_799_625_600_000L, 2, 2, 2, 0, 2, 1.0), scored)
+        assertEquals(
+            "Destination predicted for 100% of 2 flights heard to land in the last 7 days, right for 100% of those · arrival time within 10 min for 0%, half an hour out",
+            accuracyText(scored),
+        )
         assertEquals(1_800_007_740_000L, stats.nowMs)
         assertEquals(listOf(1, 1, 0, 1, 0), listOf(stats.tracked, stats.live, stats.airborne, stats.onGround, stats.parked))
         assertEquals(listOf(1, 0), listOf(stats.flightsToday, stats.flightsAirborne))
@@ -251,6 +326,67 @@ class ContractTest {
     }
 
     @Test
+    fun theRoutesReplyGivesThePublishedRouteOfTheCallsignAsked() {
+        // BA117 was asked: the reply lists what BAW117 publishes, which is not the callsign BA117.
+        assertEquals(PublishedRoute(emptyList(), "2026-10-24"), parsePublishedRoute(fixture("v1_routes"), "BA117"))
+        assertEquals(PublishedRoute(listOf("EGLL", "KJFK"), "2026-10-24"), parsePublishedRoute(fixture("v1_routes"), "BAW117"))
+        assertEquals(PublishedRoute(listOf("EGLL", "KJFK"), "2026-10-24"), parsePublishedRoute(fixture("v1_routes"), "baw0117"))
+        assertNull(parsePublishedRoute(fixture("v1_stats"), "BAW117"))
+        assertNull(parsePublishedRoute("not found", "BAW117"))
+    }
+
+    @Test
+    fun aRouteWithStopsIsReadInTheOrderItIsPublished() {
+        // Dallas to Atlanta and back, as the table on the phone had it. Joined from its two steps it can as well
+        // read Atlanta, Dallas, Atlanta.
+        val reply = fixture("v1_routes_stops")
+        assertEquals(PublishedRoute(listOf("KDFW", "KATL", "KDFW"), "2026-10-24"), parsePublishedRoute(reply, "AAL1008"))
+        assertEquals(PublishedRoute(emptyList(), "2026-10-24"), parsePublishedRoute(reply, "AAL1009"))
+        // A backend from before `standing_routes`: the steps are joined, in the order the reply lists them.
+        val older = org.json.JSONObject(reply).apply { remove("standing_routes") }.toString()
+        assertEquals(listOf("KDFW", "KATL", "KDFW"), parsePublishedRoute(older, "AAL1008")!!.stops)
+        // A stop the backend has no airport for is still a stop.
+        val odd = """{"standing_as_of":"2026-10-24","standing":[],"standing_routes":[{"callsign":"ABC12","stops":[
+            {"icao":"EGLL","iata":"LHR","lat":51.4707,"lon":-0.4599},{"icao":"ZZZZ","iata":null,"lat":null,"lon":null},
+            {"icao":"KJFK","iata":"JFK","lat":40.6394,"lon":-73.7793}]}]}"""
+        assertEquals(listOf("EGLL", "ZZZZ", "KJFK"), parsePublishedRoute(odd, "ABC12")!!.stops)
+    }
+
+    @Test
+    fun theWeatherReplyIsShownAsThePhoneUsedToDecodeIt() {
+        // Heathrow on 27 December 2026, read 10 minutes after it was observed, on a phone whose clock is an hour fast.
+        val received = 1_798_380_000_000L + 3_600_000L
+        val weather = parseWeather(fixture("v1_airport_weather"), received)!!
+        assertEquals("METAR EGLL 271350Z COR AUTO 25013KT 9999 BKN023 11/07 Q1019 NOSIG", weather.raw)
+        assertEquals("Broken clouds", weather.conditions)
+        assertEquals(listOf(11, 7, 76), listOf(weather.temperatureC, weather.dewPointC, weather.humidityPct))
+        assertEquals("250° 13 kt", weather.wind)
+        assertEquals("1019 hPa", weather.pressure)
+        assertEquals(10, weather.ageMin(received))
+        assertEquals("10 min ago", ageText(weather.ageMin(received)))
+        assertNull(parseWeather(fixture("v1_board")))
+        assertNull(parseWeather("""{"error":"no weather report for EGLL"}"""))
+        // Gusts from the east in inches of mercury, a variable wind, calm air, and a report with nothing decoded.
+        fun reply(wind: String, pressure: String) =
+            """{"now_ms":2000,"observed_ms":null,"raw":"KJFK","conditions":null,"temp_c":-2,"dewpoint_c":null,"humidity_pct":null,"wind":$wind,"pressure":$pressure}"""
+        val gusty = parseWeather(reply("""{"dir_deg":50,"variable":false,"speed":12,"gust":25,"unit":"kt"}""", """{"value":29.92,"unit":"inHg"}"""))!!
+        assertEquals(listOf("050° 12 kt, gusts 25", "29.92 inHg", "—"), listOf(gusty.wind, gusty.pressure, gusty.conditions))
+        assertEquals(listOf(-2, null, null), listOf(gusty.temperatureC, gusty.dewPointC, gusty.ageMin()))
+        assertEquals("Variable 3 m/s", parseWeather(reply("""{"dir_deg":null,"variable":true,"speed":3,"gust":null,"unit":"m/s"}""", "null"))!!.wind)
+        assertEquals("Calm", parseWeather(reply("""{"dir_deg":null,"variable":false,"speed":0,"gust":null,"unit":"kt"}""", "null"))!!.wind)
+        val bare = parseWeather(reply("null", "null"))!!
+        assertEquals(listOf("—", null), listOf(bare.wind, bare.pressure))
+        assertEquals("https://sky.example/v1/airports/EGLL/weather", weatherUrl("https://sky.example/", " egll "))
+        assertNull(weatherUrl("https://sky.example", "AR-0767"))
+    }
+
+    @Test
+    fun theHealthReplyIsTheOneAServerAddressIsCheckedAgainst() {
+        assertTrue(isSkytraceHealth(fixture("health")))
+        for (other in listOf("v2_point", "v2_hex", "v1_stats", "v1_aircraft")) assertFalse(other, isSkytraceHealth(fixture(other)))
+    }
+
+    @Test
     fun theUrlsTheAppBuildsAreTheOnesTheBackendRoutes() {
         var dir: File? = File(System.getProperty("user.dir")!!).absoluteFile
         while (dir != null && !File(dir, "contract/urls.json").isFile) dir = dir.parentFile
@@ -259,16 +395,19 @@ class ContractTest {
         val built = listOf(
             planesUrl(base, 51.4, 51.54, -0.55, -0.35),
             hexesUrl(base, listOf("4CA6FB", "40649f")),
-            lookupUrl(base, lookupKind("g-euyk")!!, "g-euyk"),
-            lookupUrl(base, lookupKind("ryr922")!!, "ryr922"),
             searchUrl(base, "fr 922"),
             historyUrl(base, "4CA6FB", 1_800_007_740_000L - HISTORY_SPAN_MS)!!,
-            flightsUrl(base, "4CA6FB")!!,
+            sheetFlightsUrl(base, "4CA6FB")!!,
+            sheetFlightsUrl(base, "4CA6FB", 1_800_000_000_000L)!!,
             flightUrl(base, "4ca6fb-1800000000000")!!,
-            callsignFlightsUrl(base, "ryr 922")!!,
+            sheetCallsignFlightsUrl(base, "ryr 922")!!,
+            sheetCallsignFlightsUrl(base, "ryr 922", 1_800_000_000_000L)!!,
             boardUrl(base, "lebl")!!,
+            weatherUrl(base, "lebl")!!,
+            routesUrl(base, "baw 117")!!,
             emergenciesUrl(base),
             statsUrl(base),
+            healthUrl(base),
         )
         assertEquals((0 until listed.length()).map { "https://backend.test" + listed.getString(it) }, built)
     }

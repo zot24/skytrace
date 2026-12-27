@@ -49,7 +49,8 @@ class CallsignFlightsTest {
         assertEquals(listOf(minePast, other), pastCallsignFlights(listOf(mine, minePast, other), "4ca7b5"))
         assertNull(pastCallsignFlights(listOf(mine), "4ca7b5"))
         assertNull(pastCallsignFlights(emptyList(), "4ca7b5"))
-        assertEquals(FLIGHT_ROWS, pastCallsignFlights(List(9) { leg("4ca9cd", LegStatus.LANDED, first = 1_799_000_000_000L + it) }, "4ca7b5")!!.size)
+        // Every flight loaded is listed: the first page is FLIGHT_ROWS long, and each earlier page adds to it.
+        assertEquals(9, pastCallsignFlights(List(9) { leg("4ca9cd", LegStatus.LANDED, first = 1_799_000_000_000L + it) }, "4ca7b5")!!.size)
     }
 
     @Test

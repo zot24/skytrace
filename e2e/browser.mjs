@@ -421,7 +421,9 @@ try {
   }
 
   await step('every request the page made was answered, and none left the machine', () => {
-    const bad = calls.filter((c) => c.status !== 200 && c.status !== 304);
+    // A replay build asks no weather source, as it asks no feed, so the airport panel's weather is its 503.
+    const unasked = (c) => c.status === 503 && /^\/v1\/airports\/[A-Z]{4}\/weather$/.test(c.path);
+    const bad = calls.filter((c) => c.status !== 200 && c.status !== 304 && !unasked(c));
     assert.deepEqual([...new Set(bad.map((c) => `${c.status} ${c.path}`))], []);
     assert.deepEqual([...new Set(outside)], []);
     assert.deepEqual(pageErrors, []);

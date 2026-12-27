@@ -6,6 +6,7 @@
 pub mod aim;
 pub mod airports;
 pub mod api;
+pub mod archive;
 pub mod feeds;
 #[cfg(test)]
 mod feeds_value;
@@ -16,11 +17,13 @@ pub mod mem;
 pub mod model;
 pub mod motion;
 pub mod routes;
+pub mod score;
 pub mod search;
 pub mod standing;
 pub mod store;
 pub mod track;
 pub mod tracker;
+pub mod weather;
 pub mod web;
 
 #[cfg(target_arch = "wasm32")]

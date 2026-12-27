@@ -32,7 +32,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          # The upgrade test builds the deployed commit from history, which a shallow clone lacks.
+          # The upgrade tests build the first deployed commit and the live one from history, which a shallow clone lacks.
           fetch-depth: 0
 
       - name: Install Rust with the wasm target

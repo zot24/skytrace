@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { fade, keeps, lookupDue, lookupReplaces, noFilters, parseTraffic, positionAt, SLIP_MS, Traffic } from '../src/traffic.ts';
 import { airportBoard } from '../src/board.ts';
-import { airportsFromRows, fallbackPaths, hitsFromLookups, hitsFromSearch, searchable, searchAirports, searchKey } from '../src/search.ts';
+import { airportsFromRows, hitsFromSearch, searchable, searchAirports, searchKey } from '../src/search.ts';
 
 const NOW = 1_798_151_318_000;
 
@@ -195,15 +195,6 @@ test('/v1/search rows become aircraft', () => {
   assert.deepEqual(hitsFromSearch({ error: 'not found' }, NOW), []);
 });
 
-test('fallback lookups for a backend without /v1/search', () => {
-  assert.deepEqual(fallbackPaths('ib'), []);
-  assert.deepEqual(fallbackPaths('vlg1075'), ['/v2/callsign/VLG1075', '/v2/reg/VLG1075']);
-  assert.deepEqual(fallbackPaths('ec-mxv'), ['/v2/callsign/ECMXV', '/v2/reg/EC-MXV']);
-  assert.deepEqual(fallbackPaths('3420CC'), ['/v2/hex/3420cc', '/v2/callsign/3420CC', '/v2/reg/3420CC']);
-  const hits = hitsFromLookups([{ now: NOW, ac: [point.ac[1]] }, { now: NOW, ac: [point.ac[1]] }, { ac: [] }, null], NOW);
-  assert.equal(hits.length, 1);
-  assert.equal(hits[0]!.state, 'live');
-});
 
 test('an open parked aircraft the replies stop listing is looked up, and flies once the lookup hears it', () => {
   const store = new Traffic();

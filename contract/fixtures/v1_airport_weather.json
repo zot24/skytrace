@@ -1,0 +1,29 @@
+{
+  "now_ms": 1798380000000,
+  "airport": {
+    "icao": "EGLL",
+    "iata": "LHR",
+    "lat": 51.4707,
+    "lon": -0.4599
+  },
+  "fetched_ms": 1798380000000,
+  "observed_ms": 1798379400000,
+  "raw": "METAR EGLL 271350Z COR AUTO 25013KT 9999 BKN023 11/07 Q1019 NOSIG",
+  "conditions": "Broken clouds",
+  "temp_c": 11,
+  "dewpoint_c": 7,
+  "humidity_pct": 76,
+  "wind": {
+    "dir_deg": 250,
+    "variable": false,
+    "speed": 13,
+    "gust": null,
+    "unit": "kt"
+  },
+  "pressure": {
+    "value": 1019.0,
+    "unit": "hPa"
+  },
+  "source": "NOAA Aviation Weather Center",
+  "source_url": "https://aviationweather.gov/"
+}
