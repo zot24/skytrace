@@ -180,6 +180,14 @@ test('contract: /v1/routes/{callsign} gives the routes heard and the ones publis
   assert.equal(parseCallsignRoutes({ error: 'not found' }), null);
 });
 
+test('contract: a published route with stops lists its steps in the order flown', () => {
+  // Dallas to Atlanta and back. `standing_routes`, the stops as one list, is for the Android card and is not read here.
+  const found = parseCallsignRoutes(fixture('v1_routes_stops'))!;
+  assert.deepEqual(found.routes, []);
+  assert.deepEqual(found.standing.map((s) => [s.callsign, s.origin.icao, s.destination.icao]), [['AAL1008', 'KDFW', 'KATL'], ['AAL1008', 'KATL', 'KDFW']]);
+  assert.deepEqual(publishedOnly(found).map((s) => s.origin.iata), ['DFW', 'ATL']);
+});
+
 test('contract: /v1/airports/{code}/routes gives where the departures landed', () => {
   const found = parseAirportRoutes(fixture('v1_airport_routes'))!;
   assert.deepEqual([found.airport.iata, found.windowMs, found.count, found.observations], ['LHR', 2_592_000_000, 1, 2]);

@@ -68,9 +68,11 @@ fun routesUrl(base: String, callsign: String): String? {
 data class PublishedRoute(val stops: List<String>, val asOf: String)
 
 /**
- * The `standing` of a `/v1/routes/{callsign}` reply: each step VRS standing data publishes for the callsign, one
- * row for a direct flight and one per leg for a route with stops. Only the rows of [callsign] itself are read: a
- * reply can also list the airlines an IATA flight number may mean. Null when the body is not such a reply.
+ * The published route of a `/v1/routes/{callsign}` reply. `standing_routes` lists the callsign's stops in the
+ * order VRS standing data gives them, every one, so `KDFW-KATL-KDFW` is read as it is written. A backend from
+ * before that key has only `standing`, one row per step between airports it knows, and the steps are joined by
+ * [chainStops]. Only the rows of [callsign] itself are read: a reply can also list the airlines an IATA flight
+ * number may mean. Null when the body is not such a reply.
  */
 fun parsePublishedRoute(text: String, callsign: String): PublishedRoute? {
     val body = try {
@@ -80,6 +82,20 @@ fun parsePublishedRoute(text: String, callsign: String): PublishedRoute? {
     }
     val rows = body.optJSONArray("standing") ?: return null
     val want = routeKey(callsign)
+    val asOf = if (body.isNull("standing_as_of")) "" else body.optString("standing_as_of").trim()
+    body.optJSONArray("standing_routes")?.let { routes ->
+        for (i in 0 until routes.length()) {
+            val route = routes.optJSONObject(i) ?: continue
+            if (routeKey(route.optString("callsign")) != want) continue
+            val listed = route.optJSONArray("stops") ?: continue
+            val stops = (0 until listed.length()).mapNotNull { at ->
+                listed.optJSONObject(at)?.takeUnless { it.isNull("icao") }?.optString("icao")?.trim()?.ifEmpty { null }
+            }
+            // A stop the reply could not name would join two airports the route does not join.
+            return PublishedRoute(if (stops.size == listed.length()) stops else emptyList(), asOf)
+        }
+        return PublishedRoute(emptyList(), asOf)
+    }
     val steps = ArrayList<Pair<String, String>>(rows.length())
     for (i in 0 until rows.length()) {
         val row = rows.optJSONObject(i) ?: continue
@@ -88,7 +104,7 @@ fun parsePublishedRoute(text: String, callsign: String): PublishedRoute? {
         val to = row.optJSONObject("destination")?.optString("icao").orEmpty().trim()
         if (from.isNotEmpty() && to.isNotEmpty()) steps.add(from to to)
     }
-    return PublishedRoute(chainStops(steps), if (body.isNull("standing_as_of")) "" else body.optString("standing_as_of").trim())
+    return PublishedRoute(chainStops(steps), asOf)
 }
 
 /**

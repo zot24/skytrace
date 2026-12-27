@@ -1,0 +1,70 @@
+{
+  "callsign": "AAL1008",
+  "tried": [
+    "AAL1008"
+  ],
+  "now_ms": 1800184800000,
+  "window_ms": 2592000000,
+  "count": 0,
+  "routes": [],
+  "standing_as_of": "2026-10-24",
+  "standing": [
+    {
+      "callsign": "AAL1008",
+      "origin": {
+        "icao": "KDFW",
+        "iata": "DFW",
+        "lat": 32.8968,
+        "lon": -97.038
+      },
+      "destination": {
+        "icao": "KATL",
+        "iata": "ATL",
+        "lat": 33.6367,
+        "lon": -84.4281
+      },
+      "distance_km": 1174.5
+    },
+    {
+      "callsign": "AAL1008",
+      "origin": {
+        "icao": "KATL",
+        "iata": "ATL",
+        "lat": 33.6367,
+        "lon": -84.4281
+      },
+      "destination": {
+        "icao": "KDFW",
+        "iata": "DFW",
+        "lat": 32.8968,
+        "lon": -97.038
+      },
+      "distance_km": 1174.5
+    }
+  ],
+  "standing_routes": [
+    {
+      "callsign": "AAL1008",
+      "stops": [
+        {
+          "icao": "KDFW",
+          "iata": "DFW",
+          "lat": 32.8968,
+          "lon": -97.038
+        },
+        {
+          "icao": "KATL",
+          "iata": "ATL",
+          "lat": 33.6367,
+          "lon": -84.4281
+        },
+        {
+          "icao": "KDFW",
+          "iata": "DFW",
+          "lat": 32.8968,
+          "lon": -97.038
+        }
+      ]
+    }
+  ]
+}

@@ -2,7 +2,7 @@
 
 `fixtures/` holds one real reply of every backend route the Android app and the web app call. The backend's `contract` test in `backend/src/api.rs` builds each reply and fails when it differs from the file. `ContractTest.kt` and `test/contract.test.ts` run the apps' own parsers on the same files.
 
-`v1_flights_predicted`, `v1_aircraft_predicted`, `v1_board_inbound`, `v1_routes` and `v1_airport_routes` are the replies with a predicted destination and the two route lists, described in `backend/README.md` under "Predicted destinations". The web app asks for the two route lists, so they are in its part of `urls.json`. The Android app asks for `/v1/routes/{callsign}` and reads its `standing`, the published route.
+`v1_flights_predicted`, `v1_aircraft_predicted`, `v1_board_inbound`, `v1_routes` and `v1_airport_routes` are the replies with a predicted destination and the two route lists, described in `backend/README.md` under "Predicted destinations". The web app asks for the two route lists, so they are in its part of `urls.json`. The Android app asks for `/v1/routes/{callsign}` and reads the published route from its `standing_routes`, the stops in order, or from `standing` when an older backend has no such key. `v1_routes_stops` is the reply for AAL1008, which VRS lists as Dallas, Atlanta, Dallas: three stops whose steps, sorted by airport, read the wrong way round.
 
 `health` is the reply of `/health`. The Android app asks it of an address typed in About and saves the address only when the reply is this one, so no server but a Skytrace backend is ever taken, and never an ADS-B feed.
 

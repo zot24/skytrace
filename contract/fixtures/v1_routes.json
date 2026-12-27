@@ -54,5 +54,24 @@
       },
       "distance_km": 5539.8
     }
+  ],
+  "standing_routes": [
+    {
+      "callsign": "BAW117",
+      "stops": [
+        {
+          "icao": "EGLL",
+          "iata": "LHR",
+          "lat": 51.4707,
+          "lon": -0.4599
+        },
+        {
+          "icao": "KJFK",
+          "iata": "JFK",
+          "lat": 40.6394,
+          "lon": -73.7793
+        }
+      ]
+    }
   ]
 }

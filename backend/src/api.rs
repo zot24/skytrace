@@ -1689,13 +1689,20 @@ fn km_between(a: AirportId, b: AirportId) -> f64 {
 }
 
 /// `/v1/routes/{callsign}`: the routes this backend saw the callsign fly in the last 30 days,
-/// newest first, each with the legs counted since it was first learned, and what VRS standing data publishes for it. `callsigns` are the one asked
-/// for and those its flight number stands for. A route is what was flown, not a schedule.
+/// newest first, each with the legs counted since it was first learned, and what VRS standing
+/// data publishes for it. `callsigns` are the one asked for and those its flight number
+/// stands for. A route is what was flown, not a schedule.
+///
+/// The published route is given twice. `standing` has one row per step between two airports
+/// of the table, in the route's order. `standing_routes` has one row per callsign with every
+/// stop in order, the ones the table lacks by their ident alone: a client that draws the
+/// route as `A → B → A` reads it from there and joins nothing.
 pub fn callsign_routes(t: &Tracker, callsigns: &[String], now_ms: i64) -> Value {
     let learned = &t.flights.routes;
     let mut seen: Vec<Callsign> = Vec::new();
     let mut rows: Vec<Value> = Vec::new();
     let mut published: Vec<Value> = Vec::new();
+    let mut whole: Vec<Value> = Vec::new();
     for callsign in callsigns.iter().filter_map(|c| Callsign::parse(c)) {
         if seen.contains(&callsign) {
             continue;
@@ -1731,6 +1738,17 @@ pub fn callsign_routes(t: &Tracker, callsigns: &[String], now_ms: i64) -> Value 
                 "distance_km": km_between(from, to),
             }));
         }
+        let stops = standing::stops(&text);
+        if !stops.is_empty() {
+            let stops: Vec<Value> = stops
+                .iter()
+                .map(|s| match s.airport {
+                    Some(id) => airport_json(id),
+                    None => json!({ "icao": s.ident, "iata": null, "lat": null, "lon": null }),
+                })
+                .collect();
+            whole.push(json!({ "callsign": text, "stops": stops }));
+        }
     }
     json!({
         "callsign": callsigns.first(),
@@ -1741,6 +1759,7 @@ pub fn callsign_routes(t: &Tracker, callsigns: &[String], now_ms: i64) -> Value 
         "routes": rows,
         "standing_as_of": standing::as_of(),
         "standing": published,
+        "standing_routes": whole,
     })
 }
 
@@ -3666,7 +3685,20 @@ mod tests {
         let tried = ["BA117".to_string(), "BAW117".to_string(), "SHT117".to_string()];
         let body = callsign_routes(&sim.t, &tried, now);
         let keys: Vec<&str> = body.as_object().unwrap().keys().map(String::as_str).collect();
-        assert_eq!(keys, ["callsign", "tried", "now_ms", "window_ms", "count", "routes", "standing_as_of", "standing"]);
+        assert_eq!(
+            keys,
+            [
+                "callsign",
+                "tried",
+                "now_ms",
+                "window_ms",
+                "count",
+                "routes",
+                "standing_as_of",
+                "standing",
+                "standing_routes"
+            ]
+        );
         assert_eq!(
             (&body["callsign"], &body["count"], &body["window_ms"]),
             (&json!("BA117"), &json!(1), &json!(30 * DAY_MS))
@@ -3695,9 +3727,27 @@ mod tests {
             body["standing"],
             json!([{ "callsign": "BAW117", "origin": egll, "destination": kjfk, "distance_km": 5_539.8 }])
         );
+        assert_eq!(body["standing_routes"], json!([{ "callsign": "BAW117", "stops": [egll, kjfk] }]));
         assert_eq!(body["standing_as_of"].as_str().map(str::len), Some(10));
         let none = callsign_routes(&sim.t, &["GABCD".to_string()], now);
         assert_eq!((&none["count"], &none["routes"], &none["standing"]), (&json!(0), &json!([]), &json!([])));
+        assert_eq!(none["standing_routes"], json!([]));
+
+        // Out and back, Dallas to Atlanta to Dallas: three stops in the order flown, and the
+        // two steps in that order too. Sorted by airport they read Atlanta, Dallas, Atlanta.
+        let there = callsign_routes(&sim.t, &["AAL1008".to_string()], now);
+        let icaos = |v: &Value, key: &str| -> Vec<String> {
+            v.as_array().unwrap().iter().map(|a| a[key]["icao"].as_str().unwrap_or_default().to_string()).collect()
+        };
+        let stops: Vec<&str> = there["standing_routes"][0]["stops"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a["icao"].as_str().unwrap())
+            .collect();
+        assert_eq!(stops, ["KDFW", "KATL", "KDFW"]);
+        assert_eq!(icaos(&there["standing"], "origin"), ["KDFW", "KATL"]);
+        assert_eq!(icaos(&there["standing"], "destination"), ["KATL", "KDFW"]);
 
         let map = airport_routes(&sim.t, airports::find("LHR").unwrap(), 200, now);
         let keys: Vec<&str> = map.as_object().unwrap().keys().map(String::as_str).collect();
@@ -4048,6 +4098,7 @@ mod contract {
         fixture("v1_board_inbound", &board(&ahead.t, airports::find("KJFK").unwrap(), None, 20, at));
         let tried = ["BA117".to_string(), "BAW117".to_string(), "SHT117".to_string()];
         fixture("v1_routes", &callsign_routes(&ahead.t, &tried, at));
+        fixture("v1_routes_stops", &callsign_routes(&ahead.t, &["AAL1008".to_string()], at));
         fixture("v1_airport_routes", &airport_routes(&ahead.t, airports::find("EGLL").unwrap(), 200, at));
         // BAW176A as it was heard on 26 December 2026, then silent for 1 h 12 min: where it is
         // estimated to be, 250 nm around that place and in the whole world.

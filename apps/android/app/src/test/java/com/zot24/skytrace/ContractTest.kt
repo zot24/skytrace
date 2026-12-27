@@ -261,6 +261,23 @@ class ContractTest {
     }
 
     @Test
+    fun aRouteWithStopsIsReadInTheOrderItIsPublished() {
+        // Dallas to Atlanta and back, as the table on the phone had it. Joined from its two steps it can as well
+        // read Atlanta, Dallas, Atlanta.
+        val reply = fixture("v1_routes_stops")
+        assertEquals(PublishedRoute(listOf("KDFW", "KATL", "KDFW"), "2026-10-24"), parsePublishedRoute(reply, "AAL1008"))
+        assertEquals(PublishedRoute(emptyList(), "2026-10-24"), parsePublishedRoute(reply, "AAL1009"))
+        // A backend from before `standing_routes`: the steps are joined, in the order the reply lists them.
+        val older = org.json.JSONObject(reply).apply { remove("standing_routes") }.toString()
+        assertEquals(listOf("KDFW", "KATL", "KDFW"), parsePublishedRoute(older, "AAL1008")!!.stops)
+        // A stop the backend has no airport for is still a stop.
+        val odd = """{"standing_as_of":"2026-10-24","standing":[],"standing_routes":[{"callsign":"ABC12","stops":[
+            {"icao":"EGLL","iata":"LHR","lat":51.4707,"lon":-0.4599},{"icao":"ZZZZ","iata":null,"lat":null,"lon":null},
+            {"icao":"KJFK","iata":"JFK","lat":40.6394,"lon":-73.7793}]}]}"""
+        assertEquals(listOf("EGLL", "ZZZZ", "KJFK"), parsePublishedRoute(odd, "ABC12")!!.stops)
+    }
+
+    @Test
     fun theHealthReplyIsTheOneAServerAddressIsCheckedAgainst() {
         assertTrue(isSkytraceHealth(fixture("health")))
         for (other in listOf("v2_point", "v2_hex", "v1_stats", "v1_aircraft")) assertFalse(other, isSkytraceHealth(fixture(other)))
