@@ -37,7 +37,7 @@ A view that fits in a 250 nm circle asks `/v2/point/{lat}/{lon}/{nm}` every 5 s,
 
 Search uses `/v1/search` and nothing else. A backend from before that route answers 404, and the box then finds airports only.
 
-The page asks no ADS-B feed for anything. Besides the backend it contacts `tiles.openfreemap.org` for the dark and light maps and the label fonts, `tiles.maps.eox.at` for satellite imagery, and its own origin for the page and the airport list. The METAR line on an airport is a link to `aviationweather.gov` that opens in a new tab, and the credits link to the feeds' sites. A feed's host is never taken as the backend, from `?api=`, from `VITE_SKYTRACE_API` or under `npm run dev`.
+The page asks no ADS-B feed for anything. Besides the backend it contacts `tiles.openfreemap.org` for the dark and light maps and the label fonts, `tiles.maps.eox.at` for satellite imagery, and its own origin for the page and the airport list. An airport's weather is read from the backend's `/v1/airports/{code}/weather`, which fetches and keeps the METAR, so the page asks `aviationweather.gov` for nothing. The credit under the report links there and opens in a new tab, as the credits link to the feeds' sites. A feed's host is never taken as the backend, from `?api=`, from `VITE_SKYTRACE_API` or under `npm run dev`.
 
 The flight routes are read only for what is open:
 
@@ -92,9 +92,9 @@ https://example.org/#3.50/47.0000/8.0000/alerts
 
 The app keeps the address current as the map moves and as things open and close, with `history.replaceState`, so it adds no history entries. "Copy link" on a panel copies it. `src/link.ts` parses and writes the fragment, and `test/basics.test.ts` holds the cases above.
 
-### Weather is left out
+### Weather comes through the backend
 
-The airport panel links to the METAR page on aviationweather.gov but does not show the report. Its data API sends no `Access-Control-Allow-Origin` header (checked on 24 December 2026), so a browser on another site cannot read it, and this app has no server to fetch it through.
+The airport panel shows the airport's latest METAR: temperature, weather or sky, wind, pressure, dew point and humidity, then the report whole and a credit to the NOAA Aviation Weather Center. The data API of aviationweather.gov sends no `Access-Control-Allow-Origin` header (checked on 24 December 2026), so a browser on another site cannot read it. The backend fetches it instead, decodes it and keeps it for every client: see "Airport weather" in `backend/README.md`. A report is asked for when an airport is opened and again after ten minutes. An airport whose station files none, and a backend from before the route, show no weather block.
 
 ### Checks
 

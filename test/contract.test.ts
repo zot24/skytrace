@@ -15,6 +15,7 @@ import { airportRouteMap, callsignRouteMap, expectFacts, progress, publishedOnly
 import { estimateLine, trailLines } from '../src/trail.ts';
 import { replayAt } from '../src/replay.ts';
 import { formatLink, parseLink, type Link } from '../src/link.ts';
+import { dewpointText, parseWeather, pressureText, reportAge, weatherPath, windText } from '../src/weather.ts';
 
 // Replies the backend itself wrote: its `contract` test fails when one changes, until the files in
 // contract/fixtures are written again. A field the backend renames then fails here.
@@ -188,6 +189,28 @@ test('contract: a published route with stops lists its steps in the order flown'
   assert.deepEqual(publishedOnly(found).map((s) => s.origin.iata), ['DFW', 'ATL']);
 });
 
+test('contract: /v1/airports/{code}/weather gives the report decoded, whole, and whose it is', () => {
+  // Heathrow on 27 December 2026, read 10 minutes after it was observed, on a device whose clock is an hour fast.
+  const received = 1_798_380_000_000 + 3_600_000;
+  const w = parseWeather(fixture('v1_airport_weather'), received)!;
+  assert.equal(w.raw, 'METAR EGLL 271350Z COR AUTO 25013KT 9999 BKN023 11/07 Q1019 NOSIG');
+  assert.deepEqual([w.conditions, w.tempC, w.dewpointC, w.humidityPct], ['Broken clouds', 11, 7, 76]);
+  assert.deepEqual([windText(w.wind), pressureText(w.pressure), dewpointText(w), reportAge(w, received)], ['250° 13 kt', '1019 hPa', '7°C · 76% humidity', '10 min ago']);
+  assert.deepEqual([w.source, w.sourceUrl], ['NOAA Aviation Weather Center', 'https://aviationweather.gov/']);
+  assert.equal(parseWeather(fixture('v1_board')), null, 'a board is not a weather report');
+  assert.equal(parseWeather({ error: 'no weather report for EGLL' }), null);
+  // Gusts in inches of mercury, a variable wind, calm air, a report with nothing decoded, and a link that is not one.
+  const bare = { now_ms: 2000, observed_ms: null, raw: 'KJFK', conditions: null, temp_c: null, dewpoint_c: null, humidity_pct: null, wind: null, pressure: null, source_url: 'javascript:alert(1)' };
+  const odd = parseWeather(bare)!;
+  assert.deepEqual([windText(odd.wind), pressureText(odd.pressure), dewpointText(odd), reportAge(odd), odd.sourceUrl], ['—', '', '', '', 'https://aviationweather.gov/']);
+  const blows = (wind: object) => windText(parseWeather({ ...bare, wind })!.wind);
+  assert.equal(blows({ dir_deg: 50, variable: false, speed: 12, gust: 25, unit: 'kt' }), '050° 12 kt, gusts 25');
+  assert.equal(blows({ dir_deg: null, variable: true, speed: 3, gust: null, unit: 'm/s' }), 'Variable 3 m/s');
+  assert.equal(blows({ dir_deg: null, variable: false, speed: 0, gust: null, unit: 'kt' }), 'Calm');
+  assert.equal(pressureText(parseWeather({ ...bare, pressure: { value: 29.92, unit: 'inHg' } })!.pressure), '29.92 inHg');
+  assert.equal(reportAge(parseWeather({ ...bare, now_ms: 9_000_000, observed_ms: 0 }, 9_000_000)!, 9_000_000), '2 h ago');
+});
+
 test('contract: /v1/airports/{code}/routes gives where the departures landed', () => {
   const found = parseAirportRoutes(fixture('v1_airport_routes'))!;
   assert.deepEqual([found.airport.iata, found.windowMs, found.count, found.observations], ['LHR', 2_592_000_000, 1, 2]);
@@ -315,6 +338,7 @@ test('contract: the paths the app builds are the ones the backend routes', () =>
     boardPath('lebl'),
     callsignRoutesPath('ba 117'),
     airportRoutesPath('lebl'),
+    weatherPath('lebl'),
     EMERGENCIES_PATH,
     STATS_PATH,
   ];
