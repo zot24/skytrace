@@ -4110,7 +4110,7 @@ mod contract {
     use crate::flight::tests::{BARCELONA, ICAO, T0, fix};
     use serde_json::json;
 
-    fn fixture(name: &str, body: &Value) {
+    pub(super) fn fixture(name: &str, body: &Value) {
         let path = format!("{}/../contract/fixtures/{name}.json", env!("CARGO_MANIFEST_DIR"));
         if std::env::var_os("SKYTRACE_WRITE_FIXTURES").is_some() {
             std::fs::write(&path, serde_json::to_string_pretty(body).unwrap() + "\n").unwrap();
@@ -4261,5 +4261,206 @@ mod contract {
         let (path, query) = split("/v1/search?q=fr+922&limit=8");
         let expected = Route::Search { query: Query::parse("fr 922").unwrap(), limit: 8, vehicles: false };
         assert_eq!(route("GET", path, &query, now), Ok(expected));
+    }
+}
+
+/// The archive routes, on the two days of one aircraft in `tests/fixtures/archive`.
+#[cfg(test)]
+mod archived {
+    use super::contract::fixture;
+    use super::*;
+    use crate::archive::tests::{CROSSING_MS, DAY_26, two_days};
+    use crate::archive::{Leg, encode, to_hex};
+
+    const VJT: Icao = Icao(0x4d20f6);
+    const NOW: i64 = DAY_26 + 3 * DAY_MS;
+
+    /// The aircraft's two legs as the archive tables hand them back: newest first.
+    fn stored() -> (Vec<FlightRow>, Leg) {
+        let (first, second) = two_days();
+        (vec![second[0].row.clone(), first[0].row.clone()], second[0].clone())
+    }
+
+    /// A leg this backend heard itself, from `from_ms` for an hour.
+    fn heard(icao: Icao, from_ms: i64) -> FlightRow {
+        let (crossing, _) = stored();
+        FlightRow {
+            icao: i64::from(icao.0),
+            started_ms: from_ms,
+            takeoff_ms: None,
+            landed_ms: None,
+            last_ms: from_ms + 3_600_000,
+            ..crossing[0].clone()
+        }
+    }
+
+    fn ids(body: &Value) -> Vec<(&str, Option<&str>)> {
+        let legs = body["flights"].as_array().unwrap();
+        legs.iter().map(|l| (l["id"].as_str().unwrap(), l["source"].as_str())).collect()
+    }
+
+    #[test]
+    fn the_routes_take_the_archive_flag() {
+        let query =
+            |pairs: &[(&str, &str)]| pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<Vec<_>>();
+        let get = |path: &str, pairs: &[(&str, &str)]| route("GET", path, &query(pairs), NOW);
+        assert_eq!(
+            get("/v1/aircraft/4d20f6/flights", &[("archive", "1")]),
+            Ok(Route::AircraftFlights { icao: VJT, limit: 20, archive: true })
+        );
+        assert_eq!(
+            get("/v1/aircraft/4d20f6/flights", &[("archive", "0"), ("limit", "3")]),
+            Ok(Route::AircraftFlights { icao: VJT, limit: 3, archive: false })
+        );
+        assert_eq!(
+            get("/v1/callsign/vjt861/flights", &[("archive", "1")]),
+            Ok(Route::CallsignFlights { callsigns: vec!["VJT861".into()], limit: 20, archive: true })
+        );
+        assert_eq!(get("/v1/archive", &[]), Ok(Route::Archive));
+        let refused = get("/v1/aircraft/4d20f6/flights", &[("archive", "yes")]).unwrap_err();
+        assert_eq!((refused.status, refused.message.as_str()), (400, "archive must be 0 or 1"));
+        // The import is not a route of the API: the shell answers it before this, by its key.
+        assert_eq!(route("POST", "/v1/archive", &[], NOW).unwrap_err().status, 405);
+    }
+
+    #[test]
+    fn archive_legs_are_listed_with_their_source_and_the_notice() {
+        let t = Tracker::new();
+        let (rows, _) = stored();
+        let body = aircraft_flights_with_archive(&t, VJT, Vec::new(), rows.clone(), 20, NOW);
+        let crossing = format!("4d20f6-{CROSSING_MS}");
+        assert_eq!(body["count"], 2);
+        assert_eq!(ids(&body)[0], (crossing.as_str(), Some("adsb.lol archive")));
+        assert!(ids(&body).iter().all(|(_, source)| *source == Some("adsb.lol archive")));
+        let leg = &body["flights"][0];
+        assert_eq!(
+            (&leg["status"], &leg["origin"]["icao"], &leg["destination"]["iata"]),
+            (&json!("landed"), &json!("KVNY"), &json!("APA"))
+        );
+        assert_eq!(
+            (&leg["takeoff_observed"], &leg["landing_observed"], &leg["predicted"]),
+            (&json!(true), &json!(true), &Value::Null)
+        );
+        assert_eq!((&leg["callsign"], &leg["reg"], &leg["type"]), (&json!("VJT861"), &json!("9H-VJN"), &json!("GLEX")));
+        let notice = &body["archive"];
+        assert_eq!(
+            (&notice["count"], &notice["source"], &notice["licence"]),
+            (&json!(2), &json!("adsb.lol archive"), &json!("ODbL-1.0"))
+        );
+        assert_eq!(notice["licence_url"], "https://opendatacommons.org/licenses/odbl/1-0/");
+        assert!(notice["notice"].as_str().unwrap().contains("Open Database License"));
+        // Without the flag nothing of the archive is in the reply, as before it existed.
+        let plain = aircraft_flights(&t, VJT, Vec::new(), NOW);
+        assert_eq!((&plain["count"], plain.get("archive")), (&json!(0), None));
+        // By flight number, the same legs.
+        let by_callsign = callsign_flights_with_archive(&t, &["VJT861".into()], Vec::new(), rows, 1, NOW);
+        assert_eq!(
+            (ids(&by_callsign), &by_callsign["archive"]["count"]),
+            (vec![(crossing.as_str(), Some("adsb.lol archive"))], &json!(1))
+        );
+    }
+
+    #[test]
+    fn a_leg_this_backend_heard_wins_over_the_same_flight_in_the_archive() {
+        let t = Tracker::new();
+        let (rows, _) = stored();
+        // Heard by this backend during the flight across midnight, and a day later.
+        let (same, later) = (heard(VJT, CROSSING_MS + 600_000), heard(VJT, CROSSING_MS + DAY_MS));
+        let body = aircraft_flights_with_archive(&t, VJT, vec![later.clone(), same.clone()], rows.clone(), 20, NOW);
+        let listed = ids(&body);
+        let (later_id, same_id) = (format!("4d20f6-{}", later.started_ms), format!("4d20f6-{}", same.started_ms));
+        // Newest first: the two heard, then the archive's leg of the morning before.
+        assert_eq!(listed.len(), 3, "{listed:?}");
+        assert_eq!((listed[0], listed[1]), ((later_id.as_str(), None), (same_id.as_str(), None)));
+        assert_eq!(listed[2].1, Some("adsb.lol archive"));
+        assert_eq!(body["archive"]["count"], 1);
+        // Another aircraft's leg at the same time hides nothing.
+        let other = callsign_flights_with_archive(
+            &t,
+            &["VJT861".into()],
+            vec![heard(Icao(0x4ca6fb), CROSSING_MS)],
+            rows.clone(),
+            20,
+            NOW,
+        );
+        assert_eq!((&other["count"], &other["archive"]["count"]), (&json!(3), &json!(2)));
+        // The limit cuts the merged list, and the notice counts what is left in it.
+        let cut = aircraft_flights_with_archive(&t, VJT, vec![later, same], rows, 2, NOW);
+        assert_eq!((&cut["count"], &cut["archive"]["count"]), (&json!(2), &json!(0)));
+    }
+
+    #[test]
+    fn an_archive_leg_is_served_with_its_track_through_midnight() {
+        let (rows, leg) = stored();
+        let track = to_hex(&encode(&leg.points));
+        let body = archive_flight(rows[0].clone(), Some(&track), NOW).unwrap();
+        assert_eq!(
+            (&body["flight"]["id"], &body["flight"]["source"]),
+            (&json!(format!("4d20f6-{CROSSING_MS}")), &json!("adsb.lol archive"))
+        );
+        let points = body["points"].as_array().unwrap();
+        assert_eq!(points.len(), leg.points.len());
+        assert_eq!(points[0], json!([CROSSING_MS, 34.21451, -118.49085, 0, 99.0, 174.4]));
+        let times: Vec<i64> = points.iter().map(|p| p[0].as_i64().unwrap()).collect();
+        assert!(times.windows(2).all(|w| w[0] < w[1] && w[1] - w[0] <= flight::GAP_MS));
+        assert!(times[0] < DAY_26 && *times.last().unwrap() > DAY_26);
+        assert_eq!((&body["bridged"], &body["archive"]["licence"]), (&json!([]), &json!("ODbL-1.0")));
+        assert_eq!(body["archive"].get("count"), None);
+        // A leg whose track was not stored, or does not unpack, is still a leg.
+        for track in [None, Some("zz"), Some("09")] {
+            assert_eq!(archive_flight(rows[0].clone(), track, NOW).unwrap()["points"], json!([]));
+        }
+        // The importer hands on no leg in the air, and none is served as one.
+        assert_eq!(archive_flight(FlightRow { status: 0, ..rows[0].clone() }, Some(&track), NOW), None);
+    }
+
+    #[test]
+    fn the_days_imported_are_listed_with_the_notice() {
+        let day = |day: i64, flights: i64| ArchiveDayRow {
+            day,
+            release: format!("v{}-planes-readsb-prod-0", archive::day_name(day).replace('-', ".")),
+            aircraft: 49_877,
+            flights,
+            points: 5_943_552,
+            track_bytes: 65_912_021,
+            imported_ms: NOW - 60_000,
+        };
+        let body = archive_days(&[day(20_812, 98_000), day(20_813, 142_080)], NOW);
+        assert_eq!(
+            (&body["from"], &body["to"], &body["count"], &body["flights"]),
+            (&json!("2026-12-25"), &json!("2026-12-26"), &json!(2), &json!(240_080))
+        );
+        assert_eq!(body["days"][1]["release"], "v2026.12.26-planes-readsb-prod-0");
+        assert_eq!(body["archive"]["source"], "adsb.lol archive");
+        let none = archive_days(&[], NOW);
+        assert_eq!(
+            (&none["from"], &none["to"], &none["count"], &none["days"]),
+            (&Value::Null, &Value::Null, &json!(0), &json!([]))
+        );
+        assert!(none["archive"]["notice"].is_string());
+    }
+
+    #[test]
+    fn archive_replies_are_the_stored_contract_fixtures() {
+        let t = Tracker::new();
+        let (rows, leg) = stored();
+        fixture("v1_flights_archive", &aircraft_flights_with_archive(&t, VJT, Vec::new(), rows.clone(), 20, NOW));
+        let tried = ["VJT861".to_string()];
+        fixture(
+            "v1_callsign_flights_archive",
+            &callsign_flights_with_archive(&t, &tried, Vec::new(), rows.clone(), 20, NOW),
+        );
+        let track = to_hex(&encode(&leg.points));
+        fixture("v1_flight_archive", &archive_flight(rows[0].clone(), Some(&track), NOW).unwrap());
+        let day = ArchiveDayRow {
+            day: 20_813,
+            release: "v2026.12.26-planes-readsb-prod-0".into(),
+            aircraft: 1,
+            flights: 1,
+            points: leg.points.len() as i64,
+            track_bytes: encode(&leg.points).len() as i64,
+            imported_ms: NOW - 60_000,
+        };
+        fixture("v1_archive", &archive_days(&[day], NOW));
     }
 }

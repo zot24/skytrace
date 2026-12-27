@@ -147,13 +147,20 @@ impl Out {
 /// The trace files of a tar, in its order, as `(name, bytes as stored)`.
 fn each_in_tar(mut tar: impl Read, mut each: impl FnMut(&str, Vec<u8>) -> io::Result<()>) -> io::Result<()> {
     let mut header = [0u8; 512];
+    // A tar ends with blocks of zeros. One that stops without them was cut off, as when a
+    // download fails half way, and the day would be listed with part of its flights.
+    let mut ended = false;
     loop {
         match tar.read_exact(&mut header) {
             Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof && ended => return Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
+                return Err(io::Error::other("the tar stops before its end: was the download cut off?"));
+            }
             Err(e) => return Err(e),
         }
         if header.iter().all(|b| *b == 0) {
+            ended = true;
             continue;
         }
         let text = |from: usize, len: usize| {
@@ -169,7 +176,7 @@ fn each_in_tar(mut tar: impl Read, mut each: impl FnMut(&str, Vec<u8>) -> io::Re
         let file = name.rsplit('/').next().unwrap_or("");
         if matches!(kind, b'0' | 0) && file.starts_with("trace_full_") && size <= 256 << 20 {
             let mut body = vec![0u8; size as usize];
-            tar.read_exact(&mut body)?;
+            tar.read_exact(&mut body).map_err(|e| io::Error::other(format!("{name} is cut off: {e}")))?;
             io::copy(&mut tar.by_ref().take(padded - size), &mut io::sink())?;
             each(&name, body)?;
         } else {

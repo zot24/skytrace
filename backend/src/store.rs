@@ -61,7 +61,10 @@ pub const SCHEMA: [&str; 7] = [
 ///
 /// A leg is a row of `archive_flights`, with the columns of `flights`, and its track a row of
 /// `archive_tracks`, packed by `archive::encode`, so that a list of legs does not read
-/// tracks. `archive_days` has a row for each day whose import was finished.
+/// tracks. `archive_tracks` is an ordinary rowid table, unlike the others: a table WITHOUT
+/// ROWID moves a blob of a few hundred bytes to overflow pages and wastes most of each, which
+/// on a sample of a real day cost 900 bytes a leg where this costs 672. `archive_days` has a
+/// row for each day whose import was finished.
 pub const ARCHIVE_SCHEMA: [&str; 4] = [
     "CREATE TABLE IF NOT EXISTS archive_flights (
         icao INTEGER NOT NULL, started_ms INTEGER NOT NULL, callsign TEXT, reg TEXT, type_code TEXT,
@@ -73,7 +76,7 @@ pub const ARCHIVE_SCHEMA: [&str; 4] = [
         WHERE callsign IS NOT NULL",
     "CREATE TABLE IF NOT EXISTS archive_tracks (
         icao INTEGER NOT NULL, started_ms INTEGER NOT NULL, points BLOB NOT NULL,
-        PRIMARY KEY (icao, started_ms)) WITHOUT ROWID",
+        PRIMARY KEY (icao, started_ms))",
     "CREATE TABLE IF NOT EXISTS archive_days (
         day INTEGER NOT NULL PRIMARY KEY, release TEXT NOT NULL, aircraft INTEGER NOT NULL,
         flights INTEGER NOT NULL, points INTEGER NOT NULL, track_bytes INTEGER NOT NULL,
@@ -932,6 +935,68 @@ mod tests {
         // Each page starts where the last ended, by the key, and sorts nothing.
         let plan = testing::plan(&db, RESTORE_ROUTES_PAGE, &[&"RYR903", &"EGLL", &"KJFK", &1_000, &5]);
         assert!(plan.contains("SEARCH routes USING PRIMARY KEY") && !plan.contains("B-TREE"), "{plan}");
+    }
+
+    /// The archive tables on a real SQLite, with the two days of `tests/fixtures/archive`.
+    #[test]
+    fn archive_legs_are_stored_apart_and_found_by_aircraft_and_callsign() {
+        use crate::archive::tests::{CROSSING_MS, two_days};
+        use crate::archive::{Stored, decode, encode, from_hex};
+        let db = testing::open();
+        let (first, second) = two_days();
+        let stored = |legs: &[crate::archive::Leg]| -> Vec<Stored> {
+            legs.iter().map(|l| Stored { row: l.row.clone(), track: encode(&l.points) }).collect()
+        };
+        testing::archive_store(
+            &db,
+            &stored(&first),
+            Some((20_812, "v2026.12.25-planes-readsb-prod-0", [1, 1, 34, 399])),
+        );
+        // Before the next day comes, the flight in the air at midnight is in no table.
+        let of_aircraft = |db: &Connection| testing::flights(db, ARCHIVE_FLIGHTS_OF_AIRCRAFT, &[&0x4d20f6, &20]);
+        assert_eq!(of_aircraft(&db), vec![first[0].row.clone()]);
+        testing::archive_store(
+            &db,
+            &stored(&second),
+            Some((20_813, "v2026.12.26-planes-readsb-prod-0", [1, 1, 59, 669])),
+        );
+        // Twice is once: a leg that is imported again replaces itself.
+        testing::archive_store(&db, &stored(&second), None);
+        assert_eq!(of_aircraft(&db), vec![second[0].row.clone(), first[0].row.clone()]);
+        assert_eq!(
+            testing::flights(&db, ARCHIVE_FLIGHT_BY_KEY, &[&0x4d20f6, &CROSSING_MS]),
+            vec![second[0].row.clone()]
+        );
+        let by_callsign = archive_flights_of_callsigns(2);
+        assert_eq!(testing::flights(&db, &by_callsign, &[&"VJT861", &"VJT0861", &1]), vec![second[0].row.clone()]);
+        let plan = testing::plan(&db, &by_callsign, &[&"VJT861", &"VJT0861", &1]);
+        assert!(plan.contains("USING INDEX archive_flights_callsign"), "{plan}");
+        let plan = testing::plan(&db, ARCHIVE_FLIGHTS_OF_AIRCRAFT, &[&1, &1]);
+        assert!(plan.contains("SEARCH archive_flights USING PRIMARY KEY (icao=?)"), "{plan}");
+        // The track comes back as hex digits and unpacks to the points that went in.
+        let hex = testing::archive_track(&db, 0x4d20f6, CROSSING_MS).expect("a track");
+        assert_eq!(from_hex(&hex).and_then(|b| decode(&b)).map(|p| p.len()), Some(second[0].points.len()));
+        assert_eq!(testing::archive_track(&db, 0x4d20f6, CROSSING_MS + 1), None);
+        let days: Vec<(i64, String, i64)> = db
+            .prepare(ARCHIVE_DAYS)
+            .unwrap()
+            .query_map([], |r| Ok((r.get("day")?, r.get("release")?, r.get("flights")?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(
+            days,
+            [
+                (20_812, "v2026.12.25-planes-readsb-prod-0".to_string(), 1),
+                (20_813, "v2026.12.26-planes-readsb-prod-0".to_string(), 1)
+            ]
+        );
+        // What this backend heard is in other tables, and its purges never reach the archive.
+        assert!(testing::flights(&db, FLIGHTS_OF_AIRCRAFT, &[&0x4d20f6, &20]).is_empty());
+        for purge in [PURGE_FLIGHTS, PURGE_SEGMENTS, PURGE_STAYS] {
+            assert_eq!(db.execute(purge, [i64::MAX]).unwrap(), 0, "{purge}");
+        }
+        assert_eq!(of_aircraft(&db).len(), 2);
     }
 
     #[test]
