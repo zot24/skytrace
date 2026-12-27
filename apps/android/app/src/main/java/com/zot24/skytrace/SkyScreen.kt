@@ -386,7 +386,7 @@ fun SkyScreen(
                 detail != null -> FlightSheet(vm, detail, favAircraft.contains(detail.hex), sheet)
             }
             Spacer(Modifier.height(8.dp))
-            Credits(mapStyle, feedCredit(vm.source), feedLicences(vm.source), feedLinks(vm.source), radarOn, sheet) { about = true }
+            Credits(mapStyle, feedCredit(vm.source), FEED_LICENCES, FEED_LINKS, radarOn, sheet) { about = true }
         }
 
         // Bottom right, where a thumb reaches, just above whatever the bottom column shows. They stay out of
@@ -423,7 +423,7 @@ fun SkyScreen(
         }
 
         if (about) {
-            AboutSheet(vm, favAircraft.isNotEmpty(), onSave = { vm.saveBaseUrl(it); about = false }, onClose = { about = false })
+            AboutSheet(vm, favAircraft.isNotEmpty(), onSave = { vm.saveBaseUrl(it) { about = false } }, onClose = { about = false })
         }
     }
 }
@@ -633,7 +633,6 @@ private fun AlertSetting(vm: SkyViewModel, hasFavourites: Boolean) {
     val note = when {
         refused -> "Notifications are not allowed for Skytrace. Allow them in Android's settings, then turn this on."
         on && !FavouriteAlerts.canNotify(context) -> "On, but notifications are blocked for Skytrace in Android's settings, so none will show."
-        on && feedName(vm.baseUrl) != "skytrace" -> "On, but this feed keeps no flights. Alerts need a Skytrace backend."
         on && !hasFavourites -> "On. Star an aircraft to get alerts for it."
         else -> null
     }
@@ -644,6 +643,8 @@ private fun AlertSetting(vm: SkyViewModel, hasFavourites: Boolean) {
 private fun AboutSheet(vm: SkyViewModel, hasFavourites: Boolean, onSave: (String) -> Unit, onClose: () -> Unit) {
     val baseUrl = vm.baseUrl
     var draft by remember(baseUrl) { mutableStateOf(baseUrl) }
+    val serverNote = vm.serverNote
+    val checking = vm.serverChecking
     LaunchedEffect(baseUrl) { vm.loadStats() }
     Box(Modifier.fillMaxSize().background(Color(0xCC000000)).clickable { onClose() }) {
         Column(
@@ -679,7 +680,7 @@ private fun AboutSheet(vm: SkyViewModel, hasFavourites: Boolean, onSave: (String
                 lineHeight = 18.sp,
             )
             Spacer(Modifier.height(12.dp))
-            Text("Feed URL", color = Muted, fontSize = 12.sp)
+            Text("Skytrace backend address", color = Muted, fontSize = 12.sp)
             BasicTextField(
                 value = draft,
                 onValueChange = { draft = it },
@@ -692,6 +693,18 @@ private fun AboutSheet(vm: SkyViewModel, hasFavourites: Boolean, onSave: (String
                     .clip(RoundedCornerShape(8.dp))
                     .background(Color(0xFF07090C))
                     .padding(10.dp),
+            )
+            Text(
+                when {
+                    checking -> "Asking this address whether it is a Skytrace backend…"
+                    serverNote != null -> serverNote
+                    else -> "Every aircraft comes from the Skytrace backend, which reads and caches the ADS-B feeds. " +
+                        "The app asks no feed itself. Another address is taken only if a Skytrace backend answers there."
+                },
+                color = if (serverNote != null && !checking) Gold else Muted,
+                fontSize = 12.sp,
+                lineHeight = 16.sp,
+                modifier = Modifier.padding(top = 6.dp),
             )
             Spacer(Modifier.height(12.dp))
             Row(horizontalArrangement = Arrangement.End, modifier = Modifier.fillMaxWidth()) {

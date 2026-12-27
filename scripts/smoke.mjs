@@ -11,7 +11,7 @@ import { launch } from './chromium.mjs';
 // Another checkout's run can hold the usual port: SKYTRACE_SMOKE_PORT picks another.
 const port = Number(process.env.SKYTRACE_SMOKE_PORT) || 4173;
 const base = `http://127.0.0.1:${port}`;
-const OLD_API = 'http://old-backend.test'; // answers 404 for /v1/search, as the backend on main does
+const OLD_API = 'http://old-backend.test'; // answers 404 for /v1/search and the flight routes, as a backend from before them does
 const NEW_API = 'http://new-backend.test';
 // The backend deployed before predictions: it has the flight routes, but no `predicted`, `inbound`, `bridged` or route lists.
 const MID_API = 'http://mid-backend.test';
@@ -176,6 +176,15 @@ function flightRoutes(url) {
     const tried = m[1] === 'VY1075' ? ['VY1075', 'VLG1075'] : [m[1]];
     const flights = LEGS.filter((l) => tried.includes(l.callsign));
     return { callsign: m[1], tried, now_ms: now, count: flights.length, flights };
+  }
+  if ((m = path.match(/^\/v1\/airports\/([A-Z0-9]+)\/weather$/))) {
+    if (m[1] !== 'LEBL') return null;
+    return {
+      now_ms: now, airport: place.LEBL, fetched_ms: now - 2 * MIN, observed_ms: now - 20 * MIN,
+      raw: 'METAR LEBL 271400Z 05012G25KT 9999 FEW020 14/08 Q1021 NOSIG', conditions: 'Few clouds', temp_c: 14, dewpoint_c: 8, humidity_pct: 67,
+      wind: { dir_deg: 50, variable: false, speed: 12, gust: 25, unit: 'kt' }, pressure: { value: 1021, unit: 'hPa' },
+      source: 'NOAA Aviation Weather Center', source_url: 'https://aviationweather.gov/',
+    };
   }
   if ((m = path.match(/^\/v1\/airports\/([A-Z0-9]+)\/board$/))) {
     if (m[1] !== 'LEBL') return null;
@@ -375,30 +384,26 @@ try {
   await page.keyboard.press('Enter');
   await page.waitForSelector('#v-airport:not([hidden])');
   text = await panelText(page);
-  for (const want of ['Barcelona', 'BCN / LEBL', 'Likely arriving', 'VLG1075', 'Likely departing', 'DEP123', 'On the ground', 'TAXI7', 'IBE04FR', 'METAR']) {
+  for (const want of ['Barcelona', 'BCN / LEBL', 'Likely arriving', 'VLG1075', 'Likely departing', 'DEP123', 'On the ground', 'TAXI7', 'IBE04FR']) {
     must(text.includes(want), `airport panel lacks "${want}": ${text.slice(0, 600)}`);
   }
   must(page.url().includes('/apt/LEBL'), `airport link is ${page.url()}`);
   must(!(await page.isVisible('#ap-tabs')), 'an older backend shows the tabs of the recorded board');
+  must(!(await page.isVisible('#ap-weather')), 'an older backend shows a weather block');
   await page.waitForFunction(() => (document.querySelector('#ap-note')?.textContent || '').startsWith('Arriving and departing are read'), null, { timeout: 10_000 });
   must(pointCalls().some((c) => Number(c.path.split('/').pop()) >= 40), 'the airport did not widen the request to cover its approaches');
   await shot(page, 'airport');
   ok('search by keyboard opens an airport with arriving, departing and ground lists');
 
-  // --- 5. Aircraft search falls back to exact lookups when /v1/search is missing
+  // --- 5. Aircraft search is the backend's /v1/search and nothing else: no exact lookup stands in for it
   await page.fill('#q', 'vlg1075');
-  await page.waitForFunction(() => [...document.querySelectorAll('#hits [role="option"] b')].some((b) => b.textContent === 'VLG1075'), null, { timeout: 10_000 });
-  must(calls.some((c) => c.path.startsWith('/v1/search')) && calls.some((c) => c.path === '/v2/callsign/VLG1075'), 'fallback lookups were not made');
+  await page.waitForFunction(() => (document.querySelector('#hits')?.textContent || '').includes('Nothing found'), null, { timeout: 10_000 });
+  must(calls.some((c) => c.path.startsWith('/v1/search')), '/v1/search was not asked');
+  must(!calls.some((c) => /^\/v2\/(callsign|reg)\//.test(c.path)), 'an exact lookup was made in place of /v1/search');
   must(!((await page.textContent('#hits')) || '').includes('Flight number'), 'an older backend offers a flight number history');
-  await page.click('#hits [role="option"]');
-  await page.waitForFunction(() => document.querySelector('#p-title')?.textContent === 'VLG1075');
-  const searchCalls = calls.filter((c) => c.path.startsWith('/v1/search')).length;
-  await page.fill('#q', 'ryr6tl');
-  await page.waitForFunction(() => [...document.querySelectorAll('#hits [role="option"] b')].some((b) => b.textContent === 'RYR6TL'), null, { timeout: 10_000 });
-  must(calls.filter((c) => c.path.startsWith('/v1/search')).length === searchCalls, '/v1/search was asked again after its 404');
   await page.keyboard.press('Escape');
   await page.keyboard.press('Escape');
-  ok('aircraft search falls back to /v2 lookups after a 404, and remembers it');
+  ok('aircraft search asks /v1/search only, and a backend without it finds no aircraft');
 
   // --- 6. Filters
   await page.click('#close');
@@ -633,6 +638,11 @@ try {
   await desk.waitForSelector('#ap-tab-routes:not([hidden])', { timeout: 10_000 });
   text = await panelText(desk);
   has(text, ['Arrivals 53', 'Departures 2', 'Ground 2', 'Routes 14', 'Expected7', 'VLG1075', 'usually flies here, 86% · from MAD · Madrid · A320', 'about ', 'BAW478', 'published route · from LHR · London · A320', '412 km out', 'and 5 more', 'is a prediction, not a schedule', 'Landed', 'RYR922', 'B738', 'and 51 more'], 'arrivals');
+  // The weather is the backend's report, decoded there, with the METAR whole and whose it is. The weather service is not asked.
+  await desk.waitForSelector('#ap-weather:not([hidden])', { timeout: 10_000 });
+  has(await panelText(desk), ['14°C', 'Few clouds', 'Report 20 min ago', '050° 12 kt, gusts 25', '1021 hPa', '8°C · 67% humidity', 'METAR LEBL 271400Z', 'NOAA Aviation Weather Center'], 'weather');
+  must(calls.some((c) => c.origin === NEW_API && c.path === '/v1/airports/LEBL/weather'), 'the weather was not asked of the backend');
+  must(!calls.some((c) => /aviationweather/.test(c.origin)), 'the weather service was asked by the page');
   // VLG1075 is low and pointed at the field too. It is listed once, as expected, not again as likely.
   must(!text.includes('Likely on approach') && (await desk.locator('#ap-board button[data-hex="344099"]').count()) === 0, 'an expected arrival is listed twice');
   must((await desk.locator('#ap-board .swatch.ring').count()) === 2, 'the expected rows are not marked apart from the landed ones');

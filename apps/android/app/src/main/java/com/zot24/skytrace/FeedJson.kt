@@ -11,14 +11,14 @@ data class FeedBody(
     val ground: List<GroundAirport>? = null,
     /**
      * Aircraft the backend no longer hears and places by reckoning: see [parseEstimated]. Kept apart from [rows], so
-     * nothing that takes a row as a measurement meets one. Empty from adsb.lol or an older backend.
+     * nothing that takes a row as a measurement meets one. Empty from an older backend.
      */
     val estimated: List<PlaneRow> = emptyList(),
 )
 
 /**
  * A callsign as a reply gave it, or blank when it names nothing. A transponder with no callsign set sends filler,
- * and adsb.lol and an older backend pass it on: `00000000`, spaces, `@@@@@@@@`, dashes. So a callsign counts only
+ * and the feeds and an older backend pass it on: `00000000`, spaces, `@@@@@@@@`, dashes. So a callsign counts only
  * when it has a letter, or a digit other than 0. The backend applies the same rule to its feeds.
  */
 fun cleanCallsign(raw: String): String {
@@ -33,9 +33,8 @@ data class GroundAirport(val icao: String, val lat: Double, val lon: Double, val
 }
 
 /**
- * The `airports` of an area reply. Null when the reply has none: an older backend, or adsb.lol. Then the app counts
- * the rows it was sent, as it always did, though a point query lists only the 200 nearest parked aircraft. An empty
- * list is an answer: nobody is on any ground in the area. A row without an ident, a position or both counts is
+ * The `airports` of an area reply. Null when the reply has none: a lookup by address has none, and an area reply
+ * without it is not a Skytrace backend's and is not taken. An empty list is an answer: nobody is on any ground in the area. A row without an ident, a position or both counts is
  * left out.
  */
 fun parseGroundAirports(body: JSONObject): List<GroundAirport>? {
@@ -55,14 +54,15 @@ fun parseGroundAirports(body: JSONObject): List<GroundAirport>? {
 }
 
 /**
- * An adsb.lol v2 response. A plane's age is its `seen_pos` plus however long the response sat in caches
- * since adsb.lol's `now`, capped so a fast phone clock cannot age everything out.
- * A Skytrace backend adds `parked_since` to an aircraft parked on the ground, in the server's epoch ms. It is
+ * A reply of the Skytrace backend's `/v2` routes, which keep the row format of readsb. The app asks only the
+ * backend for them, never a feed. A plane's age is its `seen_pos` plus however long the response sat in caches
+ * since the backend's `now`, capped so a fast phone clock cannot age everything out.
+ * The backend adds `parked_since` to an aircraft parked on the ground, in the server's epoch ms. It is
  * read as a time before `now`, so it lines up with the fix times on a phone whose clock is off.
- * `baro_rate` (ft/min), `squawk` and `emergency` are read when a row has them; adsb.lol sends them, and a row without them
+ * `baro_rate` (ft/min), `squawk` and `emergency` are read when a row has them, and a row without them
  * simply shows no vertical rate or squawk.
- * A Skytrace backend also counts each airport's ground, in `airports`: see [parseGroundAirports].
- * It lists the aircraft it lost over an ocean in `estimated`: see [parseEstimated].
+ * An area reply also counts each airport's ground, in `airports`: see [parseGroundAirports].
+ * It lists the aircraft the backend lost over an ocean in `estimated`: see [parseEstimated].
  */
 fun parseFeed(json: String, receivedAt: Long = System.currentTimeMillis()): FeedBody? {
     val body = try {
@@ -113,7 +113,7 @@ fun parseFeed(json: String, receivedAt: Long = System.currentTimeMillis()): Feed
     }
     val heard = rows.mapTo(HashSet(rows.size * 2)) { it.hex }
     val estimated = parseEstimated(body, receivedAt, serverNow, transitMs).filter { it.hex !in heard }
-    return FeedBody(src = "adsb.lol", stale = false, retryAfterMs = 0L, rows = rows, ground = parseGroundAirports(body), estimated = estimated)
+    return FeedBody(src = SOURCE_NAME, stale = false, retryAfterMs = 0L, rows = rows, ground = parseGroundAirports(body), estimated = estimated)
 }
 
 /**
@@ -170,7 +170,7 @@ internal const val MAX_TRANSIT_MS = 10_000L
 data class AreaCircle(val lat: Double, val lon: Double, val radiusNm: Double)
 
 /**
- * The view's centre, and a radius that reaches its corners; 250 nm is adsb.lol's maximum.
+ * The view's centre, and a radius that reaches its corners; 250 nm is the most the backend's point query takes.
  * A view across the antimeridian comes as west > east, or with a longitude past ±180.
  */
 fun requestCircle(view: ViewBox): AreaCircle {
@@ -189,7 +189,7 @@ internal fun lonSpan(view: ViewBox): Double {
     return span.coerceAtMost(360.0)
 }
 
-/** adsb.lol's point query around the view's centre, wide enough for its corners. */
+/** The backend's point query around the view's centre, wide enough for its corners. */
 fun planesUrl(base: String, south: Double, north: Double, west: Double, east: Double): String {
     val circle = requestCircle(ViewBox(south, north, west, east))
     return "%s/v2/point/%.3f/%.3f/%.0f".format(java.util.Locale.US, base.trimEnd('/'), circle.lat, circle.lon, circle.radiusNm)

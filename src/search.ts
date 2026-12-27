@@ -1,5 +1,5 @@
 import { cleanCallsign } from './callsign.ts';
-import { craftFromEstimated, craftFromV2, type Craft } from './traffic.ts';
+import { craftFromEstimated, type Craft } from './traffic.ts';
 import { kindFor } from './kinds.ts';
 import { cleanSquawk, emergencyOf } from './emergency.ts';
 
@@ -128,43 +128,3 @@ function estimatedHits(rows: unknown, clientNow: number, serverNow: number): Air
   return out;
 }
 
-/**
- * What to ask a backend without `/v1/search`: exact lookups in adsb.lol's shape. They find live
- * aircraft only, and only a whole callsign, registration or address.
- */
-export function fallbackPaths(query: string): string[] {
-  const typed = query.trim().toUpperCase();
-  const key = searchKey(query);
-  if (key.length < 3) return [];
-  const paths: string[] = [];
-  if (/^[0-9A-F]{6}$/.test(key)) paths.push(`/v2/hex/${key.toLowerCase()}`);
-  paths.push(`/v2/callsign/${encodeURIComponent(key)}`);
-  const reg = typed.replace(/[^A-Z0-9-]/g, '');
-  paths.push(`/v2/reg/${encodeURIComponent(reg)}`);
-  return Array.from(new Set(paths));
-}
-
-/** Rows of the fallback lookups, one per aircraft: those heard, then those `/v2/hex` lists as estimated. */
-export function hitsFromLookups(bodies: unknown[], clientNow: number): AircraftHit[] {
-  const seen = new Set<string>();
-  const out: AircraftHit[] = [];
-  const estimated: AircraftHit[] = [];
-  for (const body of bodies) {
-    const b = body as { ac?: unknown; estimated?: unknown; now?: unknown } | null;
-    if (!b || !Array.isArray(b.ac)) continue;
-    const serverNow = typeof b.now === 'number' ? b.now : clientNow;
-    for (const row of b.ac as Json[]) {
-      const craft = row && typeof row === 'object' ? craftFromV2(row, clientNow, serverNow) : null;
-      if (!craft || seen.has(craft.hex)) continue;
-      seen.add(craft.hex);
-      out.push({ craft, state: craft.parked ? 'parked' : 'live', ageS: (clientNow - craft.fixAt) / 1000, via: '' });
-    }
-    estimated.push(...estimatedHits(b.estimated, clientNow, serverNow));
-  }
-  for (const hit of estimated) {
-    if (seen.has(hit.craft.hex)) continue;
-    seen.add(hit.craft.hex);
-    out.push(hit);
-  }
-  return out;
-}

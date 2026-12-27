@@ -138,6 +138,10 @@ pub enum Route {
         airport: AirportId,
         limit: usize,
     },
+    /// The airport's latest weather report: see `weather`.
+    Weather {
+        airport: AirportId,
+    },
     Stats,
     /// How often the predictions were right.
     PredictionStats,
@@ -224,6 +228,7 @@ pub fn route(method: &str, path: &str, query: &[(String, String)], now_ms: i64) 
             let limit = parse_limit(param("limit"), AIRPORT_ROUTES_DEFAULT, AIRPORT_ROUTES_MAX)?;
             Route::AirportRoutes { airport: parse_airport(code)?, limit }
         }
+        ["v1", "airports", code, "weather"] => Route::Weather { airport: parse_airport(code)? },
         ["v1", "callsign", callsign, "flights"] => Route::CallsignFlights {
             callsigns: parse_callsigns(callsign)?,
             limit: parse_limit(param("limit"), FLIGHTS_DEFAULT, FLIGHTS_MAX)?,
@@ -808,6 +813,20 @@ pub fn stationary(t: &Tracker, boxes: &[Bbox], vehicles: bool, now_ms: i64) -> V
         .collect();
     rows.sort_unstable_by_key(|r| r.icao);
     json!({ "now_ms": now_ms, "count": rows.len(), "stays": rows })
+}
+
+/// `GET /health`: the counts and the last tick's log line. The apps take a server address only
+/// when it answers this: `ok` as a boolean, `now_ms`, and the counts `tracked` and `live`.
+pub fn health(t: &Tracker, ticking: bool, last_tick: &Value, now_ms: i64) -> Value {
+    json!({
+        "ok": true,
+        "now_ms": now_ms,
+        "tracked": t.crafts().count(),
+        "live": live_count(t, now_ms),
+        "stationary": open_stay_count(t),
+        "ticking": ticking,
+        "last_tick": last_tick,
+    })
 }
 
 pub fn open_stay_count(t: &Tracker) -> usize {
@@ -1683,13 +1702,20 @@ fn km_between(a: AirportId, b: AirportId) -> f64 {
 }
 
 /// `/v1/routes/{callsign}`: the routes this backend saw the callsign fly in the last 30 days,
-/// newest first, each with the legs counted since it was first learned, and what VRS standing data publishes for it. `callsigns` are the one asked
-/// for and those its flight number stands for. A route is what was flown, not a schedule.
+/// newest first, each with the legs counted since it was first learned, and what VRS standing
+/// data publishes for it. `callsigns` are the one asked for and those its flight number
+/// stands for. A route is what was flown, not a schedule.
+///
+/// The published route is given twice. `standing` has one row per step between two airports
+/// of the table, in the route's order. `standing_routes` has one row per callsign with every
+/// stop in order, the ones the table lacks by their ident alone: a client that draws the
+/// route as `A → B → A` reads it from there and joins nothing.
 pub fn callsign_routes(t: &Tracker, callsigns: &[String], now_ms: i64) -> Value {
     let learned = &t.flights.routes;
     let mut seen: Vec<Callsign> = Vec::new();
     let mut rows: Vec<Value> = Vec::new();
     let mut published: Vec<Value> = Vec::new();
+    let mut whole: Vec<Value> = Vec::new();
     for callsign in callsigns.iter().filter_map(|c| Callsign::parse(c)) {
         if seen.contains(&callsign) {
             continue;
@@ -1725,6 +1751,17 @@ pub fn callsign_routes(t: &Tracker, callsigns: &[String], now_ms: i64) -> Value 
                 "distance_km": km_between(from, to),
             }));
         }
+        let stops = standing::stops(&text);
+        if !stops.is_empty() {
+            let stops: Vec<Value> = stops
+                .iter()
+                .map(|s| match s.airport {
+                    Some(id) => airport_json(id),
+                    None => json!({ "icao": s.ident, "iata": null, "lat": null, "lon": null }),
+                })
+                .collect();
+            whole.push(json!({ "callsign": text, "stops": stops }));
+        }
     }
     json!({
         "callsign": callsigns.first(),
@@ -1735,6 +1772,7 @@ pub fn callsign_routes(t: &Tracker, callsigns: &[String], now_ms: i64) -> Value 
         "routes": rows,
         "standing_as_of": standing::as_of(),
         "standing": published,
+        "standing_routes": whole,
     })
 }
 
@@ -3882,7 +3920,20 @@ mod tests {
         let tried = ["BA117".to_string(), "BAW117".to_string(), "SHT117".to_string()];
         let body = callsign_routes(&sim.t, &tried, now);
         let keys: Vec<&str> = body.as_object().unwrap().keys().map(String::as_str).collect();
-        assert_eq!(keys, ["callsign", "tried", "now_ms", "window_ms", "count", "routes", "standing_as_of", "standing"]);
+        assert_eq!(
+            keys,
+            [
+                "callsign",
+                "tried",
+                "now_ms",
+                "window_ms",
+                "count",
+                "routes",
+                "standing_as_of",
+                "standing",
+                "standing_routes"
+            ]
+        );
         assert_eq!(
             (&body["callsign"], &body["count"], &body["window_ms"]),
             (&json!("BA117"), &json!(1), &json!(30 * DAY_MS))
@@ -3911,9 +3962,27 @@ mod tests {
             body["standing"],
             json!([{ "callsign": "BAW117", "origin": egll, "destination": kjfk, "distance_km": 5_539.8 }])
         );
+        assert_eq!(body["standing_routes"], json!([{ "callsign": "BAW117", "stops": [egll, kjfk] }]));
         assert_eq!(body["standing_as_of"].as_str().map(str::len), Some(10));
         let none = callsign_routes(&sim.t, &["GABCD".to_string()], now);
         assert_eq!((&none["count"], &none["routes"], &none["standing"]), (&json!(0), &json!([]), &json!([])));
+        assert_eq!(none["standing_routes"], json!([]));
+
+        // Out and back, Dallas to Atlanta to Dallas: three stops in the order flown, and the
+        // two steps in that order too. Sorted by airport they read Atlanta, Dallas, Atlanta.
+        let there = callsign_routes(&sim.t, &["AAL1008".to_string()], now);
+        let icaos = |v: &Value, key: &str| -> Vec<String> {
+            v.as_array().unwrap().iter().map(|a| a[key]["icao"].as_str().unwrap_or_default().to_string()).collect()
+        };
+        let stops: Vec<&str> = there["standing_routes"][0]["stops"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a["icao"].as_str().unwrap())
+            .collect();
+        assert_eq!(stops, ["KDFW", "KATL", "KDFW"]);
+        assert_eq!(icaos(&there["standing"], "origin"), ["KDFW", "KATL"]);
+        assert_eq!(icaos(&there["standing"], "destination"), ["KATL", "KDFW"]);
 
         let map = airport_routes(&sim.t, airports::find("LHR").unwrap(), 200, now);
         let keys: Vec<&str> = map.as_object().unwrap().keys().map(String::as_str).collect();
@@ -4196,6 +4265,7 @@ mod contract {
         let (mut t, now) = london();
         fixture("v2_point", &v2_point(&t, 51.47, -0.4543, 10.0, false, now));
         fixture("v2_hex", &v2_hex(&t, &[Icao(0x4ca6fb)], now));
+        fixture("health", &health(&t, true, &Value::Null, now));
         let later = now + 5_000;
         let declared = json!({ "now": later, "ac": [
             { "hex": "4ca001", "flight": "EIN1AB", "r": "EI-DVM", "t": "A320", "lat": 53.0, "lon": -6.0, "seen_pos": 1.0,
@@ -4263,10 +4333,19 @@ mod contract {
         fixture("v1_board_inbound", &board(&ahead.t, airports::find("KJFK").unwrap(), None, 20, at));
         let tried = ["BA117".to_string(), "BAW117".to_string(), "SHT117".to_string()];
         fixture("v1_routes", &callsign_routes(&ahead.t, &tried, at));
+        fixture("v1_routes_stops", &callsign_routes(&ahead.t, &["AAL1008".to_string()], at));
         fixture("v1_airport_routes", &airport_routes(&ahead.t, airports::find("EGLL").unwrap(), 200, at));
         // The same backend's statistics, with two landings scored, and the whole of the scores.
         fixture("v1_stats_predicted", &stats(&ahead.t, at));
         fixture("v1_stats_predictions", &prediction_stats(&ahead.t, at));
+        // The weather of Heathrow, from the source's reply of 27 December 2026, asked 10 minutes after it was observed.
+        let mut weather = crate::weather::Cache::default();
+        let (egll, seen) = (airports::find("EGLL").unwrap(), 1_798_380_000_000);
+        assert_eq!(weather.plan(egll, seen), crate::weather::Plan::Fetch("EGLL"));
+        match weather.fetched(egll, crate::weather::tests::EGLL, seen) {
+            crate::weather::Plan::Answer(200, body) => fixture("v1_airport_weather", &body),
+            other => panic!("{other:?}"),
+        }
         // BAW176A as it was heard on 26 December 2026, then silent for 1 h 12 min: where it is
         // estimated to be, 250 nm around that place and in the whole world.
         let (mut over, last) = crate::flight::tests::heard(&crate::flight::tests::BAW176A);
@@ -4323,7 +4402,7 @@ mod contract {
                 seen += 1;
             }
         }
-        assert_eq!(seen, 30);
+        assert_eq!(seen, 28);
         // The decoded query is what the route holds.
         let (path, query) = split("/v1/search?q=fr+922&limit=8");
         let expected = Route::Search { query: Query::parse("fr 922").unwrap(), limit: 8, vehicles: false };

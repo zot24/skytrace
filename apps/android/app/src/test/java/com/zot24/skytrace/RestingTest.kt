@@ -34,29 +34,20 @@ class RestingTest {
         val minute = 60_000L
         val taxiing = PlaneRow("aa4548", "AAL94", 40.6452, -73.7858, 0.0, 14.0, 222.0, "B772", "N761AJ", "A5", fixAtMs = t0, ground = true)
         val parkedNear = PlaneRow("a8de33", "DAL1883", 40.6403, -73.7742, 0.0, 0.0, 90.0, "B752", "N6710E", "A4", fixAtMs = t0, parkedSinceMs = t0 - minute)
-        fun fleetAt(listsParked: Boolean): Fleet {
-            val fleet = Fleet()
-            fleet.accept(listOf(taxiing, parkedNear), t0, fresh = true, listsParked = listsParked)
-            // The next reply leaves it out: it rests where it was, for the minutes a backend takes to park it.
-            fleet.accept(listOf(parkedNear), t0 + minute, fresh = true, listsParked = listsParked)
-            return fleet
-        }
-        val fleet = fleetAt(listsParked = true)
+        val fleet = Fleet()
+        fleet.accept(listOf(taxiing, parkedNear), t0, fresh = true)
+        // The next reply leaves it out: it rests where it was, for the minutes the backend takes to park it.
+        fleet.accept(listOf(parkedNear), t0 + minute, fresh = true)
         assertTrue(fleet.one("aa4548", t0 + minute)!!.resting)
         assertTrue(fleet.unconfirmed("aa4548", t0 + minute))
-        fleet.accept(listOf(parkedNear), t0 + REST_BRIDGE_MS - 1_000L, fresh = true, listsParked = true)
+        fleet.accept(listOf(parkedNear), t0 + REST_BRIDGE_MS - 1_000L, fresh = true)
         assertTrue(fleet.one("aa4548", t0 + REST_BRIDGE_MS - 1_000L)!!.resting)
         // Sixteen minutes on the backend still lists it neither live nor parked: it is not there.
-        fleet.accept(listOf(parkedNear), t0 + 16 * minute, fresh = true, listsParked = true)
+        fleet.accept(listOf(parkedNear), t0 + 16 * minute, fresh = true)
         assertNull(fleet.one("aa4548", t0 + 16 * minute))
         // The one the backend parked stays, and needs no lookup.
         assertTrue(fleet.one("a8de33", t0 + 16 * minute)!!.resting)
         assertFalse(fleet.unconfirmed("a8de33", t0 + 16 * minute))
-
-        // adsb.lol lists no parked aircraft, so there the last fix on the ground is all there is, as before.
-        val plain = fleetAt(listsParked = false)
-        plain.accept(listOf(parkedNear), t0 + 16 * minute, fresh = true)
-        assertTrue(plain.one("aa4548", t0 + 16 * minute)!!.resting)
     }
 
     @Test
@@ -66,7 +57,7 @@ class RestingTest {
         val taxiing = PlaneRow("aa4548", "AAL94", 40.6452, -73.7858, 0.0, 14.0, 222.0, "B772", "N761AJ", "A5", fixAtMs = t0, ground = true)
         val base = merge(emptyMap(), listOf(taxiing), t0)
         // Open in the sheet, it is kept through the replies that leave it out, however long.
-        val kept = merge(base.live, emptyList(), t0 + 16 * minute, keep = setOf("aa4548"), resting = base.resting, listsParked = true)
+        val kept = merge(base.live, emptyList(), t0 + 16 * minute, keep = setOf("aa4548"), resting = base.resting)
         val fleet = Fleet()
         fleet.install(kept.live, kept.resting)
         val stale = fleet.one("aa4548", t0 + 16 * minute)!!

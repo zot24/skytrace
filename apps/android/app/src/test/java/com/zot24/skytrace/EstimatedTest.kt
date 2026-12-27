@@ -35,7 +35,7 @@ class EstimatedTest {
     @Test
     fun itIsDrawnDimWhereTheBackendPutItForAsLongAsRepliesListIt() {
         val fleet = Fleet()
-        fleet.accept(listOf(estimated()), t0, fresh = true, listsParked = true)
+        fleet.accept(listOf(estimated()), t0, fresh = true)
         val plane = fleet.one("400773", t0)!!
         assertEquals(ESTIMATE_OPACITY, plane.opacity, 0f)
         assertTrue(plane.opacity < 1f)
@@ -47,7 +47,7 @@ class EstimatedTest {
         val later = fleet.one("400773", t0 + minute)!!
         assertEquals(listOf(53.274772, -47.407494), listOf(later.lat, later.lon))
         // The next reply moves it, and it is still there hours after it was heard, among the visible.
-        fleet.accept(listOf(estimated(lat = 53.4, lon = -46.9)), t0 + 2 * minute, fresh = true, listsParked = true)
+        fleet.accept(listOf(estimated(lat = 53.4, lon = -46.9)), t0 + 2 * minute, fresh = true)
         assertEquals(53.4, fleet.one("400773", t0 + 30 * minute)!!.lat, 1e-9)
         assertEquals(listOf("400773"), fleet.visible(t0 + 30 * minute).map { it.hex })
         // Not one of the aircraft being heard, and its own lookup is not asked for.
@@ -70,7 +70,7 @@ class EstimatedTest {
         // The same row again moves nothing, and an aircraft that is being heard is not made an estimate.
         fleet.upsert(listOf(estimated(lat = 53.4, lon = -46.9)), t0 + 2 * minute, emptySet())
         assertEquals(53.4, fleet.one("400773", t0 + 2 * minute)!!.lat, 1e-9)
-        fleet.accept(listOf(live("400773", t0 + 3 * minute)), t0 + 3 * minute, fresh = true, listsParked = true)
+        fleet.accept(listOf(live("400773", t0 + 3 * minute)), t0 + 3 * minute, fresh = true)
         fleet.upsert(listOf(estimated()), t0 + 3 * minute + 1_000L, emptySet())
         assertNull(fleet.one("400773", t0 + 3 * minute + 1_000L)!!.estimate)
         assertEquals(1, fleet.tracked(t0 + 3 * minute + 1_000L))
@@ -79,8 +79,8 @@ class EstimatedTest {
     @Test
     fun itGoesWithTheFirstReplyThatDoesNotListIt() {
         val fleet = Fleet()
-        fleet.accept(listOf(estimated(), live("aaa111", t0)), t0, fresh = true, listsParked = true)
-        fleet.accept(listOf(live("aaa111", t0 + 5_000L)), t0 + 5_000L, fresh = true, listsParked = true)
+        fleet.accept(listOf(estimated(), live("aaa111", t0)), t0, fresh = true)
+        fleet.accept(listOf(live("aaa111", t0 + 5_000L)), t0 + 5_000L, fresh = true)
         assertNull(fleet.one("400773", t0 + 5_000L))
 
         // A reply that lists nobody at all is not merged, so the view model drops the estimates itself, but for the open one.

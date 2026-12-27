@@ -10,6 +10,8 @@ import androidx.datastore.preferences.preferencesDataStore
 
 internal val Context.skyStore by preferencesDataStore("skytrace")
 internal val keyUrl = stringPreferencesKey("feed_url")
+/** Whether the address of [keyUrl] answered `/health` as a Skytrace backend: see [serverVerdict]. */
+internal val keyServerVerdict = stringPreferencesKey("server_verdict")
 internal val keyCamera = stringPreferencesKey("camera")
 internal val keyAircraft = stringSetPreferencesKey("fav_aircraft")
 internal val keyAirports = stringSetPreferencesKey("fav_airports")

@@ -69,9 +69,9 @@ fun lastSeenLine(s: Sighting, near: Airport?, dest: Airport?, now: Long): String
     if (to != null && to != near?.iata && dest?.icao != near?.icao) append(", to ").append(to)
 }
 
-enum class LookupKind(val path: String) { HEX("hex"), REG("reg"), CALLSIGN("callsign") }
+enum class LookupKind { HEX, REG, CALLSIGN }
 
-/** Which single adsb.lol per-aircraft lookup a typed query is, or null if it does not look like an aircraft. */
+/** Whether a typed query reads as an address, a registration or a callsign, or null if it does not look like an aircraft. */
 fun lookupKind(query: String): LookupKind? {
     val q = query.trim()
     if (q.length !in 3..8 || !q.all { it.isLetterOrDigit() || it == '-' }) return null
@@ -81,9 +81,6 @@ fun lookupKind(query: String): LookupKind? {
         else -> LookupKind.CALLSIGN
     }
 }
-
-fun lookupUrl(base: String, kind: LookupKind, query: String): String =
-    "%s/v2/%s/%s".format(Locale.US, base.trimEnd('/'), kind.path, query.trim().uppercase(Locale.US).let { if (kind == LookupKind.HEX) it.lowercase(Locale.US) else it })
 
 fun hexesUrl(base: String, hexes: Collection<String>): String =
     "%s/v2/hex/%s".format(Locale.US, base.trimEnd('/'), hexes.joinToString(",") { it.lowercase(Locale.US) })

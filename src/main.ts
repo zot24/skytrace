@@ -15,8 +15,9 @@ import {
   parseCallsignLegs, parseCallsignRoutes, parseEmergencies, parseLegs, parseLegTrack, parseStats, routeText, STATS_PATH, STATUS_LABEL,
   type AirportBoard, type AirportRoutes, type CallsignLegs, type CallsignRoutes, type Fact, type GroundRow, type Leg, type LegTrack, type Place, type Stats,
 } from './legs.ts';
+import { dewpointText, parseWeather, pressureText, reportAge, weatherPath, windText, type Weather } from './weather.ts';
 import { advance, DEFAULT_SPEED, fromStep, REPLAY_SPEEDS, replayAt, toStep } from './replay.ts';
-import { distanceNm, MAX_POINT_NM, queryPath, sameQuery, viewQuery, type ViewQuery } from './geo.ts';
+import { distanceNm, lookupPath, MAX_POINT_NM, queryPath, sameQuery, viewQuery, type ViewQuery } from './geo.ts';
 import { GROUPS, KIND_LABEL } from './kinds.ts';
 import { formatLink, parseLink, type Link } from './link.ts';
 import { kindFor } from './kinds.ts';
@@ -102,6 +103,9 @@ let mapLib: typeof import('maplibre-gl') | undefined;
 let legs: Leg[] | null = null;
 let legsFor = '';
 let legsAt = 0;
+/** Each airport's weather as the backend last gave it, null when it had none, and when. Asked again after ten minutes. */
+const weatherOf = new Map<string, { at: number; weather: Weather | null }>();
+const WEATHER_EVERY_MS = 10 * 60_000;
 let board: AirportBoard | null = null;
 let boardAt = 0;
 let boardTab: BoardTab = 'arrivals';
@@ -403,7 +407,7 @@ async function lookup(hex: string): Promise<Craft | null> {
   if (!/^[0-9a-f]{6}$/.test(hex) || Date.now() < holdUntil) return null;
   lookupAt = Date.now();
   try {
-    const body = await getJson(api, `/v2/hex/${hex}`);
+    const body = await getJson(api, lookupPath(hex));
     const [craft] = parseTraffic(body, Date.now());
     if (!craft) return null;
     const held = store.get(hex);
@@ -490,7 +494,7 @@ async function openLinkedAircraft(hex: string, fly: boolean) {
   selectAircraft(craft.hex, fly);
 }
 
-/** A parked aircraft is not in `/v2/hex`, and an older backend lists no estimated one there. A newer backend's search finds both by address. */
+/** A parked aircraft is not in the backend's `/v2/hex`, and an older backend lists no estimated one there. A newer backend's search finds both by address. */
 async function lookupParked(hex: string): Promise<Craft | null> {
   if (Date.now() < holdUntil) return null;
   try {
@@ -511,6 +515,7 @@ function selectAirport(airport: Airport, fly: boolean) {
   else if (!syntheticCount) schedule(0);
   paintAirport();
   void loadBoard(airport);
+  void loadWeather(airport);
   announce(`${airport.name} selected.`);
   $('#ap-title').focus({ preventScroll: true });
 }
@@ -1350,6 +1355,53 @@ async function loadBoard(airport: Airport) {
   if (found && Date.now() - apRoutesAt > ROUTES_EVERY_MS) void loadAirportRoutes(airport);
 }
 
+/**
+ * The airport's weather report, from the backend, which fetches and keeps the METAR. A 404 means the station files
+ * none or the backend is older, and either way it is not asked again for ten minutes.
+ */
+async function loadWeather(airport: Airport) {
+  if (syntheticCount || gone.emergencies || !/^[A-Z]{4}$/.test(airport.icao)) return;
+  const held = weatherOf.get(airport.icao);
+  if (held && Date.now() - held.at < WEATHER_EVERY_MS) return;
+  weatherOf.set(airport.icao, { at: Date.now(), weather: held?.weather ?? null });
+  let found: Weather | null;
+  try {
+    found = await ask(weatherPath(airport.icao), parseWeather);
+  } catch {
+    // What was shown stays, and it is asked again in a minute.
+    weatherOf.set(airport.icao, { at: Date.now() - WEATHER_EVERY_MS + SLOW_EVERY_MS, weather: held?.weather ?? null });
+    return;
+  }
+  weatherOf.set(airport.icao, { at: Date.now(), weather: found });
+  if (open?.kind === 'airport' && open.airport.icao === airport.icao) paintAirport();
+}
+
+/** The weather block of the airport panel: what the backend decoded, the report whole, and whose it is. */
+function paintWeather(icao: string) {
+  const host = $('#ap-weather');
+  const weather = weatherOf.get(icao)?.weather ?? null;
+  host.hidden = !weather;
+  if (!weather) {
+    host.replaceChildren();
+    return;
+  }
+  const age = reportAge(weather);
+  const facts = [
+    { label: 'Wind', value: windText(weather.wind) },
+    { label: 'Pressure', value: pressureText(weather.pressure) },
+    { label: 'Dew point', value: dewpointText(weather) },
+  ].filter((f) => f.value);
+  host.replaceChildren(
+    h('div', { class: 'now' },
+      h('b', { text: weather.tempC !== null ? `${weather.tempC}°C` : '—' }),
+      h('span', null, h('strong', { text: weather.conditions || '—' }), age ? h('small', { text: `Report ${age}` }) : null),
+    ),
+    h('dl', { class: 'facts' }, ...facts.map((f) => h('div', null, h('dt', { text: f.label }), h('dd', { text: f.value })))),
+    h('p', { class: 'raw', text: weather.raw }),
+    h('p', { class: 'note' }, 'Weather report (METAR): ', h('a', { href: weather.sourceUrl, target: '_blank', rel: 'noopener noreferrer', text: weather.source }), ', public domain, read through the Skytrace backend.'),
+  );
+}
+
 /** Where this airport's departures were heard to land. Asked once the board answered, so a 404 means the backend is older. */
 async function loadAirportRoutes(airport: Airport) {
   if (gone.airportRoutes) return;
@@ -1471,9 +1523,7 @@ function paintAirport() {
   $('#ap-title').textContent = a.name;
   $('#ap-codes').textContent = [a.iata, a.icao].filter(Boolean).join(' / ');
   $('#ap-sub').textContent = [a.city, a.kind === 'L' ? 'Large airport' : 'Medium airport'].filter(Boolean).join(' · ');
-  const metar = $<HTMLAnchorElement>('#ap-metar');
-  metar.hidden = !/^[A-Z]{4}$/.test(a.icao);
-  metar.href = `https://aviationweather.gov/data/metar/?ids=${encodeURIComponent(a.icao)}&decoded=1`;
+  paintWeather(a.icao);
   const covered = !!query && query.kind === 'point' && distanceNm(a.lat, a.lon, query.lat, query.lon) + ARRIVE_NM <= query.radiusNm + 1;
   const wide = query?.kind === 'bbox';
   $('#ap-note').textContent = covered
@@ -1538,6 +1588,7 @@ function tick() {
   // What is open is read again once a minute, and the emergencies whatever is open.
   if (!document.hidden && !syntheticCount && now >= holdUntil) {
     if (open?.kind === 'airport' && now - boardAt > SLOW_EVERY_MS) void loadBoard(open.airport);
+    if (open?.kind === 'airport') void loadWeather(open.airport);
     if (open?.kind === 'stats' && now - statsAt > SLOW_EVERY_MS) void loadStats();
     if (open?.kind === 'leg' && legTrack?.leg.status === 'airborne' && now - legAt > SLOW_EVERY_MS) void loadLeg(open.id, false, true);
     if (now - alertsAt > SLOW_EVERY_MS) void loadAlerts();

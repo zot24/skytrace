@@ -22,6 +22,7 @@ pub mod standing;
 pub mod store;
 pub mod track;
 pub mod tracker;
+pub mod weather;
 pub mod web;
 
 #[cfg(target_arch = "wasm32")]

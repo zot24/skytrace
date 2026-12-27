@@ -297,6 +297,11 @@ describe('a scripted hour, replayed through the Worker', () => {
     const hour = sources.hours.find((h) => h.source === 'adsb.fi' && h.hour_ms === T0);
     assert.equal(hour.polls, LAST + 1, 'one adsb.fi poll a tick, counted across the restart');
     assert.equal(hour.errors, 0);
+
+    // The weather route is there, and this build asks no one, the weather service included: nothing is held, so 503.
+    const weather = await backend.get('/v1/airports/LHR/weather', 503);
+    assert.match(weather.error, /^the weather source did not answer for EGLL/);
+    assert.match((await backend.get('/v1/airports/ZZZZ/weather', 404)).error, /^no airport ZZZZ/);
   });
 
   it('still has all of it after a second restart', async () => {

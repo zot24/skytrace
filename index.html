@@ -214,8 +214,8 @@
           <div class="actions">
             <button id="ap-centre" type="button">Centre</button>
             <button id="ap-share" type="button">Copy link</button>
-            <a id="ap-metar" target="_blank" rel="noopener noreferrer">Weather report (METAR)</a>
           </div>
+          <div id="ap-weather" class="weather" hidden></div>
           <fieldset class="seg" id="ap-tabs" hidden>
             <legend class="sr">Which list to show</legend>
             <label><input type="radio" name="ap-tab" value="arrivals" checked /><span>Arrivals <b id="ap-n-arrivals"></b></span></label>
@@ -266,6 +266,8 @@
         <dd><a href="https://ourairports.com/data/" target="_blank" rel="noopener noreferrer">OurAirports</a>, public domain.</dd>
         <dt>Airline codes and published routes</dt>
         <dd><a href="https://github.com/vradarserver/standing-data" target="_blank" rel="noopener noreferrer">VRS standing data</a>, CC0: the airline codes behind flight-number search, and the routes shown as "published" when the backend has not yet heard a flight number fly.</dd>
+        <dt>Airport weather</dt>
+        <dd>METAR reports from the <a href="https://aviationweather.gov/" target="_blank" rel="noopener noreferrer">NOAA Aviation Weather Center</a>, public domain, fetched and decoded by the Skytrace backend.</dd>
         <dt>Dark and light maps</dt>
         <dd><a href="https://openfreemap.org" target="_blank" rel="noopener noreferrer">OpenFreeMap</a> © <a href="https://www.openmaptiles.org" target="_blank" rel="noopener noreferrer">OpenMapTiles</a>. Data from <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener noreferrer">OpenStreetMap</a>, ODbL.</dd>
         <dt>Satellite map</dt>

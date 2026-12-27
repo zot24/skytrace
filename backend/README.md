@@ -42,7 +42,7 @@ curl 'http://127.0.0.1:8789/__scheduled?cron=*+*+*+*+*'
 curl 'http://127.0.0.1:8789/v1/aircraft?bbox=-1,51,1,52'
 ```
 
-`scripts/update-airports.sh` rebuilds `data/airports.tsv` from the web app's `public/airports.json`, and needs Node.
+`scripts/update-airports.sh` rebuilds `data/airports.tsv` from the web app's `public/airports.json`, and needs Node. `scripts/update-vrs-routes.sh` rebuilds `data/vrs-routes.txt.gz`, the routes table of VRS standing data that `build.rs` packs into the Worker, and needs git and network access to GitHub. The apps hold no copy of it: they ask `/v1/routes/{callsign}`.
 
 `scripts/live-check.sh [ticks]` does the same for a few ticks. For each tick it prints the calls per feed and how many distinct centres adsb.fi used. At the end it prints the per-feed counters, the live aircraft by feed with each feed's share, the p50 and p90 of fix age and `err_m`, and how many open stays lie within 3 km of an airport. Set `WRANGLER` to use a local Wrangler. Set `VIEW_BBOX=minLon,minLat,maxLon,maxLat` to request `/v1/aircraft` for that box every 10 s during the ticks. The script then says for each tick whether an adsb.fi centre lay within 463 km of the box's centre.
 
@@ -82,8 +82,9 @@ Every response of the API is JSON with `access-control-allow-origin: *` and `cac
 | `GET /v1/airports/{code}/routes?limit=` | The destinations seen from an airport in the last 30 days, with counts. |
 | `GET /v1/stats` | Counts of aircraft and of today's legs, each feed's health, the busiest airports of the last hour, and how often the predictions of the last 7 days were right. |
 | `GET /v1/stats/predictions` | How the predictions of the flights heard to land turned out: today, over 7 days and over the 90 days kept, by source and confidence, day by day, and the latest misses. See [How often the predictions are right](#how-often-the-predictions-are-right). |
+| `GET /v1/airports/{code}/weather` | The airport's latest METAR, decoded and whole, from the NOAA Aviation Weather Center, kept in memory for 5 minutes. See [Airport weather](#airport-weather). |
 | `GET /v1/views` | `active_views`, how many places were requested in the last 30 s, and `cells`, the 100 most viewed 2° cells with their centre `lat` and `lon`, their view `weight`, and whether they are `active`, viewed in the last 30 s. It lists cells only, never the points requested, since a point can be where someone stands. |
-| `GET /health` | Aircraft counts and the last tick's log line. |
+| `GET /health` | Aircraft counts and the last tick's log line: `ok`, `now_ms`, `tracked`, `live`, `stationary`, `ticking`, `last_tick`. The Android app takes a server address only when it answers this with `ok` as a boolean, `now_ms`, `tracked` and `live`, so keep those four. |
 
 A transponder with no callsign set sends filler, and the feeds pass it on: `00000000`, spaces, `@@@@@@@@`, dashes. A callsign counts only when it has a letter or a digit other than 0. Anything else is read as no callsign, from every feed and from a stored stay, so no route serves it.
 
@@ -159,9 +160,44 @@ A stored stay, in the `stays` of `/v1/aircraft/{icao}` and `/v1/aircraft/{icao}/
 
 `fix_ms` is when the position was measured, not when it was fetched. `err_m` is the estimated error of the served fix at the time of the request, so it grows while the fix ages. `sources` counts the feeds that had a fix younger than 60 s, `agree` counts those that agree with the chosen one, and `conflict` is true when any feed disagreed.
 
+## Airport weather
+
+`GET /v1/airports/{code}/weather` gives the latest METAR of an airport, by its ICAO or IATA code. The apps ask this route and never the weather service: a browser cannot read that service, which sends no `Access-Control-Allow-Origin`, and one cache here serves every client.
+
+```json
+{"now_ms":1798380000000,"airport":{"icao":"EGLL","iata":"LHR","lat":51.4707,"lon":-0.4599},"fetched_ms":1798380000000,"observed_ms":1798379400000,
+ "raw":"METAR EGLL 271350Z COR AUTO 25013KT 9999 BKN023 11/07 Q1019 NOSIG","conditions":"Broken clouds","temp_c":11,"dewpoint_c":7,"humidity_pct":76,
+ "wind":{"dir_deg":250,"variable":false,"speed":13,"gust":null,"unit":"kt"},"pressure":{"value":1019.0,"unit":"hPa"},
+ "source":"NOAA Aviation Weather Center","source_url":"https://aviationweather.gov/"}
+```
+
+| Key | Type | Meaning |
+|---|---|---|
+| `raw` | string | the report as the station filed it, always whole |
+| `observed_ms`, `fetched_ms` | integer or null, integer | when it was observed, and when this backend got it. A report's age is `now_ms` less `observed_ms`. |
+| `conditions` | string or null | the weather when the report names some, such as `Light rain` or `Heavy snow`, or else the sky by its densest layer: `Clear`, `Few clouds`, `Scattered clouds`, `Broken clouds`, `Overcast`, `Sky obscured` |
+| `temp_c`, `dewpoint_c` | integer or null | in °C |
+| `humidity_pct` | integer or null | relative humidity from the two, by the Magnus formula |
+| `wind` | object or null | `dir_deg`, where it blows from, null when calm or variable; `variable`; `speed` and `gust`, null without gusts; `unit`, `kt` or `m/s` as the station reports |
+| `pressure` | object or null | `value` and `unit`: `hPa`, or `inHg` to two decimals, as the station reports |
+| `source`, `source_url` | string | who to credit beside the report |
+
+Any decoded key is null when the report lacks that group or it could not be read. Only the observation is read: remarks after `RMK` and a trend after `TEMPO` or `BECMG` are not.
+
+A `404` with `{"error": ...}` means the airport is unknown, has no ICAO code, or its station files no report. A `503` means the source did not answer and nothing recent is held: ask again in a minute.
+
+The source is the [data API of the NOAA Aviation Weather Center](https://aviationweather.gov/data/api/), `/api/data/metar?ids={icao}&format=json`. Its terms, read on 27 December 2026: "All requests are rate limited to 100 requests per minute", "Set a custom user agent to prevent automated filtering", "Consider product update frequency. For example most METARs update once per hour". The data is a work of the US government, in the public domain, and the page asks for no credit. The apps credit it anyway. What the backend does to keep to that:
+
+- One station is asked at a time, only when a client asks for that airport. The API's file of every station, `metars.cache.csv.gz`, was 261,662 bytes gzipped on that day and is rewritten each minute: far more than the few airports open at a time, and it would have to be inflated in the Worker.
+- A report is served from memory for 5 minutes, and "no report for this station", which the source says with a `204`, for 30 minutes.
+- At most 30 requests leave in any 60 s, whatever the clients ask. A request over that is answered from what is held.
+- When the source fails, the report held is served until it is 2 hours old, and the station is not asked again for 30 s.
+
+The cache is in the Durable Object's memory and is lost at a restart. A replay build asks nobody, so there the route answers `503`.
+
 ## adsb.lol URLs
 
-The app calls adsb.lol. These routes answer the same URLs in adsb.lol's shape, so the app can switch by changing only its base URL.
+These routes keep the URLs and the row format of adsb.lol, from the time the app called it. The apps call no feed now, and only this backend answers them: both ask `/v2/point` and `/v2/hex`, and neither asks `/v2/callsign` or `/v2/reg` any more, since `/v1/search` finds more.
 
 | Route | Returns |
 |---|---|
@@ -403,7 +439,7 @@ On a leg, `predicted` is null when there is none. On an aircraft's row the key i
 
 `confidence` is that share with two more legs counted, one that went there and one that did not: `(share × n + 1) / (n + 2)`, where `n` is how many legs the callsign was seen to fly from this origin on the routes still held. One flight is 0.67, not 1.0: the share alone called a single flight certain, and since one flight is enough to predict, most learned predictions rest on one. Five flights to the same place are 0.86, twelve 0.93, and a share of a half stays a half. It is a caution about small counts, not a measured rate: the [tallies](#how-often-the-predictions-are-right) say how often each tenth of it was right. So a flight number seen once is predicted where it went, one diverted flight stops the prediction of a route flown more often for the next flight only, and a flight number that moves to another route is predicted there once the new route outweighs the old: after 7 daily flights when the old one was flown daily for a month. Before the predictions were scored a route had to be flown twice. [What the sample showed](#what-was-measured-and-what-it-changed) is why once is enough. The prediction is by callsign, not by aircraft, so another aircraft on the same flight number is predicted too.
 
-**The published route.** When no learned route predicts, the leg gets the next stop after its origin on the route VRS standing data lists for the callsign, as `standing`, unless the callsign's latest leg from this origin went somewhere else. A leg with no origin, first heard in the air, gets the far end of a published direct route when the aircraft is no farther from it than the route is long plus 80 km, and is not leaving it: an aircraft whose track points more than 90° away from that airport, and that is climbing at 300 ft a minute or more or is over 100 km from it, has just left the route's far end and is flying the route the other way. The table is `apps/android/data/vrs-routes.txt.gz` from [vradarserver/standing-data](https://github.com/vradarserver/standing-data), CC0, which `build.rs` packs into 3,908,050 bytes: 647,282 steps of 1,489 airlines between airports of the backend's table, 6 bytes a step, searched in place. It is crowd-sourced and as old as the day it was fetched, which `standing_as_of` says.
+**The published route.** When no learned route predicts, the leg gets the next stop after its origin on the route VRS standing data lists for the callsign, as `standing`, unless the callsign's latest leg from this origin went somewhere else. A leg with no origin, first heard in the air, gets the far end of a published direct route when the aircraft is no farther from it than the route is long plus 80 km, and is not leaving it: an aircraft whose track points more than 90° away from that airport, and that is climbing at 300 ft a minute or more or is over 100 km from it, has just left the route's far end and is flying the route the other way. The table is `data/vrs-routes.txt.gz` from [vradarserver/standing-data](https://github.com/vradarserver/standing-data), CC0, which `build.rs` packs into 3,990,576 bytes: 660,545 steps of 1,510 airlines between 3,801 airports, 6 bytes a step, kept in each route's order and searched in place. A stop the backend's airports table lacks is kept by its ident, so a route can be listed whole, and predicts nothing. It is crowd-sourced and as old as the day it was fetched, which `standing_as_of` says.
 
 **Geometry.** The leg remembers how close it has been to the predicted airport. Once it is 80 km farther away than that, the prediction is dropped for the rest of the leg: a flight that turned back or diverted says nothing instead of something wrong. A leg that never gets closer is dropped after its first 80 km. 80 km allows a departure in the opposite direction and a hold. A prediction that was dropped stays dropped when the callsign changes and the leg is predicted anew, and the closest distance is kept across the change: two feeds that disagree about a callsign do not bring back the airport the flight turned away from.
 
@@ -417,7 +453,9 @@ On a leg, `predicted` is null when there is none. On an aircraft's row the key i
 {"callsign":"BA117","tried":["BA117","BAW117","SHT117"],"now_ms":1800184800000,"window_ms":2592000000,"count":1,"routes":[
   {"callsign":"BAW117","origin":{"icao":"EGLL","iata":"LHR","lat":51.4707,"lon":-0.4599},"destination":{"icao":"KJFK","iata":"JFK","lat":40.6394,"lon":-73.7793},"observations":2,"last_seen_ms":1800086460000,"share":1.0,"predicts":true,"typical_duration_s":27540,"typical_departure_utc_min":481,"days_utc":[5,6],"distance_km":5539.8}],
  "standing_as_of":"2026-10-24","standing":[
-  {"callsign":"BAW117","origin":{"icao":"EGLL","iata":"LHR","lat":51.4707,"lon":-0.4599},"destination":{"icao":"KJFK","iata":"JFK","lat":40.6394,"lon":-73.7793},"distance_km":5539.8}]}
+  {"callsign":"BAW117","origin":{"icao":"EGLL","iata":"LHR","lat":51.4707,"lon":-0.4599},"destination":{"icao":"KJFK","iata":"JFK","lat":40.6394,"lon":-73.7793},"distance_km":5539.8}],
+ "standing_routes":[
+  {"callsign":"BAW117","stops":[{"icao":"EGLL","iata":"LHR","lat":51.4707,"lon":-0.4599},{"icao":"KJFK","iata":"JFK","lat":40.6394,"lon":-73.7793}]}]}
 ```
 
 | Key of a `routes` row | Type | Meaning |
@@ -433,7 +471,7 @@ On a leg, `predicted` is null when there is none. On an aircraft's row the key i
 | `days_utc` | array of integers | the UTC days of the week it left on, 1 for Monday to 7 for Sunday |
 | `distance_km` | number, one decimal | the great circle between the airports |
 
-`standing` holds each step VRS publishes for the callsigns tried, in the route's order, so `A-B-C` is two rows. `count` is the length of `routes`. An unknown callsign gets empty lists, not a `404`.
+The published route is given twice. `standing` holds each step VRS publishes for the callsigns tried, in the route's order, so `A-B-C` is two rows. A step to or from an airport the backend's table lacks is left out, and a step the route flies twice is listed once. `standing_routes` holds one row per callsign that has a route, with `stops`, every stop in the order VRS lists them: `KDFW-KATL-KDFW` is three stops. A stop the table lacks has its `icao` as VRS writes it and null `iata`, `lat` and `lon`. A client that shows the route as a chain of stops reads `stops` and joins nothing: joined from the steps, an out-and-back route can read the wrong way round, as 5,089 of the 34,812 routes with stops did before 27 December 2026, when the steps came sorted by airport. A backend older than that has no `standing_routes`. `count` is the length of `routes`. An unknown callsign gets empty lists, not a `404`.
 
 `GET /v1/airports/{code}/routes?limit=` lists where the legs that left an airport landed, on the routes flown in the last 30 days, from airline callsigns only. The order is by the flights of late: each leg counts half for every 7 days of its age, as in `share`, so a route flown daily last year and once this month comes after one flown daily this month. `limit` is 200 by default and at most 1,000. `count` is the number of destinations before the cut, and `observations` the legs over all of them, counted since each route was first seen.
 
@@ -952,7 +990,7 @@ The other meters are small at this size:
 - Memory for the legs: every aircraft's latest and about 12 hours of earlier ones, perhaps 60,000. A leg is 216 bytes and its place in the table 9, as measured with 15,033 legs under [Memory](#memory), so about 14 MB. The count is an estimate.
 - The Worker's size: the release `.wasm` grew from 1,952,328 to 2,261,129 bytes, and from 521,397 to 630,278 gzipped, before `wasm-opt`. The airports table is 134,256 bytes of that, 69,869 gzipped. With names and cities it would have been 182,000 bytes more.
 - Learned routes: `routes` has no index and is read once at a start, 5,000 rows a page by its primary key, so a start never holds more than a page of rows beside the table it builds. A route is 32 bytes in memory, and memory holds 400,000 at most, 12.8 MB: at that many a start stops reading and logs `routes_full`, and a new route is not learned until the purge has made room, while the routes held go on counting. How many there are after 30 days was not measured: VRS lists 647,282 steps for the whole world, and the backend learns only what it sees land, so fewer. In the end-to-end test, four legs that landed over three days wrote 4 route rows among the 125 rows of 81 ticks.
-- The standing routes add 3,908,050 bytes to the `.wasm` and to the Worker's memory. The load test of 25 December 2026 read 5.6 MB of wasm memory empty, 26.0 MB holding 20,000 aircraft and 56.2 MB after six ticks of whole replies, where the figures under [Memory](#memory), from before the table, are 1.9, 21.4 and 51.6 MB. On 25 December 2026 the release `.wasm` without the web app was 5,235,947 bytes in the replay build, and 7,474,508 with the web app's 2,232,202 bytes. The deploy host accepts 40 MiB.
+- The standing routes add 3,990,576 bytes to the `.wasm` and to the Worker's memory, 82,526 more than when the figures of this paragraph were measured. The load test of 25 December 2026 read 5.6 MB of wasm memory empty, 26.0 MB holding 20,000 aircraft and 56.2 MB after six ticks of whole replies, where the figures under [Memory](#memory), from before the table, are 1.9, 21.4 and 51.6 MB. On 25 December 2026 the release `.wasm` without the web app was 5,235,947 bytes in the replay build, and 7,474,508 with the web app's 2,232,202 bytes. The deploy host accepts 40 MiB.
 - Rows read: the daily purge scans `segments` and `stays` once each, and each start scans `stays` for open rows. 30 days of stays are about 3 million rows, so a start reads well under a cent's worth. An index on open stays would save that read but add two written rows to every stay, about 6 million a month, which costs more.
 
 Check Cloudflare's current Durable Objects pricing before you rely on these numbers.

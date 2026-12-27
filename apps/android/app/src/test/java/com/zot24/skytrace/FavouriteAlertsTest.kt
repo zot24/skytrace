@@ -172,12 +172,11 @@ class FavouriteAlertsTest {
     }
 
     @Test
-    fun alertsRunOnlyWhenOnWithSomethingStarredOnASkytraceBackend() {
+    fun alertsRunOnlyWhenOnWithSomethingStarred() {
         val one = setOf("4ca6fb")
-        assertTrue(alertsWanted(true, one, DEFAULT_BASE))
-        assertFalse(alertsWanted(false, one, DEFAULT_BASE))
-        assertFalse(alertsWanted(true, emptySet(), DEFAULT_BASE))
-        assertFalse(alertsWanted(true, one, "https://api.adsb.lol"))
+        assertTrue(alertsWanted(true, one))
+        assertFalse(alertsWanted(false, one))
+        assertFalse(alertsWanted(true, emptySet()))
     }
 
     @Test
