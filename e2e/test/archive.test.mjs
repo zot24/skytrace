@@ -38,10 +38,14 @@ function sh(cmd, argv, env = {}) {
 }
 
 /** Runs the importer on one day's fixture folder, with the carry of the day before. */
-function importDay(day) {
+function runImporter(day) {
   const release = `v${day.replaceAll('-', '.')}-planes-readsb-prod-0`;
   const argv = ['--day', day, '--release', release, '--out', out, '--carry', path.join(out, 'carry.json'), '--dir', path.join(TRACES, day)];
-  const done = sh(path.join(BACKEND, 'target', 'release', 'skytrace-archive'), argv);
+  return sh(path.join(BACKEND, 'target', 'release', 'skytrace-archive'), argv);
+}
+
+function importDay(day) {
+  const done = runImporter(day);
   assert.equal(done.status, 0, done.stderr);
   return JSON.parse(done.stdout);
 }
@@ -83,6 +87,12 @@ describe("adsb.lol's archive", () => {
   it('lists the first day with the flight that ended in it, and not the one in the air at midnight', async () => {
     const tally = importDay('2026-12-25');
     assert.deepEqual([tally.files, tally.flights, tally.carried_airborne, tally.across_midnight], [1, 1, 1, 0]);
+    assert.deepEqual(readdirSync(path.join(out, '2026-12-25')).sort(), ['batch-00001.json', 'manifest.json']);
+    // The carry is now the one after the 25th. The same day again would begin from its own end
+    // and write a day with legs missing: it is refused, and what the first run wrote stays.
+    const again = runImporter('2026-12-25');
+    assert.notEqual(again.status, 0);
+    assert.match(again.stderr, /written after 2026-12-25, and 2026-12-25 begins from the carry after 2026-12-24/);
     assert.deepEqual(readdirSync(path.join(out, '2026-12-25')).sort(), ['batch-00001.json', 'manifest.json']);
     // The wrong key stores nothing, and the script says so.
     const wrong = load('2026-12-25', 'not-it');

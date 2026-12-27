@@ -5,8 +5,8 @@
 #
 #   sh scripts/archive-day.sh 2026-12-26 [OUT]      OUT is archive-out unless given
 #
-# Run the days in order with the same OUT: OUT/carry.json holds the flights in the air at
-# midnight, and the next day ends them. ARCHIVE_RELEASE names another release of the day,
+# Run the days in order with the same OUT, each once: OUT/carry.json holds the flights in the
+# air at midnight, and the next day ends them. The importer refuses any day but the next. ARCHIVE_RELEASE names another release of the day,
 # such as v2026.12.26-planes-readsb-staging-0 for a day whose prod release is short.
 set -eu
 day=${1:?usage: archive-day.sh YYYY-MM-DD [OUT]}

@@ -13,7 +13,9 @@
 //! with neither the tar comes on standard input. `--carry FILE` is read before the day, when
 //! it exists, and written after it: the legs still in the air at midnight, which end in a
 //! later day. Import days in order with one carry file and a flight across midnight is one
-//! leg. `--batch N` sets how many legs a batch file holds, 2,000 unless given.
+//! leg. The file names the day it was written after, and a run of any day but the next is
+//! refused: the same day again, or a later one, would begin from the wrong flights and list a
+//! day with part of its legs. `--batch N` sets how many legs a batch file holds, 2,000 unless given.
 //!
 //! It writes `OUT/<day>/batch-00001.json` and so on, then `OUT/<day>/manifest.json`, and
 //! prints what the day held as one line of JSON. It sends nothing anywhere:
@@ -109,6 +111,14 @@ struct Tally {
     carried: u64,
     carried_airborne: u64,
     seconds: f64,
+}
+
+/// The carry file: what the day `after` left for the next one.
+#[derive(serde::Deserialize, serde::Serialize)]
+struct CarryFile {
+    /// `2026-12-25`: the day whose run wrote the file.
+    after: String,
+    aircraft: Vec<Carry>,
 }
 
 struct Out {
@@ -216,9 +226,19 @@ fn main() -> io::Result<()> {
     let day = archive::day_name(args.day);
     let mut carried: HashMap<u32, Carry> = match args.carry.as_deref().filter(|p| p.exists()) {
         Some(path) => {
-            let all: Vec<Carry> = serde_json::from_reader(BufReader::new(fs::File::open(path)?))
+            let file: CarryFile = serde_json::from_reader(BufReader::new(fs::File::open(path)?))
                 .map_err(|e| io::Error::other(format!("{}: {e}", path.display())))?;
-            all.into_iter().map(|c| (c.icao, c)).collect()
+            let before = archive::day_name(args.day - 1);
+            if file.after != before {
+                return Err(io::Error::other(format!(
+                    "{} was written after {}, and {day} begins from the carry after {before}. Run the days in \
+                     order, each once. To begin again at {day} without the flights in the air at its start, \
+                     remove the file.",
+                    path.display(),
+                    file.after
+                )));
+            }
+            file.aircraft.into_iter().map(|c| (c.icao, c)).collect()
         }
         None => HashMap::new(),
     };
@@ -318,11 +338,12 @@ fn main() -> io::Result<()> {
         points: tally.points as i64,
         track_bytes: tally.track_bytes as i64,
     };
-    out.write("manifest.json", &Batch { day, release: args.release, flights: Vec::new(), manifest: Some(manifest) })?;
+    let batch = Batch { day: day.clone(), release: args.release, flights: Vec::new(), manifest: Some(manifest) };
+    out.write("manifest.json", &batch)?;
     if let Some(path) = &args.carry {
         next.sort_unstable_by_key(|c| c.icao);
         let mut file = BufWriter::new(fs::File::create(path)?);
-        serde_json::to_writer(&mut file, &next).map_err(io::Error::other)?;
+        serde_json::to_writer(&mut file, &CarryFile { after: day, aircraft: next }).map_err(io::Error::other)?;
         file.flush()?;
     }
     tally.batch_bytes = out.bytes;
