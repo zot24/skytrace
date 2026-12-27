@@ -4,6 +4,8 @@
 
 `v1_flights_predicted`, `v1_aircraft_predicted`, `v1_board_inbound`, `v1_routes` and `v1_airport_routes` are the replies with a predicted destination and the two route lists, described in `backend/README.md` under "Predicted destinations". The web app asks for the two route lists, so they are in its part of `urls.json`. The Android app does not ask for them.
 
+`v1_stats_predicted` is `/v1/stats` of that same backend, with two landings scored under `predictions.accuracy`, which both apps word in their statistics. `v1_stats_predictions` is its `/v1/stats/predictions`. No app asks for that route, so it is in neither part of `urls.json`.
+
 `v2_point_estimated`, `v1_aircraft_estimated`, `v2_hex_estimated` and `v1_search_estimated` are the replies with an aircraft at an estimated position, described there under "Estimated positions": around it, in the whole world, looked up by its address and searched for by its flight number. Every area reply, lookup by address and search has the list `estimated`, empty in the other fixtures. An estimated aircraft is never a row of `ac`, `aircraft` or `results`.
 
 `urls.json` lists the requests each app makes. The backend test checks that every one routes, and the apps' tests check that their URL builders make them. Every path either app asks for is listed, the flight routes included.
