@@ -23,6 +23,7 @@ use crate::model::{Icao, Report, SourceId};
 use crate::routes::{self, RouteRow};
 use crate::store::{self, FLIGHT_RETAIN_MS, HOUR_COLUMNS, SEGMENT_RETAIN_MS, STAY_COLUMNS, STAY_RETAIN_MS};
 use crate::tracker::{self, FeedLastRow, FeedMark, SourceHourRow, StandRow, StayRow, Tracker, Write};
+use crate::weather;
 use crate::web;
 
 /// Counts what the Worker holds, for `/replay/stats`. See `mem`.
@@ -176,6 +177,7 @@ pub struct Hub {
     token: RefCell<Option<(String, i64)>>,
     purged_day: Cell<i64>,
     last_tick: RefCell<Value>,
+    weather: RefCell<weather::Cache>,
     #[cfg(feature = "replay")]
     replay: RefCell<replay::Feeds>,
 }
@@ -305,6 +307,7 @@ impl DurableObject for Hub {
             token: RefCell::new(None),
             purged_day: Cell::new(i64::MIN),
             last_tick: RefCell::new(Value::Null),
+            weather: RefCell::default(),
             #[cfg(feature = "replay")]
             replay: RefCell::default(),
         }
@@ -419,6 +422,20 @@ impl DurableObject for Hub {
                 respond(200, &api::airport_routes(&self.tracker.borrow(), airport, limit, now))
             }
             Route::Stats => respond(200, &api::stats(&self.tracker.borrow(), now)),
+            Route::Weather { airport } => {
+                let plan = self.weather.borrow_mut().plan(airport, now);
+                let plan = match plan {
+                    weather::Plan::Fetch(station) => match self.weather_body(station).await {
+                        Some(body) => self.weather.borrow_mut().fetched(airport, &body, now_ms()),
+                        None => self.weather.borrow_mut().failed(airport, now_ms()),
+                    },
+                    answer => answer,
+                };
+                match plan {
+                    weather::Plan::Answer(status, body) => respond(status, &body),
+                    weather::Plan::Fetch(_) => respond(503, &json!({ "error": "the weather source was not asked" })),
+                }
+            }
         }
     }
 }
@@ -639,6 +656,27 @@ impl Hub {
         let learned = sql.exec(store::PURGE_ROUTES, vec![(now - routes::EXPIRE_MS).into()])?.rows_written();
         self.tracker.borrow_mut().flights.routes.expire(now);
         Ok(Some((segments, stays, flights, learned)))
+    }
+
+    /// The weather source's reply for one station, or `None` when it failed. A replay build
+    /// asks nobody, as with the feeds, so there the source always fails.
+    async fn weather_body(&self, station: &str) -> Option<String> {
+        #[cfg(feature = "replay")]
+        {
+            let _ = station;
+            None
+        }
+        #[cfg(not(feature = "replay"))]
+        {
+            let headers = Headers::new();
+            let _ = headers.set("user-agent", USER_AGENT);
+            let _ = headers.set("accept", "application/json");
+            let mut init = RequestInit::new();
+            init.with_method(Method::Get).with_headers(headers);
+            let req = Request::new_with_init(&weather::url(station), &init).ok()?;
+            // 204 is the source's "no report for this station", with an empty body.
+            fetch_text(req).await.ok().filter(|r| r.status == 200 || r.status == 204).map(|r| r.body)
+        }
     }
 
     /// Makes one call. Also returns what the reply said of the feed's quotas.

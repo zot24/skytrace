@@ -137,6 +137,10 @@ pub enum Route {
         airport: AirportId,
         limit: usize,
     },
+    /// The airport's latest weather report: see `weather`.
+    Weather {
+        airport: AirportId,
+    },
     Stats,
 }
 
@@ -221,6 +225,7 @@ pub fn route(method: &str, path: &str, query: &[(String, String)], now_ms: i64) 
             let limit = parse_limit(param("limit"), AIRPORT_ROUTES_DEFAULT, AIRPORT_ROUTES_MAX)?;
             Route::AirportRoutes { airport: parse_airport(code)?, limit }
         }
+        ["v1", "airports", code, "weather"] => Route::Weather { airport: parse_airport(code)? },
         ["v1", "callsign", callsign, "flights"] => Route::CallsignFlights {
             callsigns: parse_callsigns(callsign)?,
             limit: parse_limit(param("limit"), FLIGHTS_DEFAULT, FLIGHTS_MAX)?,
@@ -4100,6 +4105,14 @@ mod contract {
         fixture("v1_routes", &callsign_routes(&ahead.t, &tried, at));
         fixture("v1_routes_stops", &callsign_routes(&ahead.t, &["AAL1008".to_string()], at));
         fixture("v1_airport_routes", &airport_routes(&ahead.t, airports::find("EGLL").unwrap(), 200, at));
+        // The weather of Heathrow, from the source's reply of 27 December 2026, asked 10 minutes after it was observed.
+        let mut weather = crate::weather::Cache::default();
+        let (egll, seen) = (airports::find("EGLL").unwrap(), 1_798_380_000_000);
+        assert_eq!(weather.plan(egll, seen), crate::weather::Plan::Fetch("EGLL"));
+        match weather.fetched(egll, crate::weather::tests::EGLL, seen) {
+            crate::weather::Plan::Answer(200, body) => fixture("v1_airport_weather", &body),
+            other => panic!("{other:?}"),
+        }
         // BAW176A as it was heard on 26 December 2026, then silent for 1 h 12 min: where it is
         // estimated to be, 250 nm around that place and in the whole world.
         let (mut over, last) = crate::flight::tests::heard(&crate::flight::tests::BAW176A);

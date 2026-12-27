@@ -80,6 +80,7 @@ Every response of the API is JSON with `access-control-allow-origin: *` and `cac
 | `GET /v1/airports/{code}/board?kind=&limit=` | The legs that landed at and left an airport in the last 12 hours, the legs in the air predicted to land there, and the aircraft on the ground there. |
 | `GET /v1/routes/{callsign}` | The routes a callsign or flight number was seen to fly in the last 30 days, and the route published for it. See [Predicted destinations](#predicted-destinations) for this and the next. |
 | `GET /v1/airports/{code}/routes?limit=` | The destinations seen from an airport in the last 30 days, with counts. |
+| `GET /v1/airports/{code}/weather` | The airport's latest METAR, decoded and whole, from the NOAA Aviation Weather Center, kept in memory for 5 minutes. See [Airport weather](#airport-weather). |
 | `GET /v1/stats` | Counts of aircraft and of today's legs, each feed's health, and the busiest airports of the last hour. |
 | `GET /v1/views` | `active_views`, how many places were requested in the last 30 s, and `cells`, the 100 most viewed 2° cells with their centre `lat` and `lon`, their view `weight`, and whether they are `active`, viewed in the last 30 s. It lists cells only, never the points requested, since a point can be where someone stands. |
 | `GET /health` | Aircraft counts and the last tick's log line: `ok`, `now_ms`, `tracked`, `live`, `stationary`, `ticking`, `last_tick`. The Android app takes a server address only when it answers this with `ok` as a boolean, `now_ms`, `tracked` and `live`, so keep those four. |
@@ -157,6 +158,41 @@ A stored stay, in the `stays` of `/v1/aircraft/{icao}` and `/v1/aircraft/{icao}/
 `ended_ms` is null while the stay is open. `last_seen_ms` is when the aircraft was last heard at the stand. When `expired` is false, `ended_ms` is the time of the first fix that showed the aircraft leaving. When `expired` is true, nobody saw it leave: the backend gave up after 7 days of silence, `ended_ms` is when it gave up, and the aircraft left at some unknown time after `last_seen_ms`. So an expired stay's `ended_ms` is not a departure time. `reg`, `type` and `category` are null in a stay that a backend older than these columns stored, unless the aircraft was heard at the stand since. Closed stays are kept for 30 days after `ended_ms`.
 
 `fix_ms` is when the position was measured, not when it was fetched. `err_m` is the estimated error of the served fix at the time of the request, so it grows while the fix ages. `sources` counts the feeds that had a fix younger than 60 s, `agree` counts those that agree with the chosen one, and `conflict` is true when any feed disagreed.
+
+## Airport weather
+
+`GET /v1/airports/{code}/weather` gives the latest METAR of an airport, by its ICAO or IATA code. The apps ask this route and never the weather service: a browser cannot read that service, which sends no `Access-Control-Allow-Origin`, and one cache here serves every client.
+
+```json
+{"now_ms":1798380000000,"airport":{"icao":"EGLL","iata":"LHR","lat":51.4707,"lon":-0.4599},"fetched_ms":1798380000000,"observed_ms":1798379400000,
+ "raw":"METAR EGLL 271350Z COR AUTO 25013KT 9999 BKN023 11/07 Q1019 NOSIG","conditions":"Broken clouds","temp_c":11,"dewpoint_c":7,"humidity_pct":76,
+ "wind":{"dir_deg":250,"variable":false,"speed":13,"gust":null,"unit":"kt"},"pressure":{"value":1019.0,"unit":"hPa"},
+ "source":"NOAA Aviation Weather Center","source_url":"https://aviationweather.gov/"}
+```
+
+| Key | Type | Meaning |
+|---|---|---|
+| `raw` | string | the report as the station filed it, always whole |
+| `observed_ms`, `fetched_ms` | integer or null, integer | when it was observed, and when this backend got it. A report's age is `now_ms` less `observed_ms`. |
+| `conditions` | string or null | the weather when the report names some, such as `Light rain` or `Heavy snow`, or else the sky by its densest layer: `Clear`, `Few clouds`, `Scattered clouds`, `Broken clouds`, `Overcast`, `Sky obscured` |
+| `temp_c`, `dewpoint_c` | integer or null | in °C |
+| `humidity_pct` | integer or null | relative humidity from the two, by the Magnus formula |
+| `wind` | object or null | `dir_deg`, where it blows from, null when calm or variable; `variable`; `speed` and `gust`, null without gusts; `unit`, `kt` or `m/s` as the station reports |
+| `pressure` | object or null | `value` and `unit`: `hPa`, or `inHg` to two decimals, as the station reports |
+| `source`, `source_url` | string | who to credit beside the report |
+
+Any decoded key is null when the report lacks that group or it could not be read. Only the observation is read: remarks after `RMK` and a trend after `TEMPO` or `BECMG` are not.
+
+A `404` with `{"error": ...}` means the airport is unknown, has no ICAO code, or its station files no report. A `503` means the source did not answer and nothing recent is held: ask again in a minute.
+
+The source is the [data API of the NOAA Aviation Weather Center](https://aviationweather.gov/data/api/), `/api/data/metar?ids={icao}&format=json`. Its terms, read on 27 December 2026: "All requests are rate limited to 100 requests per minute", "Set a custom user agent to prevent automated filtering", "Consider product update frequency. For example most METARs update once per hour". The data is a work of the US government, in the public domain, and the page asks for no credit. The apps credit it anyway. What the backend does to keep to that:
+
+- One station is asked at a time, only when a client asks for that airport. The API's file of every station, `metars.cache.csv.gz`, was 261,662 bytes gzipped on that day and is rewritten each minute: far more than the few airports open at a time, and it would have to be inflated in the Worker.
+- A report is served from memory for 5 minutes, and "no report for this station", which the source says with a `204`, for 30 minutes.
+- At most 30 requests leave in any 60 s, whatever the clients ask. A request over that is answered from what is held.
+- When the source fails, the report held is served until it is 2 hours old, and the station is not asked again for 30 s.
+
+The cache is in the Durable Object's memory and is lost at a restart. A replay build asks nobody, so there the route answers `503`.
 
 ## adsb.lol URLs
 
