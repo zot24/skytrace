@@ -201,13 +201,13 @@ class ContractTest {
     }
 
     @Test
-    fun flightsOfTheArchiveAreMarkedListedApartAndReplayThroughMidnight() {
+    fun flightsOfTheArchiveAreMarkedAndReplayThroughMidnight() {
         // 9H-VJN on 25 and 26 December 2026, from the two real traces in backend/tests/fixtures/archive.
         val all = parseFlights(fixture("v1_flights_archive"))!!
         assertEquals(listOf("4d20f6-1798242037000", "4d20f6-1798156802000"), all.map { it.id })
         assertEquals(listOf(ARCHIVE_NAME, ARCHIVE_NAME), all.map { it.source })
         assertEquals(emptyList<FlightLeg>(), heardFlights(all))
-        assertEquals(all, archiveFlights(all))
+        assertTrue(all.all { it.archived })
         val leg = all.first()
         assertEquals(listOf("VJT861", "9H-VJN", "GLEX", "KVNY", "KAPA"), listOf(leg.callsign, leg.reg, leg.type, leg.origin?.icao, leg.destination?.icao))
         assertEquals(LegStatus.LANDED, leg.status)
@@ -231,10 +231,39 @@ class ContractTest {
         val heard = parseFlights(fixture("v1_flights"))!!
         assertEquals(listOf(""), heard.map { it.source })
         assertEquals(heard, heardFlights(heard))
-        assertEquals(emptyList<FlightLeg>(), archiveFlights(heard))
+        assertFalse(heard.any { it.archived })
+        assertTrue(ARCHIVE_CAPTION.endsWith(sent.getString("notice")))
         assertNull(heardFlights(null))
         // A favourite's alerts never ask for the archive: an old flight is no take-off or landing now.
         assertEquals("https://backend.test/v1/aircraft/4ca6fb/flights?limit=3", flightsUrl("https://backend.test/", "4CA6FB", limit = 3))
+    }
+
+    @Test
+    fun aListOfFlightsSaysWhereThePageBeforeItBeginsAndThePagesJoinIntoOneList() {
+        val all = parseFlightPage(fixture("v1_flights_archive"))!!
+        // Both flights fit the page: there is no way on.
+        assertNull(all.nextBeforeMs)
+        assertNull(parseFlightPage(fixture("v1_callsign_flights_archive"))!!.nextBeforeMs)
+        // The same aircraft a flight at a time: the first page names the time the second begins before.
+        val first = parseFlightPage(fixture("v1_flights_archive_page"))!!
+        assertEquals(listOf("4d20f6-1798242037000"), first.legs.map { it.id })
+        assertEquals(1_798_242_037_000L, first.nextBeforeMs)
+        assertEquals(
+            "https://backend.test/v1/aircraft/4d20f6/flights?limit=12&archive=1&before_ms=1798242037000",
+            sheetFlightsUrl("https://backend.test/", "4D20F6", first.nextBeforeMs),
+        )
+        val second = all.legs.drop(1)
+        assertEquals(all.legs, joinFlights(first.legs, second))
+        // A backend from before the pages ignores before_ms and sends the first page again: nothing is added twice.
+        assertEquals(first.legs, joinFlights(first.legs, first.legs))
+        assertEquals(all.legs, joinFlights(all.legs, all.legs))
+        // The first page asked again: the earlier page already shown stays under it.
+        assertEquals(all.legs, joinFlights(first.legs, all.legs))
+        assertEquals(second, joinFlights(emptyList(), second))
+        // A reply from before the pages has no cursor, and the app then offers no earlier flights.
+        assertNull(parseFlightPage(fixture("v1_flights"))!!.nextBeforeMs)
+        assertNull(parseFlightPage("""{"flights":[]}""")!!.nextBeforeMs)
+        assertNull(parseFlightPage("Not Found"))
     }
 
     @Test
@@ -301,8 +330,10 @@ class ContractTest {
             searchUrl(base, "fr 922"),
             historyUrl(base, "4CA6FB", 1_800_007_740_000L - HISTORY_SPAN_MS)!!,
             sheetFlightsUrl(base, "4CA6FB")!!,
+            sheetFlightsUrl(base, "4CA6FB", 1_800_000_000_000L)!!,
             flightUrl(base, "4ca6fb-1800000000000")!!,
             sheetCallsignFlightsUrl(base, "ryr 922")!!,
+            sheetCallsignFlightsUrl(base, "ryr 922", 1_800_000_000_000L)!!,
             boardUrl(base, "lebl")!!,
             emergenciesUrl(base),
             statsUrl(base),

@@ -12,6 +12,9 @@ const val FLIGHTS_POLL_MS = 60_000L
 /** Flights asked for, and listed at most, under "Recent flights". */
 const val FLIGHT_ROWS = 6
 
+/** How many flights "Show earlier flights" adds to a list. */
+const val EARLIER_ROWS = 12
+
 /** One end of a flight as a Skytrace backend observed it. [icao] is the key of the app's own airport table. */
 data class LegAirport(val icao: String, val iata: String?, val lat: Double, val lon: Double) {
     /** The code a person reads: IATA when the airport has one. */
@@ -63,7 +66,7 @@ data class FlightLeg(
     val predicted: Predicted? = null,
     /**
      * Empty for a flight the backend heard itself. Otherwise where the backend read it from, such as
-     * "adsb.lol archive": a flight from before the backend began to record. The app lists those apart.
+     * "adsb.lol archive": a flight from before the backend began to record. Its row in a list says so.
      */
     val source: String = "",
 ) {
@@ -162,6 +165,30 @@ fun parseFlights(json: String): List<FlightLeg>? {
     return (0 until list.length()).mapNotNull { parseLeg(list.optJSONObject(it)) }
 }
 
+/**
+ * One page of a flight list, newest first. [nextBeforeMs] is what to send as `before_ms` for the flights before
+ * these: null when these are the last, and from a backend older than the pages, which then offers no way on.
+ */
+data class FlightPage(val legs: List<FlightLeg>, val nextBeforeMs: Long?)
+
+/** [parseFlights] with the reply's `next_before_ms`. */
+fun parseFlightPage(json: String): FlightPage? {
+    val legs = parseFlights(json) ?: return null
+    val next = JSONObject(json).optLong("next_before_ms", 0L)
+    return FlightPage(legs, next.takeIf { it > 0 })
+}
+
+/**
+ * [newer] with the flights of [older] after them that began before the last of [newer] and are not among them.
+ * A page of earlier flights joins a list this way, and so do the earlier pages already shown when the first page
+ * is asked again. A backend that does not know `before_ms` sends the first page once more, and nothing is added.
+ */
+fun joinFlights(newer: List<FlightLeg>, older: List<FlightLeg>): List<FlightLeg> {
+    val last = newer.lastOrNull()
+    val have = newer.mapTo(HashSet()) { it.id }
+    return newer + older.filter { it.id !in have && (last == null || it.firstSeenMs < last.firstSeenMs) }
+}
+
 /** A flight with its track, from `/v1/flights/{id}`. */
 data class LegTrack(val leg: FlightLeg, val points: List<TimedPoint>)
 
@@ -186,30 +213,39 @@ private val FLIGHT_ID = Regex("^[0-9a-f]{6}-[0-9]{1,16}$")
  */
 const val ARCHIVE_NOTICE = "Contains information from adsb.lol globe_history, which is made available here under the Open Database License (ODbL)."
 
-/** What an archive flight is called in a list heading. */
+/** What marks an archive flight in a list, as the backend names it in `source`. */
 const val ARCHIVE_NAME = "adsb.lol archive"
+
+/** What a list says under its rows when one of them is from the archive. */
+const val ARCHIVE_CAPTION = "Flights marked $ARCHIVE_NAME were not heard by Skytrace. $ARCHIVE_NOTICE"
 
 /** The flights of [legs] the backend heard itself, which everything about the aircraft as it is now is built on. */
 fun heardFlights(legs: List<FlightLeg>?): List<FlightLeg>? = legs?.filterNot { it.archived }
 
-/** The flights of [legs] from an archive, newest first, as many as a list shows. They are never mixed with the heard ones. */
-fun archiveFlights(legs: List<FlightLeg>?): List<FlightLeg> = legs.orEmpty().filter { it.archived }.take(FLIGHT_ROWS)
-
-/** `&archive=1` asks a backend for the flights of adsb.lol's archive too. One from before the archive ignores the word. */
-private fun archiveWord(archive: Boolean) = if (archive) "&archive=1" else ""
+/**
+ * `&archive=1` asks a backend for the flights of adsb.lol's archive too, and `&before_ms=` for the page of
+ * flights that began before a time. A backend from before either ignores the word.
+ */
+private fun pageWords(archive: Boolean, beforeMs: Long?) =
+    (if (archive) "&archive=1" else "") + (beforeMs?.let { "&before_ms=$it" } ?: "")
 
 /** Null for an address a backend cannot look up, such as adsb.lol's `~` non-ICAO ones. */
-fun flightsUrl(base: String, hex: String, limit: Int = FLIGHT_ROWS, archive: Boolean = false): String? {
+fun flightsUrl(base: String, hex: String, limit: Int = FLIGHT_ROWS, archive: Boolean = false, beforeMs: Long? = null): String? {
     val id = hex.trim().lowercase(Locale.US)
     if (!FLIGHT_HEX.matches(id)) return null
-    return "%s/v1/aircraft/%s/flights?limit=%d%s".format(Locale.US, base.trimEnd('/'), id, limit, archiveWord(archive))
+    return "%s/v1/aircraft/%s/flights?limit=%d%s".format(Locale.US, base.trimEnd('/'), id, limit, pageWords(archive, beforeMs))
 }
 
-/** What the open aircraft's sheet asks: room for [FLIGHT_ROWS] flights heard and as many from the archive. */
-fun sheetFlightsUrl(base: String, hex: String): String? = flightsUrl(base, hex, 2 * FLIGHT_ROWS, archive = true)
+/**
+ * What the open aircraft's sheet asks: the newest [FLIGHT_ROWS] flights, the archive's among them. With
+ * [beforeMs], the page of [EARLIER_ROWS] flights before those shown.
+ */
+fun sheetFlightsUrl(base: String, hex: String, beforeMs: Long? = null): String? =
+    flightsUrl(base, hex, if (beforeMs == null) FLIGHT_ROWS else EARLIER_ROWS, archive = true, beforeMs = beforeMs)
 
 /** The same for the flights under a callsign. */
-fun sheetCallsignFlightsUrl(base: String, callsign: String): String? = callsignFlightsUrl(base, callsign, 2 * FLIGHT_ROWS, archive = true)
+fun sheetCallsignFlightsUrl(base: String, callsign: String, beforeMs: Long? = null): String? =
+    callsignFlightsUrl(base, callsign, if (beforeMs == null) FLIGHT_ROWS else EARLIER_ROWS, archive = true, beforeMs = beforeMs)
 
 private val FLIGHT_CALLSIGN = Regex("^[A-Z0-9]{2,8}$")
 
@@ -218,10 +254,10 @@ private val FLIGHT_CALLSIGN = Regex("^[A-Z0-9]{2,8}$")
  * keeps. Its reply has the same `flights` list as an aircraft's, so [parseFlights] reads it. Spaces and case are
  * forgiven, as the backend forgives them. Null for a blank callsign or one that could not be a callsign.
  */
-fun callsignFlightsUrl(base: String, callsign: String, limit: Int = FLIGHT_ROWS, archive: Boolean = false): String? {
+fun callsignFlightsUrl(base: String, callsign: String, limit: Int = FLIGHT_ROWS, archive: Boolean = false, beforeMs: Long? = null): String? {
     val id = callsign.trim().uppercase(Locale.US).filter { it != ' ' }
     if (!FLIGHT_CALLSIGN.matches(id)) return null
-    return "%s/v1/callsign/%s/flights?limit=%d%s".format(Locale.US, base.trimEnd('/'), id, limit, archiveWord(archive))
+    return "%s/v1/callsign/%s/flights?limit=%d%s".format(Locale.US, base.trimEnd('/'), id, limit, pageWords(archive, beforeMs))
 }
 
 /**
@@ -229,7 +265,7 @@ fun callsignFlightsUrl(base: String, callsign: String, limit: Int = FLIGHT_ROWS,
  * which the sheet already shows. Null when there is nothing to list, so the heading is left out too.
  */
 fun pastCallsignFlights(legs: List<FlightLeg>?, openHex: String): List<FlightLeg>? =
-    legs?.filterNot { it.hex == openHex && it.status == LegStatus.AIRBORNE }?.take(FLIGHT_ROWS)?.takeIf { it.isNotEmpty() }
+    legs?.filterNot { it.hex == openHex && it.status == LegStatus.AIRBORNE }?.takeIf { it.isNotEmpty() }
 
 /** Which aircraft flew a leg, for a list that mixes several: "EI-DEO · A320". The address when nothing else is known. */
 fun legAircraft(leg: FlightLeg): String =

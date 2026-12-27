@@ -12,7 +12,7 @@ import { climbRate, flightFacts, latestFlight, localClock, localDay, parkedFact,
 import { ageText, altText, headingText, rateText, speedText, title } from './format.ts';
 import {
   airportRoutesPath, boardPath, callsignPath, callsignRoutesPath, EMERGENCIES_PATH, flightsPath, groupByDay, historyPath, legFacts, legPath, legSpan, parseAirportRoutes, parseBoard,
-  parseAircraftLegs, parseCallsignLegs, parseCallsignRoutes, parseEmergencies, parseLegTrack, parseStats, routeText, STATS_PATH, STATUS_LABEL,
+  joinLegs, parseAircraftLegs, parseCallsignLegs, parseCallsignRoutes, parseEmergencies, parseLegTrack, parseStats, routeText, STATS_PATH, STATUS_LABEL,
   type AircraftLegs, type AirportBoard, type AirportRoutes, type ArchiveNotice, type CallsignLegs, type CallsignRoutes, type Fact, type GroundRow, type Leg, type LegTrack, type Place, type Stats,
 } from './legs.ts';
 import { advance, DEFAULT_SPEED, fromStep, REPLAY_SPEEDS, replayAt, toStep } from './replay.ts';
@@ -102,6 +102,10 @@ let mapLib: typeof import('maplibre-gl') | undefined;
 let legs: Leg[] | null = null;
 /** The notice for the archive legs among `legs`. Null when the backend sent none. */
 let legsArchive: ArchiveNotice | null = null;
+/** `before_ms` for the flights before the last of `legs`. Null when there are none, or the backend has no pages. */
+let legsNext: number | null = null;
+/** True once a page of earlier flights was added: asking for the first page again then keeps them. */
+let legsEarlier = false;
 let legsFor = '';
 let legsAt = 0;
 let board: AirportBoard | null = null;
@@ -454,6 +458,8 @@ function show(next: Open) {
     historyFor = '';
     legs = null;
     legsArchive = null;
+    legsNext = null;
+    legsEarlier = false;
     legsFor = '';
     crumbs = [];
     setFollow(false);
@@ -758,10 +764,65 @@ async function loadLegs(hex: string) {
   if (found === null) gone.flights = true;
   else routes = true;
   if (legsFor !== hex || open?.kind !== 'aircraft' || open.hex !== hex) return;
-  legs = found?.legs ?? null;
-  legsArchive = found?.archive ?? null;
+  if (found && legs && legsEarlier && found.nextBefore !== null) {
+    // The earlier pages on screen stay under the first page as it is now, with their own way on.
+    legs = joinLegs(found.legs, legs);
+    legsArchive = found.archive ?? legsArchive;
+  } else {
+    legs = found?.legs ?? null;
+    legsArchive = found?.archive ?? null;
+    legsNext = found?.nextBefore ?? null;
+    legsEarlier = false;
+  }
   paintLegs();
   paintAircraft();
+}
+
+/** The page of flights before those listed: the rest the backend heard, then those of the archive. */
+async function loadEarlierLegs() {
+  const hex = legsFor;
+  const from = legsNext;
+  if (!legs || from === null) return;
+  const button = $<HTMLButtonElement>('#p-legs-earlier');
+  button.disabled = true;
+  let found: AircraftLegs | null = null;
+  try {
+    found = await ask(flightsPath(hex, 20, from), parseAircraftLegs);
+  } catch {
+    toast('The earlier flights did not load. Try again in a moment.');
+  }
+  button.disabled = false;
+  if (!found || !legs || legsFor !== hex || legsNext !== from || open?.kind !== 'aircraft' || open.hex !== hex) return;
+  const had = legs.length;
+  legs = joinLegs(legs, found.legs);
+  legsArchive = found.archive ?? legsArchive;
+  // A backend that sent the same flights again knows no pages: there is no way on.
+  legsNext = found.nextBefore !== null && found.nextBefore < from ? found.nextBefore : null;
+  legsEarlier = true;
+  paintLegs();
+  announce(legs.length > had ? `${legs.length - had} earlier flights shown.` : 'No earlier flights.');
+}
+
+async function loadEarlierCallsign() {
+  const shown = callsignLegs;
+  const from = shown?.nextBefore ?? null;
+  if (open?.kind !== 'callsign' || !shown || from === null) return;
+  const callsign = open.callsign;
+  const button = $<HTMLButtonElement>('#c-earlier');
+  button.disabled = true;
+  let found: CallsignLegs | null = null;
+  try {
+    found = await ask(callsignPath(callsign, 40, from), parseCallsignLegs);
+  } catch {
+    toast('The earlier flights did not load. Try again in a moment.');
+  }
+  button.disabled = false;
+  if (!found || callsignLegs !== shown || open?.kind !== 'callsign' || open.callsign !== callsign) return;
+  const joined = joinLegs(shown.legs, found.legs);
+  const nextBefore = found.nextBefore !== null && found.nextBefore < from ? found.nextBefore : null;
+  callsignLegs = { ...shown, legs: joined, archive: found.archive ?? shown.archive, nextBefore };
+  paintCallsign();
+  announce(joined.length > shown.legs.length ? `${joined.length - shown.legs.length} earlier flights shown.` : 'No earlier flights.');
 }
 
 /**
@@ -795,6 +856,7 @@ function paintLegs() {
   box.hidden = gone.flights || legs === null;
   if (box.hidden || !legs) return;
   paintArchiveNote($('#p-legs-archive'), legsArchive, legs.some((leg) => leg.source));
+  $('#p-legs-more').hidden = legsNext === null;
   const now = Date.now();
   fillRows($('#p-legs'), [{
     heading: '',
@@ -1118,6 +1180,7 @@ function paintCallsign() {
   const old = found.filter((leg) => leg.source).length;
   $('#c-count').textContent = old ? `${found.length} ${found.length === 1 ? 'flight' : 'flights'}, ${old} from an archive` : `${found.length} ${found.length === 1 ? 'flight' : 'flights'} in 30 days`;
   paintArchiveNote($('#c-archive'), callsignLegs.archive, old > 0);
+  $('#c-more').hidden = callsignLegs.nextBefore === null;
   $('#c-sub').textContent = others.length ? `Also looked up as ${others.join(', ')}` : 'Callsign as the aircraft sends it';
   const flying = found.find((leg) => leg.status === 'airborne');
   const live = $('#c-live');
@@ -1815,6 +1878,8 @@ function setupControls() {
   $('#g-fit').addEventListener('click', fitTrack);
   $('#ap-fit').addEventListener('click', fitRoutes);
   $('#c-fit').addEventListener('click', fitRoutes);
+  $('#p-legs-earlier').addEventListener('click', () => void loadEarlierLegs());
+  $('#c-earlier').addEventListener('click', () => void loadEarlierCallsign());
   $('#c-live').addEventListener('click', () => {
     const hex = $('#c-live').dataset.hex;
     if (hex) void openLinkedAircraft(hex, true);
