@@ -670,7 +670,7 @@ fun AirportSheet(vm: SkyViewModel, airport: Airport, favourite: Boolean, modifie
                 fontWeight = FontWeight.Bold,
             )
             Spacer(Modifier.height(6.dp))
-            WeatherBlock(vm.metar)
+            WeatherBlock(vm.weather)
             Spacer(Modifier.height(8.dp))
             val tabs = if (board != null) {
                 listOf("Departures ${board.departureCount}", "Arrivals ${board.arrivalCount}", "Ground ${board.groundCount}")
@@ -999,7 +999,7 @@ fun Credits(style: MapStyle, feed: String?, feedLicences: String, feedLinks: Lis
                     "Expected destinations and landing times: predictions by the Skytrace backend, from flights it heard before under the same flight number and from VRS standing data (CC0). Not a schedule",
                     "Airline codes for flight numbers: VRS standing data (CC0)",
                     "Airports: OurAirports (public domain)",
-                    "METAR: NOAA Aviation Weather Center (public domain)",
+                    "Weather: METAR from the NOAA Aviation Weather Center (public domain), fetched and decoded by the Skytrace backend",
                     "Aircraft photos: Planespotters.net photo API. Each photo is © its photographer, named under it; tap a photo to open it there",
                     "Aircraft icons based on Pinhead by Quincy Morgan (CC0 1.0)",
                 )
@@ -1065,19 +1065,14 @@ fun Credits(style: MapStyle, feed: String?, feedLicences: String, feedLinks: Lis
 }
 
 @Composable
-private fun WeatherBlock(raw: String?) {
-    if (raw == null) return
-    val weather = decodeMetar(raw)
-    if (weather == null) {
-        Text(raw, color = SheetMuted, fontSize = 12.sp)
-        return
-    }
+private fun WeatherBlock(weather: Weather?) {
+    if (weather == null) return
     Row(verticalAlignment = Alignment.Bottom) {
         Text(weather.temperatureC?.let { "$it°C" } ?: "—", color = SheetPaper, fontSize = 26.sp, fontWeight = FontWeight.Bold)
         Spacer(Modifier.width(10.dp))
         Column {
             Text(weather.conditions, color = SheetPaper, fontSize = 14.sp, fontWeight = FontWeight.Bold)
-            Text("Report ${ageText(weather.ageMin)}", color = SheetMuted, fontSize = 11.sp)
+            Text("Report ${ageText(weather.ageMin())}", color = SheetMuted, fontSize = 11.sp)
         }
     }
     Spacer(Modifier.height(4.dp))
@@ -1087,5 +1082,5 @@ private fun WeatherBlock(raw: String?) {
         SheetFact("Dew point", "${weather.dewPointC}°C" + (weather.humidityPct?.let { " · $it% humidity" } ?: ""))
     }
     Spacer(Modifier.height(4.dp))
-    Text(raw, color = SheetMuted, fontSize = 10.sp, fontFamily = FontFamily.Monospace, lineHeight = 13.sp)
+    Text(weather.raw, color = SheetMuted, fontSize = 10.sp, fontFamily = FontFamily.Monospace, lineHeight = 13.sp)
 }

@@ -8,12 +8,11 @@ Every aircraft position and every fact about an aircraft or a flight comes from 
 
 | Host | For what |
 |---|---|
-| the Skytrace backend, `https://skytrace.skylog.lat` unless another backend's address is saved | aircraft, search, tracks, flights, boards, published routes, emergencies, statistics |
+| the Skytrace backend, `https://skytrace.skylog.lat` unless another backend's address is saved | aircraft, search, tracks, flights, boards, published routes, emergencies, statistics, and the weather report of an open airport and of the widget's airports |
 | `tiles.openfreemap.org` | the dark and terrain map styles, their tiles and the label fonts |
 | `tiles.maps.eox.at` | satellite imagery |
 | `s3.amazonaws.com/elevation-tiles-prod` | the terrain style's hillshade |
 | `api.planespotters.net` and the image host it names | the open aircraft's photo, once its sheet is expanded |
-| `aviationweather.gov` | the open airport's METAR, and those of the widget's airports |
 | `api.rainviewer.com` and the tile host it names | the weather radar, while the layer is on |
 
 The credits sheet links to the feeds' sites and licences. Those open in the browser; the app asks them for nothing.

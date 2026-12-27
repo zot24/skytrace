@@ -98,8 +98,9 @@ class ScreenshotTest {
     @After
     fun tearDown() {
         TimeZone.setDefault(zone)
-        // Whatever a test did, no ADS-B feed was asked for anything: every aircraft comes from the backend.
-        val feeds = backend.asked.filter { isFeedHost(it) }
+        // Whatever a test did, no ADS-B feed was asked for anything: every aircraft comes from the backend. So does
+        // the weather: the weather service is not asked either.
+        val feeds = backend.asked.filter { isFeedHost(it) || "aviationweather.gov" in it }
         // Nothing else ends the view model: its polls and its writes of settings would go on into the next test.
         vm.viewModelScope.cancel()
         // Favourites and switches are saved on the device: left behind, they would show up in the next test's pictures.
@@ -319,7 +320,7 @@ class ScreenshotTest {
         shot("landscape_flight_expanded")
         compose.onNodeWithText("Follow").assertIsDisplayed()
         compose.runOnIdle { vm.focusAirport(vm.airports.first { it.icao == "EGLL" }) }
-        await("the board and the weather") { vm.board != null && vm.metar != null }
+        await("the board and the weather") { vm.board != null && vm.weather != null }
         shot("landscape_airport")
     }
 
@@ -403,7 +404,7 @@ class ScreenshotTest {
         shot("tall_flight_expanded_end")
         assertSheetFits()
         compose.runOnIdle { vm.focusAirport(vm.airports.first { it.icao == "EGLL" }) }
-        await("the board and the weather") { vm.board != null && vm.metar != null }
+        await("the board and the weather") { vm.board != null && vm.weather != null }
         shot("tall_airport")
         assertSheetFits()
     }
@@ -492,9 +493,13 @@ class ScreenshotTest {
     fun airportSheetWithBoard() {
         start()
         compose.runOnIdle { vm.focusAirport(vm.airports.first { it.icao == "EGLL" }) }
-        await("the board and the weather") { vm.board != null && vm.metar != null }
+        await("the board and the weather") { vm.board != null && vm.weather != null }
         shot("airport_departures")
         assertSheetFits()
+        // The weather is the backend's: asked of it, decoded by it, and shown with the report whole.
+        assertTrue(backend.asked.contains("https://skytrace.skylog.lat/v1/airports/EGLL/weather"))
+        compose.onNodeWithText("240° 12 kt").assertExists()
+        compose.onNodeWithText("Q1018", substring = true).assertExists()
         assertEquals(true, vm.board?.predicts)
         // The tabs are drawn a frame after the board arrives.
         await("the Arrivals tab") { compose.onAllNodes(hasText("Arrivals 312")).fetchSemanticsNodes().isNotEmpty() }

@@ -40,8 +40,7 @@ class FakeBackend(private val photoPng: ByteArray, private val now: () -> Long =
         val reply: Triple<Int, String, ByteArray> = when {
             url.host == "api.planespotters.net" -> json(photoReply())
             url.host == "t.plnspttrs.net" -> Triple(200, "image/png", photoPng)
-            url.host == "aviationweather.gov" -> Triple(200, "text/plain", metar().toByteArray())
-            // Nothing but the backend, the photo host and the weather is ever asked: a request to a feed fails the test that made it.
+            // Nothing but the backend and the photo host is ever asked: a request to a feed, or to the weather service, fails the test that made it.
             url.host != BACKEND_HOST && url.host !in otherBackends -> notFound()
             path == "/health" -> json(JSONObject().put("ok", true).put("now_ms", now()).put("tracked", 31_764).put("live", 11_482).put("stationary", 7_656).put("ticking", true))
             // The estimated flight is listed where it is reckoned to be, over the ocean, and to a lookup of its address.
@@ -60,6 +59,7 @@ class FakeBackend(private val photoPng: ByteArray, private val now: () -> Long =
             path.startsWith("/v1/flights/") && lostTracks -> notFound()
             path.startsWith("/v1/flights/") -> json(flightTrack(path.substringAfterLast('/')))
             path.startsWith("/v1/airports/") && path.endsWith("/board") -> json(board(path.split('/')[3]))
+            path.startsWith("/v1/airports/") && path.endsWith("/weather") -> json(weather(path.split('/')[3]))
             else -> notFound()
         }
         return Response.Builder()
@@ -396,10 +396,15 @@ class FakeBackend(private val photoPng: ByteArray, private val now: () -> Long =
         ),
     )
 
-    /** A report 20 minutes old, so its day and hour always fit the moment the test runs. */
-    private fun metar(): String {
+    /** `/v1/airports/{code}/weather`: a report 20 minutes old, so its day and hour always fit the moment the test runs. */
+    private fun weather(icao: String): JSONObject {
         val stamp = SimpleDateFormat("ddHHmm", Locale.US).apply { timeZone = TimeZone.getTimeZone("UTC") }.format(Date(now() - min(20)))
-        return "EGLL ${stamp}Z 24012KT 9999 FEW035 SCT048 11/07 Q1018"
+        return JSONObject().put("now_ms", now()).put("airport", airport(icao)).put("fetched_ms", now() - min(2)).put("observed_ms", now() - min(20))
+            .put("raw", "$icao ${stamp}Z 24012KT 9999 FEW035 SCT048 11/07 Q1018").put("conditions", "Scattered clouds")
+            .put("temp_c", 11).put("dewpoint_c", 7).put("humidity_pct", 76)
+            .put("wind", JSONObject().put("dir_deg", 240).put("variable", false).put("speed", 12).put("gust", JSONObject.NULL).put("unit", "kt"))
+            .put("pressure", JSONObject().put("value", 1018.0).put("unit", "hPa"))
+            .put("source", "NOAA Aviation Weather Center").put("source_url", "https://aviationweather.gov/")
     }
 
     companion object {

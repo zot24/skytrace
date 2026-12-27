@@ -8,6 +8,7 @@
     "/v1/flights/4ca6fb-1800000000000",
     "/v1/callsign/RYR922/flights?limit=6",
     "/v1/airports/LEBL/board?limit=20",
+    "/v1/airports/LEBL/weather",
     "/v1/routes/BAW117",
     "/v1/emergencies",
     "/v1/stats",
@@ -26,6 +27,7 @@
     "/v1/airports/LEBL/board?limit=50",
     "/v1/routes/BA117",
     "/v1/airports/LEBL/routes?limit=60",
+    "/v1/airports/LEBL/weather",
     "/v1/emergencies",
     "/v1/stats"
   ]

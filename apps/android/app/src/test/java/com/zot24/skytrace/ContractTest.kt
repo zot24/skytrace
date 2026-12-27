@@ -278,6 +278,34 @@ class ContractTest {
     }
 
     @Test
+    fun theWeatherReplyIsShownAsThePhoneUsedToDecodeIt() {
+        // Heathrow on 27 December 2026, read 10 minutes after it was observed, on a phone whose clock is an hour fast.
+        val received = 1_798_380_000_000L + 3_600_000L
+        val weather = parseWeather(fixture("v1_airport_weather"), received)!!
+        assertEquals("METAR EGLL 271350Z COR AUTO 25013KT 9999 BKN023 11/07 Q1019 NOSIG", weather.raw)
+        assertEquals("Broken clouds", weather.conditions)
+        assertEquals(listOf(11, 7, 76), listOf(weather.temperatureC, weather.dewPointC, weather.humidityPct))
+        assertEquals("250° 13 kt", weather.wind)
+        assertEquals("1019 hPa", weather.pressure)
+        assertEquals(10, weather.ageMin(received))
+        assertEquals("10 min ago", ageText(weather.ageMin(received)))
+        assertNull(parseWeather(fixture("v1_board")))
+        assertNull(parseWeather("""{"error":"no weather report for EGLL"}"""))
+        // Gusts from the east in inches of mercury, a variable wind, calm air, and a report with nothing decoded.
+        fun reply(wind: String, pressure: String) =
+            """{"now_ms":2000,"observed_ms":null,"raw":"KJFK","conditions":null,"temp_c":-2,"dewpoint_c":null,"humidity_pct":null,"wind":$wind,"pressure":$pressure}"""
+        val gusty = parseWeather(reply("""{"dir_deg":50,"variable":false,"speed":12,"gust":25,"unit":"kt"}""", """{"value":29.92,"unit":"inHg"}"""))!!
+        assertEquals(listOf("050° 12 kt, gusts 25", "29.92 inHg", "—"), listOf(gusty.wind, gusty.pressure, gusty.conditions))
+        assertEquals(listOf(-2, null, null), listOf(gusty.temperatureC, gusty.dewPointC, gusty.ageMin()))
+        assertEquals("Variable 3 m/s", parseWeather(reply("""{"dir_deg":null,"variable":true,"speed":3,"gust":null,"unit":"m/s"}""", "null"))!!.wind)
+        assertEquals("Calm", parseWeather(reply("""{"dir_deg":null,"variable":false,"speed":0,"gust":null,"unit":"kt"}""", "null"))!!.wind)
+        val bare = parseWeather(reply("null", "null"))!!
+        assertEquals(listOf("—", null), listOf(bare.wind, bare.pressure))
+        assertEquals("https://sky.example/v1/airports/EGLL/weather", weatherUrl("https://sky.example/", " egll "))
+        assertNull(weatherUrl("https://sky.example", "AR-0767"))
+    }
+
+    @Test
     fun theHealthReplyIsTheOneAServerAddressIsCheckedAgainst() {
         assertTrue(isSkytraceHealth(fixture("health")))
         for (other in listOf("v2_point", "v2_hex", "v1_stats", "v1_aircraft")) assertFalse(other, isSkytraceHealth(fixture(other)))
@@ -298,6 +326,7 @@ class ContractTest {
             flightUrl(base, "4ca6fb-1800000000000")!!,
             callsignFlightsUrl(base, "ryr 922")!!,
             boardUrl(base, "lebl")!!,
+            weatherUrl(base, "lebl")!!,
             routesUrl(base, "baw 117")!!,
             emergenciesUrl(base),
             statsUrl(base),

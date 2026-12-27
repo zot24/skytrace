@@ -212,7 +212,8 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
     var styleLoading by mutableStateOf<MapStyle?>(null)
     var picker by mutableStateOf<List<PickerRow>>(emptyList())
     var airportSheet by mutableStateOf<Airport?>(null)
-    var metar by mutableStateOf<String?>(null)
+    /** The open airport's weather, from the backend. Null until it answers, and when it has none. */
+    var weather by mutableStateOf<Weather?>(null)
     /**
      * The open airport's board from a Skytrace backend. Null on a server without one, and before the first reply:
      * the sheet then shows the traffic it infers from the live positions near the field.
@@ -240,7 +241,7 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
     var browserLink by mutableStateOf<String?>(null)
     /** The aircraft a link named that has been asked for by address, so it is asked once. */
     private var linkAsked: String? = null
-    private val metarCache = HashMap<String, Pair<Long, String>>()
+    private val weatherCache = HashMap<String, Pair<Long, Weather>>()
     var airports by mutableStateOf<List<Airport>>(emptyList())
     val favouriteAircraft = MutableStateFlow<Set<String>>(emptySet())
     val favouriteAirports = MutableStateFlow<Set<String>>(emptySet())
@@ -448,7 +449,7 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
         followHex = null
         closeReplay()
         airportSheet = airport
-        loadMetar(airport.icao)
+        loadWeather(airport.icao)
     }
 
     /** A tap on a parked marker: its airport's sheet, with the aircraft on its ground, or else a closer look. */
@@ -649,29 +650,24 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    private fun loadMetar(icao: String) {
+    /**
+     * The open airport's weather, asked of the backend, which fetches the METAR and keeps it for every client. An
+     * answer is kept here for 10 minutes, under the backend it came from.
+     */
+    private fun loadWeather(icao: String) {
         val now = System.currentTimeMillis()
-        val cached = metarCache[icao]
+        val url = weatherUrl(baseUrl, icao)
+        val cached = url?.let { weatherCache[it] }
         if (cached != null && now - cached.first < 10 * 60_000L) {
-            metar = cached.second
+            weather = cached.second
             return
         }
-        metar = null
+        weather = null
+        if (url == null || !onSkytrace()) return
         viewModelScope.launch {
-            val text = withContext(Dispatchers.IO) {
-                try {
-                    val request = Request.Builder().url("https://aviationweather.gov/api/data/metar?ids=$icao&format=raw").build()
-                    http.newCall(request).execute().use { response ->
-                        if (response.isSuccessful) response.body?.string()?.trim().orEmpty() else ""
-                    }
-                } catch (_: Exception) {
-                    ""
-                }
-            }
-            if (text.isNotBlank()) {
-                metarCache[icao] = now to text
-                if (airportSheet?.icao == icao) metar = text
-            }
+            val found = getText(url)?.takeIf { it.first in 200..299 }?.let { parseWeather(it.second) } ?: return@launch
+            weatherCache[url] = now to found
+            if (airportSheet?.icao == icao) weather = found
         }
     }
 

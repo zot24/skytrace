@@ -4,6 +4,8 @@
 
 `v1_flights_predicted`, `v1_aircraft_predicted`, `v1_board_inbound`, `v1_routes` and `v1_airport_routes` are the replies with a predicted destination and the two route lists, described in `backend/README.md` under "Predicted destinations". The web app asks for the two route lists, so they are in its part of `urls.json`. The Android app asks for `/v1/routes/{callsign}` and reads the published route from its `standing_routes`, the stops in order, or from `standing` when an older backend has no such key. `v1_routes_stops` is the reply for AAL1008, which VRS lists as Dallas, Atlanta, Dallas: three stops whose steps, sorted by airport, read the wrong way round.
 
+`v1_airport_weather` is the reply of `/v1/airports/{code}/weather` for Heathrow, built from what aviationweather.gov answered on 27 December 2026. Both apps show their weather block from it, and neither asks the weather service.
+
 `health` is the reply of `/health`. The Android app asks it of an address typed in About and saves the address only when the reply is this one, so no server but a Skytrace backend is ever taken, and never an ADS-B feed.
 
 `v2_point_estimated`, `v1_aircraft_estimated`, `v2_hex_estimated` and `v1_search_estimated` are the replies with an aircraft at an estimated position, described there under "Estimated positions": around it, in the whole world, looked up by its address and searched for by its flight number. Every area reply, lookup by address and search has the list `estimated`, empty in the other fixtures. An estimated aircraft is never a row of `ac`, `aircraft` or `results`.
