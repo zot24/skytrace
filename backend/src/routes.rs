@@ -13,8 +13,13 @@ use crate::standing;
 
 const MIN_MS: i64 = 60_000;
 const DAY_MS: i64 = 24 * 3_600_000;
-/// A route is predicted only once it was flown this often.
-pub const MIN_OBSERVATIONS: u16 = 2;
+/// A route is predicted only once it was flown this often. It was 2 until 27 December 2026.
+/// Of 250 flight numbers sampled from the deployed backend that day, 102 legs had one
+/// earlier leg from the same airport, and all 102 landed where that one had: with 1, 64.5%
+/// of the 324 legs were predicted instead of 50.0%, and 97.6% of those rightly, not 96.9%.
+/// The sample was two days long, so it says nothing of a number that flies elsewhere on
+/// another day of the week: `score` counts the once-seen routes in a bucket of their own.
+pub const MIN_OBSERVATIONS: u16 = 1;
 /// A route is predicted only when it has at least this share of the weight of the callsign's
 /// routes from the same airport.
 pub const MIN_SHARE: f32 = 0.5;
@@ -349,7 +354,7 @@ impl Routes {
     /// Where the callsign's legs from `origin` say the next one goes, when they say it
     /// clearly enough:
     ///
-    /// 1. the route was flown at least `MIN_OBSERVATIONS` times,
+    /// 1. the route was flown at least `MIN_OBSERVATIONS` times, which is once,
     /// 2. it is where the callsign's latest leg from this airport went, and
     /// 3. it holds at least `MIN_SHARE` of the weight of the callsign's routes from here.
     ///
@@ -477,14 +482,14 @@ mod tests {
     }
 
     #[test]
-    fn a_route_is_predicted_from_its_second_flight_on() {
+    fn a_route_is_predicted_from_its_first_flight_on() {
         let mut routes = Routes::default();
         assert_eq!(predicted(&routes, "RYR922", "EGLL", T0), None);
         let first = routes.learn(&leg("RYR922", "EGLL", "LEBL", T0));
         assert_eq!((first.seen, first.weight, first.prev_ms, first.days), (1, 1.0, None, 1 << 4));
         assert_eq!((first.callsign.as_str(), first.origin.as_str(), first.dest.as_str()), ("RYR922", "EGLL", "LEBL"));
-        // Once is not evidence.
-        assert_eq!(predicted(&routes, "RYR922", "EGLL", T0 + DAY_MS), None);
+        // Once is enough: see `MIN_OBSERVATIONS`.
+        assert_eq!(predicted(&routes, "RYR922", "EGLL", T0 + DAY_MS), Some(("LEBL", 100)));
         let second = routes.learn(&leg("RYR922", "EGLL", "LEBL", T0 + DAY_MS));
         assert_eq!((second.seen, second.prev_ms, second.days), (2, Some(T0 - T0.rem_euclid(MIN_MS)), 1 << 4 | 1 << 5));
         assert!((second.weight - (1.0 + 0.5f64.powf(1.0 / 7.0))).abs() < 1e-4, "{}", second.weight);
@@ -552,7 +557,11 @@ mod tests {
         let again = T0 + 4 * DAY_MS + EXPIRE_MS + DAY_MS;
         let row = routes.learn(&leg("RYR922", "EGLL", "LEBL", again));
         assert_eq!((row.seen, row.weight, row.prev_ms, row.dur_n), (1, 1.0, None, 1));
-        assert_eq!(predicted(&routes, "RYR922", "EGLL", again + DAY_MS), None, "once is not evidence");
+        assert_eq!(predicted(&routes, "RYR922", "EGLL", again + DAY_MS), Some(("LEBL", 100)));
+        assert_eq!(
+            routes.predict(Callsign::parse("RYR922").unwrap(), airport("EGLL"), again + DAY_MS).map(|e| e.seen),
+            Some(1)
+        );
         assert_eq!(routes.len(), 1);
     }
 

@@ -3783,10 +3783,11 @@ mod tests {
             json!({
                 "routes": 1,
                 "airborne": { "learned": 1, "standing": 0, "none": 0 },
-                // On the first two days only the published route said New York, and was right.
+                // On the first day only the published route said New York. On the second
+                // the first day's flight did. Both were right.
                 "since_start": {
-                    "learned": { "right": 0, "wrong": 0, "dropped": 0 },
-                    "standing": { "right": 2, "wrong": 0, "dropped": 0 },
+                    "learned": { "right": 1, "wrong": 0, "dropped": 0 },
+                    "standing": { "right": 1, "wrong": 0, "dropped": 0 },
                 },
             })
         );
@@ -3825,16 +3826,13 @@ mod tests {
         assert_eq!(body["week"]["first"], accuracy["first"]);
         let week = body["week"]["sources"].as_array().unwrap();
         assert_eq!(week.iter().map(|s| s["source"].as_str().unwrap()).collect::<Vec<_>>(), ["learned", "standing"]);
-        assert_eq!((&week[0]["first"]["flights"], &week[0]["buckets"]), (&json!(0), &json!([])));
         // The first flight's route was only published. The second had been flown once.
-        let buckets = week[1]["buckets"].as_array().unwrap();
-        assert_eq!(
-            buckets
-                .iter()
-                .map(|b| (b["bucket"].as_str().unwrap(), b["first"]["right"].as_u64().unwrap()))
-                .collect::<Vec<_>>(),
-            [("unseen", 1), ("seen", 1)]
-        );
+        let buckets = |source: &Value| -> Vec<(String, u64)> {
+            let rows = source["buckets"].as_array().unwrap().iter();
+            rows.map(|b| (b["bucket"].as_str().unwrap().to_string(), b["first"]["right"].as_u64().unwrap())).collect()
+        };
+        assert_eq!(buckets(&week[0]), [("once".to_string(), 1)]);
+        assert_eq!(buckets(&week[1]), [("unseen".to_string(), 1)]);
         let days = body["days"].as_array().unwrap();
         assert_eq!(days.len(), 3);
         assert_eq!(
@@ -3842,7 +3840,7 @@ mod tests {
             [0, 1, 1],
             "newest first"
         );
-        assert_eq!(days[1]["sources"][1]["half_hour"]["right"], 1);
+        assert_eq!(days[1]["sources"][0]["half_hour"]["right"], 1, "the second day: learned");
         assert_eq!(body["misses"], json!([]));
 
         // A row without a prediction has no such key, and a landed leg's is null.

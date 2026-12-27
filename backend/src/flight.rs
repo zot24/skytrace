@@ -1882,13 +1882,14 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_flight_number_flown_twice_is_predicted_the_third_time() {
+    fn a_flight_number_flown_once_is_predicted_the_next_time() {
         let mut sim = Sim::named(UNLISTED);
         for day in 0..2 {
             sim.taxi(HEATHROW, T0 + day * DAY);
             sim.fly(HEATHROW, BARCELONA, T0 + day * DAY, TRIP_MIN, 1..60);
-            // Nothing is said on the first day, and nothing after one flight.
-            assert_eq!(sim.predicted(T0 + day * DAY + 60 * MIN), None, "day {day}");
+            // Nothing is said on the first day. On the second, where it went on the first.
+            let want = [None, Some(("LEBL", "learned", Some(100), 1))][day as usize];
+            assert_eq!(sim.predicted(T0 + day * DAY + 60 * MIN), want, "day {day}");
             sim.fly(HEATHROW, BARCELONA, T0 + day * DAY, TRIP_MIN, 60..TRIP_MIN);
             sim.feed(fix(T0 + day * DAY + TRIP_MIN * MIN, BARCELONA, None, 120.0));
         }
@@ -1928,7 +1929,7 @@ pub(crate) mod tests {
             (Some("LEBL"), None)
         );
         let score = sim.t.flights.score(Basis::Learned);
-        assert_eq!((score.right, score.wrong, score.dropped), (1, 0, 0));
+        assert_eq!((score.right, score.wrong, score.dropped), (2, 0, 0), "the second day and the third");
         assert_eq!(sim.route_rows().last(), Some(&(UNLISTED, "EGLL", "LEBL", 3)));
     }
 
@@ -1962,7 +1963,7 @@ pub(crate) mod tests {
         (19..=21).for_each(|m| back(&mut sim, m));
         sim.feed(fix(third + 100 * MIN, paris, None, 120.0));
         let score = sim.t.flights.score(Basis::Learned);
-        assert_eq!((score.right, score.wrong, score.dropped), (0, 0, 1));
+        assert_eq!((score.right, score.wrong, score.dropped), (1, 0, 1), "the second day's was right");
         assert_eq!(sim.route_rows().last(), Some(&(UNLISTED, "EGLL", "LFPG", 1)));
 
         // The next day nothing is said, since its latest flight went elsewhere. That one
@@ -2278,7 +2279,8 @@ pub(crate) mod tests {
         sim.fly(hong_kong, liege, T0, minutes, 1..30);
         assert_eq!(sim.predicted(T0 + 30 * MIN), None);
 
-        // Seen once from Liège to Barcelona: the published route is no longer believed.
+        // Seen once from Liège to Barcelona: the published route is no longer believed, and
+        // Barcelona is expected the next time.
         let mut sim = Sim::named("AAE127");
         sim.taxi(liege, T0);
         sim.fly(liege, BARCELONA, T0, TRIP_MIN, 1..TRIP_MIN);
@@ -2287,7 +2289,7 @@ pub(crate) mod tests {
         sim.feed(fix(T0 + TRIP_MIN * MIN, BARCELONA, None, 120.0));
         sim.taxi(liege, T0 + DAY);
         sim.fly(liege, BARCELONA, T0 + DAY, TRIP_MIN, 1..3);
-        assert_eq!(sim.predicted(T0 + DAY + 3 * MIN), None);
+        assert_eq!(sim.predicted(T0 + DAY + 3 * MIN), Some(("LEBL", "learned", Some(100), 1)));
     }
 
     /// The last four fixes of a real leg before it went silent at cruise on 26 December 2026,

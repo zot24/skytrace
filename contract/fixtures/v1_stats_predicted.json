@@ -20,12 +20,12 @@
     },
     "since_start": {
       "learned": {
-        "right": 0,
+        "right": 1,
         "wrong": 0,
         "dropped": 0
       },
       "standing": {
-        "right": 2,
+        "right": 1,
         "wrong": 0,
         "dropped": 0
       }
