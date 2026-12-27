@@ -1,0 +1,52 @@
+{
+  "icao": "4d20f6",
+  "now_ms": 1798502400000,
+  "count": 1,
+  "next_before_ms": 1798242037000,
+  "flights": [
+    {
+      "id": "4d20f6-1798242037000",
+      "icao": "4d20f6",
+      "callsign": "VJT861",
+      "reg": "9H-VJN",
+      "type": "GLEX",
+      "status": "landed",
+      "first_seen_ms": 1798242037000,
+      "takeoff_ms": 1798242038000,
+      "takeoff_observed": true,
+      "landed_ms": 1798247514000,
+      "landing_observed": true,
+      "last_seen_ms": 1798247514000,
+      "origin": {
+        "icao": "KVNY",
+        "iata": "VNY",
+        "lat": 34.2098,
+        "lon": -118.49
+      },
+      "destination": {
+        "icao": "KAPA",
+        "iata": "APA",
+        "lat": 39.5701,
+        "lon": -104.849
+      },
+      "predicted": null,
+      "max_alt_ft": 41025,
+      "distance_km": 1416.0,
+      "touch_and_goes": 0,
+      "last": {
+        "lat": 39.56258,
+        "lon": -104.85049,
+        "alt_ft": 0
+      },
+      "source": "adsb.lol archive"
+    }
+  ],
+  "archive": {
+    "source": "adsb.lol archive",
+    "licence": "ODbL-1.0",
+    "licence_url": "https://opendatacommons.org/licenses/odbl/1-0/",
+    "url": "https://github.com/adsblol",
+    "notice": "Contains information from adsb.lol globe_history, which is made available here under the Open Database License (ODbL).",
+    "count": 1
+  }
+}

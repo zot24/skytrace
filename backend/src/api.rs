@@ -109,10 +109,12 @@ pub enum Route {
     },
     Emergencies,
     /// `archive` is true when the request asks for the legs of adsb.lol's archive too.
+    /// `before_ms` asks for the legs that began before a time: the next page.
     AircraftFlights {
         icao: Icao,
         limit: usize,
         archive: bool,
+        before_ms: Option<i64>,
     },
     /// One leg, by the two halves of its id.
     Flight {
@@ -130,6 +132,7 @@ pub enum Route {
         callsigns: Vec<String>,
         limit: usize,
         archive: bool,
+        before_ms: Option<i64>,
     },
     /// The days of adsb.lol's archive that were imported, and its licence.
     Archive,
@@ -205,6 +208,7 @@ pub fn route(method: &str, path: &str, query: &[(String, String)], now_ms: i64) 
             icao: parse_icao(icao)?,
             limit: parse_limit(param("limit"), FLIGHTS_DEFAULT, FLIGHTS_MAX)?,
             archive: parse_flag("archive", param("archive"))?,
+            before_ms: parse_ms("before_ms", param("before_ms"))?,
         },
         ["v1", "archive"] => Route::Archive,
         ["v1", "flights", id] => {
@@ -233,6 +237,7 @@ pub fn route(method: &str, path: &str, query: &[(String, String)], now_ms: i64) 
             callsigns: parse_callsigns(callsign)?,
             limit: parse_limit(param("limit"), FLIGHTS_DEFAULT, FLIGHTS_MAX)?,
             archive: parse_flag("archive", param("archive"))?,
+            before_ms: parse_ms("before_ms", param("before_ms"))?,
         },
         ["v1", "routes", callsign] => Route::CallsignRoutes { callsigns: parse_callsigns(callsign)? },
         ["v1", "stats"] => Route::Stats,
@@ -1478,9 +1483,10 @@ fn legs(t: &Tracker, rows: Vec<FlightRow>, now_ms: i64) -> Vec<Value> {
 }
 
 /// `/v1/aircraft/{icao}/flights`: the stored legs of one aircraft, newest first.
+/// `next_before_ms` is null here: `with_next` sets it for a page with another after it.
 pub fn aircraft_flights(t: &Tracker, icao: Icao, rows: Vec<FlightRow>, now_ms: i64) -> Value {
     let flights = legs(t, rows, now_ms);
-    json!({ "icao": icao, "now_ms": now_ms, "count": flights.len(), "flights": flights })
+    json!({ "icao": icao, "now_ms": now_ms, "count": flights.len(), "next_before_ms": null, "flights": flights })
 }
 
 /// `/v1/callsign/{cs}/flights`: the stored legs flown under a callsign, newest first.
@@ -1492,6 +1498,7 @@ pub fn callsign_flights(t: &Tracker, callsigns: &[String], rows: Vec<FlightRow>,
         "tried": callsigns,
         "now_ms": now_ms,
         "count": flights.len(),
+        "next_before_ms": null,
         "flights": flights,
     })
 }
@@ -1520,28 +1527,73 @@ fn archive_leg(row: FlightRow, now_ms: i64) -> Option<(Flight, Value)> {
     Some((f, json))
 }
 
-/// The legs this backend heard and those of the archive in one list, newest first, cut to
-/// `limit`, and how many of them are the archive's. An archive leg that overlaps a leg of the
-/// same aircraft that this backend heard is left out: it is the same flight.
-fn with_archive(
-    t: &Tracker,
-    rows: Vec<FlightRow>,
-    archive: Vec<FlightRow>,
-    limit: usize,
-    now_ms: i64,
-) -> (Vec<Value>, usize) {
-    let heard: Vec<Flight> = rows.into_iter().filter_map(|r| leg(t, r, now_ms)).collect();
+/// One page of a flight list: the newest `limit` legs of those this backend heard and those of
+/// the archive together, and where the next page begins.
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct Page {
+    /// The legs of the page this backend heard, newest first.
+    pub heard: Vec<FlightRow>,
+    /// The legs of the page from the archive, newest first.
+    pub archive: Vec<FlightRow>,
+    /// `before_ms` of the request for the page after this one. `None` when this is the last.
+    pub next_before_ms: Option<i64>,
+}
+
+impl Page {
+    /// Cuts a page from what the two tables hold before the cursor. Each list is that table's
+    /// newest legs, newest first, read with one more than `limit`, so that a list which has
+    /// more says so. The page is cut before anything is withheld or left out as the same
+    /// flight: it may then show fewer than `limit` legs, and the cursor still moves past
+    /// every leg it held.
+    pub fn cut(mut heard: Vec<FlightRow>, mut archive: Vec<FlightRow>, limit: usize) -> Page {
+        let mut starts: Vec<i64> = heard.iter().chain(&archive).map(|r| r.started_ms).collect();
+        starts.sort_unstable_by_key(|ms| std::cmp::Reverse(*ms));
+        if starts.len() <= limit {
+            return Page { heard, archive, next_before_ms: None };
+        }
+        // Legs that began in the same millisecond as the last of the page come with it: the
+        // next page begins before that time.
+        let last = starts[limit.max(1) - 1];
+        heard.retain(|r| r.started_ms >= last);
+        archive.retain(|r| r.started_ms >= last);
+        let more = starts.iter().any(|ms| *ms < last);
+        Page { heard, archive, next_before_ms: more.then_some(last) }
+    }
+
+    /// The time the page's archive legs cover, first start to last end: the legs this backend
+    /// heard in it are read to tell which archive legs are the same flights. `None` for a
+    /// page without an archive leg.
+    pub fn archive_span(&self) -> Option<(i64, i64)> {
+        let from = self.archive.iter().map(|r| r.started_ms).min()?;
+        Some((from, self.archive.iter().map(|r| r.last_ms).max()?))
+    }
+}
+
+/// A flight list without the archive, with the cursor of its page: `before_ms` of the request
+/// for the page after it, or null.
+pub fn with_next(mut body: Value, next_before_ms: Option<i64>) -> Value {
+    body["next_before_ms"] = json!(next_before_ms);
+    body
+}
+
+/// The legs of a page in one list, newest first, and how many of them are the archive's. An
+/// archive leg that overlaps a leg of the same aircraft that this backend heard is left out:
+/// it is the same flight. `overlapping` are the legs this backend heard in the page's
+/// `archive_span`, whichever page lists them.
+fn with_archive(t: &Tracker, page: Page, overlapping: Vec<FlightRow>, now_ms: i64) -> (Vec<Value>, usize) {
+    let known: Vec<Flight> = overlapping.into_iter().filter_map(|r| leg(t, r, now_ms)).collect();
     let same =
-        |a: &Flight| heard.iter().any(|h| h.icao == a.icao && h.started_ms <= a.last_ms && a.started_ms <= h.last_ms);
-    let mut all: Vec<(i64, bool, Value)> = archive
+        |a: &Flight| known.iter().any(|h| h.icao == a.icao && h.started_ms <= a.last_ms && a.started_ms <= h.last_ms);
+    let mut all: Vec<(i64, bool, Value)> = page
+        .archive
         .into_iter()
         .filter_map(|r| archive_leg(r, now_ms))
         .filter(|(a, _)| !same(a))
         .map(|(a, json)| (a.started_ms, true, json))
         .collect();
-    all.extend(heard.iter().map(|h| (h.started_ms, false, flight_json(h, now_ms))));
+    let heard = page.heard.into_iter().filter_map(|r| leg(t, r, now_ms));
+    all.extend(heard.map(|h| (h.started_ms, false, flight_json(&h, now_ms))));
     all.sort_by_key(|(started_ms, ..)| std::cmp::Reverse(*started_ms));
-    all.truncate(limit);
     let count = all.iter().filter(|(_, archived, _)| *archived).count();
     (all.into_iter().map(|(.., json)| json).collect(), count)
 }
@@ -1552,18 +1604,25 @@ fn put_archive(body: &mut Value, count: usize) {
     body["archive"] = Value::Object(notice);
 }
 
-/// `/v1/aircraft/{icao}/flights?archive=1`: the aircraft's legs with those of the archive
-/// among them, each of those with `source`, and `archive` with the notice.
+/// `/v1/aircraft/{icao}/flights?archive=1`: a page of the aircraft's legs with those of the
+/// archive among them, each of those with `source`, `archive` with the notice, and
+/// `next_before_ms` for the page after it.
 pub fn aircraft_flights_with_archive(
     t: &Tracker,
     icao: Icao,
-    rows: Vec<FlightRow>,
-    archive: Vec<FlightRow>,
-    limit: usize,
+    page: Page,
+    overlapping: Vec<FlightRow>,
     now_ms: i64,
 ) -> Value {
-    let (flights, count) = with_archive(t, rows, archive, limit, now_ms);
-    let mut body = json!({ "icao": icao, "now_ms": now_ms, "count": flights.len(), "flights": flights });
+    let next = page.next_before_ms;
+    let (flights, count) = with_archive(t, page, overlapping, now_ms);
+    let mut body = json!({
+        "icao": icao,
+        "now_ms": now_ms,
+        "count": flights.len(),
+        "next_before_ms": next,
+        "flights": flights,
+    });
     put_archive(&mut body, count);
     body
 }
@@ -1572,17 +1631,18 @@ pub fn aircraft_flights_with_archive(
 pub fn callsign_flights_with_archive(
     t: &Tracker,
     callsigns: &[String],
-    rows: Vec<FlightRow>,
-    archive: Vec<FlightRow>,
-    limit: usize,
+    page: Page,
+    overlapping: Vec<FlightRow>,
     now_ms: i64,
 ) -> Value {
-    let (flights, count) = with_archive(t, rows, archive, limit, now_ms);
+    let next = page.next_before_ms;
+    let (flights, count) = with_archive(t, page, overlapping, now_ms);
     let mut body = json!({
         "callsign": callsigns.first(),
         "tried": callsigns,
         "now_ms": now_ms,
         "count": flights.len(),
+        "next_before_ms": next,
         "flights": flights,
     });
     put_archive(&mut body, count);
@@ -3145,10 +3205,13 @@ mod tests {
         let ok = |path: &str, query: &[(&str, &str)]| route("GET", path, &q(query), now).unwrap();
         let err = |path: &str, query: &[(&str, &str)]| route("GET", path, &q(query), now).unwrap_err();
         let icao = Icao(0x4ca6fb);
-        assert_eq!(ok("/v1/aircraft/4CA6FB/flights", &[]), Route::AircraftFlights { icao, limit: 20, archive: false });
+        assert_eq!(
+            ok("/v1/aircraft/4CA6FB/flights", &[]),
+            Route::AircraftFlights { icao, limit: 20, archive: false, before_ms: None }
+        );
         assert_eq!(
             ok("/v1/aircraft/4ca6fb/flights", &[("limit", "100")]),
-            Route::AircraftFlights { icao, limit: 100, archive: false }
+            Route::AircraftFlights { icao, limit: 100, archive: false, before_ms: None }
         );
         assert_eq!(
             err("/v1/aircraft/4ca6fb/flights", &[("limit", "101")]).message,
@@ -3182,12 +3245,17 @@ mod tests {
         let callsigns = |list: &[&str]| list.iter().map(|c| c.to_string()).collect::<Vec<_>>();
         assert_eq!(
             ok("/v1/callsign/ryr922/flights", &[("limit", "5")]),
-            Route::CallsignFlights { callsigns: callsigns(&["RYR922"]), limit: 5, archive: false }
+            Route::CallsignFlights { callsigns: callsigns(&["RYR922"]), limit: 5, archive: false, before_ms: None }
         );
         // A flight number is also read as the callsign of each airline with its IATA code.
         assert_eq!(
             ok("/v1/callsign/BA117/flights", &[]),
-            Route::CallsignFlights { callsigns: callsigns(&["BA117", "BAW117", "SHT117"]), limit: 20, archive: false }
+            Route::CallsignFlights {
+                callsigns: callsigns(&["BA117", "BAW117", "SHT117"]),
+                limit: 20,
+                archive: false,
+                before_ms: None
+            }
         );
         assert_eq!(err("/v1/callsign/x/flights", &[]).message, "a callsign has 2 to 16 letters and digits");
         assert_eq!(
@@ -4256,7 +4324,7 @@ mod contract {
                 seen += 1;
             }
         }
-        assert_eq!(seen, 30);
+        assert_eq!(seen, 34);
         // The decoded query is what the route holds.
         let (path, query) = split("/v1/search?q=fr+922&limit=8");
         let expected = Route::Search { query: Query::parse("fr 922").unwrap(), limit: 8, vehicles: false };
@@ -4294,6 +4362,17 @@ mod archived {
         }
     }
 
+    /// The list of an aircraft as the shell makes it: a page cut from both tables, and the
+    /// legs heard as those that may be the same flights.
+    fn of_aircraft(t: &Tracker, heard: Vec<FlightRow>, archive: Vec<FlightRow>, limit: usize) -> Value {
+        aircraft_flights_with_archive(t, VJT, Page::cut(heard.clone(), archive, limit), heard, NOW)
+    }
+
+    fn of_callsign(t: &Tracker, heard: Vec<FlightRow>, archive: Vec<FlightRow>, limit: usize) -> Value {
+        let tried = ["VJT861".to_string()];
+        callsign_flights_with_archive(t, &tried, Page::cut(heard.clone(), archive, limit), heard, NOW)
+    }
+
     fn ids(body: &Value) -> Vec<(&str, Option<&str>)> {
         let legs = body["flights"].as_array().unwrap();
         legs.iter().map(|l| (l["id"].as_str().unwrap(), l["source"].as_str())).collect()
@@ -4306,15 +4385,15 @@ mod archived {
         let get = |path: &str, pairs: &[(&str, &str)]| route("GET", path, &query(pairs), NOW);
         assert_eq!(
             get("/v1/aircraft/4d20f6/flights", &[("archive", "1")]),
-            Ok(Route::AircraftFlights { icao: VJT, limit: 20, archive: true })
+            Ok(Route::AircraftFlights { icao: VJT, limit: 20, archive: true, before_ms: None })
         );
         assert_eq!(
             get("/v1/aircraft/4d20f6/flights", &[("archive", "0"), ("limit", "3")]),
-            Ok(Route::AircraftFlights { icao: VJT, limit: 3, archive: false })
+            Ok(Route::AircraftFlights { icao: VJT, limit: 3, archive: false, before_ms: None })
         );
         assert_eq!(
             get("/v1/callsign/vjt861/flights", &[("archive", "1")]),
-            Ok(Route::CallsignFlights { callsigns: vec!["VJT861".into()], limit: 20, archive: true })
+            Ok(Route::CallsignFlights { callsigns: vec!["VJT861".into()], limit: 20, archive: true, before_ms: None })
         );
         assert_eq!(get("/v1/archive", &[]), Ok(Route::Archive));
         let refused = get("/v1/aircraft/4d20f6/flights", &[("archive", "yes")]).unwrap_err();
@@ -4327,7 +4406,8 @@ mod archived {
     fn archive_legs_are_listed_with_their_source_and_the_notice() {
         let t = Tracker::new();
         let (rows, _) = stored();
-        let body = aircraft_flights_with_archive(&t, VJT, Vec::new(), rows.clone(), 20, NOW);
+        let body = of_aircraft(&t, Vec::new(), rows.clone(), 20);
+        assert_eq!(body["next_before_ms"], Value::Null);
         let crossing = format!("4d20f6-{CROSSING_MS}");
         assert_eq!(body["count"], 2);
         assert_eq!(ids(&body)[0], (crossing.as_str(), Some("adsb.lol archive")));
@@ -4353,7 +4433,8 @@ mod archived {
         let plain = aircraft_flights(&t, VJT, Vec::new(), NOW);
         assert_eq!((&plain["count"], plain.get("archive")), (&json!(0), None));
         // By flight number, the same legs.
-        let by_callsign = callsign_flights_with_archive(&t, &["VJT861".into()], Vec::new(), rows, 1, NOW);
+        let by_callsign = of_callsign(&t, Vec::new(), rows, 1);
+        assert_eq!(by_callsign["next_before_ms"], json!(CROSSING_MS));
         assert_eq!(
             (ids(&by_callsign), &by_callsign["archive"]["count"]),
             (vec![(crossing.as_str(), Some("adsb.lol archive"))], &json!(1))
@@ -4366,7 +4447,7 @@ mod archived {
         let (rows, _) = stored();
         // Heard by this backend during the flight across midnight, and a day later.
         let (same, later) = (heard(VJT, CROSSING_MS + 600_000), heard(VJT, CROSSING_MS + DAY_MS));
-        let body = aircraft_flights_with_archive(&t, VJT, vec![later.clone(), same.clone()], rows.clone(), 20, NOW);
+        let body = of_aircraft(&t, vec![later.clone(), same.clone()], rows.clone(), 20);
         let listed = ids(&body);
         let (later_id, same_id) = (format!("4d20f6-{}", later.started_ms), format!("4d20f6-{}", same.started_ms));
         // Newest first: the two heard, then the archive's leg of the morning before.
@@ -4375,18 +4456,84 @@ mod archived {
         assert_eq!(listed[2].1, Some("adsb.lol archive"));
         assert_eq!(body["archive"]["count"], 1);
         // Another aircraft's leg at the same time hides nothing.
-        let other = callsign_flights_with_archive(
-            &t,
-            &["VJT861".into()],
-            vec![heard(Icao(0x4ca6fb), CROSSING_MS)],
-            rows.clone(),
-            20,
-            NOW,
-        );
+        let other = of_callsign(&t, vec![heard(Icao(0x4ca6fb), CROSSING_MS)], rows.clone(), 20);
         assert_eq!((&other["count"], &other["archive"]["count"]), (&json!(3), &json!(2)));
         // The limit cuts the merged list, and the notice counts what is left in it.
-        let cut = aircraft_flights_with_archive(&t, VJT, vec![later, same], rows, 2, NOW);
+        let cut = of_aircraft(&t, vec![later.clone(), same.clone()], rows.clone(), 2);
         assert_eq!((&cut["count"], &cut["archive"]["count"]), (&json!(2), &json!(0)));
+        assert_eq!(cut["next_before_ms"], json!(same.started_ms));
+        // The page after it holds no leg this backend heard. The archive's leg across midnight
+        // is still the flight heard on the page before, and only the older leg is listed.
+        let page = Page::cut(Vec::new(), rows.clone(), 2);
+        assert_eq!(page.archive_span(), Some((rows[1].started_ms, rows[0].last_ms)));
+        let second = aircraft_flights_with_archive(&t, VJT, page, vec![same], NOW);
+        let older = format!("4d20f6-{}", rows[1].started_ms);
+        assert_eq!(ids(&second), [(older.as_str(), Some("adsb.lol archive"))]);
+        assert_eq!(second["next_before_ms"], Value::Null);
+    }
+
+    /// The reviewer's case: an aircraft with more legs heard than a page holds, and older ones
+    /// in the archive. Each page begins where the last ended, and the archive's legs come.
+    #[test]
+    fn pages_go_back_through_the_legs_heard_and_then_the_archive() {
+        let t = Tracker::new();
+        let (archive, _) = stored();
+        // Twelve legs heard, a day apart, all after the archive's two.
+        let heard: Vec<FlightRow> = (1..=12).rev().map(|n| heard(VJT, CROSSING_MS + n * DAY_MS)).collect();
+        let limit = 8;
+        // What the two tables hand back for a page: one more than the limit, before the cursor.
+        let read = |rows: &[FlightRow], before: i64| -> Vec<FlightRow> {
+            rows.iter().filter(|r| r.started_ms < before).take(limit + 1).cloned().collect()
+        };
+        let (mut before, mut seen, mut pages) = (i64::MAX, Vec::new(), Vec::new());
+        loop {
+            let page = Page::cut(read(&heard, before), read(&archive, before), limit);
+            let body = aircraft_flights_with_archive(&t, VJT, page, heard.clone(), NOW);
+            seen.extend(ids(&body).into_iter().map(|(id, source)| (id.to_string(), source.is_some())));
+            pages.push((body["count"].as_u64().unwrap(), body["archive"]["count"].as_u64().unwrap()));
+            match body["next_before_ms"].as_i64() {
+                Some(next) => before = next,
+                None => break,
+            }
+        }
+        assert_eq!(pages, [(8, 0), (6, 2)]);
+        let mut expected: Vec<(String, bool)> =
+            heard.iter().map(|r| (format!("4d20f6-{}", r.started_ms), false)).collect();
+        expected.extend(archive.iter().map(|r| (format!("4d20f6-{}", r.started_ms), true)));
+        assert_eq!(seen, expected, "every leg once, newest first");
+        // A list that ends exactly at the limit has no next page.
+        let exact = Page::cut(read(&heard, i64::MAX)[..8].to_vec(), Vec::new(), 8);
+        assert_eq!((exact.heard.len(), exact.next_before_ms), (8, None));
+        // Two legs that began in the same millisecond are never split by a page.
+        let twin = FlightRow { icao: 0x4ca6fb, ..heard[1].clone() };
+        let tied = Page::cut(vec![heard[0].clone(), heard[1].clone(), twin, heard[2].clone()], Vec::new(), 2);
+        assert_eq!((tied.heard.len(), tied.next_before_ms), (3, Some(heard[1].started_ms)));
+        // Without the archive the cursor is the same.
+        let plain = with_next(aircraft_flights(&t, VJT, Vec::new(), NOW), Some(5));
+        assert_eq!((&plain["next_before_ms"], plain.get("archive")), (&json!(5), None));
+    }
+
+    #[test]
+    fn before_ms_is_a_time_or_refused() {
+        let get = |path: &str, q: &[(&str, &str)]| {
+            let query: Vec<(String, String)> = q.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+            route("GET", path, &query, NOW)
+        };
+        assert_eq!(
+            get("/v1/aircraft/4d20f6/flights", &[("archive", "1"), ("before_ms", "1798242037000")]),
+            Ok(Route::AircraftFlights { icao: VJT, limit: 20, archive: true, before_ms: Some(CROSSING_MS) })
+        );
+        assert_eq!(
+            get("/v1/callsign/vjt861/flights", &[("before_ms", "7")]),
+            Ok(Route::CallsignFlights {
+                callsigns: vec!["VJT861".into()],
+                limit: 20,
+                archive: false,
+                before_ms: Some(7)
+            })
+        );
+        let refused = get("/v1/aircraft/4d20f6/flights", &[("before_ms", "yesterday")]).unwrap_err();
+        assert_eq!((refused.status, refused.message.as_str()), (400, "before_ms must be a unix time in milliseconds"));
     }
 
     #[test]
@@ -4444,11 +4591,13 @@ mod archived {
     fn archive_replies_are_the_stored_contract_fixtures() {
         let t = Tracker::new();
         let (rows, leg) = stored();
-        fixture("v1_flights_archive", &aircraft_flights_with_archive(&t, VJT, Vec::new(), rows.clone(), 20, NOW));
+        fixture("v1_flights_archive", &of_aircraft(&t, Vec::new(), rows.clone(), 20));
+        // A first page with another after it: the older leg comes with before_ms.
+        fixture("v1_flights_archive_page", &of_aircraft(&t, Vec::new(), rows.clone(), 1));
         let tried = ["VJT861".to_string()];
         fixture(
             "v1_callsign_flights_archive",
-            &callsign_flights_with_archive(&t, &tried, Vec::new(), rows.clone(), 20, NOW),
+            &callsign_flights_with_archive(&t, &tried, Page::cut(Vec::new(), rows.clone(), 20), Vec::new(), NOW),
         );
         let track = to_hex(&encode(&leg.points));
         fixture("v1_flight_archive", &archive_flight(rows[0].clone(), Some(&track), NOW).unwrap());

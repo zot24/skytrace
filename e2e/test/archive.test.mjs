@@ -52,6 +52,7 @@ function importDay(day) {
 
 const load = (day, key = KEY) => sh('sh', ['scripts/archive-load.sh', path.join(out, day), backend.base], { ARCHIVE_IMPORT_KEY: key });
 const post = (body, headers = {}) => backend.fetch('/v1/archive/import', { method: 'POST', headers, body });
+const remove = (day, key = KEY) => backend.fetch(`/v1/archive/days/${day}`, { method: 'DELETE', headers: { 'x-archive-key': key } });
 
 async function restart(vars) {
   await backend.stop();
@@ -143,6 +144,26 @@ describe("adsb.lol's archive", () => {
     assert.equal((await backend.get('/v1/archive')).count, 2);
   });
 
+  it('pages back through the flights with before_ms, each once', async () => {
+    const first = await backend.get('/v1/aircraft/4d20f6/flights?archive=1&limit=1');
+    sameShape(first, fixture('v1_flights_archive_page'), 'v1_flights_archive_page');
+    assert.deepEqual([first.flights.map((l) => l.id), first.next_before_ms], [[CROSSING], 1798242037000]);
+    const second = await backend.get(`/v1/aircraft/4d20f6/flights?archive=1&limit=1&before_ms=${first.next_before_ms}`);
+    assert.deepEqual([second.flights.map((l) => l.id), second.next_before_ms], [['4d20f6-1798156802000'], null]);
+    // Both fit one page, and a page that begins before the oldest is empty.
+    assert.equal((await backend.get('/v1/aircraft/4d20f6/flights?archive=1&limit=2')).next_before_ms, null);
+    const none = await backend.get('/v1/aircraft/4d20f6/flights?archive=1&before_ms=1798156802000');
+    assert.deepEqual([none.count, none.next_before_ms], [0, null]);
+    const byNumber = await backend.get('/v1/callsign/vjt861/flights?archive=1&limit=1');
+    assert.equal(byNumber.next_before_ms, 1798242037000);
+    const older = await backend.get(`/v1/callsign/vjt861/flights?archive=1&limit=1&before_ms=${byNumber.next_before_ms}`);
+    assert.deepEqual([older.flights.map((l) => l.id), older.next_before_ms, older.archive.count], [['4d20f6-1798156802000'], null, 1]);
+    // Without the archive the cursor is there too, and before_ms must be a time.
+    const plain = await backend.get('/v1/aircraft/4d20f6/flights?before_ms=5');
+    assert.deepEqual([plain.count, plain.next_before_ms, 'archive' in plain], [0, null, false]);
+    assert.equal((await backend.fetch('/v1/aircraft/4d20f6/flights?before_ms=soon')).status, 400);
+  });
+
   it('shows nothing of the archive to a client that does not ask for it', async () => {
     const plain = await backend.get('/v1/aircraft/4d20f6/flights');
     assert.deepEqual([plain.count, 'archive' in plain], [0, false]);
@@ -174,5 +195,27 @@ describe("adsb.lol's archive", () => {
     const gone = await post('{}', { 'x-archive-key': KEY });
     assert.equal(gone.status, 404);
     assert.deepEqual(await gone.json(), { error: 'not found' });
+    assert.equal((await remove('2026-12-26')).status, 404);
+  });
+
+  it('deletes an imported day with the key, and only that day', async () => {
+    await restart({ ARCHIVE_IMPORT_KEY: KEY });
+    assert.equal((await remove('2026-12-26', 'not-it')).status, 403);
+    assert.equal((await backend.fetch('/v1/archive/days/2026-12-26', { headers: { 'x-archive-key': KEY } })).status, 405);
+    assert.equal((await remove('boxing-day')).status, 400);
+    assert.equal((await backend.get('/v1/archive')).count, 2);
+    const done = await remove('2026-12-26');
+    assert.deepEqual([done.status, await done.json()], [200, { day: '2026-12-26', deleted: 1, listed: true }]);
+    const days = await backend.get('/v1/archive');
+    assert.deepEqual([days.count, days.from, days.to], [1, '2026-12-25', '2026-12-25']);
+    const list = await backend.get('/v1/aircraft/4d20f6/flights?archive=1');
+    assert.deepEqual(list.flights.map((l) => l.id), ['4d20f6-1798156802000']);
+    await backend.get(`/v1/flights/${CROSSING}`, 404);
+    assert.equal((await backend.get('/v1/flights/4d20f6-1798156802000')).points.length > 10, true);
+    // Again changes nothing, and the day can be loaded once more.
+    assert.deepEqual(await (await remove('2026-12-26')).json(), { day: '2026-12-26', deleted: 0, listed: false });
+    assert.equal(load('2026-12-26').status, 0);
+    assert.equal((await backend.get('/v1/archive')).count, 2);
+    assert.equal((await backend.get(`/v1/flights/${CROSSING}`)).flight.source, 'adsb.lol archive');
   });
 });

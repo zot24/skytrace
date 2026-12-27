@@ -2,6 +2,7 @@
   "icao": "4ca6fb",
   "now_ms": 1800184800000,
   "count": 1,
+  "next_before_ms": null,
   "flights": [
     {
       "id": "4ca6fb-1800172800000",
