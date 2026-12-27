@@ -268,13 +268,24 @@ impl DurableObject for Hub {
                 }
             }
             tracker.flights.routes.restored();
-            // How the predictions turned out, by day, and the latest misses.
-            let scores: Vec<ScoreRow> =
-                sql.exec(store::RESTORE_SCORES, vec![(now - score::RETAIN_MS).into()])?.to_array()?;
-            let misses: Vec<MissRow> =
-                sql.exec(store::RESTORE_MISSES, vec![(score::MISSES_MAX as i64).into()])?.to_array()?;
-            let score_count = scores.len();
-            tracker.flights.accuracy.restore(&scores, misses, now);
+            // How the predictions turned out, by day, and the latest misses. They are counts
+            // about the legs, not the legs: when they cannot be read the start goes on with
+            // none, and says so.
+            let tallies = (|| -> Result<(Vec<ScoreRow>, Vec<MissRow>)> {
+                let scores = sql.exec(store::RESTORE_SCORES, vec![(now - score::RETAIN_MS).into()])?.to_array()?;
+                let misses = sql.exec(store::RESTORE_MISSES, vec![(score::MISSES_MAX as i64).into()])?.to_array()?;
+                Ok((scores, misses))
+            })();
+            let score_count = match tallies {
+                Ok((scores, misses)) => {
+                    tracker.flights.accuracy.restore(&scores, misses, now);
+                    scores.len()
+                }
+                Err(e) => {
+                    console_error!("{}", json!({ "restore_scores_error": e.to_string() }));
+                    0
+                }
+            };
             // Both read the whole `flights` table once: the legs in the air or ended in the
             // last 12 hours go back in memory, and today's legs are counted.
             let flights: Vec<FlightRow> =
@@ -665,8 +676,12 @@ impl Hub {
         tracker.flights.routes.expire(now);
         // The tallies older than they are kept, and the misses that are no longer the latest.
         let (day_ms, landed_ms) = tracker.flights.accuracy.expire(now);
-        sql.exec(store::PURGE_SCORES, vec![day_ms.into()])?;
-        sql.exec(store::PURGE_MISSES, vec![landed_ms.into()])?;
+        // A failure here costs nothing else: the other purges are done and reported.
+        for (purge, before) in [(store::PURGE_SCORES, day_ms), (store::PURGE_MISSES, landed_ms)] {
+            if let Err(e) = sql.exec(purge, vec![before.into()]) {
+                unscored(&e);
+            }
+        }
         Ok(Some((segments, stays, flights, learned)))
     }
 
@@ -848,7 +863,7 @@ fn apply(sql: &SqlStorage, writes: &[Write]) -> Result<usize> {
                 store::UPSERT_FEED_LAST,
                 vec![source.name().into(), mark.last_ms.into(), mark.hour_ms.into(), mark.fixes.into()],
             )?,
-            Write::UpsertScore { row: r } => sql.exec(
+            Write::UpsertScore { row: r } => match sql.exec(
                 store::UPSERT_SCORE,
                 vec![
                     r.day_ms.into(),
@@ -864,8 +879,14 @@ fn apply(sql: &SqlStorage, writes: &[Write]) -> Result<usize> {
                     r.eta_abs_s.into(),
                     r.eta_bias_s.into(),
                 ],
-            )?,
-            Write::InsertMiss { row: r } => sql.exec(
+            ) {
+                Ok(cursor) => cursor,
+                Err(e) => {
+                    unscored(&e);
+                    continue;
+                }
+            },
+            Write::InsertMiss { row: r } => match sql.exec(
                 store::INSERT_MISS,
                 vec![
                     r.landed_ms.into(),
@@ -881,7 +902,13 @@ fn apply(sql: &SqlStorage, writes: &[Write]) -> Result<usize> {
                     r.at_ms.into(),
                     r.eta_error_s.into(),
                 ],
-            )?,
+            ) {
+                Ok(cursor) => cursor,
+                Err(e) => {
+                    unscored(&e);
+                    continue;
+                }
+            },
             Write::UpsertSourceHour {
                 hour_ms,
                 source,
@@ -912,6 +939,13 @@ fn apply(sql: &SqlStorage, writes: &[Write]) -> Result<usize> {
         rows += cursor.rows_written();
     }
     Ok(rows)
+}
+
+/// A tally or a miss that could not be written. The tallies are counts about the legs, so
+/// the tick's other rows, the legs among them, are written all the same, and memory goes on
+/// counting.
+fn unscored(e: &Error) {
+    console_error!("{}", json!({ "score_write_error": e.to_string() }));
 }
 
 /// All state lives in memory, and an idle Durable Object with nothing pending is
