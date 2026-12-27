@@ -43,8 +43,9 @@
           "lon": -73.7793
         },
         "source": "learned",
-        "confidence": 1.0,
+        "confidence": 0.75,
         "observations": 2,
+        "few_observations": true,
         "distance_remaining_km": 3361.7,
         "eta_ms": 1800201540000
       },

@@ -105,7 +105,8 @@ describe('a flight number flown once is predicted the next time, and each landin
     assert.deepEqual([scored.today.unpredicted, scored.today.first.flights], [1, 0]);
     await run(DAY, DAY + 12);
     const p = (await legs(FIRST))[0].predicted;
-    assert.deepEqual([p.destination.icao, p.source, p.confidence, p.observations], ['EGBB', 'learned', 1, 1]);
+    // One flight is not certainty: (1 + 1) / (1 + 2), and too few for a percentage.
+    assert.deepEqual([p.destination.icao, p.source, p.confidence, p.observations, p.few_observations], ['EGBB', 'learned', 0.67, 1, true]);
     await run(DAY + 13, DAY + ON + 3);
     assert.equal(written.routes, 2);
     const [route] = (await backend.get('/v1/routes/EZY81RP')).routes;
@@ -148,7 +149,7 @@ describe('a flight number flown once is predicted the next time, and each landin
     assert.equal(third.destination, null);
     assert.deepEqual(
       { to: third.predicted.destination, source: third.predicted.source, confidence: third.predicted.confidence, observations: third.predicted.observations },
-      { to: { icao: 'EGBB', iata: 'BHX', lat: EGBB[0], lon: EGBB[1] }, source: 'learned', confidence: 1, observations: 2 },
+      { to: { icao: 'EGBB', iata: 'BHX', lat: EGBB[0], lon: EGBB[1] }, source: 'learned', confidence: 0.75, observations: 2 },
     );
     // 10 of the 21 steps are flown, so 11 of 21 parts of the way are left.
     near(third.predicted.distance_remaining_km, (distanceKm(EGKK, EGBB) * 11) / 21, 3, 'distance remaining');
@@ -217,7 +218,7 @@ describe('a flight number flown once is predicted the next time, and each landin
     const scored = await backend.get('/v1/stats/predictions');
     sameShape(scored, fixture('v1_stats_predictions'), 'prediction statistics');
     assert.deepEqual(await scores(), {
-      unpredicted: 1, first: [3, 3], half_hour: [0, 0], learned: [['once', 1, 1], ['1.0', 1, 1]], standing: [['unseen', 1, 1]], days: [[0, 2], [0, 1], [1, 0]].reverse(), misses: 0,
+      unpredicted: 1, first: [3, 3], half_hour: [0, 0], learned: [['once', 1, 1], ['0.7', 1, 1]], standing: [['unseen', 1, 1]], days: [[0, 2], [0, 1], [1, 0]].reverse(), misses: 0,
     });
     assert.deepEqual([accuracy.unpredicted, accuracy.first.flights, accuracy.first.right, accuracy.first.share], [1, 3, 3, 1]);
     assert.deepEqual(accuracy.first, scored.week.first);

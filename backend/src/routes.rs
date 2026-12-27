@@ -20,6 +20,9 @@ const DAY_MS: i64 = 24 * 3_600_000;
 /// The sample was two days long, so it says nothing of a number that flies elsewhere on
 /// another day of the week: `score` counts the once-seen routes in a bucket of their own.
 pub const MIN_OBSERVATIONS: u16 = 1;
+/// A learned prediction that rests on fewer legs than this is marked `few_observations` in a
+/// reply, and the apps then say how often the route was flown instead of a percentage.
+pub const FEW_OBSERVATIONS: u16 = 5;
 /// A route is predicted only when it has at least this share of the weight of the callsign's
 /// routes from the same airport.
 pub const MIN_SHARE: f32 = 0.5;
@@ -225,10 +228,21 @@ pub struct Evidence {
     /// The route's share of the weight of the callsign's routes from this airport, from
     /// `MIN_SHARE` to 1.
     pub share: f32,
+    /// How sure the prediction is, from `MIN_SHARE` to under 1: see `confidence`.
+    pub confidence: f32,
     /// How many legs flew it.
     pub seen: u16,
     /// The typical seconds from take-off to landing, when any leg had both observed.
     pub typical_s: Option<u32>,
+}
+
+/// How sure a learned prediction is: the route's `share` of the callsign's `legs` from the
+/// airport, with one more leg counted that went there and one that did not. So one flight
+/// is 0.67 and not 1.0, five to the same place 0.86, twelve 0.93, and a share of a half
+/// stays a half however many legs there were. The share alone said 1.0 of a single flight.
+pub fn confidence(share: f32, legs: u32) -> f32 {
+    let n = legs as f32;
+    (share * n + 1.0) / (n + 2.0)
 }
 
 /// Every learned route, sorted by callsign, origin and destination.
@@ -365,9 +379,11 @@ impl Routes {
         let latest = known().max_by_key(|r| (r.last_min, r.seen))?;
         let total: f32 = known().map(|r| r.weight_at(now_ms)).sum();
         let share = if total > 0.0 { latest.weight_at(now_ms) / total } else { 0.0 };
+        let legs: u32 = known().map(|r| u32::from(r.seen)).sum();
         (latest.seen >= MIN_OBSERVATIONS && share >= MIN_SHARE).then_some(Evidence {
             dest: latest.dest,
             share,
+            confidence: confidence(share, legs),
             seen: latest.seen,
             typical_s: latest.typical_duration_s(),
         })
@@ -463,6 +479,22 @@ mod tests {
     fn predicted(routes: &Routes, callsign: &str, from: &str, now_ms: i64) -> Option<(&'static str, u16)> {
         let e = routes.predict(Callsign::parse(callsign).unwrap(), airport(from), now_ms)?;
         Some((e.dest.get().ident, (e.share * 100.0).round() as u16))
+    }
+
+    #[test]
+    fn a_route_flown_a_few_times_is_not_certain() {
+        let round = |share, legs| (confidence(share, legs) * 100.0).round() as u16;
+        assert_eq!(
+            [round(1.0, 1), round(1.0, 2), round(1.0, 5), round(1.0, 12), round(1.0, 300)],
+            [67, 75, 86, 93, 100]
+        );
+        assert!(confidence(1.0, 60_000) < 1.0);
+        // A share of a half stays a half, so what `predict` names is never under `MIN_SHARE`.
+        assert_eq!([round(0.5, 2), round(0.5, 40), round(0.6, 10)], [50, 50, 58]);
+        let mut routes = Routes::default();
+        routes.learn(&leg("BAW117", "EGLL", "KJFK", T0));
+        let e = routes.predict(Callsign::parse("BAW117").unwrap(), airport("EGLL"), T0 + DAY_MS).unwrap();
+        assert_eq!((e.share, e.seen, (e.confidence * 100.0).round()), (1.0, 1, 67.0));
     }
 
     #[test]

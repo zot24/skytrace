@@ -156,8 +156,8 @@ impl Basis {
 struct Predicted {
     dest: AirportId,
     basis: Basis,
-    /// The route's share of the callsign's legs from this airport. `None` for a published
-    /// route: nothing here says how often those are right.
+    /// `routes::confidence` of the route. `None` for a published route: nothing here says
+    /// how often those are right.
     confidence: Option<f32>,
     /// How many legs this backend saw fly the route.
     observations: u16,
@@ -642,7 +642,7 @@ impl Flight {
             Some(origin) => {
                 match (routes.predict(callsign, origin, now_ms), routes.latest_from(callsign, origin, now_ms)) {
                     (Some(e), _) => {
-                        Some((e.dest, Basis::Learned, Some(e.share), e.seen, usual(origin, e.dest, e.typical_s)))
+                        Some((e.dest, Basis::Learned, Some(e.confidence), e.seen, usual(origin, e.dest, e.typical_s)))
                     }
                     (None, latest) => {
                         standing::next_stop(text, origin).filter(|to| latest.is_none_or(|l| l.dest == *to)).map(|to| {
@@ -1901,7 +1901,7 @@ pub(crate) mod tests {
             sim.taxi(HEATHROW, T0 + day * DAY);
             sim.fly(HEATHROW, BARCELONA, T0 + day * DAY, TRIP_MIN, 1..60);
             // Nothing is said on the first day. On the second, where it went on the first.
-            let want = [None, Some(("LEBL", "learned", Some(100), 1))][day as usize];
+            let want = [None, Some(("LEBL", "learned", Some(67), 1))][day as usize];
             assert_eq!(sim.predicted(T0 + day * DAY + 60 * MIN), want, "day {day}");
             sim.fly(HEATHROW, BARCELONA, T0 + day * DAY, TRIP_MIN, 60..TRIP_MIN);
             sim.feed(fix(T0 + day * DAY + TRIP_MIN * MIN, BARCELONA, None, 120.0));
@@ -1916,7 +1916,7 @@ pub(crate) mod tests {
         sim.taxi(HEATHROW, third);
         sim.fly(HEATHROW, BARCELONA, third, TRIP_MIN, 1..2);
         // From its first fix in the air, and the leg's own destination is still unknown.
-        assert_eq!(sim.predicted(third + 2 * MIN), Some(("LEBL", "learned", Some(100), 2)));
+        assert_eq!(sim.predicted(third + 2 * MIN), Some(("LEBL", "learned", Some(75), 2)));
         assert_eq!(sim.latest().dest, None);
         let direct = great_circle_m(HEATHROW.0, HEATHROW.1, BARCELONA.0, BARCELONA.1) / 1000.0;
         let mut left = direct;
@@ -1954,7 +1954,7 @@ pub(crate) mod tests {
         let third = T0 + 2 * DAY;
         sim.taxi(HEATHROW, third);
         sim.fly(HEATHROW, BARCELONA, third, TRIP_MIN, 1..60);
-        assert_eq!(sim.predicted(third + 60 * MIN), Some(("LEBL", "learned", Some(100), 2)));
+        assert_eq!(sim.predicted(third + 60 * MIN), Some(("LEBL", "learned", Some(75), 2)));
         // It turns back for Paris at 14 km a minute. 5 minutes on it is under 80 km farther
         // from Barcelona, which a hold or a long downwind could be. 8 minutes on it is over
         // 80 km farther, and Barcelona is dropped.
@@ -1987,7 +1987,8 @@ pub(crate) mod tests {
         sim.feed(fix(third + DAY + TRIP_MIN * MIN, BARCELONA, None, 120.0));
         sim.taxi(HEATHROW, third + 2 * DAY);
         sim.fly(HEATHROW, BARCELONA, third + 2 * DAY, TRIP_MIN, 1..30);
-        assert_eq!(sim.predicted(third + 2 * DAY + 30 * MIN), Some(("LEBL", "learned", Some(74), 3)));
+        // Three of its four legs from Heathrow, the one to Paris among the newest.
+        assert_eq!(sim.predicted(third + 2 * DAY + 30 * MIN), Some(("LEBL", "learned", Some(66), 3)));
     }
 
     /// Two feeds that name the aircraft differently change its callsign at every fix.
@@ -2066,8 +2067,9 @@ pub(crate) mod tests {
             said.push(sim.predicted(T0 + day * DAY + 60 * MIN).map(|p| (p.0, p.2.unwrap())));
             sim.feed(fix(T0 + day * DAY + TRIP_MIN * MIN, GIRONA, None, 120.0));
         }
-        // Nothing is said while the two routes are in doubt, then Girona with what share it has.
-        assert_eq!(said, [None, None, Some(("LEGE", 57)), Some(("LEGE", 65))]);
+        // Nothing is said while the two routes are in doubt, then Girona, a little surer each
+        // day: its share of the weight is 57% and then 65%, of 7 and then 8 legs.
+        assert_eq!(said, [None, None, Some(("LEGE", 56)), Some(("LEGE", 62))]);
     }
 
     /// A flight number VRS publishes from Heathrow to Kennedy.
@@ -2303,7 +2305,7 @@ pub(crate) mod tests {
         sim.feed(fix(T0 + TRIP_MIN * MIN, BARCELONA, None, 120.0));
         sim.taxi(liege, T0 + DAY);
         sim.fly(liege, BARCELONA, T0 + DAY, TRIP_MIN, 1..3);
-        assert_eq!(sim.predicted(T0 + DAY + 3 * MIN), Some(("LEBL", "learned", Some(100), 1)));
+        assert_eq!(sim.predicted(T0 + DAY + 3 * MIN), Some(("LEBL", "learned", Some(67), 1)));
     }
 
     /// The last four fixes of a real leg before it went silent at cruise on 26 December 2026,

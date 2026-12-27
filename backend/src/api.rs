@@ -480,9 +480,12 @@ struct PredictedRow {
     destination: AirportRow,
     /// `learned` or `standing`.
     source: &'static str,
-    /// From 0.5 to 1 for `learned`, null for `standing`.
+    /// From 0.5 to under 1 for `learned`, null for `standing`.
     confidence: Option<f64>,
     observations: u16,
+    /// A learned route flown fewer than `routes::FEW_OBSERVATIONS` times: too few for the
+    /// confidence to be shown as a percentage.
+    few_observations: bool,
     distance_remaining_km: f64,
     eta_ms: Option<i64>,
 }
@@ -494,6 +497,7 @@ impl PredictedRow {
             source: p.basis.name(),
             confidence: p.confidence.map(|c| (f64::from(c) * 100.0).round() / 100.0),
             observations: p.observations,
+            few_observations: p.basis == Basis::Learned && p.observations < routes::FEW_OBSERVATIONS,
             distance_remaining_km: p.remaining_km,
             eta_ms: p.eta_ms,
         }
@@ -1906,13 +1910,19 @@ fn tally_json(t: &Tally) -> Value {
 }
 
 /// The tallies of the days from `from_ms` on that `keep` takes, at each checkpoint, and the
-/// legs that were never predicted.
+/// legs that were never predicted. `first` counts only the legs that were given a prediction,
+/// so `flights` is those and the unpredicted together, and `predicted_share` the share of
+/// them that were given one: what "right for 97%" is 97% of.
 fn accuracy_json(scores: &Scores, from_ms: i64, keep: impl Fn(&Entry) -> bool) -> Value {
     let at = |c: Checkpoint| scores.total(from_ms, |e| e.checkpoint == c && e.source != Source::None && keep(e));
+    let unpredicted = scores.total(from_ms, |e| e.source == Source::None && keep(e)).n;
+    let first = at(Checkpoint::First);
     json!({
         "from_ms": from_ms,
-        "unpredicted": scores.total(from_ms, |e| e.source == Source::None && keep(e)).n,
-        "first": tally_json(&at(Checkpoint::First)),
+        "flights": first.n + unpredicted,
+        "unpredicted": unpredicted,
+        "predicted_share": share(first.n, first.n + unpredicted),
+        "first": tally_json(&first),
         "half_hour": tally_json(&at(Checkpoint::HalfHour)),
     })
 }
@@ -1925,8 +1935,9 @@ fn accuracy_by_source(scores: &Scores, from_ms: i64, buckets: bool, keep: impl F
         .map(|source| {
             let mut row = accuracy_json(scores, from_ms, |e| e.source == source && keep(e));
             let o = row.as_object_mut().expect("an object");
-            o.remove("from_ms");
-            o.remove("unpredicted");
+            for key in ["from_ms", "flights", "unpredicted", "predicted_share"] {
+                o.remove(key);
+            }
             let mut out = json!({ "source": source.name() });
             out.as_object_mut().expect("an object").append(o);
             if buckets {
@@ -3734,6 +3745,7 @@ mod tests {
             }
             if want.is_some() {
                 assert_eq!((&said["source"], &said["confidence"]), (&json!("standing"), &Value::Null), "{callsign}");
+                assert_eq!(said["few_observations"], false, "{callsign}");
             }
         }
     }
@@ -3748,9 +3760,22 @@ mod tests {
         assert_eq!((&leg["status"], &leg["destination"]), (&json!("airborne"), &Value::Null));
         let p = &leg["predicted"];
         let keys: Vec<&str> = p.as_object().unwrap().keys().map(String::as_str).collect();
-        assert_eq!(keys, ["destination", "source", "confidence", "observations", "distance_remaining_km", "eta_ms"]);
+        assert_eq!(
+            keys,
+            [
+                "destination",
+                "source",
+                "confidence",
+                "observations",
+                "few_observations",
+                "distance_remaining_km",
+                "eta_ms"
+            ]
+        );
         assert_eq!(p["destination"], json!({ "icao": "KJFK", "iata": "JFK", "lat": 40.6394, "lon": -73.7793 }));
-        assert_eq!((&p["source"], &p["confidence"], &p["observations"]), (&json!("learned"), &json!(1.0), &json!(2)));
+        // Two flights to the same place are not certainty: (2 + 1) / (2 + 2), and marked as few.
+        assert_eq!((&p["source"], &p["confidence"], &p["observations"]), (&json!("learned"), &json!(0.75), &json!(2)));
+        assert_eq!(p["few_observations"], true);
         let left = p["distance_remaining_km"].as_f64().unwrap();
         assert!((3_300.0..3_400.0).contains(&left), "{left} km to go of 5,540");
         // 260 minutes of flight are left, and 9 are allowed for the descent. The scripted
@@ -3794,11 +3819,13 @@ mod tests {
         // Both were heard to land in New York, as their first prediction said and as the one
         // of half an hour before did. The published arrival times came once the climb was over.
         let keys: Vec<&str> = accuracy.as_object().unwrap().keys().map(String::as_str).collect();
-        assert_eq!(keys, ["from_ms", "unpredicted", "first", "half_hour"]);
+        assert_eq!(keys, ["from_ms", "flights", "unpredicted", "predicted_share", "first", "half_hour"]);
         assert_eq!(
             (&accuracy["from_ms"], &accuracy["unpredicted"]),
             (&json!(now - now % DAY_MS - 6 * DAY_MS), &json!(0))
         );
+        // Both were given a prediction, so "right" is said of every flight heard to land.
+        assert_eq!((&accuracy["flights"], &accuracy["predicted_share"]), (&json!(2), &json!(1.0)));
         for checkpoint in ["first", "half_hour"] {
             let t = &accuracy[checkpoint];
             assert_eq!((&t["flights"], &t["right"], &t["share"]), (&json!(2), &json!(2), &json!(1.0)), "{checkpoint}");

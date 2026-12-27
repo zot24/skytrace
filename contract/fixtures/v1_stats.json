@@ -32,7 +32,9 @@
     },
     "accuracy": {
       "from_ms": 1799452800000,
+      "flights": 1,
       "unpredicted": 1,
+      "predicted_share": 0.0,
       "first": {
         "flights": 0,
         "right": 0,

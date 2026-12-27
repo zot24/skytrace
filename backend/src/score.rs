@@ -90,8 +90,8 @@ impl Source {
     }
 }
 
-/// A learned route flown once before. Its confidence is its share like any other's, often
-/// 1.0, so it is counted apart from the routes flown more often.
+/// A learned route flown once before, counted apart from the routes flown more often: these
+/// are the predictions that one flight is enough for.
 pub const BUCKET_ONCE: u8 = 0;
 /// A published route for a leg with no origin: the far end of a direct route.
 pub const BUCKET_NO_ORIGIN: u8 = 0;
@@ -102,7 +102,7 @@ pub const BUCKET_SEEN: u8 = 2;
 
 /// The confidence bucket of a prediction. For a learned route flown once, `BUCKET_ONCE`.
 /// For one flown more often, its confidence in tenths, rounded down: 5 for 0.50 to 0.59, up
-/// to 10 for 1.0. A published route has no confidence,
+/// to 9 for 0.90 and over. A published route has no confidence,
 /// so its bucket says what stands behind it: `BUCKET_NO_ORIGIN`, `BUCKET_UNSEEN` or
 /// `BUCKET_SEEN`.
 pub fn bucket(basis: Basis, confidence: Option<f32>, observations: u16, has_origin: bool) -> u8 {
