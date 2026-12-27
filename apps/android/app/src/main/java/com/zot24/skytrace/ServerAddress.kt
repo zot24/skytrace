@@ -45,16 +45,65 @@ fun feedRefusal(base: String): String? =
     }
 
 /**
- * The address to use for a saved one: the saved address, or the default when it is blank or names a feed. A release
- * before this one took `https://api.adsb.lol` as the address, and a phone can still hold it.
+ * What is known of the saved address. A release before this one saved whatever was typed: `https://api.adsb.lol`,
+ * or any other server. So a saved address counts only once its `/health` answered as a Skytrace backend, and the
+ * answer is kept beside it as the verdict: see [serverVerdict].
  */
-fun serverFor(saved: String?): String = saved?.ifBlank { null }?.takeUnless { isFeedHost(it) } ?: DEFAULT_BASE
+enum class SavedServer {
+    /** Nothing saved, or the default itself. */
+    DEFAULT,
+    /** An ADS-B feed's host. Never asked anything. */
+    FEED,
+    /** It answered `/health` as a Skytrace backend, when it was typed or at a start since. */
+    BACKEND,
+    /** Its `/health` answered, and not as a Skytrace backend. Never asked again. */
+    NOT_BACKEND,
+    /** Saved by an earlier release and not asked yet. Its `/health` is asked once, and nothing else until it passes. */
+    UNASKED,
+}
 
-/** What About says when the saved address is a feed's and was set aside. Null otherwise. */
-fun savedFeedNote(saved: String?): String? =
-    saved?.takeIf { it.isNotBlank() && isFeedHost(it) }?.let {
-        "The saved address ${serverHost(it)} is an ADS-B feed. Skytrace no longer reads feeds itself, so it uses ${serverHost(DEFAULT_BASE)}."
+/** The verdict kept for [base]: whether its `/health` answered as a Skytrace backend. */
+fun serverVerdict(base: String, backend: Boolean): String = (if (backend) "ok " else "no ") + base
+
+fun savedServer(saved: String?, verdict: String?): SavedServer = when {
+    saved.isNullOrBlank() || saved == DEFAULT_BASE -> SavedServer.DEFAULT
+    isFeedHost(saved) -> SavedServer.FEED
+    verdict == serverVerdict(saved, true) -> SavedServer.BACKEND
+    verdict == serverVerdict(saved, false) -> SavedServer.NOT_BACKEND
+    else -> SavedServer.UNASKED
+}
+
+/**
+ * The address to ask: the saved one when it is known to be a Skytrace backend, and the default otherwise. So a
+ * server that is not a backend gets no request for aircraft, routes or anything else.
+ */
+fun serverFor(saved: String?, verdict: String?): String =
+    if (saved != null && savedServer(saved, verdict) == SavedServer.BACKEND) saved else DEFAULT_BASE
+
+/** What About says when the saved address was set aside for the default. Null when it is in use, or is the default. */
+fun savedNote(saved: String?, verdict: String?): String? {
+    val host = saved?.let(::serverHost).orEmpty()
+    val default = serverHost(DEFAULT_BASE)
+    return when (savedServer(saved, verdict)) {
+        SavedServer.DEFAULT, SavedServer.BACKEND -> null
+        SavedServer.FEED -> "The saved address $host is an ADS-B feed. Skytrace no longer reads feeds itself, so it uses $default."
+        SavedServer.NOT_BACKEND -> "The saved address $host is not a Skytrace backend, so Skytrace uses $default and asks $host nothing more."
+        SavedServer.UNASKED -> "Asking the saved address $host whether it is a Skytrace backend. Until it answers, Skytrace uses $default."
     }
+}
+
+/** What About says when the saved address did not answer its one `/health` request of this start. */
+fun savedSilentNote(saved: String): String =
+    "Nothing answered at the saved address ${serverHost(saved)}, so Skytrace uses ${serverHost(DEFAULT_BASE)}. It is asked again the next time the app starts."
+
+/**
+ * The verdict on a saved address from the reply of its `/health`, the status and body: see [serverVerdict]. Null
+ * when nothing answered, or the server failed, which says nothing about what it is and is asked again at the next start.
+ */
+fun savedVerdict(saved: String, reply: Pair<Int, String>?): String? = when {
+    reply == null || reply.first >= 500 -> null
+    else -> serverVerdict(saved, reply.first in 200..299 && isSkytraceHealth(reply.second))
+}
 
 fun healthUrl(base: String): String = "${base.trimEnd('/')}/health"
 

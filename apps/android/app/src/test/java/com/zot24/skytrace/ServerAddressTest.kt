@@ -25,12 +25,15 @@ class ServerAddressTest {
         )) {
             assertTrue(feed, isFeedHost(feed))
             assertNotNull(feed, feedRefusal(feed))
-            assertEquals(feed, DEFAULT_BASE, serverFor(feed))
+            assertEquals(feed, DEFAULT_BASE, serverFor(feed, null))
+            // Not even a verdict that calls it a backend makes a feed's host the address.
+            assertEquals(feed, DEFAULT_BASE, serverFor(feed, serverVerdict(feed, true)))
+            assertEquals(feed, SavedServer.FEED, savedServer(feed, serverVerdict(feed, true)))
         }
         for (own in listOf(DEFAULT_BASE, "http://10.0.2.2:8787", "https://notadsb.lol.example", "https://skytrace.example/adsb.lol", "http://localhost:8787")) {
             assertFalse(own, isFeedHost(own))
             assertNull(own, feedRefusal(own))
-            assertEquals(own, own, serverFor(own))
+            assertEquals(own, own, serverFor(own, serverVerdict(own, true)))
         }
         assertEquals(
             "api.adsb.lol is an ADS-B feed, not a Skytrace backend. Skytrace reads feeds only through its backend, so this address was not saved.",
@@ -40,13 +43,55 @@ class ServerAddressTest {
 
     @Test
     fun aSavedFeedAddressIsSetAsideAndSaidSo() {
-        assertEquals(DEFAULT_BASE, serverFor(null))
-        assertEquals(DEFAULT_BASE, serverFor(" "))
-        assertNull(savedFeedNote(null))
-        assertNull(savedFeedNote("http://10.0.2.2:8787"))
+        assertEquals(DEFAULT_BASE, serverFor(null, null))
+        assertEquals(DEFAULT_BASE, serverFor(" ", null))
+        assertNull(savedNote(null, null))
+        assertNull(savedNote(DEFAULT_BASE, null))
+        assertNull(savedNote("http://10.0.2.2:8787", "ok http://10.0.2.2:8787"))
         assertEquals(
             "The saved address api.adsb.lol is an ADS-B feed. Skytrace no longer reads feeds itself, so it uses skytrace.skylog.lat.",
-            savedFeedNote("https://api.adsb.lol"),
+            savedNote("https://api.adsb.lol", null),
+        )
+    }
+
+    /** An earlier release saved any address typed. Such an address is used only once its /health said it is a backend. */
+    @Test
+    fun aSavedAddressIsUsedOnlyOnceItAnsweredAsABackend() {
+        val own = "https://tracker.example"
+        val health = """{"ok":true,"now_ms":1798376977720,"tracked":26871,"live":9055}"""
+        // Saved by an earlier release: no verdict, so the default is asked until its one /health has answered.
+        assertEquals(SavedServer.UNASKED, savedServer(own, null))
+        assertEquals(DEFAULT_BASE, serverFor(own, null))
+        assertEquals(
+            "Asking the saved address tracker.example whether it is a Skytrace backend. Until it answers, Skytrace uses skytrace.skylog.lat.",
+            savedNote(own, null),
+        )
+        // A verdict about another address says nothing about this one.
+        assertEquals(SavedServer.UNASKED, savedServer(own, serverVerdict("https://other.example", true)))
+        assertEquals(DEFAULT_BASE, serverFor(own, serverVerdict("https://other.example", true)))
+
+        assertEquals("ok $own", savedVerdict(own, 200 to health))
+        assertEquals(SavedServer.BACKEND, savedServer(own, "ok $own"))
+        assertEquals(own, serverFor(own, "ok $own"))
+        assertNull(savedNote(own, "ok $own"))
+
+        // A web page, a feed-shaped reply, a 404: not a backend, kept, and the default from then on.
+        for (reply in listOf(200 to "<!doctype html>", 200 to """{"ac":[],"now":1,"total":0}""", 404 to "not found", 403 to health)) {
+            assertEquals(reply.toString(), "no $own", savedVerdict(own, reply))
+        }
+        assertEquals(SavedServer.NOT_BACKEND, savedServer(own, "no $own"))
+        assertEquals(DEFAULT_BASE, serverFor(own, "no $own"))
+        assertEquals(
+            "The saved address tracker.example is not a Skytrace backend, so Skytrace uses skytrace.skylog.lat and asks tracker.example nothing more.",
+            savedNote(own, "no $own"),
+        )
+
+        // Nothing answered, or the server failed: no verdict, the default for now, and asked again at the next start.
+        assertNull(savedVerdict(own, null))
+        assertNull(savedVerdict(own, 502 to "bad gateway"))
+        assertEquals(
+            "Nothing answered at the saved address tracker.example, so Skytrace uses skytrace.skylog.lat. It is asked again the next time the app starts.",
+            savedSilentNote(own),
         )
     }
 

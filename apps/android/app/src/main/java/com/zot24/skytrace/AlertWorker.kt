@@ -68,7 +68,7 @@ object FavouriteAlerts {
     suspend fun check(context: Context): Boolean = withContext(Dispatchers.IO) {
         val prefs = context.skyStore.data.first()
         val favourites = prefs[keyAircraft].orEmpty()
-        val base = serverFor(prefs[keyUrl])
+        val base = serverFor(prefs[keyUrl], prefs[keyServerVerdict])
         when (alertRun(alertsWanted(prefs[keyAlerts] ?: false, favourites), canNotify(context))) {
             AlertRun.STOP -> return@withContext false
             AlertRun.WAIT -> return@withContext true

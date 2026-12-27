@@ -193,6 +193,9 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
     var serverChecking by mutableStateOf(false)
     private var serverCheck: kotlinx.coroutines.Job? = null
     private var savedUrl: String? = null
+    private var savedVerdictText: String? = null
+    /** The saved address whose `/health` this start has asked, so it is asked once. */
+    private var askedSaved: String? = null
     var planeSymbols: PlaneSymbols? = null
         set(value) {
             field = value
@@ -281,7 +284,7 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
     init {
         viewModelScope.launch {
             val prefs = getApplication<Application>().skyStore.data.first()
-            applyPrefs(prefs[keyUrl], prefs[keyAircraft], prefs[keyAirports], prefs[keyAlerts])
+            applyPrefs(prefs[keyUrl], prefs[keyServerVerdict], prefs[keyAircraft], prefs[keyAirports], prefs[keyAlerts])
             mapStyle.value = prefs[keyStyle]?.let { name -> MapStyle.entries.firstOrNull { it.name == name } } ?: MapStyle.DARK
             setChips(prefs[keyChips].orEmpty().mapNotNull { name -> TypeChip.entries.firstOrNull { it.name == name } }.toSet(), save = false)
             labelsOn.value = prefs[keyLabels] ?: true
@@ -297,7 +300,7 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
             opening.value = cam
             launch {
                 getApplication<Application>().skyStore.data.collect { next ->
-                    applyPrefs(next[keyUrl], next[keyAircraft], next[keyAirports], next[keyAlerts])
+                    applyPrefs(next[keyUrl], next[keyServerVerdict], next[keyAircraft], next[keyAirports], next[keyAlerts])
                     lastSeen.value = next.asMap().mapNotNull { (key, value) ->
                         val hex = key.name.removePrefix(SIGHTING_PREFIX)
                         if (hex == key.name || value !is String) null else decodeSighting(hex, value)?.let { hex to it }
@@ -350,7 +353,10 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
                     return@launch
                 }
             }
-            getApplication<Application>().skyStore.edit { it[keyUrl] = base }
+            getApplication<Application>().skyStore.edit {
+                it[keyUrl] = base
+                it[keyServerVerdict] = serverVerdict(base, true)
+            }
             onSaved()
         }
     }
@@ -799,11 +805,28 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    private fun applyPrefs(url: String?, aircraft: Set<String>?, airports: Set<String>?, alerts: Boolean?) {
-        baseUrl = serverFor(url)
-        if (url != savedUrl) {
+    /**
+     * [url] is the saved address and [verdict] what its `/health` said. An address an earlier release saved has no
+     * verdict: its `/health` is asked once, and until it answers as a Skytrace backend the default is used, so a
+     * server that is not one gets that request and no other.
+     */
+    private fun applyPrefs(url: String?, verdict: String?, aircraft: Set<String>?, airports: Set<String>?, alerts: Boolean?) {
+        baseUrl = serverFor(url, verdict)
+        if (url != savedUrl || verdict != savedVerdictText) {
             savedUrl = url
-            if (!serverChecking) serverNote = savedFeedNote(url)
+            savedVerdictText = verdict
+            if (!serverChecking) serverNote = savedNote(url, verdict)
+        }
+        if (url != null && url != askedSaved && savedServer(url, verdict) == SavedServer.UNASKED) {
+            askedSaved = url
+            viewModelScope.launch {
+                val found = savedVerdict(url, getText(healthUrl(url)))
+                if (found != null) {
+                    getApplication<Application>().skyStore.edit { if (it[keyUrl] == url) it[keyServerVerdict] = found }
+                } else if (savedUrl == url && !serverChecking) {
+                    serverNote = savedSilentNote(url)
+                }
+            }
         }
         favouriteAircraft.value = aircraft ?: emptySet()
         favouriteAirports.value = airports ?: emptySet()

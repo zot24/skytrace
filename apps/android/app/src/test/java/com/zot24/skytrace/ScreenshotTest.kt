@@ -27,6 +27,7 @@ import kotlinx.coroutines.cancel
 import okhttp3.OkHttpClient
 import org.junit.After
 import androidx.datastore.preferences.core.edit
+import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
@@ -613,6 +614,82 @@ class ScreenshotTest {
         assertNull(vm.serverNote)
         await("its aircraft") { backend.asked.any { it.startsWith("https://sky.example/v2/point/") } }
         assertEquals(listOf("https://example.org/health"), backend.asked.filter { "example.org" in it })
+    }
+
+    /**
+     * Starts the app again on a phone whose settings hold [address] as the server, saved by a release that kept
+     * whatever was typed. Written from another thread while this one runs what is posted to it: see [clearStore].
+     */
+    private fun startAgainWithSaved(address: String) {
+        vm.viewModelScope.cancel()
+        val app = RuntimeEnvironment.getApplication()
+        val written = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).async {
+            app.skyStore.edit { prefs ->
+                prefs[keyUrl] = address
+                prefs.remove(keyServerVerdict)
+            }
+        }
+        while (!written.isCompleted) {
+            shadowOf(android.os.Looper.getMainLooper()).idle()
+            Thread.sleep(1L)
+        }
+        vm = SkyViewModel(app)
+        vm.http = OkHttpClient.Builder().addInterceptor(backend).build()
+    }
+
+    /**
+     * An address an earlier release saved that is no Skytrace backend: its `/health` is asked once, and it is asked
+     * nothing else, not for aircraft, not for an open aircraft's flights or route, and not at the next start either.
+     * The default backend is asked instead, and About says so.
+     */
+    @Test
+    fun aSavedAddressThatIsNotABackendIsAskedItsHealthOnceAndNothingElse() {
+        startAgainWithSaved("https://tracker.example")
+        start()
+        await("the verdict on the saved address") { vm.serverNote?.contains("is not a Skytrace backend") == true }
+        assertEquals(DEFAULT_BASE, vm.baseUrl)
+        assertEquals(
+            "The saved address tracker.example is not a Skytrace backend, so Skytrace uses skytrace.skylog.lat and asks tracker.example nothing more.",
+            vm.serverNote,
+        )
+        // Everything the screen asks while an aircraft is open: the area, the aircraft, its flights, its route.
+        open(FakeBackend.HERO)
+        expand()
+        await("the open aircraft's flights and route") {
+            backend.asked.any { "/flights" in it } && backend.asked.any { "/v1/routes/" in it } && backend.asked.count { "/v2/point/" in it } >= 2
+        }
+        compose.runOnIdle { vm.closeDetail() }
+        compose.onNodeWithText("ⓘ").performClick()
+        compose.onNodeWithText("About and server address").performClick()
+        compose.onNodeWithText("Save").performScrollTo()
+        shot("about_saved_not_a_backend")
+        // The next start knows the answer, and asks the address nothing at all.
+        startAgainWithSavedVerdictKept()
+        await("the next start") { vm.serverNote?.contains("is not a Skytrace backend") == true }
+        await("its aircraft") { backend.asked.count { "/v2/point/" in it } >= 4 }
+        assertEquals(DEFAULT_BASE, vm.baseUrl)
+        assertEquals(listOf("https://tracker.example/health"), backend.asked.filter { "tracker.example" in it })
+    }
+
+    /** The app started again with its settings as they are. */
+    private fun startAgainWithSavedVerdictKept() {
+        vm.viewModelScope.cancel()
+        vm = SkyViewModel(RuntimeEnvironment.getApplication())
+        vm.http = OkHttpClient.Builder().addInterceptor(backend).build()
+    }
+
+    /** A self-hosted backend an earlier release saved is asked its `/health` once at the start, and used from then on. */
+    @Test
+    fun aSavedAddressThatIsABackendIsKeptAfterOneHealthRequest() {
+        backend.otherBackends += "sky.example"
+        startAgainWithSaved("https://sky.example")
+        start()
+        await("the saved backend") { vm.baseUrl == "https://sky.example" }
+        assertNull(vm.serverNote)
+        await("its aircraft") { backend.asked.any { it.startsWith("https://sky.example/v2/point/") } }
+        assertEquals(1, backend.asked.count { it == "https://sky.example/health" })
+        // Until its health answered, nothing else was asked of it.
+        assertEquals("https://sky.example/health", backend.asked.first { "sky.example" in it })
     }
 
     /** A phone that saved `https://api.adsb.lol` under an earlier release asks the Skytrace backend, and About says why. */
