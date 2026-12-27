@@ -275,6 +275,7 @@ fun FlightSheet(vm: SkyViewModel, detail: PlaneDetail, favourite: Boolean, modif
                         }
                         val recent = vm.flights?.takeIf { vm.flightsHex == detail.hex && it.isNotEmpty() }
                         recent?.let { RecentFlights(vm, it) }
+                        vm.archiveFlights.takeIf { vm.flightsHex == detail.hex && it.isNotEmpty() }?.let { ArchiveFlights(vm, "Earlier flights", it, withAircraft = false) }
                         SheetFact("Type", detail.type)
                         SheetFact("Registration", detail.reg)
                         SheetFact("Heading", detail.heading)
@@ -282,6 +283,9 @@ fun FlightSheet(vm: SkyViewModel, detail: PlaneDetail, favourite: Boolean, modif
                         detail.squawk?.let { SheetFact("Squawk", it, if (detail.emergency != null) SheetAlert else SheetPaper) }
                         // Last of the lists, under the aircraft's own facts: it is about the flight number, not this airframe.
                         pastCallsignFlights(vm.callsignFlights, detail.hex)?.let { CallsignFlights(vm, vm.callsignFlightsOf ?: detail.title, it) }
+                        vm.callsignArchiveFlights.takeIf { it.isNotEmpty() }?.let {
+                            ArchiveFlights(vm, "Earlier flights of ${vm.callsignFlightsOf ?: detail.title}", it, withAircraft = true)
+                        }
                         vm.route?.let { route ->
                             if (route.label.count { it == '→' } > 1) SheetFact("Stops", route.label)
                             route.note?.let { Text(it, color = SheetMuted, fontSize = 11.sp) }
@@ -562,6 +566,15 @@ private fun CallsignFlights(vm: SkyViewModel, callsign: String, legs: List<Fligh
         "Flights observed under this callsign in the last 30 days, by any aircraft. Tap one to replay its track.",
         withAircraft = true,
     )
+}
+
+/**
+ * Flights from adsb.lol's archive, from before the backend recorded: a list of its own, named for where it comes
+ * from, with the notice the archive's licence asks for. A tap replays one like any other flight.
+ */
+@Composable
+private fun ArchiveFlights(vm: SkyViewModel, title: String, legs: List<FlightLeg>, withAircraft: Boolean) {
+    LegList(vm, "$title · $ARCHIVE_NAME", legs, "Not heard by Skytrace. $ARCHIVE_NOTICE Tap one to replay its track.", withAircraft)
 }
 
 @Composable

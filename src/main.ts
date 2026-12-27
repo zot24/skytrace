@@ -12,8 +12,8 @@ import { climbRate, flightFacts, latestFlight, localClock, localDay, parkedFact,
 import { ageText, altText, headingText, rateText, speedText, title } from './format.ts';
 import {
   airportRoutesPath, boardPath, callsignPath, callsignRoutesPath, EMERGENCIES_PATH, flightsPath, groupByDay, historyPath, legFacts, legPath, legSpan, parseAirportRoutes, parseBoard,
-  parseCallsignLegs, parseCallsignRoutes, parseEmergencies, parseLegs, parseLegTrack, parseStats, routeText, STATS_PATH, STATUS_LABEL,
-  type AirportBoard, type AirportRoutes, type CallsignLegs, type CallsignRoutes, type Fact, type GroundRow, type Leg, type LegTrack, type Place, type Stats,
+  parseAircraftLegs, parseCallsignLegs, parseCallsignRoutes, parseEmergencies, parseLegTrack, parseStats, routeText, STATS_PATH, STATUS_LABEL,
+  type AircraftLegs, type AirportBoard, type AirportRoutes, type ArchiveNotice, type CallsignLegs, type CallsignRoutes, type Fact, type GroundRow, type Leg, type LegTrack, type Place, type Stats,
 } from './legs.ts';
 import { advance, DEFAULT_SPEED, fromStep, REPLAY_SPEEDS, replayAt, toStep } from './replay.ts';
 import { distanceNm, MAX_POINT_NM, queryPath, sameQuery, viewQuery, type ViewQuery } from './geo.ts';
@@ -100,6 +100,8 @@ let airportByIcao = new Map<string, Airport>();
 let mapLib: typeof import('maplibre-gl') | undefined;
 
 let legs: Leg[] | null = null;
+/** The notice for the archive legs among `legs`. Null when the backend sent none. */
+let legsArchive: ArchiveNotice | null = null;
 let legsFor = '';
 let legsAt = 0;
 let board: AirportBoard | null = null;
@@ -451,6 +453,7 @@ function show(next: Open) {
     flight = null;
     historyFor = '';
     legs = null;
+    legsArchive = null;
     legsFor = '';
     crumbs = [];
     setFollow(false);
@@ -733,7 +736,8 @@ function legClock(leg: Leg, now: number): string {
 /** The newest leg, when it is the flight the panel is about: the one in the air, or the last one flown. */
 function currentLeg(craft: Craft): Leg | null {
   const leg = legs?.[0];
-  if (!leg || leg.hex !== craft.hex) return null;
+  // A flight from an archive is never the one the panel is about: Skytrace did not hear it.
+  if (!leg || leg.source || leg.hex !== craft.hex) return null;
   // An estimated aircraft is on the leg it was lost on, which the backend closes after half an hour.
   if (craft.estimated) return leg.status === 'landed' ? null : leg;
   const flying = !craft.parked && !craft.ground;
@@ -744,9 +748,9 @@ async function loadLegs(hex: string) {
   if (syntheticCount || gone.flights || !/^[0-9a-f]{6}$/.test(hex)) return;
   legsFor = hex;
   legsAt = Date.now();
-  let found: Leg[] | null;
+  let found: AircraftLegs | null;
   try {
-    found = await ask(flightsPath(hex), parseLegs);
+    found = await ask(flightsPath(hex), parseAircraftLegs);
   } catch {
     // What is shown stays, and it is asked again in five minutes.
     return;
@@ -754,7 +758,8 @@ async function loadLegs(hex: string) {
   if (found === null) gone.flights = true;
   else routes = true;
   if (legsFor !== hex || open?.kind !== 'aircraft' || open.hex !== hex) return;
-  legs = found;
+  legs = found?.legs ?? null;
+  legsArchive = found?.archive ?? null;
   paintLegs();
   paintAircraft();
 }
@@ -774,10 +779,22 @@ function legRow(leg: Leg, name: string, detail: string, time: string, expected =
   );
 }
 
+/**
+ * The notice that adsb.lol's licence asks to be shown with what is made from its archive, with
+ * links to the database and the licence. Shown only where an archive flight is on screen.
+ */
+function paintArchiveNote(el: HTMLElement, notice: ArchiveNotice | null, shown: boolean) {
+  el.hidden = !notice || !shown;
+  if (!notice || !shown) return;
+  const link = (href: string, text: string) => (href.startsWith('https://') ? [' ', h('a', { href, target: '_blank', rel: 'noopener noreferrer', text })] : []);
+  el.replaceChildren('Flights marked "', notice.source, '" were not heard by Skytrace. ', notice.notice, ...link(notice.url, 'Database'), ...link(notice.licenceUrl, notice.licence || 'Licence'));
+}
+
 function paintLegs() {
   const box = $('#p-legs-box');
   box.hidden = gone.flights || legs === null;
   if (box.hidden || !legs) return;
+  paintArchiveNote($('#p-legs-archive'), legsArchive, legs.some((leg) => leg.source));
   const now = Date.now();
   fillRows($('#p-legs'), [{
     heading: '',
@@ -786,7 +803,7 @@ function paintLegs() {
       const how = leg.status === 'airborne' ? (leg.predicted ? `in the air, ${expectShort(leg.predicted)}` : 'in the air') : leg.status === 'lost' ? 'contact lost' : span(to - from);
       // A callsign is said only when it is not the one in the panel's title.
       const other = leg.callsign && leg.callsign !== selectedCraft()?.callsign ? leg.callsign : '';
-      return legRow(leg, routeText(leg) || '— → —', [legClock(leg, now), how, other].filter(Boolean).join(' · '), localDay(leg.takeoff ?? leg.firstSeen));
+      return legRow(leg, routeText(leg) || '— → —', [legClock(leg, now), how, other, leg.source].filter(Boolean).join(' · '), localDay(leg.takeoff ?? leg.firstSeen));
     }),
     empty: 'No flight of this aircraft was recorded in the last 30 days.',
   }]);
@@ -829,7 +846,7 @@ async function loadLeg(id: string, fit: boolean, quiet: boolean) {
   }
   if (open?.kind !== 'leg' || open.id !== id) return;
   if (!found) {
-    if (!quiet) closeLeg('That flight is not on the server. Flights are kept for 30 days, and an older server keeps none.');
+    if (!quiet) closeLeg('That flight is not on the server. Flights it heard are kept for 30 days, and an older server keeps none.');
     return;
   }
   routes = true;
@@ -861,7 +878,8 @@ function paintLeg() {
   badge.dataset.state = leg.status === 'airborne' ? 'live' : leg.status === 'lost' ? 'estimated' : 'parked';
   $('#g-day').textContent = localDay(leg.takeoff ?? leg.firstSeen);
   $('#g-title').textContent = legTitle(leg);
-  $('#g-sub').textContent = [leg.reg && leg.reg !== legTitle(leg) ? leg.reg : '', leg.type, leg.hex.toUpperCase()].filter(Boolean).join(' · ');
+  $('#g-sub').textContent = [leg.reg && leg.reg !== legTitle(leg) ? leg.reg : '', leg.type, leg.hex.toUpperCase(), leg.source].filter(Boolean).join(' · ');
+  paintArchiveNote($('#g-archive'), legTrack.archive, leg.source !== '');
   $('#g-strip').style.setProperty('--edge', leg.maxAlt === null ? GREY : altitudeCss(leg.maxAlt));
   const end = (place: Place | null, missing: string) => {
     const airport = place ? airportByIcao.get(place.icao) : undefined;
@@ -1009,7 +1027,8 @@ async function openCallsign(callsign: string) {
   }
   callsignLegs = found;
   paintCallsign();
-  announce(`${callsign}: ${found.legs.length} flights in the last 30 days.`);
+  const old = found.legs.filter((leg) => leg.source).length;
+  announce(old ? `${callsign}: ${found.legs.length} flights, ${old} of them from ${found.archive?.source || 'an archive'}.` : `${callsign}: ${found.legs.length} flights in the last 30 days.`);
   void loadCallsignRoutes(callsign);
 }
 
@@ -1096,7 +1115,9 @@ function paintCallsign() {
   const asked = open.callsign;
   const others = tried.filter((x) => x !== asked);
   const now = Date.now();
-  $('#c-count').textContent = `${found.length} ${found.length === 1 ? 'flight' : 'flights'} in 30 days`;
+  const old = found.filter((leg) => leg.source).length;
+  $('#c-count').textContent = old ? `${found.length} ${found.length === 1 ? 'flight' : 'flights'}, ${old} from an archive` : `${found.length} ${found.length === 1 ? 'flight' : 'flights'} in 30 days`;
+  paintArchiveNote($('#c-archive'), callsignLegs.archive, old > 0);
   $('#c-sub').textContent = others.length ? `Also looked up as ${others.join(', ')}` : 'Callsign as the aircraft sends it';
   const flying = found.find((leg) => leg.status === 'airborne');
   const live = $('#c-live');
@@ -1108,7 +1129,7 @@ function paintCallsign() {
     count: null,
     rows: day.items.map((leg) => {
       const { from, to } = legSpan(leg, now);
-      const detail = [leg.callsign !== asked ? leg.callsign : '', leg.status === 'airborne' ? (leg.predicted ? `in the air, ${expectShort(leg.predicted)}` : 'in the air') : leg.status === 'lost' ? 'contact lost' : span(to - from), leg.reg, leg.type].filter(Boolean).join(' · ');
+      const detail = [leg.callsign !== asked ? leg.callsign : '', leg.status === 'airborne' ? (leg.predicted ? `in the air, ${expectShort(leg.predicted)}` : 'in the air') : leg.status === 'lost' ? 'contact lost' : span(to - from), leg.reg, leg.type, leg.source].filter(Boolean).join(' · ');
       return legRow(leg, routeText(leg) || '— → —', detail, legClock(leg, now));
     }),
     empty: '',

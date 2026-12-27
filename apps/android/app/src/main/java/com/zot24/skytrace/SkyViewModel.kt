@@ -163,6 +163,13 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
     var flights by mutableStateOf<List<FlightLeg>?>(null)
     var flightsHex by mutableStateOf<String?>(null)
     /**
+     * The open aircraft's flights from adsb.lol's archive, newest first: flights the backend did not hear, from
+     * before it recorded. Listed apart from [flights], which everything about the aircraft now is built on.
+     */
+    var archiveFlights by mutableStateOf<List<FlightLeg>>(emptyList())
+    /** The archive's flights under the callsign of [callsignFlightsOf]. */
+    var callsignArchiveFlights by mutableStateOf<List<FlightLeg>>(emptyList())
+    /**
      * The aircraft whose flights a Skytrace backend was asked for and has answered about, or failed to. Until then
      * the schedule is held back: the flight may have left from somewhere the schedule does not, and the sheet
      * must not show a route for a moment that the answer then takes away.
@@ -838,7 +845,9 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
                 flights = null
                 flightsHex = null
                 flightsAsked = null
+                archiveFlights = emptyList()
                 callsignFlights = null
+                callsignArchiveFlights = emptyList()
                 callsignFlightsOf = null
                 if (hex != null) {
                     kotlinx.coroutines.coroutineScope {
@@ -991,14 +1000,16 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
      */
     private suspend fun fetchFlights(hex: String): Long {
         if (!onSkytrace()) return Long.MAX_VALUE
-        val url = flightsUrl(baseUrl, hex)
+        val url = sheetFlightsUrl(baseUrl, hex)
         val reply = url?.let { getText(it) }
-        val legs = reply?.takeIf { it.first in 200..299 }?.let { parseFlights(it.second) }
+        val all = reply?.takeIf { it.first in 200..299 }?.let { parseFlights(it.second) }
+        val legs = heardFlights(all)
         val retry = url != null && (reply == null || reply.first >= 500)
         if (selected == hex) {
             // A failed request keeps the flights shown. The first one leaves none, and the schedule stands alone.
             if (!retry) {
                 flights = legs
+                archiveFlights = archiveFlights(all)
                 flightsHex = hex.takeIf { legs != null }
             }
             flightsAsked = hex
@@ -1030,11 +1041,12 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
      */
     fun loadCallsignFlights(hex: String) {
         val callsign = fleet.one(hex, System.currentTimeMillis())?.callsign.orEmpty()
-        val url = callsignFlightsUrl(baseUrl, callsign).takeIf { onSkytrace() }
+        val url = sheetCallsignFlightsUrl(baseUrl, callsign).takeIf { onSkytrace() }
         val key = url?.let { compactQuery(callsign) }
         if (key == callsignFlightsOf) return
         callsignFlightsOf = key
         callsignFlights = null
+        callsignArchiveFlights = emptyList()
         if (url == null) return
         viewModelScope.launch {
             val reply = getText(url)
@@ -1042,7 +1054,11 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
             when {
                 // A request that failed is asked again the next time the sheet is expanded.
                 reply == null || reply.first >= 500 -> callsignFlightsOf = null
-                reply.first in 200..299 -> callsignFlights = parseFlights(reply.second)
+                reply.first in 200..299 -> {
+                    val all = parseFlights(reply.second)
+                    callsignFlights = heardFlights(all)
+                    callsignArchiveFlights = archiveFlights(all)
+                }
             }
         }
     }
@@ -1807,7 +1823,7 @@ fun feedLicences(source: String): String {
         "ADS-B: adsb.fi open data (https://adsb.fi) · © adsb.lol contributors (ODbL 1.0, https://adsb.lol) · " +
             "FlyItalyADSB (CC BY-SA 4.0), flyitalyadsb.com · The OpenSky Network (https://opensky-network.org): " +
             "Schäfer, Strohmeier, Lenders, Martinovic and Wilhelm, “Bringing Up OpenSky: A Large-scale ADS-B Sensor " +
-            "Network for Research”, IPSN 2014"
+            "Network for Research”, IPSN 2014 · Earlier flights: adsb.lol globe_history (ODbL 1.0), not heard by Skytrace"
     } else {
         "ADS-B: © adsb.lol contributors (ODbL)"
     }
@@ -1830,6 +1846,7 @@ fun feedLinks(source: String): List<CreditLink> {
         CreditLink("FlyItalyADSB", "https://flyitalyadsb.com"),
         CreditLink("CC BY-SA 4.0", "https://creativecommons.org/licenses/by-sa/4.0/"),
         CreditLink("The OpenSky Network", "https://opensky-network.org"),
+        CreditLink("adsb.lol globe_history", "https://github.com/adsblol"),
     )
 }
 

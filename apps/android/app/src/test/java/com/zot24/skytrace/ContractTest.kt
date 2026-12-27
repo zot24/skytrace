@@ -201,6 +201,43 @@ class ContractTest {
     }
 
     @Test
+    fun flightsOfTheArchiveAreMarkedListedApartAndReplayThroughMidnight() {
+        // 9H-VJN on 25 and 26 December 2026, from the two real traces in backend/tests/fixtures/archive.
+        val all = parseFlights(fixture("v1_flights_archive"))!!
+        assertEquals(listOf("4d20f6-1798242037000", "4d20f6-1798156802000"), all.map { it.id })
+        assertEquals(listOf(ARCHIVE_NAME, ARCHIVE_NAME), all.map { it.source })
+        assertEquals(emptyList<FlightLeg>(), heardFlights(all))
+        assertEquals(all, archiveFlights(all))
+        val leg = all.first()
+        assertEquals(listOf("VJT861", "9H-VJN", "GLEX", "KVNY", "KAPA"), listOf(leg.callsign, leg.reg, leg.type, leg.origin?.icao, leg.destination?.icao))
+        assertEquals(LegStatus.LANDED, leg.status)
+        // The notice the app shows is the one the backend sends.
+        val sent = org.json.JSONObject(fixture("v1_flights_archive")).getJSONObject("archive")
+        assertEquals(sent.getString("notice"), ARCHIVE_NOTICE)
+        assertEquals(sent.getString("source"), ARCHIVE_NAME)
+        assertEquals(all, parseFlights(fixture("v1_callsign_flights_archive")))
+
+        val track = parseLegTrack(fixture("v1_flight_archive"))!!
+        assertEquals(leg, track.leg)
+        val midnight = 1_798_243_200_000L
+        assertTrue(leg.takeoffMs!! < midnight && leg.landedMs!! > midnight)
+        assertEquals(leg.firstSeenMs, track.points.first().tMs)
+        assertEquals(leg.lastSeenMs, track.points.last().tMs)
+        assertTrue(track.points.any { it.tMs < midnight } && track.points.any { it.tMs > midnight })
+        // adsb.lol heard it all the way: no step of the replay is a silence.
+        assertTrue(splitAtGaps(track.points).gaps.isEmpty())
+
+        // What the backend heard itself has no source, and is all of what the sheet builds on.
+        val heard = parseFlights(fixture("v1_flights"))!!
+        assertEquals(listOf(""), heard.map { it.source })
+        assertEquals(heard, heardFlights(heard))
+        assertEquals(emptyList<FlightLeg>(), archiveFlights(heard))
+        assertNull(heardFlights(null))
+        // A favourite's alerts never ask for the archive: an old flight is no take-off or landing now.
+        assertEquals("https://backend.test/v1/aircraft/4ca6fb/flights?limit=3", flightsUrl("https://backend.test/", "4CA6FB", limit = 3))
+    }
+
+    @Test
     fun aHistoryReplyGivesStaysAndEveryPointOnce() {
         val history = parseHistory(fixture("v1_history"))!!
         assertEquals(listOf(Stay(1_799_982_000_000L, 1_799_999_940_000L, true)), history.stays)
@@ -263,9 +300,9 @@ class ContractTest {
             lookupUrl(base, lookupKind("ryr922")!!, "ryr922"),
             searchUrl(base, "fr 922"),
             historyUrl(base, "4CA6FB", 1_800_007_740_000L - HISTORY_SPAN_MS)!!,
-            flightsUrl(base, "4CA6FB")!!,
+            sheetFlightsUrl(base, "4CA6FB")!!,
             flightUrl(base, "4ca6fb-1800000000000")!!,
-            callsignFlightsUrl(base, "ryr 922")!!,
+            sheetCallsignFlightsUrl(base, "ryr 922")!!,
             boardUrl(base, "lebl")!!,
             emergenciesUrl(base),
             statsUrl(base),

@@ -8,7 +8,7 @@ import { groundPoints, parseGround } from '../src/ground.ts';
 import { fallbackPaths, hitsFromLookups, hitsFromSearch, searchPath } from '../src/search.ts';
 import { latestFlight, parseHistory, splitAtGaps } from '../src/flight.ts';
 import {
-  airportRoutesPath, boardPath, callsignPath, callsignRoutesPath, EMERGENCIES_PATH, flightsPath, historyPath, legFacts, legPath, parseAirportRoutes, parseBoard, parseCallsignLegs,
+  airportRoutesPath, boardPath, callsignPath, callsignRoutesPath, EMERGENCIES_PATH, flightsPath, historyPath, legFacts, legPath, parseAircraftLegs, parseAirportRoutes, parseArchive, parseBoard, parseCallsignLegs,
   parseCallsignRoutes, parseEmergencies, parseLegs, parseLegTrack, parsePredicted, parseStats, routeText, STATS_PATH,
 } from '../src/legs.ts';
 import { airportRouteMap, callsignRouteMap, expectFacts, progress, publishedOnly } from '../src/expect.ts';
@@ -119,6 +119,45 @@ test('contract: /v1/callsign/{callsign}/flights gives the same legs under a flig
   assert.deepEqual([found.callsign, found.tried, found.legs.length, found.legs[0]!.callsign], ['FR922', ['FR922', 'RYR922'], 1, 'RYR922']);
   assert.deepEqual(found.legs, parseLegs(fixture('v1_flights')), 'the same leg as in the aircraft\'s own list');
   assert.equal(parseCallsignLegs({ error: 'not found' }), null);
+});
+
+test('contract: flights of adsb.lol\'s archive are marked, carry the licence notice, and replay through midnight', () => {
+  // 9H-VJN on 25 and 26 December 2026, from the two real traces in backend/tests/fixtures/archive.
+  const list = parseAircraftLegs(fixture('v1_flights_archive'))!;
+  assert.deepEqual(list.legs.map((leg) => [leg.id, leg.source, leg.status, routeText(leg)]), [
+    ['4d20f6-1798242037000', 'adsb.lol archive', 'landed', 'VNY → APA'],
+    ['4d20f6-1798156802000', 'adsb.lol archive', 'landed', '— → VNY'],
+  ]);
+  assert.deepEqual(list.archive, {
+    source: 'adsb.lol archive',
+    licence: 'ODbL-1.0',
+    licenceUrl: 'https://opendatacommons.org/licenses/odbl/1-0/',
+    url: 'https://github.com/adsblol',
+    notice: 'Contains information from adsb.lol globe_history, which is made available here under the Open Database License (ODbL).',
+    count: 2,
+  });
+  const byNumber = parseCallsignLegs(fixture('v1_callsign_flights_archive'))!;
+  assert.deepEqual([byNumber.callsign, byNumber.legs.length, byNumber.archive?.count], ['VJT861', 2, 2]);
+  assert.deepEqual(byNumber.legs, list.legs);
+
+  const { leg, points, archive } = parseLegTrack(fixture('v1_flight_archive'))!;
+  assert.deepEqual(leg, list.legs[0]);
+  assert.equal(archive?.licence, 'ODbL-1.0');
+  const midnight = Date.UTC(2026, 11, 26);
+  assert.deepEqual([points[0]!.t, points[points.length - 1]!.t], [leg.firstSeen, leg.lastSeen]);
+  assert.ok(leg.takeoff! < midnight && leg.landed! > midnight);
+  // adsb.lol heard it all the way: the replay runs over midnight with no silence.
+  assert.deepEqual(splitAtGaps(points).gaps, []);
+  const over = replayAt(points, midnight)!;
+  assert.ok(!over.silent && over.alt > 39_000 && over.gs > 400, JSON.stringify(over));
+
+  // A leg the backend heard itself has no source, and its replies no notice.
+  assert.equal(parseLegs(fixture('v1_flights'))![0]!.source, '');
+  assert.equal(parseAircraftLegs(fixture('v1_flights'))!.archive, null);
+  assert.equal(parseLegTrack(fixture('v1_flight'))!.archive, null);
+  assert.equal(parseCallsignLegs(fixture('v1_callsign_flights'))!.archive, null);
+  assert.equal(parseArchive(fixture('v1_archive'))?.source, 'adsb.lol archive');
+  assert.equal(parseAircraftLegs({ error: 'not found' }), null);
 });
 
 test('contract: /v1/airports/{code}/board gives arrivals, departures and the aircraft on the ground', () => {

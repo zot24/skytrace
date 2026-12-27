@@ -61,7 +61,15 @@ data class FlightLeg(
     val distanceKm: Double,
     /** Where it is expected to land, only while it is in the air and the backend predicts it. Never an observation. */
     val predicted: Predicted? = null,
+    /**
+     * Empty for a flight the backend heard itself. Otherwise where the backend read it from, such as
+     * "adsb.lol archive": a flight from before the backend began to record. The app lists those apart.
+     */
+    val source: String = "",
 ) {
+    /** True for a flight the backend did not hear itself. */
+    val archived: Boolean get() = source.isNotEmpty()
+
     /** The take-off when it was heard, or else the first fix in the air. */
     val startMs: Long get() = takeoffMs ?: firstSeenMs
 
@@ -139,6 +147,7 @@ fun parseLeg(o: JSONObject?): FlightLeg? {
         distanceKm = o.optDouble("distance_km", 0.0).takeIf { it.isFinite() } ?: 0.0,
         // Only a flight in the air has somewhere it is expected: a landed one has where it landed.
         predicted = if (status == LegStatus.AIRBORNE) parsePredicted(o.optJSONObject("predicted")) else null,
+        source = text(o, "source"),
     )
 }
 
@@ -171,12 +180,36 @@ fun parseLegTrack(json: String): LegTrack? {
 private val FLIGHT_HEX = Regex("^[0-9a-f]{6}$")
 private val FLIGHT_ID = Regex("^[0-9a-f]{6}-[0-9]{1,16}$")
 
+/**
+ * The notice adsb.lol's licence, ODbL 1.0, asks to be shown with what is made from its archive, in the words the
+ * backend sends as `archive.notice`. Fixed text, like the other credits, and held to the backend's by a test.
+ */
+const val ARCHIVE_NOTICE = "Contains information from adsb.lol globe_history, which is made available here under the Open Database License (ODbL)."
+
+/** What an archive flight is called in a list heading. */
+const val ARCHIVE_NAME = "adsb.lol archive"
+
+/** The flights of [legs] the backend heard itself, which everything about the aircraft as it is now is built on. */
+fun heardFlights(legs: List<FlightLeg>?): List<FlightLeg>? = legs?.filterNot { it.archived }
+
+/** The flights of [legs] from an archive, newest first, as many as a list shows. They are never mixed with the heard ones. */
+fun archiveFlights(legs: List<FlightLeg>?): List<FlightLeg> = legs.orEmpty().filter { it.archived }.take(FLIGHT_ROWS)
+
+/** `&archive=1` asks a backend for the flights of adsb.lol's archive too. One from before the archive ignores the word. */
+private fun archiveWord(archive: Boolean) = if (archive) "&archive=1" else ""
+
 /** Null for an address a backend cannot look up, such as adsb.lol's `~` non-ICAO ones. */
-fun flightsUrl(base: String, hex: String, limit: Int = FLIGHT_ROWS): String? {
+fun flightsUrl(base: String, hex: String, limit: Int = FLIGHT_ROWS, archive: Boolean = false): String? {
     val id = hex.trim().lowercase(Locale.US)
     if (!FLIGHT_HEX.matches(id)) return null
-    return "%s/v1/aircraft/%s/flights?limit=%d".format(Locale.US, base.trimEnd('/'), id, limit)
+    return "%s/v1/aircraft/%s/flights?limit=%d%s".format(Locale.US, base.trimEnd('/'), id, limit, archiveWord(archive))
 }
+
+/** What the open aircraft's sheet asks: room for [FLIGHT_ROWS] flights heard and as many from the archive. */
+fun sheetFlightsUrl(base: String, hex: String): String? = flightsUrl(base, hex, 2 * FLIGHT_ROWS, archive = true)
+
+/** The same for the flights under a callsign. */
+fun sheetCallsignFlightsUrl(base: String, callsign: String): String? = callsignFlightsUrl(base, callsign, 2 * FLIGHT_ROWS, archive = true)
 
 private val FLIGHT_CALLSIGN = Regex("^[A-Z0-9]{2,8}$")
 
@@ -185,10 +218,10 @@ private val FLIGHT_CALLSIGN = Regex("^[A-Z0-9]{2,8}$")
  * keeps. Its reply has the same `flights` list as an aircraft's, so [parseFlights] reads it. Spaces and case are
  * forgiven, as the backend forgives them. Null for a blank callsign or one that could not be a callsign.
  */
-fun callsignFlightsUrl(base: String, callsign: String, limit: Int = FLIGHT_ROWS): String? {
+fun callsignFlightsUrl(base: String, callsign: String, limit: Int = FLIGHT_ROWS, archive: Boolean = false): String? {
     val id = callsign.trim().uppercase(Locale.US).filter { it != ' ' }
     if (!FLIGHT_CALLSIGN.matches(id)) return null
-    return "%s/v1/callsign/%s/flights?limit=%d".format(Locale.US, base.trimEnd('/'), id, limit)
+    return "%s/v1/callsign/%s/flights?limit=%d%s".format(Locale.US, base.trimEnd('/'), id, limit, archiveWord(archive))
 }
 
 /**

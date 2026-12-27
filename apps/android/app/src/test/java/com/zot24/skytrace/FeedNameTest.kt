@@ -19,6 +19,7 @@ class FeedNameTest {
         assertEquals("adsb.fi · adsb.lol · FlyItalyADSB · OpenSky", feedCredit("skytrace · stale"))
         assertEquals("adsb.lol", feedCredit("adsb.lol"))
         assertEquals(true, feedLicences("skytrace").contains("FlyItalyADSB (CC BY-SA 4.0)"))
+        assertEquals(true, feedLicences("skytrace").contains("Earlier flights: adsb.lol globe_history (ODbL 1.0)"))
         assertEquals("ADS-B: © adsb.lol contributors (ODbL)", feedLicences("adsb.lol · stale"))
     }
 
@@ -33,6 +34,7 @@ class FeedNameTest {
                 "https://flyitalyadsb.com",
                 "https://creativecommons.org/licenses/by-sa/4.0/",
                 "https://opensky-network.org",
+                "https://github.com/adsblol",
             ),
             backend,
         )
