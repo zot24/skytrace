@@ -12,10 +12,18 @@ crate-type = ["cdylib", "rlib"]
 # Test only, never deployed: every feed fetch is replaced by bodies posted to /replay/tick, on
 # a clock the test sets. See ../e2e/README.md.
 replay = []
+# The offline importer of adsb.lol's archive, src/bin/skytrace-archive.rs. Native only, never part of the Worker.
+import = ["dep:flate2"]
+
+[[bin]]
+name = "skytrace-archive"
+required-features = ["import"]
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
+# Reads the gzipped traces of the archive, in the importer only.
+flate2 = { version = "1", optional = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 worker = "0.9"
@@ -24,6 +32,8 @@ futures-util = { version = "0.3", default-features = false }
 # Runs the SQL of `src/store.rs` on a real SQLite in the tests. Not part of the Worker.
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 rusqlite = { version = "0.42", features = ["bundled"] }
+# Reads the archive traces of tests/fixtures/archive as the archive stores them, gzipped.
+flate2 = "1"
 
 [profile.release]
 opt-level = "s"

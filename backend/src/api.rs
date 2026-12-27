@@ -6,6 +6,7 @@ use serde_json::{Map, Value, json};
 
 use crate::aim::{ACTIVE_MS, Circle, ViewedCell};
 use crate::airports::{self, Airport, AirportId};
+use crate::archive;
 use crate::feeds;
 use crate::flight::{self, Basis, Flight, FlightRow, GROUND_AIRPORT_KM, Prediction, RECENT_MS, Status};
 use crate::fuse;
@@ -107,9 +108,11 @@ pub enum Route {
         vehicles: bool,
     },
     Emergencies,
+    /// `archive` is true when the request asks for the legs of adsb.lol's archive too.
     AircraftFlights {
         icao: Icao,
         limit: usize,
+        archive: bool,
     },
     /// One leg, by the two halves of its id.
     Flight {
@@ -126,7 +129,10 @@ pub enum Route {
     CallsignFlights {
         callsigns: Vec<String>,
         limit: usize,
+        archive: bool,
     },
+    /// The days of adsb.lol's archive that were imported, and its licence.
+    Archive,
     /// The learned and the published routes of the callsign asked for and of those its
     /// flight number stands for.
     CallsignRoutes {
@@ -198,7 +204,9 @@ pub fn route(method: &str, path: &str, query: &[(String, String)], now_ms: i64) 
         ["v1", "aircraft", icao, "flights"] => Route::AircraftFlights {
             icao: parse_icao(icao)?,
             limit: parse_limit(param("limit"), FLIGHTS_DEFAULT, FLIGHTS_MAX)?,
+            archive: parse_flag("archive", param("archive"))?,
         },
+        ["v1", "archive"] => Route::Archive,
         ["v1", "flights", id] => {
             let key = id.split_once('-').and_then(|(icao, started)| {
                 Some((Icao::parse(icao)?, started.parse::<i64>().ok().filter(|ms| *ms >= 0)?))
@@ -224,6 +232,7 @@ pub fn route(method: &str, path: &str, query: &[(String, String)], now_ms: i64) 
         ["v1", "callsign", callsign, "flights"] => Route::CallsignFlights {
             callsigns: parse_callsigns(callsign)?,
             limit: parse_limit(param("limit"), FLIGHTS_DEFAULT, FLIGHTS_MAX)?,
+            archive: parse_flag("archive", param("archive"))?,
         },
         ["v1", "routes", callsign] => Route::CallsignRoutes { callsigns: parse_callsigns(callsign)? },
         ["v1", "stats"] => Route::Stats,
@@ -311,10 +320,14 @@ pub fn parse_bbox(v: Option<&str>) -> Result<Vec<Bbox>, ApiError> {
 /// `vehicles=1` asks for parked surface vehicles and fixed transmitters too. Without it,
 /// or with `vehicles=0`, a parked listing holds aircraft only.
 fn parse_vehicles(v: Option<&str>) -> Result<bool, ApiError> {
+    parse_flag("vehicles", v)
+}
+
+fn parse_flag(name: &str, v: Option<&str>) -> Result<bool, ApiError> {
     match v {
         None | Some("0") => Ok(false),
         Some("1") => Ok(true),
-        Some(_) => Err(bad("vehicles must be 0 or 1")),
+        Some(_) => Err(bad(format!("{name} must be 0 or 1"))),
     }
 }
 
@@ -1481,6 +1494,156 @@ pub fn callsign_flights(t: &Tracker, callsigns: &[String], rows: Vec<FlightRow>,
         "count": flights.len(),
         "flights": flights,
     })
+}
+
+/// What a reply that holds legs of adsb.lol's archive says about them, under `archive`: the
+/// source every such leg names, and the notice its licence asks for.
+fn archive_notice() -> Map<String, Value> {
+    let Value::Object(notice) = json!({
+        "source": archive::SOURCE,
+        "licence": archive::LICENCE,
+        "licence_url": archive::LICENCE_URL,
+        "url": archive::DATABASE_URL,
+        "notice": archive::NOTICE,
+    }) else {
+        unreachable!("an object")
+    };
+    notice
+}
+
+/// An archive leg in the shape of every other leg, with `source`. `None` for a row this
+/// code does not know, and for one that has not ended: the importer hands on none.
+fn archive_leg(row: FlightRow, now_ms: i64) -> Option<(Flight, Value)> {
+    let f = Flight::from_row(row, now_ms).filter(|f| f.status != Status::Airborne)?;
+    let mut json = flight_json(&f, now_ms);
+    json["source"] = json!(archive::SOURCE);
+    Some((f, json))
+}
+
+/// The legs this backend heard and those of the archive in one list, newest first, cut to
+/// `limit`, and how many of them are the archive's. An archive leg that overlaps a leg of the
+/// same aircraft that this backend heard is left out: it is the same flight.
+fn with_archive(
+    t: &Tracker,
+    rows: Vec<FlightRow>,
+    archive: Vec<FlightRow>,
+    limit: usize,
+    now_ms: i64,
+) -> (Vec<Value>, usize) {
+    let heard: Vec<Flight> = rows.into_iter().filter_map(|r| leg(t, r, now_ms)).collect();
+    let same =
+        |a: &Flight| heard.iter().any(|h| h.icao == a.icao && h.started_ms <= a.last_ms && a.started_ms <= h.last_ms);
+    let mut all: Vec<(i64, bool, Value)> = archive
+        .into_iter()
+        .filter_map(|r| archive_leg(r, now_ms))
+        .filter(|(a, _)| !same(a))
+        .map(|(a, json)| (a.started_ms, true, json))
+        .collect();
+    all.extend(heard.iter().map(|h| (h.started_ms, false, flight_json(h, now_ms))));
+    all.sort_by_key(|(started_ms, ..)| std::cmp::Reverse(*started_ms));
+    all.truncate(limit);
+    let count = all.iter().filter(|(_, archived, _)| *archived).count();
+    (all.into_iter().map(|(.., json)| json).collect(), count)
+}
+
+fn put_archive(body: &mut Value, count: usize) {
+    let mut notice = archive_notice();
+    notice.insert("count".into(), json!(count));
+    body["archive"] = Value::Object(notice);
+}
+
+/// `/v1/aircraft/{icao}/flights?archive=1`: the aircraft's legs with those of the archive
+/// among them, each of those with `source`, and `archive` with the notice.
+pub fn aircraft_flights_with_archive(
+    t: &Tracker,
+    icao: Icao,
+    rows: Vec<FlightRow>,
+    archive: Vec<FlightRow>,
+    limit: usize,
+    now_ms: i64,
+) -> Value {
+    let (flights, count) = with_archive(t, rows, archive, limit, now_ms);
+    let mut body = json!({ "icao": icao, "now_ms": now_ms, "count": flights.len(), "flights": flights });
+    put_archive(&mut body, count);
+    body
+}
+
+/// `/v1/callsign/{cs}/flights?archive=1`, as above.
+pub fn callsign_flights_with_archive(
+    t: &Tracker,
+    callsigns: &[String],
+    rows: Vec<FlightRow>,
+    archive: Vec<FlightRow>,
+    limit: usize,
+    now_ms: i64,
+) -> Value {
+    let (flights, count) = with_archive(t, rows, archive, limit, now_ms);
+    let mut body = json!({
+        "callsign": callsigns.first(),
+        "tried": callsigns,
+        "now_ms": now_ms,
+        "count": flights.len(),
+        "flights": flights,
+    });
+    put_archive(&mut body, count);
+    body
+}
+
+/// `/v1/flights/{id}` for a leg of the archive: the leg with `source`, its track as it was
+/// imported, and `archive` with the notice. `track` is the packed track as hex digits. No
+/// step is `bridged`: the importer cuts with the simplifier that keeps a point every 5
+/// minutes, so a longer step is a time adsb.lol did not hear the aircraft.
+pub fn archive_flight(row: FlightRow, track: Option<&str>, now_ms: i64) -> Option<Value> {
+    let (_, flight) = archive_leg(row, now_ms)?;
+    let points = track.and_then(archive::from_hex).and_then(|bytes| archive::decode(&bytes)).unwrap_or_default();
+    Some(json!({
+        "now_ms": now_ms,
+        "flight": flight,
+        "points": points,
+        "bridged": [],
+        "archive": archive_notice(),
+    }))
+}
+
+/// A row of `archive_days`.
+#[derive(Clone, PartialEq, Debug, serde::Deserialize)]
+pub struct ArchiveDayRow {
+    pub day: i64,
+    pub release: String,
+    pub aircraft: i64,
+    pub flights: i64,
+    pub points: i64,
+    pub track_bytes: i64,
+    pub imported_ms: i64,
+}
+
+/// `/v1/archive`: which days of adsb.lol's archive were imported, oldest first, and the
+/// notice. `from` and `to` are the first and the last day, null when there is none.
+pub fn archive_days(rows: &[ArchiveDayRow], now_ms: i64) -> Value {
+    let days: Vec<Value> = rows
+        .iter()
+        .map(|r| {
+            json!({
+                "day": archive::day_name(r.day),
+                "release": r.release,
+                "aircraft": r.aircraft,
+                "flights": r.flights,
+                "points": r.points,
+                "track_bytes": r.track_bytes,
+                "imported_ms": r.imported_ms,
+            })
+        })
+        .collect();
+    let mut body = json!({
+        "now_ms": now_ms,
+        "from": rows.first().map(|r| archive::day_name(r.day)),
+        "to": rows.last().map(|r| archive::day_name(r.day)),
+        "count": days.len(),
+        "flights": rows.iter().map(|r| r.flights).sum::<i64>(),
+        "days": days,
+    });
+    body["archive"] = Value::Object(archive_notice());
+    body
 }
 
 /// The times between which the stored track of a leg lies: from its first fix to its last,
@@ -2982,8 +3145,11 @@ mod tests {
         let ok = |path: &str, query: &[(&str, &str)]| route("GET", path, &q(query), now).unwrap();
         let err = |path: &str, query: &[(&str, &str)]| route("GET", path, &q(query), now).unwrap_err();
         let icao = Icao(0x4ca6fb);
-        assert_eq!(ok("/v1/aircraft/4CA6FB/flights", &[]), Route::AircraftFlights { icao, limit: 20 });
-        assert_eq!(ok("/v1/aircraft/4ca6fb/flights", &[("limit", "100")]), Route::AircraftFlights { icao, limit: 100 });
+        assert_eq!(ok("/v1/aircraft/4CA6FB/flights", &[]), Route::AircraftFlights { icao, limit: 20, archive: false });
+        assert_eq!(
+            ok("/v1/aircraft/4ca6fb/flights", &[("limit", "100")]),
+            Route::AircraftFlights { icao, limit: 100, archive: false }
+        );
         assert_eq!(
             err("/v1/aircraft/4ca6fb/flights", &[("limit", "101")]).message,
             "limit must be a whole number from 1 to 100"
@@ -3016,12 +3182,12 @@ mod tests {
         let callsigns = |list: &[&str]| list.iter().map(|c| c.to_string()).collect::<Vec<_>>();
         assert_eq!(
             ok("/v1/callsign/ryr922/flights", &[("limit", "5")]),
-            Route::CallsignFlights { callsigns: callsigns(&["RYR922"]), limit: 5 }
+            Route::CallsignFlights { callsigns: callsigns(&["RYR922"]), limit: 5, archive: false }
         );
         // A flight number is also read as the callsign of each airline with its IATA code.
         assert_eq!(
             ok("/v1/callsign/BA117/flights", &[]),
-            Route::CallsignFlights { callsigns: callsigns(&["BA117", "BAW117", "SHT117"]), limit: 20 }
+            Route::CallsignFlights { callsigns: callsigns(&["BA117", "BAW117", "SHT117"]), limit: 20, archive: false }
         );
         assert_eq!(err("/v1/callsign/x/flights", &[]).message, "a callsign has 2 to 16 letters and digits");
         assert_eq!(

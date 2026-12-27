@@ -55,6 +55,74 @@ pub const SCHEMA: [&str; 7] = [
         fixes INTEGER NOT NULL) WITHOUT ROWID",
 ];
 
+/// The tables of adsb.lol's archive, apart from what this backend heard itself: the licence of
+/// the archive (ODbL 1.0) then covers these tables and no other, and the feed switches, which
+/// withhold rows of the tables above, never read them. See `archive`.
+///
+/// A leg is a row of `archive_flights`, with the columns of `flights`, and its track a row of
+/// `archive_tracks`, packed by `archive::encode`, so that a list of legs does not read
+/// tracks. `archive_days` has a row for each day whose import was finished.
+pub const ARCHIVE_SCHEMA: [&str; 4] = [
+    "CREATE TABLE IF NOT EXISTS archive_flights (
+        icao INTEGER NOT NULL, started_ms INTEGER NOT NULL, callsign TEXT, reg TEXT, type_code TEXT,
+        takeoff_ms INTEGER, landed_ms INTEGER, status INTEGER NOT NULL, origin TEXT, dest TEXT,
+        max_alt_ft INTEGER, dist_km REAL NOT NULL, last_ms INTEGER NOT NULL, last_lat REAL NOT NULL,
+        last_lon REAL NOT NULL, last_alt_ft INTEGER, touch_and_goes INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (icao, started_ms)) WITHOUT ROWID",
+    "CREATE INDEX IF NOT EXISTS archive_flights_callsign ON archive_flights (callsign, started_ms)
+        WHERE callsign IS NOT NULL",
+    "CREATE TABLE IF NOT EXISTS archive_tracks (
+        icao INTEGER NOT NULL, started_ms INTEGER NOT NULL, points BLOB NOT NULL,
+        PRIMARY KEY (icao, started_ms)) WITHOUT ROWID",
+    "CREATE TABLE IF NOT EXISTS archive_days (
+        day INTEGER NOT NULL PRIMARY KEY, release TEXT NOT NULL, aircraft INTEGER NOT NULL,
+        flights INTEGER NOT NULL, points INTEGER NOT NULL, track_bytes INTEGER NOT NULL,
+        imported_ms INTEGER NOT NULL) WITHOUT ROWID",
+];
+
+/// Writes an archive leg. Binds `FLIGHT_COLUMNS` in order. A leg that was imported before is
+/// replaced whole: the importer hands a leg on again only when it went on into the next day.
+pub const UPSERT_ARCHIVE_FLIGHT: &str = "INSERT OR REPLACE INTO archive_flights \
+    (icao, started_ms, callsign, reg, type_code, takeoff_ms, landed_ms, status, origin, dest, max_alt_ft, \
+    dist_km, last_ms, last_lat, last_lon, last_alt_ft, touch_and_goes) \
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
+
+/// Writes an archive leg's packed track. Binds the address, `started_ms` and the bytes.
+pub const UPSERT_ARCHIVE_TRACK: &str =
+    "INSERT OR REPLACE INTO archive_tracks (icao, started_ms, points) VALUES (?, ?, ?)";
+
+/// Lists a day as imported. Binds the day since 1970, the release, the aircraft, legs, points
+/// and track bytes of its manifest, and when.
+pub const UPSERT_ARCHIVE_DAY: &str = "INSERT OR REPLACE INTO archive_days \
+    (day, release, aircraft, flights, points, track_bytes, imported_ms) VALUES (?, ?, ?, ?, ?, ?, ?)";
+
+/// The days imported, oldest first.
+pub const ARCHIVE_DAYS: &str =
+    "SELECT day, release, aircraft, flights, points, track_bytes, imported_ms FROM archive_days ORDER BY day";
+
+/// An aircraft's archive legs, newest first. Binds the address and how many.
+pub const ARCHIVE_FLIGHTS_OF_AIRCRAFT: &str = "SELECT icao, started_ms, callsign, reg, type_code, takeoff_ms, \
+    landed_ms, status, origin, dest, max_alt_ft, dist_km, last_ms, last_lat, last_lon, last_alt_ft, touch_and_goes \
+    FROM archive_flights WHERE icao = ? ORDER BY started_ms DESC LIMIT ?";
+
+/// One archive leg. Binds the address and `started_ms`.
+pub const ARCHIVE_FLIGHT_BY_KEY: &str = "SELECT icao, started_ms, callsign, reg, type_code, takeoff_ms, landed_ms, \
+    status, origin, dest, max_alt_ft, dist_km, last_ms, last_lat, last_lon, last_alt_ft, touch_and_goes \
+    FROM archive_flights WHERE icao = ? AND started_ms = ?";
+
+/// One archive leg's packed track, as hex digits. Binds the address and `started_ms`.
+pub const ARCHIVE_TRACK: &str = "SELECT hex(points) AS points FROM archive_tracks WHERE icao = ? AND started_ms = ?";
+
+/// The archive legs flown under any of `callsigns` callsigns, newest first, through the
+/// callsign index. Binds each callsign, then how many.
+pub fn archive_flights_of_callsigns(callsigns: usize) -> String {
+    let marks = vec!["?"; callsigns.max(1)].join(", ");
+    format!(
+        "SELECT {FLIGHT_COLUMNS} FROM archive_flights WHERE callsign IN ({marks}) \
+         ORDER BY started_ms DESC, icao LIMIT ?"
+    )
+}
+
 /// A table that gained columns after its first schema.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Table {
@@ -270,10 +338,49 @@ pub mod testing {
 
     pub fn open() -> Connection {
         let db = Connection::open_in_memory().unwrap();
-        for ddl in SCHEMA {
+        for ddl in SCHEMA.into_iter().chain(ARCHIVE_SCHEMA) {
             db.execute(ddl, []).unwrap();
         }
         db
+    }
+
+    /// Stores archive legs and lists a day, as the import route does.
+    pub fn archive_store(db: &Connection, legs: &[crate::archive::Stored], day: Option<(i64, &str, [i64; 4])>) {
+        for leg in legs {
+            let r = &leg.row;
+            db.execute(
+                UPSERT_ARCHIVE_FLIGHT,
+                params![
+                    r.icao,
+                    r.started_ms,
+                    r.callsign,
+                    r.reg,
+                    r.type_code,
+                    r.takeoff_ms,
+                    r.landed_ms,
+                    r.status,
+                    r.origin,
+                    r.dest,
+                    r.max_alt_ft,
+                    r.dist_km,
+                    r.last_ms,
+                    r.last_lat,
+                    r.last_lon,
+                    r.last_alt_ft,
+                    r.touch_and_goes
+                ],
+            )
+            .unwrap();
+            db.execute(UPSERT_ARCHIVE_TRACK, params![r.icao, r.started_ms, leg.track]).unwrap();
+        }
+        if let Some((day, release, [aircraft, flights, points, track_bytes])) = day {
+            db.execute(UPSERT_ARCHIVE_DAY, params![day, release, aircraft, flights, points, track_bytes, 0]).unwrap();
+        }
+    }
+
+    /// An archive leg's packed track as the shell reads it: hex digits.
+    pub fn archive_track(db: &Connection, icao: i64, started_ms: i64) -> Option<String> {
+        db.query_row(ARCHIVE_TRACK, params![icao, started_ms], |r| r.get(0)).ok()
     }
 
     /// What a start reads of each feed, as the shell reads it. `told` is `FEED_LAST_FIX_MS`.

@@ -6,6 +6,7 @@
 pub mod aim;
 pub mod airports;
 pub mod api;
+pub mod archive;
 pub mod feeds;
 #[cfg(test)]
 mod feeds_value;
