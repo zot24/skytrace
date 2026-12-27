@@ -30,7 +30,7 @@ data class PlaneRow(
     val emergency: String = "",
     /** In the air by the feed's word, but it gave no altitude, so [altFt] is 0 and must not be read as on the ground. */
     val airborneNoAlt: Boolean = false,
-    /** The feed's own word that the aircraft is on the ground: adsb.lol's `alt_baro` of "ground". */
+    /** The backend's own word that the aircraft is on the ground: an `alt_baro` of "ground". */
     val ground: Boolean = false,
     /** Set when the position is the backend's reckoning and not a fix; [fixAtMs] is then when it was last heard. */
     val estimate: Estimate? = null,
@@ -99,12 +99,13 @@ internal data class Craft(
 )
 
 internal const val REST_OPACITY = 0.55f
+/** How long an aircraft a search or a favourite's lookup put on the map at its last fix is held there. */
 internal const val REST_KEEP_MS = 18L * 60L * 60L * 1000L
 internal const val REST_CAP = 400
 /**
- * How long an aircraft that went quiet on the ground rests on the app's own word when the backend lists the parked
- * aircraft itself. A Skytrace backend parks one after 3 minutes of silence on the ground, or 5 minutes standing, and
- * its next reply then lists it. One it still does not list after this long is not known to be there: it took off or
+ * How long an aircraft that went quiet on the ground rests on the app's own word. The backend lists the parked
+ * aircraft itself: it parks one after 3 minutes of silence on the ground, or 5 minutes standing, and its next reply
+ * then lists it. One it still does not list after this long is not known to be there: it took off or
  * taxied on while this app was not looking.
  */
 internal const val REST_BRIDGE_MS = 6L * 60L * 1000L
@@ -125,15 +126,14 @@ class Fleet {
         kept = ids
     }
 
-    /** [listsParked]: the reply is from a backend that lists the parked aircraft itself; see [merge]. */
-    fun accept(rows: List<PlaneRow>, now: Long, fresh: Boolean, listsParked: Boolean = false) {
+    fun accept(rows: List<PlaneRow>, now: Long, fresh: Boolean) {
         if (!fresh) {
             if (craft.isEmpty()) {
                 for (row in rows) putNew(row, now)
             }
             return
         }
-        val next = merge(craft, rows, now, kept, resting, listsParked)
+        val next = merge(craft, rows, now, kept, resting)
         install(next.live, next.resting)
     }
 
@@ -477,9 +477,9 @@ internal data class Merged(val live: LinkedHashMap<String, Craft>, val resting: 
  * out of view, so it goes unless it is a favourite.
  *
  * An aircraft that drops out of the replies while on the ground rests where it was last heard, on the app's own
- * word. With [listsParked], a reply from a backend that lists the parked aircraft itself, that word holds for
- * [REST_BRIDGE_MS] only: by then the backend lists it parked, or it is not known to be there. Without this an
- * aircraft that taxied out and took off while the app was in the background rested at the airport for 18 hours.
+ * word. That word holds for [REST_BRIDGE_MS] only: by then the backend lists it parked, or it is not known to be
+ * there. Without this an aircraft that taxied out and took off while the app was in the background rested at the
+ * airport for hours.
  *
  * A row with an [Estimate] is held the way a parked one is, among the resting: drawn where the backend put it for
  * as long as the replies list it, however long ago it was heard, and gone with the first reply that does not. A
@@ -491,7 +491,6 @@ internal fun merge(
     now: Long,
     keep: Set<String> = emptySet(),
     resting: Map<String, Craft> = emptyMap(),
-    listsParked: Boolean = false,
 ): Merged {
     val live = LinkedHashMap<String, Craft>(rows.size * 2)
     val rest = LinkedHashMap(resting)
@@ -520,9 +519,7 @@ internal fun merge(
         if (isOnGround(item.row.altFt, item.row.gsKt)) rest[hex] = freeze(item)
     }
     rest.entries.removeAll { (hex, item) -> (item.row.parkedSinceMs > 0L || item.row.estimate != null) && hex !in parked && hex !in keep }
-    if (listsParked) {
-        rest.entries.removeAll { (hex, item) -> item.row.parkedSinceMs == 0L && item.row.estimate == null && hex !in keep && now - item.fixAtMs >= REST_BRIDGE_MS }
-    }
+    rest.entries.removeAll { (hex, item) -> item.row.parkedSinceMs == 0L && item.row.estimate == null && hex !in keep && now - item.fixAtMs >= REST_BRIDGE_MS }
     trimRestingMap(rest, now, keep)
     return Merged(live, rest)
 }

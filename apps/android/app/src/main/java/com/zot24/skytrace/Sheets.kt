@@ -995,7 +995,7 @@ fun Credits(style: MapStyle, feed: String?, feedLicences: String, feedLinks: Lis
                 val lines = listOf(
                     "Map: ${style.credit}" + if (style == MapStyle.SATELLITE) " · CC BY-NC-SA 4.0, non-commercial" else "",
                     feedLicences,
-                    "Routes: VRS standing data (CC0)" + RouteSource.snapshotLabel.let { if (it.isBlank()) "" else ", snapshot $it" },
+                    "Routes: VRS standing data (CC0), served by the Skytrace backend" + RouteSource.snapshotLabel.let { if (it.isBlank()) "" else ", snapshot $it" },
                     "Expected destinations and landing times: predictions by the Skytrace backend, from flights it heard before under the same flight number and from VRS standing data (CC0). Not a schedule",
                     "Airline codes for flight numbers: VRS standing data (CC0)",
                     "Airports: OurAirports (public domain)",
@@ -1031,7 +1031,7 @@ fun Credits(style: MapStyle, feed: String?, feedLicences: String, feedLinks: Lis
                 )
             }
             Spacer(Modifier.height(6.dp))
-            Text("About and feed URL", color = SheetGold, fontSize = 13.sp, fontWeight = FontWeight.Bold, modifier = Modifier.clickable { open = false; onAbout() }.padding(vertical = 6.dp))
+            Text("About and server address", color = SheetGold, fontSize = 13.sp, fontWeight = FontWeight.Bold, modifier = Modifier.clickable { open = false; onAbout() }.padding(vertical = 6.dp))
         }
     } else {
         val satellite = style == MapStyle.SATELLITE

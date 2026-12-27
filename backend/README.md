@@ -42,7 +42,7 @@ curl 'http://127.0.0.1:8789/__scheduled?cron=*+*+*+*+*'
 curl 'http://127.0.0.1:8789/v1/aircraft?bbox=-1,51,1,52'
 ```
 
-`scripts/update-airports.sh` rebuilds `data/airports.tsv` from the web app's `public/airports.json`, and needs Node.
+`scripts/update-airports.sh` rebuilds `data/airports.tsv` from the web app's `public/airports.json`, and needs Node. `scripts/update-vrs-routes.sh` rebuilds `data/vrs-routes.txt.gz`, the routes table of VRS standing data that `build.rs` packs into the Worker, and needs git and network access to GitHub. The apps hold no copy of it: they ask `/v1/routes/{callsign}`.
 
 `scripts/live-check.sh [ticks]` does the same for a few ticks. For each tick it prints the calls per feed and how many distinct centres adsb.fi used. At the end it prints the per-feed counters, the live aircraft by feed with each feed's share, the p50 and p90 of fix age and `err_m`, and how many open stays lie within 3 km of an airport. Set `WRANGLER` to use a local Wrangler. Set `VIEW_BBOX=minLon,minLat,maxLon,maxLat` to request `/v1/aircraft` for that box every 10 s during the ticks. The script then says for each tick whether an adsb.fi centre lay within 463 km of the box's centre.
 
@@ -82,7 +82,7 @@ Every response of the API is JSON with `access-control-allow-origin: *` and `cac
 | `GET /v1/airports/{code}/routes?limit=` | The destinations seen from an airport in the last 30 days, with counts. |
 | `GET /v1/stats` | Counts of aircraft and of today's legs, each feed's health, and the busiest airports of the last hour. |
 | `GET /v1/views` | `active_views`, how many places were requested in the last 30 s, and `cells`, the 100 most viewed 2° cells with their centre `lat` and `lon`, their view `weight`, and whether they are `active`, viewed in the last 30 s. It lists cells only, never the points requested, since a point can be where someone stands. |
-| `GET /health` | Aircraft counts and the last tick's log line. |
+| `GET /health` | Aircraft counts and the last tick's log line: `ok`, `now_ms`, `tracked`, `live`, `stationary`, `ticking`, `last_tick`. The Android app takes a server address only when it answers this with `ok` as a boolean, `now_ms`, `tracked` and `live`, so keep those four. |
 
 A transponder with no callsign set sends filler, and the feeds pass it on: `00000000`, spaces, `@@@@@@@@`, dashes. A callsign counts only when it has a letter or a digit other than 0. Anything else is read as no callsign, from every feed and from a stored stay, so no route serves it.
 
@@ -160,7 +160,7 @@ A stored stay, in the `stays` of `/v1/aircraft/{icao}` and `/v1/aircraft/{icao}/
 
 ## adsb.lol URLs
 
-The app calls adsb.lol. These routes answer the same URLs in adsb.lol's shape, so the app can switch by changing only its base URL.
+These routes keep the URLs and the row format of adsb.lol, from the time the app called it. The apps call no feed now, and only this backend answers them: both ask `/v2/point` and `/v2/hex`, and neither asks `/v2/callsign` or `/v2/reg` any more, since `/v1/search` finds more.
 
 | Route | Returns |
 |---|---|

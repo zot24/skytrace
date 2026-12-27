@@ -329,18 +329,7 @@ impl DurableObject for Hub {
             Route::Tick => self.tick().await,
             Route::Health => {
                 let t = self.tracker.borrow();
-                respond(
-                    200,
-                    &json!({
-                        "ok": true,
-                        "now_ms": now,
-                        "tracked": t.crafts().count(),
-                        "live": api::live_count(&t, now),
-                        "stationary": api::open_stay_count(&t),
-                        "ticking": self.ticking.get(),
-                        "last_tick": *self.last_tick.borrow(),
-                    }),
-                )
+                respond(200, &api::health(&t, self.ticking.get(), &self.last_tick.borrow(), now))
             }
             Route::Aircraft { boxes } => respond(200, &api::aircraft_list(&self.tracker.borrow(), &boxes, now)),
             Route::Stationary { boxes, vehicles } => {

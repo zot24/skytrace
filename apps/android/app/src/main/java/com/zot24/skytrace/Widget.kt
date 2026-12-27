@@ -126,10 +126,10 @@ object WidgetSync {
                     .firstOrNull { it.icao in favAirports }
                 val lat = home?.lat ?: BUSY_OPENING.lat
                 val lon = home?.lon ?: BUSY_OPENING.lon
-                val url = planesUrl(base?.ifBlank { null } ?: DEFAULT_BASE, lat - 4.0, lat + 4.0, lon - 5.0, lon + 5.0)
+                val url = planesUrl(serverFor(base), lat - 4.0, lat + 4.0, lon - 5.0, lon + 5.0)
                 val client = OkHttpClient.Builder().callTimeout(20, TimeUnit.SECONDS).build()
                 client.newCall(Request.Builder().url(url).header("User-Agent", USER_AGENT).build()).execute().use { response ->
-                    parseFeed(response.body?.string().orEmpty())?.rows.orEmpty()
+                    parseFeed(response.body?.string().orEmpty())?.takeIf { it.ground != null }?.rows.orEmpty()
                 }
             } catch (_: Exception) {
                 emptyList()

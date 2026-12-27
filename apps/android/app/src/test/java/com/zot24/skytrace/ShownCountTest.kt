@@ -77,7 +77,7 @@ class ShownCountTest {
         assertEquals("No aircraft in view · skytrace", headerLine(ShownCount(0, 0), named, late = false))
         // Aircraft held from the place the camera left do not make an answer stale either.
         assertEquals("skytrace", sourceAfterReply(answered = true, src = src, before = "skytrace", tracked = 3))
-        assertEquals("adsb.lol", sourceAfterReply(answered = true, src = "", before = "connecting", tracked = 0))
+        assertEquals("skytrace", sourceAfterReply(answered = true, src = "", before = "connecting", tracked = 0))
         // An error status, or a backend that names no feed, is not an answer: what is held goes stale.
         assertEquals("skytrace · stale", sourceAfterReply(answered = false, src = src, before = "skytrace", tracked = 3))
         assertEquals("feed unavailable", sourceAfterReply(answered = false, src = src, before = "skytrace", tracked = 0))

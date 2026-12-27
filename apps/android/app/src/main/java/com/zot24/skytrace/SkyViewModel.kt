@@ -44,6 +44,8 @@ import kotlin.math.sin
 
 /** The Skytrace backend. It fuses several feeds and keeps each aircraft's track and parked stops. */
 const val DEFAULT_BASE = "https://skytrace.skylog.lat"
+/** The name of the only source of aircraft there is, for the header: a Skytrace backend. */
+const val SOURCE_NAME = "skytrace"
 const val USER_AGENT = "skytrace-android (github.com/zot24/skytrace)"
 
 private const val COUNT_TAG = "skytrace-count"
@@ -150,7 +152,7 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
     private var routeResult: RouteResult? = null
     private var routeLineKey: List<String>? = null
     private var routeLineCache: List<List<Pair<Double, Double>>> = emptyList()
-    /** The open flight's track from a Skytrace backend. Null on any other server, or before the first reply. */
+    /** The open flight's track from the backend. Null before the first reply, or when it keeps none. */
     private var flightTrack: FlightTrack? = null
     /** "Took off 14:02 · flying 2 h 14 min" and the like, under the route card. Null without a track. */
     var trackLine by mutableStateOf<String?>(null)
@@ -158,7 +160,7 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
     var profile by mutableStateOf<FlightProfile?>(null)
     /**
      * The open aircraft's flights as a Skytrace backend observed them, newest first. Null on a server without
-     * the route, such as adsb.lol or an older backend, and before the first reply: everything built on it is then left out.
+     * the route, such as an older backend, and before the first reply: everything built on it is then left out.
      */
     var flights by mutableStateOf<List<FlightLeg>?>(null)
     var flightsHex by mutableStateOf<String?>(null)
@@ -185,6 +187,12 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
     private var airportGrid = AirportGrid(emptyList())
     private val airportsByIcao by lazy { airports.associateBy { it.icao } }
     var baseUrl by mutableStateOf(DEFAULT_BASE)
+    /** Why the address last typed in About was not taken, or that a saved one was set aside. Null when there is nothing to say. */
+    var serverNote by mutableStateOf<String?>(null)
+    /** True while a typed address is being asked for its `/health`. */
+    var serverChecking by mutableStateOf(false)
+    private var serverCheck: kotlinx.coroutines.Job? = null
+    private var savedUrl: String? = null
     var planeSymbols: PlaneSymbols? = null
         set(value) {
             field = value
@@ -313,7 +321,6 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
             val text = getApplication<Application>().assets.open("airports.json").bufferedReader().use { it.readText() }
             val parsed = parseAirports(text)
             val grid = AirportGrid(parsed)
-            runCatching { RouteSource.init(getApplication()) }.onFailure { android.util.Log.w("skytrace-route", "vrs init failed", it) }
             withContext(Dispatchers.Main) {
                 airports = parsed
                 airportGrid = grid
@@ -322,11 +329,29 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun saveBaseUrl(raw: String) {
-        val trimmed = raw.trim().ifBlank { DEFAULT_BASE }
-        val withScheme = if (trimmed.startsWith("http://") || trimmed.startsWith("https://")) trimmed else "http://$trimmed"
-        viewModelScope.launch {
-            getApplication<Application>().skyStore.edit { it[keyUrl] = withScheme.trimEnd('/') }
+    /**
+     * Takes a server address typed in About. It is saved only once it is known to be a Skytrace backend: an ADS-B
+     * feed's host is refused unasked, and any other address must answer `/health` as a backend does. Until then,
+     * and when it is refused, the app keeps the address it had, and [serverNote] says why.
+     */
+    fun saveBaseUrl(raw: String, onSaved: () -> Unit = {}) {
+        val base = cleanServer(raw)
+        serverCheck?.cancel()
+        serverChecking = false
+        serverNote = feedRefusal(base)
+        if (serverNote != null) return
+        serverCheck = viewModelScope.launch {
+            if (base != DEFAULT_BASE) {
+                serverChecking = true
+                val refusal = healthRefusal(base, getText(healthUrl(base)))
+                serverChecking = false
+                if (refusal != null) {
+                    serverNote = refusal
+                    return@launch
+                }
+            }
+            getApplication<Application>().skyStore.edit { it[keyUrl] = base }
+            onSaved()
         }
     }
 
@@ -775,13 +800,17 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private fun applyPrefs(url: String?, aircraft: Set<String>?, airports: Set<String>?, alerts: Boolean?) {
-        baseUrl = url?.ifBlank { DEFAULT_BASE } ?: DEFAULT_BASE
+        baseUrl = serverFor(url)
+        if (url != savedUrl) {
+            savedUrl = url
+            if (!serverChecking) serverNote = savedFeedNote(url)
+        }
         favouriteAircraft.value = aircraft ?: emptySet()
         favouriteAirports.value = airports ?: emptySet()
         fleet.keep(favouriteAircraft.value)
         alertsOn = alerts ?: false
         // The settings are written often, for every sighting. WorkManager is told only when the answer changes.
-        val wanted = alertsWanted(alertsOn, favouriteAircraft.value, baseUrl)
+        val wanted = alertsWanted(alertsOn, favouriteAircraft.value)
         if (wanted != alertsScheduled) {
             alertsScheduled = wanted
             FavouriteAlerts.sync(getApplication(), wanted)
@@ -849,7 +878,7 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
             }
         }
         launch {
-            // Asked again from scratch when the feed URL changes: the new server may or may not have the route.
+            // Asked again from scratch when the server address changes: an older backend may not have the route.
             snapshotFlow { baseUrl }.collectLatest {
                 emergencies = emptyList()
                 pollWhileStarted(lifecycle) { fetchEmergencies() }
@@ -894,7 +923,8 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
                 http.newCall(request).execute().use { response ->
                     val text = response.body?.string().orEmpty()
                     val retryAfter = if (response.isSuccessful) 0L else parseRetryAfter(response.header("Retry-After"))
-                    Triple(response.code, retryAfter, parseFeed(text)?.copy(src = feedName(base)))
+                    // An area reply without `airports` is not a Skytrace backend's, and nothing of it is drawn.
+                    Triple(response.code, retryAfter, parseFeed(text)?.takeIf { it.ground != null })
                 }
             } catch (_: Exception) {
                 null
@@ -915,14 +945,13 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
         val answered = code in 200..299 && !body.stale
         if (answered) {
             lastAnswerMs = now
-            // What this server says of the ground now: nothing, from adsb.lol or a backend older than the counts.
             groundCounts = body.ground?.associateBy { it.icao }
         }
         if (answered && body.src != "none" && (body.rows.isNotEmpty() || body.estimated.isNotEmpty())) {
             // Over an ocean a reply can hold estimated aircraft and nobody heard: it is an answer all the same.
-            acceptFresh(body.rows + body.estimated, now, listsParked = body.ground != null)
+            acceptFresh(body.rows + body.estimated, now)
             applyPendingLink()
-            source = body.src.ifBlank { "adsb.lol" }
+            source = body.src
             recount(now)
             refreshDetail(now)
             recordFavourites(now)
@@ -943,7 +972,7 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
     /**
      * The open flight's track over the last day, refetched every minute while it stays open.
      * A 4xx or a body that is not a history reply means this server has no history, so it stops until
-     * the next selection: adsb.lol answers 404. A network or server error keeps what is drawn and retries.
+     * the next selection. A network or server error keeps what is drawn and retries.
      */
     private suspend fun fetchHistory(hex: String): Long {
         val url = historyUrl(baseUrl, hex, System.currentTimeMillis() - HISTORY_SPAN_MS) ?: return Long.MAX_VALUE
@@ -981,8 +1010,8 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    /** The routes below exist only on a Skytrace backend, so adsb.lol is never asked for them. */
-    private fun onSkytrace(): Boolean = feedName(baseUrl) == "skytrace" && !(BuildConfig.DEBUG && SyntheticTraffic.planes > 0)
+    /** False only under a debug build's synthetic traffic, which no backend knows: nothing is then asked about it. */
+    private fun onSkytrace(): Boolean = !(BuildConfig.DEBUG && SyntheticTraffic.planes > 0)
 
     /**
      * The open aircraft's recent flights, asked again every minute while it stays open. A 4xx or a body that is
@@ -1026,7 +1055,7 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
     /**
      * The flights flown under the open aircraft's callsign over the days the backend keeps, by any aircraft. Asked
      * once per callsign, and only when the sheet is expanded. A 4xx, such as an older backend's 404, or a body that
-     * is not the reply leaves [callsignFlights] null, so the list is not shown. adsb.lol is never asked.
+     * is not the reply leaves [callsignFlights] null, so the list is not shown.
      */
     fun loadCallsignFlights(hex: String) {
         val callsign = fleet.one(hex, System.currentTimeMillis())?.callsign.orEmpty()
@@ -1175,14 +1204,14 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /** The merge runs on Default. The main thread only copies the map and swaps the result in. */
-    private suspend fun acceptFresh(rows: List<PlaneRow>, now: Long, listsParked: Boolean = false) {
+    private suspend fun acceptFresh(rows: List<PlaneRow>, now: Long) {
         val t0 = android.os.SystemClock.elapsedRealtime()
         val base = fleet.snapshot()
         val rested = fleet.restingSnapshot()
         // The selected aircraft stays too: after a jump to it, the reply for the place the camera left can land first.
         val keep = favouriteAircraft.value + listOfNotNull(selected)
         val t1 = android.os.SystemClock.elapsedRealtime()
-        val next = withContext(Dispatchers.Default) { merge(base, rows, now, keep, rested, listsParked) }
+        val next = withContext(Dispatchers.Default) { merge(base, rows, now, keep, rested) }
         val t2 = android.os.SystemClock.elapsedRealtime()
         fleet.install(next.live, next.resting)
         val t3 = android.os.SystemClock.elapsedRealtime()
@@ -1238,7 +1267,7 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
             showRoute(plane, onGround)
             if (callsign.isEmpty()) return
             viewModelScope.launch {
-                val found = withContext(Dispatchers.IO) { RouteSource.lookup(callsign) }
+                val found = withContext(Dispatchers.IO) { RouteSource.lookup(http, baseUrl, callsign) }
                 if (routeCallsign != callsign) return@launch
                 routeResult = found
                 routeLookedUp = true
@@ -1286,7 +1315,7 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
         }
         if (due.isEmpty()) return
         val listed = withContext(Dispatchers.IO) {
-            due.map { s -> s.callsign.takeIf { it.isNotBlank() }?.let { RouteSource.lookup(it) } }
+            due.map { s -> s.callsign.takeIf { it.isNotBlank() }?.let { RouteSource.lookup(http, baseUrl, it) } }
         }
         val withDest = due.zip(listed) { s, found -> s.copy(dest = found?.let { sightingDest(it, s.hex) }) }
         getApplication<Application>().skyStore.edit { prefs ->
@@ -1446,10 +1475,9 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /**
-     * A type name such as 737 filters the map. Anything else, on a Skytrace backend, is one search over every aircraft
-     * it holds, which also reads a flight number such as FR1234. On adsb.lol, or when that search fails, a flight,
-     * registration, or hex is one exact adsb.lol lookup, and the rest are local matches across callsign,
-     * registration, hex, type code, and aircraft names.
+     * A type name such as 737 filters the map. Anything else is one search by the backend over every aircraft it
+     * holds, which also reads a flight number such as FR1234. When that search fails, the matches are the aircraft
+     * the phone already holds, across callsign, registration, hex, type code, and aircraft names.
      */
     suspend fun searchAircraft(query: String) {
         val needle = query.trim()
@@ -1460,7 +1488,7 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
         }
         val match = typeMatch(needle)
         focusType(match)
-        if (match == null && feedName(baseUrl) == "skytrace" && backendSearchable(needle)) {
+        if (match == null && onSkytrace() && backendSearchable(needle)) {
             val reply = fetchSearch(needle)
             if (reply != null) {
                 val now = System.currentTimeMillis()
@@ -1475,10 +1503,6 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
         }
         val spaceless = needle.replace(" ", "")
         val kind = if (match == null) lookupKind(spaceless) else null
-        if (kind != null) {
-            val rows = fetchFeed(lookupUrl(baseUrl, kind, spaceless))?.second?.let { it.rows + it.estimated }.orEmpty().take(SEARCH_ROWS)
-            if (rows.isNotEmpty()) fleet.upsert(rows, System.currentTimeMillis(), emptySet())
-        }
         val now = System.currentTimeMillis()
         val planes = searchPlanes(fleet.visible(now), needle)
         val seenHex = planes.map { it.hex }.toSet()
@@ -1784,53 +1808,34 @@ fun isParked(plane: VisiblePlane): Boolean = when {
     else -> plane.ground || plane.altFt < 50
 }
 
-/** Credit only the feed whose planes are on screen: none for synthetic traffic or before any data. */
-/** The name shown for the server at [base]: adsb.lol itself, or a Skytrace backend. */
-fun feedName(base: String): String {
-    val host = base.substringAfter("://").substringBefore('/').substringBefore(':').lowercase(Locale.US)
-    return if (host == "adsb.lol" || host.endsWith(".adsb.lol")) "adsb.lol" else "skytrace"
-}
-
-/** The feeds behind [source], for the line under the map. */
-fun feedCredit(source: String): String? {
-    val base = source.removeSuffix(" · stale")
-    return when {
-        base == "skytrace" -> "adsb.fi · adsb.lol · FlyItalyADSB · OpenSky"
-        base.contains("adsb", ignoreCase = true) -> "adsb.lol"
-        else -> null
-    }
-}
+/**
+ * The feeds the backend reads, for the line under the map. The app reads none itself. Credit only what is on
+ * screen: none for synthetic traffic or before any data.
+ */
+fun feedCredit(source: String): String? =
+    if (source.removeSuffix(" · stale") == SOURCE_NAME) "adsb.fi · adsb.lol · FlyItalyADSB · OpenSky" else null
 
 /** The same feeds with their licences, for the credits sheet. */
-fun feedLicences(source: String): String {
-    return if (source.removeSuffix(" · stale") == "skytrace") {
-        "ADS-B: adsb.fi open data (https://adsb.fi) · © adsb.lol contributors (ODbL 1.0, https://adsb.lol) · " +
-            "FlyItalyADSB (CC BY-SA 4.0), flyitalyadsb.com · The OpenSky Network (https://opensky-network.org): " +
-            "Schäfer, Strohmeier, Lenders, Martinovic and Wilhelm, “Bringing Up OpenSky: A Large-scale ADS-B Sensor " +
-            "Network for Research”, IPSN 2014"
-    } else {
-        "ADS-B: © adsb.lol contributors (ODbL)"
-    }
-}
+const val FEED_LICENCES =
+    "ADS-B: adsb.fi open data (https://adsb.fi) · © adsb.lol contributors (ODbL 1.0, https://adsb.lol) · " +
+        "FlyItalyADSB (CC BY-SA 4.0), flyitalyadsb.com · The OpenSky Network (https://opensky-network.org): " +
+        "Schäfer, Strohmeier, Lenders, Martinovic and Wilhelm, “Bringing Up OpenSky: A Large-scale ADS-B Sensor " +
+        "Network for Research”, IPSN 2014"
 
 /** A link the credits sheet opens: a feed's own site, or the licence its data is under. */
 data class CreditLink(val label: String, val url: String)
 
 /**
- * Where the feeds behind [source] and their licences are read. A licence's name alone is not a link to it, and
- * ODbL and CC BY-SA both ask for one.
+ * Where the backend's feeds and their licences are read. A licence's name alone is not a link to it, and ODbL and
+ * CC BY-SA both ask for one. The app opens these in a browser; it asks none of them for data.
  */
-fun feedLinks(source: String): List<CreditLink> {
-    val lol = listOf(
-        CreditLink("adsb.lol", "https://adsb.lol"),
-        CreditLink("Open Database License (ODbL) 1.0", "https://opendatacommons.org/licenses/odbl/1-0/"),
-    )
-    if (source.removeSuffix(" · stale") != "skytrace") return lol
-    return listOf(CreditLink("adsb.fi", "https://adsb.fi")) + lol + listOf(
-        CreditLink("FlyItalyADSB", "https://flyitalyadsb.com"),
-        CreditLink("CC BY-SA 4.0", "https://creativecommons.org/licenses/by-sa/4.0/"),
-        CreditLink("The OpenSky Network", "https://opensky-network.org"),
-    )
-}
+val FEED_LINKS: List<CreditLink> = listOf(
+    CreditLink("adsb.fi", "https://adsb.fi"),
+    CreditLink("adsb.lol", "https://adsb.lol"),
+    CreditLink("Open Database License (ODbL) 1.0", "https://opendatacommons.org/licenses/odbl/1-0/"),
+    CreditLink("FlyItalyADSB", "https://flyitalyadsb.com"),
+    CreditLink("CC BY-SA 4.0", "https://creativecommons.org/licenses/by-sa/4.0/"),
+    CreditLink("The OpenSky Network", "https://opensky-network.org"),
+)
 
 data class MapInsets(val top: Int, val bottom: Int)

@@ -1,6 +1,7 @@
 //! Published routes by callsign: the routes table of
 //! [VRS standing data](https://github.com/vradarserver/standing-data) (CC0), from the
-//! snapshot the Android app ships in `apps/android/data/vrs-routes.txt.gz`. People keep it
+//! snapshot in `data/vrs-routes.txt.gz`, which `scripts/update-vrs-routes.sh` writes. The
+//! apps hold no copy: they ask `/v1/routes/{callsign}`. People keep the data
 //! by hand, so a route in it can be years old. It says where a callsign is meant to fly, and
 //! nothing here is observed.
 //!
@@ -157,7 +158,7 @@ mod tests {
 
     #[test]
     fn the_table_is_built_in_and_finds_a_route_by_callsign() {
-        assert!(len() > 600_000, "{} steps: was apps/android/data/vrs-routes.txt.gz there at the build?", len());
+        assert!(len() > 600_000, "{} steps: was data/vrs-routes.txt.gz there at the build?", len());
         assert_eq!(BYTES.len(), HEADER + table().airports.len() * 4 + table().airlines.len() + table().records.len());
         assert!(as_of().is_some_and(|d| d.len() == 10 && d.starts_with("20")), "{:?}", as_of());
         assert!(table().airports.iter().all(Option::is_some), "every airport of the block is in the table");

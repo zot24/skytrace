@@ -88,7 +88,7 @@ fun headerLine(shown: ShownCount, source: String, late: Boolean, replaying: Stri
  * Any other reply leaves what is held as it was, so the name [before] is marked stale: see [staleSource].
  */
 fun sourceAfterReply(answered: Boolean, src: String, before: String, tracked: Int): String =
-    if (answered && src != "none") src.ifBlank { "adsb.lol" }
+    if (answered && src != "none") src.ifBlank { SOURCE_NAME }
     else staleSource(src.takeIf { it.isNotBlank() && it != "none" } ?: before, tracked)
 
 /** The feed's name once it stopped answering: "skytrace · stale" while [tracked] aircraft are still held, and "feed unavailable" with none. */

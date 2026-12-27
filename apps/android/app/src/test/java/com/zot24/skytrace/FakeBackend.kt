@@ -16,14 +16,15 @@ import java.util.concurrent.CopyOnWriteArrayList
 /**
  * Answers every request of the screen from memory, in the formats of `backend/README.md`, so the screenshot tests
  * draw a busy, made-up afternoon around London and never touch the network. The flights are invented; the
- * callsigns are ones the bundled route table knows, so the route card fills in as it does in the app.
+ * callsigns are ones VRS standing data publishes a route for, and `/v1/routes/{callsign}` answers with it, so the
+ * route card fills in as it does in the app.
  *
  * [photoPng] is what the photo host "serves". [asked] lists every URL the app requested.
  */
 class FakeBackend(private val photoPng: ByteArray, private val now: () -> Long = System::currentTimeMillis) : Interceptor {
     val asked = CopyOnWriteArrayList<String>()
 
-    /** When false, every `/v1/` route answers 404, as adsb.lol and an older backend do. */
+    /** When false, every `/v1/` route answers 404, as a backend from before them does. */
     @Volatile
     var skytraceRoutes = true
     /** When false, the backend is one from before predictions: no leg says where it is expected, no board lists who is. */
@@ -40,12 +41,16 @@ class FakeBackend(private val photoPng: ByteArray, private val now: () -> Long =
             url.host == "api.planespotters.net" -> json(photoReply())
             url.host == "t.plnspttrs.net" -> Triple(200, "image/png", photoPng)
             url.host == "aviationweather.gov" -> Triple(200, "text/plain", metar().toByteArray())
+            // Nothing but the backend, the photo host and the weather is ever asked: a request to a feed fails the test that made it.
+            url.host != BACKEND_HOST && url.host !in otherBackends -> notFound()
+            path == "/health" -> json(JSONObject().put("ok", true).put("now_ms", now()).put("tracked", 31_764).put("live", 11_482).put("stationary", 7_656).put("ticking", true))
             // The estimated flight is listed where it is reckoned to be, over the ocean, and to a lookup of its address.
-            path.startsWith("/v2/point/") -> json(feed(AIRCRAFT).put("estimated", estimated(skytraceRoutes && path.split('/')[4].toDouble() < -30.0)))
+            path.startsWith("/v2/point/") -> json(feed(AIRCRAFT).put("airports", grounds()).put("estimated", estimated(skytraceRoutes && path.split('/')[4].toDouble() < -30.0)))
             path.startsWith("/v2/hex/") -> path.substringAfterLast('/').split(',').let { asked ->
                 json(feed(AIRCRAFT.filter { it.hex in asked }).put("estimated", estimated(skytraceRoutes && OCEANIC in asked)))
             }
             !path.startsWith("/v1/") || !skytraceRoutes -> notFound()
+            path.startsWith("/v1/routes/") -> json(routes(path.substringAfterLast('/')))
             path == "/v1/emergencies" -> json(emergencies())
             path == "/v1/stats" -> json(stats())
             path == "/v1/search" -> json(search(url.queryParameter("q").orEmpty()))
@@ -67,6 +72,23 @@ class FakeBackend(private val photoPng: ByteArray, private val now: () -> Long =
     }
 
     private fun json(body: JSONObject) = Triple(200, "application/json", body.toString().toByteArray())
+
+    /** Other hosts that answer as this backend does, such as a self-hosted one a test saves as the address. */
+    val otherBackends = CopyOnWriteArrayList<String>()
+
+    /** Heathrow's ground as the backend counts it: one aircraft parked and one taxiing, the two of [AIRCRAFT]. */
+    private fun grounds(): JSONArray =
+        JSONArray().put(JSONObject().put("icao", "EGLL").put("lat", 51.4706).put("lon", -0.4619).put("parked", 1).put("moving", 1))
+
+    /** `/v1/routes/{callsign}`: nothing learned, and the route VRS standing data publishes for the callsign. */
+    private fun routes(callsign: String): JSONObject {
+        val standing = JSONArray()
+        PUBLISHED[callsign]?.split('-')?.zipWithNext()?.forEach { (from, to) ->
+            standing.put(JSONObject().put("callsign", callsign).put("origin", airport(from)).put("destination", airport(to)).put("distance_km", 450.0))
+        }
+        return JSONObject().put("callsign", callsign).put("tried", JSONArray().put(callsign)).put("now_ms", now()).put("window_ms", 2_592_000_000L)
+            .put("count", 0).put("routes", JSONArray()).put("standing_as_of", "2026-10-24").put("standing", standing)
+    }
 
     private fun notFound() = Triple(404, "text/plain", "not found".toByteArray())
 
@@ -404,7 +426,21 @@ class FakeBackend(private val photoPng: ByteArray, private val now: () -> Long =
             Craft("43bf95", "GABCD", "G-ABCD", "C172", 51.71, -0.82, 2_100, 96.0, 44.0, "7000", "none", null),
         )
 
+        const val BACKEND_HOST = "skytrace.skylog.lat"
+
+        /** What VRS standing data lists for the callsigns of [AIRCRAFT], as of its snapshot of 24 October 2026. */
+        private val PUBLISHED = mapOf(
+            "EIN154" to "EIDW-EGLL",
+            "EIN152" to "EIDW-EGLL",
+            "BAW117" to "EGLL-KJFK",
+            "BAW176A" to "KJFK-EGLL",
+            "BAW472" to "EGLL-LEBL",
+            "DLH903" to "EGLL-EDDF",
+            "RYR205" to "EGSS-EIDW",
+        )
+
         private val FIELDS = listOf(
+            Field("EGSS", "STN", 51.885, 0.235),
             Field("EIDW", "DUB", 53.4213, -6.2701),
             Field("EGLL", "LHR", 51.4706, -0.4619),
             Field("EHAM", "AMS", 52.3086, 4.7639),

@@ -63,7 +63,7 @@ fn fnv1a(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ u64::from(*b)).wrapping_mul(0x0000_0100_0000_01b3))
 }
 
-/// Packs the routes table of VRS standing data, as the Android app ships it, into
+/// Packs the routes table of VRS standing data, `data/vrs-routes.txt.gz`, into
 /// `standing_routes.bin` for `src/standing.rs`, which says what the bytes are. Only the
 /// steps between two airports of `data/airports.tsv` are kept. Without the file the table
 /// is empty, the build warns, and a test fails.
@@ -71,7 +71,7 @@ fn standing_routes() {
     let manifest = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
     let source = match env::var_os("SKYTRACE_VRS_ROUTES").filter(|p| !p.is_empty()) {
         Some(path) => PathBuf::from(path),
-        None => manifest.join("../apps/android/data/vrs-routes.txt.gz"),
+        None => manifest.join("data/vrs-routes.txt.gz"),
     };
     println!("cargo:rerun-if-env-changed=SKYTRACE_VRS_ROUTES");
     println!("cargo:rerun-if-changed={}", source.display());

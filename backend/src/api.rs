@@ -802,6 +802,20 @@ pub fn stationary(t: &Tracker, boxes: &[Bbox], vehicles: bool, now_ms: i64) -> V
     json!({ "now_ms": now_ms, "count": rows.len(), "stays": rows })
 }
 
+/// `GET /health`: the counts and the last tick's log line. The apps take a server address only
+/// when it answers this: `ok` as a boolean, `now_ms`, and the counts `tracked` and `live`.
+pub fn health(t: &Tracker, ticking: bool, last_tick: &Value, now_ms: i64) -> Value {
+    json!({
+        "ok": true,
+        "now_ms": now_ms,
+        "tracked": t.crafts().count(),
+        "live": live_count(t, now_ms),
+        "stationary": open_stay_count(t),
+        "ticking": ticking,
+        "last_tick": last_tick,
+    })
+}
+
 pub fn open_stay_count(t: &Tracker) -> usize {
     t.crafts().filter(|c| c.motion.is_stationary()).count()
 }
@@ -3966,6 +3980,7 @@ mod contract {
         let (mut t, now) = london();
         fixture("v2_point", &v2_point(&t, 51.47, -0.4543, 10.0, false, now));
         fixture("v2_hex", &v2_hex(&t, &[Icao(0x4ca6fb)], now));
+        fixture("health", &health(&t, true, &Value::Null, now));
         let later = now + 5_000;
         let declared = json!({ "now": later, "ac": [
             { "hex": "4ca001", "flight": "EIN1AB", "r": "EI-DVM", "t": "A320", "lat": 53.0, "lon": -6.0, "seen_pos": 1.0,

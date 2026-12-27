@@ -26,6 +26,8 @@ import com.github.takahirom.roborazzi.captureRoboImage
 import kotlinx.coroutines.cancel
 import okhttp3.OkHttpClient
 import org.junit.After
+import androidx.datastore.preferences.core.edit
+import kotlinx.coroutines.launch
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -95,11 +97,15 @@ class ScreenshotTest {
     @After
     fun tearDown() {
         TimeZone.setDefault(zone)
+        // Whatever a test did, no ADS-B feed was asked for anything: every aircraft comes from the backend.
+        val feeds = backend.asked.filter { isFeedHost(it) }
         // Nothing else ends the view model: its polls and its writes of settings would go on into the next test.
         vm.viewModelScope.cancel()
         // Favourites and switches are saved on the device: left behind, they would show up in the next test's pictures.
         // A write the view model asked for may still be on its way, and it needs this thread: see [clearStore].
         clearStore(RuntimeEnvironment.getApplication().skyStore)
+        RouteSource.clear()
+        assertEquals(emptyList<String>(), feeds)
     }
 
     /** What the photo host serves: a grey card that says what it is, so no real photograph is in the repository. */
@@ -572,33 +578,57 @@ class ScreenshotTest {
         for (label in listOf("adsb.fi ↗", "adsb.lol ↗", "Open Database License (ODbL) 1.0 ↗", "FlyItalyADSB ↗", "CC BY-SA 4.0 ↗", "The OpenSky Network ↗")) {
             compose.onNodeWithText(label).performScrollTo().assert(androidx.compose.ui.test.hasClickAction())
         }
-        compose.onNodeWithText("About and feed URL").performClick()
+        compose.onNodeWithText("About and server address").performClick()
         await("the statistics") { vm.stats != null }
         shot("about")
         compose.onNodeWithText("Save").performScrollTo()
         shot("about_scrolled")
     }
 
-    /** With adsb.lol as the feed the app asks it for aircraft and a history, and for none of a Skytrace backend's own routes. */
+    /**
+     * The server address is a Skytrace backend or nothing. An ADS-B feed's host is refused without a request, a
+     * server that does not answer `/health` as a backend is refused after that one request, and both leave the
+     * address as it was. A backend somewhere else is taken, and asked from then on.
+     */
     @Test
-    fun adsbLolIsAskedForNothingNew() {
-        backend.skytraceRoutes = false
+    fun onlyASkytraceBackendIsTakenAsTheServerAddress() {
         start()
         compose.runOnIdle { vm.saveBaseUrl("https://api.adsb.lol") }
-        await("adsb.lol's aircraft") { vm.source == "adsb.lol" }
-        backend.asked.clear()
-        compose.runOnIdle { vm.focusAircraft(FakeBackend.HERO) }
-        await("the route") { vm.routeLookedUp && backend.asked.any { "/history" in it } }
-        expand()
-        shot("adsblol_flight_expanded")
-        compose.runOnIdle { vm.focusAirport(vm.airports.first { it.icao == "EGLL" }) }
-        await("the weather") { vm.metar != null }
-        shot("adsblol_airport")
+        assertEquals(
+            "api.adsb.lol is an ADS-B feed, not a Skytrace backend. Skytrace reads feeds only through its backend, so this address was not saved.",
+            vm.serverNote,
+        )
+        assertEquals(DEFAULT_BASE, vm.baseUrl)
+        compose.runOnIdle { vm.saveBaseUrl("https://example.org") }
+        await("the answer about example.org") { !vm.serverChecking && vm.serverNote != null }
+        assertEquals("example.org is not a Skytrace backend: its /health answered HTTP 404. This address was not saved.", vm.serverNote)
+        assertEquals(DEFAULT_BASE, vm.baseUrl)
         compose.onNodeWithText("ⓘ").performClick()
-        compose.onNodeWithText("About and feed URL").performClick()
-        shot("adsblol_about")
-        val own = backend.asked.filter { "api.adsb.lol/v1/" in it }.map { it.substringAfter("/v1/").substringBefore('?').replace(FakeBackend.HERO, "{hex}") }.toSet()
-        assertEquals(setOf("aircraft/{hex}/history"), own)
-        assertTrue(backend.asked.none { "skytrace.skylog.lat" in it })
+        compose.onNodeWithText("About and server address").performClick()
+        compose.onNodeWithText("Save").performScrollTo()
+        shot("about_refused")
+        backend.otherBackends += "sky.example"
+        compose.runOnIdle { vm.saveBaseUrl("https://sky.example/") }
+        await("the new address") { vm.baseUrl == "https://sky.example" }
+        assertNull(vm.serverNote)
+        await("its aircraft") { backend.asked.any { it.startsWith("https://sky.example/v2/point/") } }
+        assertEquals(listOf("https://example.org/health"), backend.asked.filter { "example.org" in it })
+    }
+
+    /** A phone that saved `https://api.adsb.lol` under an earlier release asks the Skytrace backend, and About says why. */
+    @Test
+    fun aFeedAddressSavedByAnEarlierReleaseIsSetAside() {
+        start()
+        // Written from another thread: the main thread must stay free for the view model's own reads. See [clearStore].
+        val store = RuntimeEnvironment.getApplication().skyStore
+        kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
+            store.edit { prefs -> prefs[keyUrl] = "https://api.adsb.lol" }
+        }
+        await("the saved address") { vm.serverNote != null }
+        assertEquals(DEFAULT_BASE, vm.baseUrl)
+        assertEquals(
+            "The saved address api.adsb.lol is an ADS-B feed. Skytrace no longer reads feeds itself, so it uses skytrace.skylog.lat.",
+            vm.serverNote,
+        )
     }
 }

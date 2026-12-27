@@ -251,6 +251,22 @@ class ContractTest {
     }
 
     @Test
+    fun theRoutesReplyGivesThePublishedRouteOfTheCallsignAsked() {
+        // BA117 was asked: the reply lists what BAW117 publishes, which is not the callsign BA117.
+        assertEquals(PublishedRoute(emptyList(), "2026-10-24"), parsePublishedRoute(fixture("v1_routes"), "BA117"))
+        assertEquals(PublishedRoute(listOf("EGLL", "KJFK"), "2026-10-24"), parsePublishedRoute(fixture("v1_routes"), "BAW117"))
+        assertEquals(PublishedRoute(listOf("EGLL", "KJFK"), "2026-10-24"), parsePublishedRoute(fixture("v1_routes"), "baw0117"))
+        assertNull(parsePublishedRoute(fixture("v1_stats"), "BAW117"))
+        assertNull(parsePublishedRoute("not found", "BAW117"))
+    }
+
+    @Test
+    fun theHealthReplyIsTheOneAServerAddressIsCheckedAgainst() {
+        assertTrue(isSkytraceHealth(fixture("health")))
+        for (other in listOf("v2_point", "v2_hex", "v1_stats", "v1_aircraft")) assertFalse(other, isSkytraceHealth(fixture(other)))
+    }
+
+    @Test
     fun theUrlsTheAppBuildsAreTheOnesTheBackendRoutes() {
         var dir: File? = File(System.getProperty("user.dir")!!).absoluteFile
         while (dir != null && !File(dir, "contract/urls.json").isFile) dir = dir.parentFile
@@ -259,16 +275,16 @@ class ContractTest {
         val built = listOf(
             planesUrl(base, 51.4, 51.54, -0.55, -0.35),
             hexesUrl(base, listOf("4CA6FB", "40649f")),
-            lookupUrl(base, lookupKind("g-euyk")!!, "g-euyk"),
-            lookupUrl(base, lookupKind("ryr922")!!, "ryr922"),
             searchUrl(base, "fr 922"),
             historyUrl(base, "4CA6FB", 1_800_007_740_000L - HISTORY_SPAN_MS)!!,
             flightsUrl(base, "4CA6FB")!!,
             flightUrl(base, "4ca6fb-1800000000000")!!,
             callsignFlightsUrl(base, "ryr 922")!!,
             boardUrl(base, "lebl")!!,
+            routesUrl(base, "baw 117")!!,
             emergenciesUrl(base),
             statsUrl(base),
+            healthUrl(base),
         )
         assertEquals((0 until listed.length()).map { "https://backend.test" + listed.getString(it) }, built)
     }
