@@ -16,6 +16,8 @@
 //! leg. The file names the day it was written after, and a run of any day but the next is
 //! refused: the same day again, or a later one, would begin from the wrong flights and list a
 //! day with part of its legs. `--batch N` sets how many legs a batch file holds, 2,000 unless given.
+//! `--no-tracks` writes the legs without their tracks, about a fifth of the size: such a flight
+//! is listed with its airports and times, and has no replay.
 //!
 //! It writes `OUT/<day>/batch-00001.json` and so on, then `OUT/<day>/manifest.json`, and
 //! prints what the day held as one line of JSON. It sends nothing anywhere:
@@ -40,12 +42,13 @@ struct Args {
     tar: Option<PathBuf>,
     dir: Option<PathBuf>,
     batch: usize,
+    no_tracks: bool,
 }
 
 fn usage(problem: &str) -> ! {
     eprintln!(
         "{problem}\nusage: skytrace-archive --day YYYY-MM-DD --release TAG --out DIR \
-         [--carry FILE] [--tar FILE | --dir DIR] [--batch N]"
+         [--carry FILE] [--tar FILE | --dir DIR] [--batch N] [--no-tracks]"
     );
     std::process::exit(2)
 }
@@ -53,7 +56,12 @@ fn usage(problem: &str) -> ! {
 fn args() -> Args {
     let mut given: HashMap<String, String> = HashMap::new();
     let mut argv = std::env::args().skip(1);
+    let mut no_tracks = false;
     while let Some(name) = argv.next() {
+        if name == "--no-tracks" {
+            no_tracks = true;
+            continue;
+        }
         let known = ["--day", "--release", "--out", "--carry", "--tar", "--dir", "--batch"];
         if !known.contains(&name.as_str()) {
             usage(&format!("unknown argument {name}"));
@@ -73,6 +81,7 @@ fn args() -> Args {
         batch: given.get("--batch").map_or(2_000, |n| {
             n.parse().ok().filter(|n| *n > 0).unwrap_or_else(|| usage("--batch must be a whole number above 0"))
         }),
+        no_tracks,
     }
 }
 
@@ -126,6 +135,7 @@ struct Out {
     day: String,
     release: String,
     size: usize,
+    no_tracks: bool,
     pending: Vec<BatchLeg>,
     written: usize,
     bytes: u64,
@@ -133,7 +143,11 @@ struct Out {
 
 impl Out {
     fn put(&mut self, leg: &Leg) -> io::Result<()> {
-        self.pending.push(BatchLeg::of(leg));
+        let mut packed = BatchLeg::of(leg);
+        if self.no_tracks {
+            packed.track.clear();
+        }
+        self.pending.push(packed);
         if self.pending.len() >= self.size { self.flush() } else { Ok(()) }
     }
 
@@ -256,6 +270,7 @@ fn main() -> io::Result<()> {
         day: day.clone(),
         release: args.release.clone(),
         size: args.batch,
+        no_tracks: args.no_tracks,
         pending: Vec::new(),
         written: 0,
         bytes: 0,
@@ -332,11 +347,13 @@ fn main() -> io::Result<()> {
         hand_on(legs, carry, &mut tally, &mut out)?;
     }
     out.flush()?;
+    // What the backend will hold: no points of a day read without tracks.
+    let held = |n: u64| if args.no_tracks { 0 } else { n as i64 };
     let manifest = Manifest {
         aircraft: tally.aircraft as i64,
         flights: tally.flights as i64,
-        points: tally.points as i64,
-        track_bytes: tally.track_bytes as i64,
+        points: held(tally.points),
+        track_bytes: held(tally.track_bytes),
     };
     let batch = Batch { day: day.clone(), release: args.release, flights: Vec::new(), manifest: Some(manifest) };
     out.write("manifest.json", &batch)?;

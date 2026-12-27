@@ -34,6 +34,9 @@ pub const NOTICE: &str = "Contains information from adsb.lol globe_history, whic
     Open Database License (ODbL).";
 
 const DAY_MS: i64 = 86_400_000;
+/// How long after a silence the callsign that ends it may come. In the trace of the AFL1943
+/// of `tests/fixtures/archive/joined` it came 21 seconds after the first fix.
+const RENAMED_WITHIN_MS: i64 = 10 * 60_000;
 
 /// The UTC day a time lies in, as days since 1970.
 pub fn day_of(ms: i64) -> i64 {
@@ -360,14 +363,35 @@ impl Walk {
         self.take(out);
     }
 
+    /// True when the aircraft is heard under another callsign after a silence than before it:
+    /// `rows` begin with the first fix after the silence. That row often has no callsign
+    /// yet, so the first one within `RENAMED_WITHIN_MS` of it is taken.
+    fn renamed(&self, rows: &[Heard]) -> bool {
+        let Some((first, before)) = rows.first().zip(self.callsign.as_deref()) else { return false };
+        let within = rows.iter().take_while(|r| r.fix.at_ms - first.fix.at_ms <= RENAMED_WITHIN_MS);
+        within.filter_map(|r| r.callsign.as_deref()).next().is_some_and(|after| after != before)
+    }
+
     /// Takes the day's rows, in the order of the trace.
     pub fn feed(&mut self, trace: &Trace) {
-        for heard in &trace.rows {
+        for (i, heard) in trace.rows.iter().enumerate() {
             let fix = &heard.fix;
             if self.last_ms.is_some_and(|last| fix.at_ms <= last) {
                 continue;
             }
             self.silence(fix.at_ms);
+            // The backend takes a lost leg up again within `RECENT_MS`, since it cannot tell a
+            // flight that crossed an ocean from one that landed unheard and left again. The
+            // archive can: an airline gives each flight its own number, so a leg that was lost
+            // and is heard again under another callsign has ended, and this is the next one.
+            // Forgetting the leg is what the backend's sweep does `RECENT_MS` after its end.
+            if let Some(last) = self.last_ms.filter(|last| fix.at_ms - last >= LOST_MS)
+                && self.renamed(&trace.rows[i..])
+            {
+                let mut out = Vec::new();
+                self.flights.sweep(last + RECENT_MS + 1, &mut out);
+                self.take(out);
+            }
             if heard.callsign.is_some() {
                 self.callsign.clone_from(&heard.callsign);
             }
@@ -416,7 +440,9 @@ impl Walk {
         }
         let mut legs = Vec::new();
         for (started_ms, row) in &self.rows {
-            if row.status == 0 || self.handed.as_ref() == Some(row) {
+            // A leg that covered no distance is one fix, or an aircraft that did not move:
+            // not a flight anyone looks for.
+            if row.status == 0 || self.handed.as_ref() == Some(row) || row.dist_km <= 0.0 {
                 continue;
             }
             let mut points = self.done.remove(started_ms).unwrap_or_default();
@@ -572,7 +598,8 @@ pub fn from_hex(s: &str) -> Option<Vec<u8>> {
     s.chunks(2).map(|c| Some(digit(c[0])? << 4 | digit(c[1])?)).collect()
 }
 
-/// A leg in a batch: its row, and its packed track as hex.
+/// A leg in a batch: its row, and its packed track as hex. An empty track is a leg imported
+/// without one, by `skytrace-archive --no-tracks`: it is listed, and has no replay.
 #[derive(Clone, PartialEq, Debug, Deserialize, Serialize)]
 pub struct BatchLeg {
     #[serde(flatten)]
@@ -610,7 +637,7 @@ impl BatchLeg {
     }
 }
 
-/// A leg of a batch as the Worker stores it.
+/// A leg of a batch as the Worker stores it. An empty `track` is stored as no track.
 #[derive(Clone, PartialEq, Debug)]
 pub struct Stored {
     pub row: FlightRow,
@@ -636,7 +663,7 @@ pub fn read_batch(body: &str) -> Result<(i64, String, Vec<Stored>, Option<Manife
         if !matches!(leg.row.status, 1 | 2) {
             return Err(format!("leg {id} has not ended"));
         }
-        let track = from_hex(&leg.track).filter(|t| decode(t).is_some());
+        let track = from_hex(&leg.track).filter(|t| t.is_empty() || decode(t).is_some());
         legs.push(Stored {
             row: leg.row,
             track: track.ok_or_else(|| format!("leg {id} has a track that does not unpack"))?,
@@ -806,6 +833,36 @@ pub mod tests {
         assert_eq!((r.takeoff_ms, r.origin.as_deref(), r.dest.as_deref(), r.status), (None, None, Some("KAPA"), 1));
     }
 
+    /// RA-73xxx on 26 December 2026: AFL1942 into Almaty, last heard at 02:30 at 2,875 ft, then
+    /// nothing for 9 hours 35 minutes, then AFL1943 over Moscow. The backend's rule made one
+    /// leg of the two flights, and with the day before in the carry one of nearly 14 hours
+    /// from Moscow to Moscow.
+    #[test]
+    fn a_leg_heard_again_under_another_flight_number_is_two_flights() {
+        let path = format!("{}/tests/fixtures/archive/joined/trace_full_151ff6.json.gz", env!("CARGO_MANIFEST_DIR"));
+        let mut json = Vec::new();
+        flate2::read::MultiGzDecoder::new(std::fs::read(&path).unwrap().as_slice()).read_to_end(&mut json).unwrap();
+        let trace = parse(&json).unwrap().expect("an aircraft");
+        let (legs, _) = walk(&trace, None);
+        let seen: Vec<(Option<&str>, String, String, Option<&str>)> = legs
+            .iter()
+            .map(|l| (l.row.callsign.as_deref(), at(l.row.started_ms), at(l.row.last_ms), l.row.dest.as_deref()))
+            .collect();
+        // Two more flights follow in the day, under their own numbers.
+        let [(Some("AFL1942"), _, almaty, Some("UAAA")), (Some("AFL1943"), moscow, _, Some("UUEE")), ..] =
+            seen.as_slice()
+        else {
+            panic!("{seen:?}")
+        };
+        assert_eq!(seen.len(), 4, "{seen:?}");
+        assert_eq!((almaty.as_str(), moscow.as_str()), ("2026-12-26 02:30:19", "2026-12-26 12:04:59"));
+        assert!(legs.iter().all(|l| l.row.last_ms - l.row.started_ms < 3 * 3_600_000 && l.row.dist_km > 0.0));
+        // The same silence under the same callsign is still one leg: an ocean crossing.
+        let mut same = trace.clone();
+        same.rows.iter_mut().filter(|r| r.callsign.is_some()).for_each(|r| r.callsign = Some(Text::new("AFL1942")));
+        assert_eq!(walk(&same, None).0.len(), 3);
+    }
+
     #[test]
     fn two_days_in_two_runs_find_the_flight_one_run_over_both_finds() {
         let (_, carried) = two_days();
@@ -901,6 +958,10 @@ pub mod tests {
             change(&mut bad[1]);
             read_batch(&batch("2026-12-26", bad, None)).unwrap_err()
         };
+        // A leg read with --no-tracks has an empty track, and is taken as it is.
+        let mut bare = legs.clone();
+        bare[1].track.clear();
+        assert_eq!(read_batch(&batch("2026-12-26", bare, None)).unwrap().2[1].track, Vec::<u8>::new());
         assert!(with(&|l| l.row.status = 0).contains("has not ended"));
         assert!(with(&|l| l.track.push_str("00")).contains("does not unpack"));
         assert!(with(&|l| l.row.icao = 1 << 24).contains("no address"));

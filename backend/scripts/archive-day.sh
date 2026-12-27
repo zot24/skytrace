@@ -7,12 +7,15 @@
 #
 # Run the days in order with the same OUT, each once: OUT/carry.json holds the flights in the
 # air at midnight, and the next day ends them. The importer refuses any day but the next. ARCHIVE_RELEASE names another release of the day,
-# such as v2026.12.26-planes-readsb-staging-0 for a day whose prod release is short.
+# such as v2026.12.26-planes-readsb-staging-0 for a day whose prod release is short. ARCHIVE_NO_TRACKS=1
+# writes the legs without their tracks: a fifth of the size, and no replay.
 set -eu
 day=${1:?usage: archive-day.sh YYYY-MM-DD [OUT]}
 out=${2:-archive-out}
 year=${day%%-*}
 release=${ARCHIVE_RELEASE:-v$(echo "$day" | tr - .)-planes-readsb-prod-0}
+tracks=
+if [ "${ARCHIVE_NO_TRACKS:-0}" = 1 ]; then tracks=--no-tracks; fi
 cd "$(dirname "$0")/.."
 # The parts of the tar, in order: .tar.aa and .tar.ab, or one .tar for a small day.
 parts=$(curl -sSf "https://api.github.com/repos/adsblol/globe_history_$year/releases/tags/$release" |
@@ -47,7 +50,7 @@ imported=0
   curl -sSfL $parts || downloaded=$?
   echo "$downloaded" >"$status"
 } |
-  target/release/skytrace-archive --day "$day" --release "$release" --out "$out" --carry "$out/carry.json" ||
+  target/release/skytrace-archive --day "$day" --release "$release" --out "$out" --carry "$out/carry.json" $tracks ||
   imported=$?
 downloaded=$(cat "$status")
 if [ "$downloaded" != 0 ] || [ "$imported" != 0 ]; then
