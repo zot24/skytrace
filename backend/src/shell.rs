@@ -15,6 +15,7 @@ use worker::wasm_bindgen::JsCast;
 use worker::*;
 
 use crate::api::{self, Route};
+use crate::archive;
 use crate::feeds::{
     self, Call, Config, Coverage, FETCH_TIMEOUT_MS, OPENSKY_TOKEN_URL, PollOutcome, TOKEN_EARLY_MS, USER_AGENT, Usage,
 };
@@ -49,7 +50,7 @@ struct ColumnInfo {
     name: String,
 }
 
-/// The row of `store::COUNT_FLIGHTS_SINCE`.
+/// The row of `store::COUNT_FLIGHTS_SINCE` and of `store::COUNT_ARCHIVE_DAY`.
 #[derive(serde::Deserialize)]
 struct Count {
     n: i64,
@@ -59,7 +60,7 @@ struct Count {
 /// When a column list cannot be read, every column is tried, and one the table already has
 /// is fine. Returns how many columns each table gained, in the order of `store::Table::ALL`.
 fn migrate(sql: &SqlStorage) -> Result<[usize; 2]> {
-    for ddl in store::SCHEMA {
+    for ddl in store::SCHEMA.into_iter().chain(store::ARCHIVE_SCHEMA) {
         sql.exec(ddl, None)?;
     }
     let mut added = [0; 2];
@@ -342,6 +343,12 @@ impl DurableObject for Hub {
         if url.path().starts_with("/replay/") {
             return self.replay(req).await;
         }
+        if url.path() == "/v1/archive/import" {
+            return self.archive_import(req).await;
+        }
+        if let Some(day) = url.path().strip_prefix("/v1/archive/days/") {
+            return self.archive_delete(&req, day);
+        }
         let now = now_ms();
         let query: Vec<(String, String)> = url.query_pairs().map(|(k, v)| (k.into_owned(), v.into_owned())).collect();
         let route = match api::route(req.method().as_ref(), url.path(), &query, now) {
@@ -410,9 +417,30 @@ impl DurableObject for Hub {
             Route::Search { query, limit, vehicles } => {
                 respond(200, &api::search(&self.tracker.borrow(), &query, limit, vehicles, now))
             }
-            Route::AircraftFlights { icao, limit } => {
-                let rows = self.flights(store::FLIGHTS_OF_AIRCRAFT, vec![key(icao), (limit as i64).into()])?;
-                respond(200, &api::aircraft_flights(&self.tracker.borrow(), icao, rows, now))
+            Route::AircraftFlights { icao, limit, archive, before_ms } => {
+                // One more than the page, so that a table with more says so. See `api::Page`.
+                let binds =
+                    || -> Vec<SqlStorageValue> { vec![key(icao), before_ms.unwrap_or(i64::MAX).into(), more(limit)] };
+                let rows = self.flights(store::FLIGHTS_OF_AIRCRAFT, binds())?;
+                if !archive {
+                    let page = api::Page::cut(rows, Vec::new(), limit);
+                    let body = api::aircraft_flights(&self.tracker.borrow(), icao, page.heard, now);
+                    return respond(200, &api::with_next(body, page.next_before_ms));
+                }
+                let old = self.flights(store::ARCHIVE_FLIGHTS_OF_AIRCRAFT, binds())?;
+                let page = api::Page::cut(rows, old, limit);
+                let overlapping = match page.archive_span() {
+                    Some((from_ms, to_ms)) => {
+                        self.flights(store::FLIGHTS_OF_AIRCRAFT_BETWEEN, vec![key(icao), to_ms.into(), from_ms.into()])?
+                    }
+                    None => Vec::new(),
+                };
+                respond(200, &api::aircraft_flights_with_archive(&self.tracker.borrow(), icao, page, overlapping, now))
+            }
+            Route::Archive => {
+                let days: Vec<api::ArchiveDayRow> =
+                    self.state.storage().sql().exec(store::ARCHIVE_DAYS, None)?.to_array()?;
+                respond(200, &api::archive_days(&days, now))
             }
             Route::Flight { icao, started_ms } => {
                 let row = self.flights(store::FLIGHT_BY_KEY, vec![key(icao), started_ms.into()])?.pop();
@@ -424,7 +452,20 @@ impl DurableObject for Hub {
                     }
                     None => Vec::new(),
                 };
-                match api::flight(&self.tracker.borrow(), icao, started_ms, row, &segments, now) {
+                if let Some(body) = api::flight(&self.tracker.borrow(), icao, started_ms, row, &segments, now) {
+                    return respond(200, &body);
+                }
+                // Not a leg this backend heard, or one it withholds: a leg of the archive has
+                // the same kind of id, and the feed switches say nothing about it.
+                let old = self.flights(store::ARCHIVE_FLIGHT_BY_KEY, vec![key(icao), started_ms.into()])?.pop();
+                let track: Option<TrackRow> = match &old {
+                    Some(_) => {
+                        let sql = self.state.storage().sql();
+                        sql.exec(store::ARCHIVE_TRACK, vec![key(icao), started_ms.into()])?.to_array()?.pop()
+                    }
+                    None => None,
+                };
+                match old.and_then(|row| api::archive_flight(row, track.as_ref().map(|t| t.points.as_str()), now)) {
                     Some(body) => respond(200, &body),
                     None => respond(404, &json!({ "error": format!("no flight {icao}-{started_ms}") })),
                 }
@@ -432,11 +473,28 @@ impl DurableObject for Hub {
             Route::Board { airport, kind, limit } => {
                 respond(200, &api::board(&self.tracker.borrow(), airport, kind, limit, now))
             }
-            Route::CallsignFlights { callsigns, limit } => {
-                let mut binds: Vec<SqlStorageValue> = callsigns.iter().map(|c| c.as_str().into()).collect();
-                binds.push((limit as i64).into());
-                let rows = self.flights(&store::flights_of_callsigns(callsigns.len()), binds)?;
-                respond(200, &api::callsign_flights(&self.tracker.borrow(), &callsigns, rows, now))
+            Route::CallsignFlights { callsigns, limit, archive, before_ms } => {
+                let named = || callsigns.iter().map(|c| SqlStorageValue::from(c.as_str()));
+                let binds = || -> Vec<SqlStorageValue> {
+                    named().chain([before_ms.unwrap_or(i64::MAX).into(), more(limit)]).collect()
+                };
+                let rows = self.flights(&store::flights_of_callsigns(callsigns.len()), binds())?;
+                if !archive {
+                    let page = api::Page::cut(rows, Vec::new(), limit);
+                    let body = api::callsign_flights(&self.tracker.borrow(), &callsigns, page.heard, now);
+                    return respond(200, &api::with_next(body, page.next_before_ms));
+                }
+                let old = self.flights(&store::archive_flights_of_callsigns(callsigns.len()), binds())?;
+                let page = api::Page::cut(rows, old, limit);
+                let overlapping = match page.archive_span() {
+                    Some((from_ms, to_ms)) => self.flights(
+                        &store::flights_of_callsigns_between(callsigns.len()),
+                        named().chain([to_ms.into(), from_ms.into()]).collect(),
+                    )?,
+                    None => Vec::new(),
+                };
+                let t = self.tracker.borrow();
+                respond(200, &api::callsign_flights_with_archive(&t, &callsigns, page, overlapping, now))
             }
             Route::CallsignRoutes { callsigns } => {
                 respond(200, &api::callsign_routes(&self.tracker.borrow(), &callsigns, now))
@@ -464,7 +522,118 @@ impl DurableObject for Hub {
     }
 }
 
+/// How many rows to read for a page of `limit`: one more.
+fn more(limit: usize) -> SqlStorageValue {
+    (limit as i64 + 1).into()
+}
+
+/// The packed track of an archive leg, as `store::ARCHIVE_TRACK` reads it.
+#[derive(serde::Deserialize)]
+struct TrackRow {
+    points: String,
+}
+
 impl Hub {
+    /// `POST /v1/archive/import`: stores a batch that `skytrace-archive` wrote. The route
+    /// exists only where `ARCHIVE_IMPORT_KEY` is set, and takes a batch only with that key in
+    /// `x-archive-key`. See `archive`.
+    async fn archive_import(&self, mut req: Request) -> Result<Response> {
+        let Some(key) = self.text("ARCHIVE_IMPORT_KEY") else {
+            return respond(404, &json!({ "error": "not found" }));
+        };
+        if req.method() != Method::Post {
+            return respond(405, &json!({ "error": "use POST" }));
+        }
+        let given = req.headers().get("x-archive-key")?.unwrap_or_default();
+        if !archive::key_matches(&given, &key) {
+            return respond(403, &json!({ "error": "x-archive-key is not the import key" }));
+        }
+        let (day, release, legs, manifest) = match archive::read_batch(&req.text().await?) {
+            Ok(batch) => batch,
+            Err(e) => return respond(400, &json!({ "error": e })),
+        };
+        let sql = self.state.storage().sql();
+        for leg in &legs {
+            let r = &leg.row;
+            sql.exec(
+                store::UPSERT_ARCHIVE_FLIGHT,
+                vec![
+                    r.icao.into(),
+                    r.started_ms.into(),
+                    r.callsign.clone().into(),
+                    r.reg.clone().into(),
+                    r.type_code.clone().into(),
+                    r.takeoff_ms.into(),
+                    r.landed_ms.into(),
+                    r.status.into(),
+                    r.origin.clone().into(),
+                    r.dest.clone().into(),
+                    r.max_alt_ft.into(),
+                    r.dist_km.into(),
+                    r.last_ms.into(),
+                    r.last_lat.into(),
+                    r.last_lon.into(),
+                    r.last_alt_ft.into(),
+                    r.touch_and_goes.into(),
+                    day.into(),
+                ],
+            )?;
+            // A leg imported without its track has no row there, and is served with no points.
+            if !leg.track.is_empty() {
+                let track = vec![r.icao.into(), r.started_ms.into(), leg.track.clone().into()];
+                sql.exec(store::UPSERT_ARCHIVE_TRACK, track)?;
+            }
+        }
+        if let Some(m) = &manifest {
+            sql.exec(
+                store::UPSERT_ARCHIVE_DAY,
+                vec![
+                    day.into(),
+                    release.as_str().into(),
+                    m.aircraft.into(),
+                    m.flights.into(),
+                    m.points.into(),
+                    m.track_bytes.into(),
+                    now_ms().into(),
+                ],
+            )?;
+        }
+        respond(200, &json!({ "day": archive::day_name(day), "stored": legs.len(), "listed": manifest.is_some() }))
+    }
+
+    /// `DELETE /v1/archive/days/{day}`: removes an imported day, its legs and their tracks.
+    /// Like the import route it exists only where `ARCHIVE_IMPORT_KEY` is set and takes that
+    /// key in `x-archive-key`. A day that was never imported answers with zeros.
+    fn archive_delete(&self, req: &Request, day: &str) -> Result<Response> {
+        let Some(key) = self.text("ARCHIVE_IMPORT_KEY") else {
+            return respond(404, &json!({ "error": "not found" }));
+        };
+        if req.method() != Method::Delete {
+            return respond(405, &json!({ "error": "use DELETE" }));
+        }
+        let given = req.headers().get("x-archive-key")?.unwrap_or_default();
+        if !archive::key_matches(&given, &key) {
+            return respond(403, &json!({ "error": "x-archive-key is not the import key" }));
+        }
+        let Some(day) = archive::parse_day(day) else {
+            return respond(400, &json!({ "error": "a day is like 2026-12-26" }));
+        };
+        let sql = self.state.storage().sql();
+        let held: Vec<Count> = sql.exec(store::COUNT_ARCHIVE_DAY, vec![day.into()])?.to_array()?;
+        let listed: Vec<api::ArchiveDayRow> = sql.exec(store::ARCHIVE_DAYS, None)?.to_array()?;
+        for delete in store::DELETE_ARCHIVE_DAY {
+            sql.exec(delete, vec![day.into()])?;
+        }
+        respond(
+            200,
+            &json!({
+                "day": archive::day_name(day),
+                "deleted": held.first().map_or(0, |c| c.n),
+                "listed": listed.iter().any(|d| d.day == day),
+            }),
+        )
+    }
+
     fn stays(&self, query: &str, bindings: Vec<SqlStorageValue>) -> Result<Vec<StayRow>> {
         self.state.storage().sql().exec(query, bindings)?.to_array()
     }

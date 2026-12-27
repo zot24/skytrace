@@ -67,7 +67,8 @@ function sql(backend, query) {
 const SCORES = 'SELECT day_ms, source, bucket, checkpoint, n, ok, eta_n FROM prediction_scores ORDER BY day_ms, source, checkpoint';
 const legs = async (backend) => (await backend.get(`/v1/aircraft/${HEX}/flights`)).flights.map((l) => [l.status, l.origin?.icao, l.destination?.icao, l.landing_observed]);
 const route = async (backend) => (await backend.get('/v1/routes/EZY81RP')).routes.map((r) => [r.origin.icao, r.destination.icao, r.observations]);
-const NEW = ['prediction_misses', 'prediction_scores'];
+// The two tables of the scores, and the four of adsb.lol's archive with their index.
+const NEW = ['archive_days', 'archive_flights', 'archive_flights_callsign', 'archive_tracks', 'prediction_misses', 'prediction_scores'];
 
 describe('the live backend, this build on its database, and back again', () => {
   after(async () => {
@@ -89,10 +90,10 @@ describe('the live backend, this build on its database, and back again', () => {
     await live.stop();
     seen.schema = schema(live);
     assert.ok(Object.keys(seen.schema).includes('flights') && Object.keys(seen.schema).includes('routes'));
-    assert.deepEqual(NEW.filter((t) => t in seen.schema), [], 'the live build has neither table');
+    assert.deepEqual(NEW.filter((t) => t in seen.schema), [], 'the live build has none of them');
   });
 
-  it('this build adds two tables and changes none, predicts from the live route and scores the landing', async () => {
+  it('this build adds its tables and changes none, predicts from the live route and scores the landing', async () => {
     await current.start();
     assert.deepEqual(await legs(current), [['landed', 'EGKK', 'EGBB', true]], 'the leg the live build stored');
     await run(current, 1, 0, 12);

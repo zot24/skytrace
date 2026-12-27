@@ -1,0 +1,25 @@
+{
+  "now_ms": 1798502400000,
+  "from": "2026-12-26",
+  "to": "2026-12-26",
+  "count": 1,
+  "flights": 1,
+  "days": [
+    {
+      "day": "2026-12-26",
+      "release": "v2026.12.26-planes-readsb-prod-0",
+      "aircraft": 1,
+      "flights": 1,
+      "points": 59,
+      "track_bytes": 669,
+      "imported_ms": 1798502340000
+    }
+  ],
+  "archive": {
+    "source": "adsb.lol archive",
+    "licence": "ODbL-1.0",
+    "licence_url": "https://opendatacommons.org/licenses/odbl/1-0/",
+    "url": "https://github.com/adsblol",
+    "notice": "Contains information from adsb.lol globe_history, which is made available here under the Open Database License (ODbL)."
+  }
+}

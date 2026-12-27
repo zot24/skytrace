@@ -165,6 +165,20 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
     var flights by mutableStateOf<List<FlightLeg>?>(null)
     var flightsHex by mutableStateOf<String?>(null)
     /**
+     * The rows of the open aircraft's flight list, newest first: the first page, with the flights of adsb.lol's
+     * archive among those the backend heard, then the earlier pages asked for. [flights] is what everything about
+     * the aircraft now is built on, and holds no archive flight.
+     */
+    var flightRows by mutableStateOf<List<FlightLeg>>(emptyList())
+    /** `before_ms` for the flights before the last of [flightRows]. Null when there are none, or the backend has no pages. */
+    var flightsNextMs by mutableStateOf<Long?>(null)
+    /** The earlier pages shown, which stay when the first page is asked again. */
+    private var flightsEarlier: List<FlightLeg> = emptyList()
+    /** The same cursor for [callsignFlights]. */
+    var callsignFlightsNextMs by mutableStateOf<Long?>(null)
+    /** True while a page of earlier flights is on its way, for either list. */
+    var earlierLoading by mutableStateOf(false)
+    /**
      * The aircraft whose flights a Skytrace backend was asked for and has answered about, or failed to. Until then
      * the schedule is held back: the flight may have left from somewhere the schedule does not, and the sheet
      * must not show a route for a moment that the answer then takes away.
@@ -172,7 +186,10 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
     private var flightsAsked by mutableStateOf<String?>(null)
     /** True while the route is still being worked out: the schedule's lookup, or the backend's word on the flight. */
     val routePending: Boolean get() = !routeLookedUp || (onSkytrace() && selected != null && flightsAsked != selected)
-    /** The legs flown under the open aircraft's callsign, newest first. Null until asked for, and on a server without the route. */
+    /**
+     * The legs flown under the open aircraft's callsign, newest first, the archive's among them, with the earlier
+     * pages asked for. Null until asked for, and on a server without the route.
+     */
     var callsignFlights by mutableStateOf<List<FlightLeg>?>(null)
     /** The callsign [callsignFlights] was asked for, letters and digits only. Null when nothing has been asked. */
     var callsignFlightsOf by mutableStateOf<String?>(null)
@@ -886,7 +903,11 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
                 flights = null
                 flightsHex = null
                 flightsAsked = null
+                flightRows = emptyList()
+                flightsEarlier = emptyList()
+                flightsNextMs = null
                 callsignFlights = null
+                callsignFlightsNextMs = null
                 callsignFlightsOf = null
                 if (hex != null) {
                     kotlinx.coroutines.coroutineScope {
@@ -1039,14 +1060,21 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
      */
     private suspend fun fetchFlights(hex: String): Long {
         if (!onSkytrace()) return Long.MAX_VALUE
-        val url = flightsUrl(baseUrl, hex)
+        val url = sheetFlightsUrl(baseUrl, hex)
         val reply = url?.let { getText(it) }
-        val legs = reply?.takeIf { it.first in 200..299 }?.let { parseFlights(it.second) }
+        val page = reply?.takeIf { it.first in 200..299 }?.let { parseFlightPage(it.second) }
+        val legs = heardFlights(page?.legs)
         val retry = url != null && (reply == null || reply.first >= 500)
         if (selected == hex) {
             // A failed request keeps the flights shown. The first one leaves none, and the schedule stands alone.
             if (!retry) {
                 flights = legs
+                // The earlier pages on screen stay under the first page as it is now, with their own way on.
+                if (flightsEarlier.isEmpty() || page?.nextBeforeMs == null) {
+                    flightsEarlier = emptyList()
+                    flightsNextMs = page?.nextBeforeMs
+                }
+                flightRows = joinFlights(page?.legs.orEmpty(), flightsEarlier)
                 flightsHex = hex.takeIf { legs != null }
             }
             flightsAsked = hex
@@ -1055,6 +1083,42 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
             refreshTrackLine(now)
         }
         return if (legs == null && !retry) Long.MAX_VALUE else FLIGHTS_POLL_MS
+    }
+
+    /** The page of flights before those in [flightRows]: the rest the backend heard, then those of the archive. */
+    fun loadEarlierFlights() {
+        val hex = selected ?: return
+        val from = flightsNextMs ?: return
+        val url = sheetFlightsUrl(baseUrl, hex, from)?.takeIf { onSkytrace() && !earlierLoading } ?: return
+        earlierLoading = true
+        viewModelScope.launch {
+            val reply = getText(url)
+            earlierLoading = false
+            if (selected != hex || flightsNextMs != from) return@launch
+            // A request that failed leaves the button, to be tapped again.
+            val page = reply?.takeIf { it.first in 200..299 }?.let { parseFlightPage(it.second) } ?: return@launch
+            flightsEarlier = flightsEarlier + page.legs
+            flightRows = joinFlights(flightRows, page.legs)
+            // A backend that sent the same flights again knows no pages: there is no way on.
+            flightsNextMs = page.nextBeforeMs?.takeIf { it < from }
+        }
+    }
+
+    /** The same for the flights under the open aircraft's callsign. */
+    fun loadEarlierCallsignFlights() {
+        val key = callsignFlightsOf ?: return
+        val shown = callsignFlights ?: return
+        val from = callsignFlightsNextMs ?: return
+        val url = sheetCallsignFlightsUrl(baseUrl, key, from)?.takeIf { onSkytrace() && !earlierLoading } ?: return
+        earlierLoading = true
+        viewModelScope.launch {
+            val reply = getText(url)
+            earlierLoading = false
+            if (callsignFlightsOf != key || callsignFlightsNextMs != from) return@launch
+            val page = reply?.takeIf { it.first in 200..299 }?.let { parseFlightPage(it.second) } ?: return@launch
+            callsignFlights = joinFlights(shown, page.legs)
+            callsignFlightsNextMs = page.nextBeforeMs?.takeIf { it < from }
+        }
     }
 
     /**
@@ -1078,11 +1142,12 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
      */
     fun loadCallsignFlights(hex: String) {
         val callsign = fleet.one(hex, System.currentTimeMillis())?.callsign.orEmpty()
-        val url = callsignFlightsUrl(baseUrl, callsign).takeIf { onSkytrace() }
+        val url = sheetCallsignFlightsUrl(baseUrl, callsign).takeIf { onSkytrace() }
         val key = url?.let { compactQuery(callsign) }
         if (key == callsignFlightsOf) return
         callsignFlightsOf = key
         callsignFlights = null
+        callsignFlightsNextMs = null
         if (url == null) return
         viewModelScope.launch {
             val reply = getText(url)
@@ -1090,7 +1155,11 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
             when {
                 // A request that failed is asked again the next time the sheet is expanded.
                 reply == null || reply.first >= 500 -> callsignFlightsOf = null
-                reply.first in 200..299 -> callsignFlights = parseFlights(reply.second)
+                reply.first in 200..299 -> {
+                    val page = parseFlightPage(reply.second)
+                    callsignFlights = page?.legs
+                    callsignFlightsNextMs = page?.nextBeforeMs
+                }
             }
         }
     }
@@ -1839,7 +1908,7 @@ const val FEED_LICENCES =
     "ADS-B: adsb.fi open data (https://adsb.fi) · © adsb.lol contributors (ODbL 1.0, https://adsb.lol) · " +
         "FlyItalyADSB (CC BY-SA 4.0), flyitalyadsb.com · The OpenSky Network (https://opensky-network.org): " +
         "Schäfer, Strohmeier, Lenders, Martinovic and Wilhelm, “Bringing Up OpenSky: A Large-scale ADS-B Sensor " +
-        "Network for Research”, IPSN 2014"
+        "Network for Research”, IPSN 2014 · Earlier flights: adsb.lol globe_history (ODbL 1.0), not heard by Skytrace"
 
 /** A link the credits sheet opens: a feed's own site, or the licence its data is under. */
 data class CreditLink(val label: String, val url: String)
@@ -1855,6 +1924,7 @@ val FEED_LINKS: List<CreditLink> = listOf(
     CreditLink("FlyItalyADSB", "https://flyitalyadsb.com"),
     CreditLink("CC BY-SA 4.0", "https://creativecommons.org/licenses/by-sa/4.0/"),
     CreditLink("The OpenSky Network", "https://opensky-network.org"),
+    CreditLink("adsb.lol globe_history", "https://github.com/adsblol"),
 )
 
 data class MapInsets(val top: Int, val bottom: Int)

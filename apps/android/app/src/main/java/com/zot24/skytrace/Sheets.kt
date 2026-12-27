@@ -273,7 +273,7 @@ fun FlightSheet(vm: SkyViewModel, detail: PlaneDetail, favourite: Boolean, modif
                             ProfileChart(profile)
                             Spacer(Modifier.height(8.dp))
                         }
-                        val recent = vm.flights?.takeIf { vm.flightsHex == detail.hex && it.isNotEmpty() }
+                        val recent = vm.flightRows.takeIf { vm.flightsHex == detail.hex && it.isNotEmpty() }
                         recent?.let { RecentFlights(vm, it) }
                         SheetFact("Type", detail.type)
                         SheetFact("Registration", detail.reg)
@@ -546,7 +546,14 @@ private fun RouteCard(route: FlightRoute?, lookedUp: Boolean, callsign: String) 
  */
 @Composable
 private fun RecentFlights(vm: SkyViewModel, legs: List<FlightLeg>) {
-    LegList(vm, "Recent flights", legs.take(FLIGHT_ROWS), "Observed take-offs and landings. Tap one to replay its track.", withAircraft = false)
+    LegList(
+        vm,
+        "Recent flights",
+        legs,
+        "Observed take-offs and landings. Tap one to replay its track.",
+        withAircraft = false,
+        earlier = vm.flightsNextMs?.let { { vm.loadEarlierFlights() } },
+    )
 }
 
 /**
@@ -561,11 +568,17 @@ private fun CallsignFlights(vm: SkyViewModel, callsign: String, legs: List<Fligh
         legs,
         "Flights observed under this callsign in the last 30 days, by any aircraft. Tap one to replay its track.",
         withAircraft = true,
+        earlier = vm.callsignFlightsNextMs?.let { { vm.loadEarlierCallsignFlights() } },
     )
 }
 
+/**
+ * A list of flights, newest first. One from adsb.lol's archive, from before the backend recorded, is among the
+ * others with its source in its row, and the list then ends with the notice the archive's licence asks for. A tap
+ * replays any of them. [earlier] asks for the page of flights before these: null when there is none.
+ */
 @Composable
-private fun LegList(vm: SkyViewModel, title: String, legs: List<FlightLeg>, caption: String, withAircraft: Boolean) {
+private fun LegList(vm: SkyViewModel, title: String, legs: List<FlightLeg>, caption: String, withAircraft: Boolean, earlier: (() -> Unit)? = null) {
     val now = System.currentTimeMillis()
     Text(title, color = SheetMuted, fontSize = 12.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 6.dp))
     for (leg in legs) {
@@ -582,7 +595,7 @@ private fun LegList(vm: SkyViewModel, title: String, legs: List<FlightLeg>, capt
                 // Why a tap opened no replay is said in the row that was tapped, so it is on screen wherever the row is.
                 val note = vm.replayNote?.takeIf { it.legId == leg.id }?.text
                 Text(
-                    note ?: ("${summary.duration} · ${summary.status}" + if (withAircraft) " · ${legAircraft(leg)}" else ""),
+                    note ?: ("${summary.duration} · ${summary.status}" + (if (withAircraft) " · ${legAircraft(leg)}" else "") + if (leg.archived) " · ${leg.source}" else ""),
                     color = if (note != null) SheetAlert else SheetMuted,
                     fontSize = 12.sp,
                     maxLines = 1,
@@ -592,7 +605,16 @@ private fun LegList(vm: SkyViewModel, title: String, legs: List<FlightLeg>, capt
             Text(if (vm.replayLoading == leg.id) "…" else "▶", color = SheetGold, fontSize = 14.sp, modifier = Modifier.padding(start = 8.dp))
         }
     }
-    Text(caption, color = SheetMuted, fontSize = 10.sp)
+    earlier?.let {
+        Text(
+            if (vm.earlierLoading) "Loading earlier flights…" else "Show earlier flights",
+            color = SheetGold,
+            fontSize = 13.sp,
+            fontWeight = FontWeight.Bold,
+            modifier = Modifier.fillMaxWidth().clickable(enabled = !vm.earlierLoading, onClick = it).padding(vertical = 7.dp),
+        )
+    }
+    Text(if (legs.any { it.archived }) "$caption $ARCHIVE_CAPTION" else caption, color = SheetMuted, fontSize = 10.sp)
     Spacer(Modifier.height(8.dp))
 }
 

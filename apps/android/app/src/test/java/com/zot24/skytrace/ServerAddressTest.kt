@@ -140,6 +140,7 @@ class ServerAddressTest {
         assertNull(feedCredit("synthetic"))
         assertNull(feedCredit("connecting"))
         assertTrue(FEED_LICENCES.contains("FlyItalyADSB (CC BY-SA 4.0)"))
+        assertTrue(FEED_LICENCES.contains("Earlier flights: adsb.lol globe_history (ODbL 1.0)"))
     }
 
     @Test
@@ -152,6 +153,7 @@ class ServerAddressTest {
                 "https://flyitalyadsb.com",
                 "https://creativecommons.org/licenses/by-sa/4.0/",
                 "https://opensky-network.org",
+                "https://github.com/adsblol",
             ),
             FEED_LINKS.map { it.url },
         )

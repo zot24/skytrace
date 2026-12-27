@@ -36,7 +36,18 @@ export type Leg = {
   maxAlt: number | null;
   distanceKm: number;
   touchAndGoes: number;
+  /**
+   * Empty for a leg the backend heard itself. Otherwise where the leg was read from, such as
+   * "adsb.lol archive": a flight from before the backend began to record.
+   */
+  source: string;
 };
+
+/**
+ * What a reply says about the legs of adsb.lol's archive in it: the notice its licence, ODbL 1.0,
+ * asks to be shown with them, and how many of the legs listed are the archive's.
+ */
+export type ArchiveNotice = { source: string; licence: string; licenceUrl: string; url: string; notice: string; count: number };
 
 /**
  * The backend's guess at where a leg in the air will land. `learned`: this callsign was heard flying
@@ -105,7 +116,16 @@ export function parseLeg(v: unknown): Leg | null {
     maxAlt: num(r.max_alt_ft),
     distanceKm: num(r.distance_km) ?? 0,
     touchAndGoes: num(r.touch_and_goes) ?? 0,
+    source: str(r.source),
   };
+}
+
+/** A reply's `archive`. Null when it has none, as from a backend older than the archive or a reply with no archive leg asked for. */
+export function parseArchive(body: unknown): ArchiveNotice | null {
+  const a = obj(obj(body)?.archive);
+  const notice = str(a?.notice);
+  if (!a || !notice) return null;
+  return { source: str(a.source), licence: str(a.licence), licenceUrl: str(a.licence_url), url: str(a.url), notice, count: num(a.count) ?? 0 };
 }
 
 function legList(v: unknown): Leg[] | null {
@@ -123,7 +143,36 @@ export function parseLegs(body: unknown): Leg[] | null {
   return legList(obj(body)?.flights);
 }
 
-export type CallsignLegs = { callsign: string; tried: string[]; legs: Leg[] };
+/**
+ * A reply's `next_before_ms`: what to send as `before_ms` for the flights before these. Null when
+ * these are the last, and from a backend older than the pages, which then shows no way to go on.
+ */
+export function parseNextBefore(body: unknown): number | null {
+  const next = num(obj(body)?.next_before_ms);
+  return next !== null && next > 0 ? next : null;
+}
+
+/**
+ * `newer` with the legs of `older` after them that began before the last of `newer` and are not
+ * among them. A page of earlier flights joins the list this way, and so do the earlier pages already
+ * shown when the first page is asked again. A backend that does not know `before_ms` answers with
+ * the first page once more, and nothing is added.
+ */
+export function joinLegs(newer: Leg[], older: Leg[]): Leg[] {
+  const last = newer[newer.length - 1];
+  const have = new Set(newer.map((leg) => leg.id));
+  return [...newer, ...older.filter((leg) => !have.has(leg.id) && (!last || leg.firstSeen < last.firstSeen))];
+}
+
+export type AircraftLegs = { legs: Leg[]; archive: ArchiveNotice | null; nextBefore: number | null };
+
+/** `/v1/aircraft/{icao}/flights` with the notice for the archive legs among them, and where the page before begins. */
+export function parseAircraftLegs(body: unknown): AircraftLegs | null {
+  const legs = parseLegs(body);
+  return legs && { legs, archive: parseArchive(body), nextBefore: parseNextBefore(body) };
+}
+
+export type CallsignLegs = { callsign: string; tried: string[]; legs: Leg[]; archive: ArchiveNotice | null; nextBefore: number | null };
 
 /** `/v1/callsign/{callsign}/flights`: the legs under a callsign, newest first, and what was looked up. */
 export function parseCallsignLegs(body: unknown): CallsignLegs | null {
@@ -131,10 +180,10 @@ export function parseCallsignLegs(body: unknown): CallsignLegs | null {
   const legs = legList(b?.flights);
   if (!b || !legs) return null;
   const tried = Array.isArray(b.tried) ? b.tried.filter((x): x is string => typeof x === 'string') : [];
-  return { callsign: str(b.callsign), tried, legs };
+  return { callsign: str(b.callsign), tried, legs, archive: parseArchive(b), nextBefore: parseNextBefore(b) };
 }
 
-export type LegTrack = { leg: Leg; points: TimedPoint[] };
+export type LegTrack = { leg: Leg; points: TimedPoint[]; archive: ArchiveNotice | null };
 
 /**
  * `/v1/flights/{id}`: one leg and its fixes `[t_ms, lat, lon, alt_ft, gs_kt, track]`, oldest first.
@@ -161,7 +210,7 @@ export function parseLegTrack(body: unknown): LegTrack | null {
     if (bridged.has(at)) point.bridged = true;
     points.push(point);
   }
-  return { leg, points };
+  return { leg, points, archive: parseArchive(b) };
 }
 
 /** An aircraft on the ground at an airport: parked in an open stay, or heard moving in the last minutes. */
@@ -447,9 +496,14 @@ const key = (text: string) => text.toUpperCase().replace(/[^A-Z0-9]/g, '');
 export const EMERGENCIES_PATH = '/v1/emergencies';
 export const STATS_PATH = '/v1/stats';
 export const historyPath = (hex: string) => `/v1/aircraft/${hex}/history`;
-export const flightsPath = (hex: string, limit = 8) => `/v1/aircraft/${hex}/flights?limit=${limit}`;
+const before = (ms: number | null) => (ms === null ? '' : `&before_ms=${ms}`);
+/**
+ * `archive=1` asks for the flights of adsb.lol's archive too, and `before_ms` for the page of flights
+ * that began before a time. A backend from before either ignores the word.
+ */
+export const flightsPath = (hex: string, limit = 8, beforeMs: number | null = null) => `/v1/aircraft/${hex}/flights?limit=${limit}&archive=1${before(beforeMs)}`;
 export const legPath = (id: string) => `/v1/flights/${encodeURIComponent(id)}`;
-export const callsignPath = (callsign: string, limit = 40) => `/v1/callsign/${key(callsign)}/flights?limit=${limit}`;
+export const callsignPath = (callsign: string, limit = 40, beforeMs: number | null = null) => `/v1/callsign/${key(callsign)}/flights?limit=${limit}&archive=1${before(beforeMs)}`;
 export const boardPath = (code: string, limit = 50) => `/v1/airports/${encodeURIComponent(code.toUpperCase())}/board?limit=${limit}`;
 
 export const callsignRoutesPath = (callsign: string) => `/v1/routes/${key(callsign)}`;

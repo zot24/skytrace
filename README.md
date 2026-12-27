@@ -39,14 +39,14 @@ Search uses `/v1/search` and nothing else. A backend from before that route answ
 
 The page asks no ADS-B feed for anything. Besides the backend it contacts `tiles.openfreemap.org` for the dark and light maps and the label fonts, `tiles.maps.eox.at` for satellite imagery, and its own origin for the page and the airport list. An airport's weather is read from the backend's `/v1/airports/{code}/weather`, which fetches and keeps the METAR, so the page asks `aviationweather.gov` for nothing. The credit under the report links there and opens in a new tab, as the credits link to the feeds' sites. A feed's host is never taken as the backend, from `?api=`, from `VITE_SKYTRACE_API` or under `npm run dev`.
 
-The flight routes are read only for what is open:
+The flight routes are read only for what is open. `archive=1` asks for the flights of [adsb.lol's archive](backend/README.md#flights-from-adsblols-archive) too, which the app marks "adsb.lol archive" and shows with the notice its licence asks for. "Show earlier flights" under either list asks for the page before with `before_ms`, 20 flights of an aircraft or 40 of a flight number at a time, while the backend says there is one:
 
 | Route | When | What a 404 does |
 |---|---|---|
 | `/v1/emergencies` | at start, then once a minute | the mark and the list are never shown, and it is not asked again |
-| `/v1/aircraft/{icao}/flights?limit=8` | when an aircraft is selected, then every 5 minutes | "Recent flights" is hidden, the panel's times are read from the track, and it is not asked again |
+| `/v1/aircraft/{icao}/flights?limit=8&archive=1` | when an aircraft is selected, then every 5 minutes | "Recent flights" is hidden, the panel's times are read from the track, and it is not asked again |
 | `/v1/flights/{id}` | when a flight is opened, then once a minute while it is in the air | the panel closes and says the flight is not on the server |
-| `/v1/callsign/{callsign}/flights?limit=40` | when a flight number is opened | the panel closes, and flight numbers are no longer offered |
+| `/v1/callsign/{callsign}/flights?limit=40&archive=1` | when a flight number is opened | the panel closes, and flight numbers are no longer offered |
 | `/v1/airports/{code}/board?limit=50` | when an airport is opened, then once a minute | that airport shows the lists read from positions, as before. It is not asked at all once `/v1/emergencies` has answered 404 |
 | `/v1/stats` | when the statistics are opened, then once a minute | the panel closes and the button is hidden |
 
