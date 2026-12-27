@@ -1,11 +1,13 @@
-// A flight number flown on two days is predicted on the third, replayed through the release
-// Worker in workerd and read through the public routes only.
+// A flight number flown once is predicted the next day, and every landing is scored against
+// what was predicted, replayed through the release Worker in workerd and read through the
+// public routes only.
 //
-//   406b2c EZY81RP  Gatwick to Birmingham on day 1 and day 2
+//   406b2c EZY81RP  Gatwick to Birmingham on day 1 and day 2: predicted on day 2 from day 1
 //   4ca6fb EZY81RP  the same number on day 3, flown by another aircraft: predicted from the two before
 //   400a02 AWC15W   Gatwick to Stansted on day 3, never seen before: VRS standing data publishes that route
 //
-// The Worker restarts between day 2 and day 3, so what it learned comes back from SQLite.
+// The Worker restarts between day 2 and day 3, so what it learned and what it scored come
+// back from SQLite.
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -56,9 +58,23 @@ async function run(from, to) {
 
 const at = (m) => T0 + m * MIN + 600; // the adsb.fi fix of minute m
 const legs = async (icao) => (await backend.get(`/v1/aircraft/${icao}/flights`)).flights;
+/** `/v1/stats/predictions` in short: the week's counts, each source's buckets as `[bucket, flights, right]`, and each day as `[unpredicted, flights]`, oldest first. */
+async function scores() {
+  const s = await backend.get('/v1/stats/predictions');
+  const buckets = (source) => s.week.sources.find((x) => x.source === source).buckets.map((b) => [b.bucket, b.first.flights, b.first.right]);
+  return {
+    unpredicted: s.week.unpredicted,
+    first: [s.week.first.flights, s.week.first.right],
+    half_hour: [s.week.half_hour.flights, s.week.half_hour.right],
+    learned: buckets('learned'),
+    standing: buckets('standing'),
+    days: s.days.map((d) => [d.unpredicted, d.first.flights]).reverse(),
+    misses: s.misses.length,
+  };
+}
 const near = (actual, expected, slack, what) => assert.ok(Math.abs(actual - expected) <= slack, `${what}: ${actual}, expected ${expected} ± ${slack}`);
 
-describe('a flight number flown twice is predicted the third time', () => {
+describe('a flight number flown once is predicted the next time, and each landing is scored', () => {
   before(() => backend.start());
   after(async () => {
     await backend.stop();
@@ -78,14 +94,18 @@ describe('a flight number flown twice is predicted the third time', () => {
     const routes = await backend.get('/v1/routes/EZY81RP');
     assert.deepEqual(
       routes.routes.map((r) => [r.callsign, r.origin.icao, r.destination.icao, r.observations, r.predicts, r.last_seen_ms, r.days_utc]),
-      [['EZY81RP', 'EGKK', 'EGBB', 1, false, T0 + OFF * MIN, [2]]],
+      [['EZY81RP', 'EGKK', 'EGBB', 1, true, T0 + OFF * MIN, [2]]],
     );
     assert.deepEqual(routes.standing, [], 'VRS publishes nothing for this callsign');
   });
 
-  it('says nothing on the second day either: one flight is not evidence', async () => {
+  it('predicts Birmingham on the second day, from the one flight before', async () => {
+    // Nobody predicted the first day's flight: it counts as a flight with no prediction.
+    const scored = await backend.get('/v1/stats/predictions');
+    assert.deepEqual([scored.today.unpredicted, scored.today.first.flights], [1, 0]);
     await run(DAY, DAY + 12);
-    assert.equal((await legs(FIRST))[0].predicted, null);
+    const p = (await legs(FIRST))[0].predicted;
+    assert.deepEqual([p.destination.icao, p.source, p.confidence, p.observations], ['EGBB', 'learned', 1, 1]);
     await run(DAY + 13, DAY + ON + 3);
     assert.equal(written.routes, 2);
     const [route] = (await backend.get('/v1/routes/EZY81RP')).routes;
@@ -96,11 +116,15 @@ describe('a flight number flown twice is predicted the third time', () => {
   });
 
   it('keeps what it learned over a restart', async () => {
+    const before = await scores();
     await backend.stop();
     const table = inspect(backend.databaseFile(), 'routes');
     assert.equal(table.rows, 1, 'one row for the route, written twice');
     assert.deepEqual(table.columns, ['callsign', 'origin', 'dest', 'seen', 'weight', 'last_ms', 'prev_ms', 'dur_s', 'dur_n', 'dep_min', 'days']);
     await backend.start();
+    // And what it scored: the first day's flight with no prediction, the second day's right.
+    assert.deepEqual(await scores(), before);
+    assert.deepEqual(before, { unpredicted: 1, first: [1, 1], half_hour: [0, 0], learned: [['once', 1, 1]], standing: [], days: [[1, 0], [0, 1]], misses: 0 });
     const routes = await backend.get('/v1/routes/EZY81RP');
     sameShape(routes, fixture('v1_routes'), 'routes');
     assert.deepEqual(routes.routes.map((r) => [r.destination.icao, r.observations, r.predicts]), [['EGBB', 2, true]]);
@@ -129,9 +153,10 @@ describe('a flight number flown twice is predicted the third time', () => {
     // 10 of the 21 steps are flown, so 11 of 21 parts of the way are left.
     near(third.predicted.distance_remaining_km, (distanceKm(EGKK, EGBB) * 11) / 21, 3, 'distance remaining');
     // It lands at minute 23. The scripted aircraft keeps its speed to the runway, so the estimate
-    // is late by the allowance for the descent: 2 minutes, and 1 more for each 5,000 ft.
+    // is late by the allowance for the descent and the approach: 8 minutes, and 1 more for
+    // each 8,000 ft.
     const late = (third.predicted.eta_ms - at(2 * DAY + ON)) / MIN;
-    assert.ok(late >= 0 && late <= 6, `the ETA is ${late.toFixed(1)} min after the landing`);
+    assert.ok(late >= 0 && late <= 10, `the ETA is ${late.toFixed(1)} min after the landing`);
     assert.equal(third.predicted.eta_ms % MIN, 0, 'to the minute');
   });
 
@@ -179,11 +204,24 @@ describe('a flight number flown twice is predicted the third time', () => {
 
     const stats = await backend.get('/v1/stats');
     sameShape(stats, fixture('v1_stats'), 'stats');
-    assert.deepEqual(stats.predictions, {
+    const { accuracy, ...predictions } = stats.predictions;
+    assert.deepEqual(predictions, {
       routes: 2,
       airborne: { learned: 0, standing: 0, none: 0 },
       since_start: { learned: { right: 1, wrong: 0, dropped: 0 }, standing: { right: 1, wrong: 0, dropped: 0 } },
     });
+    // Three predicted flights were heard to land, all where their first prediction said: two
+    // from what the number flew before, one from its published route. Each is 20 minutes
+    // long, so none has a prediction of half an hour before. The tallies of the first two
+    // days were read back from SQLite at the restart.
+    const scored = await backend.get('/v1/stats/predictions');
+    sameShape(scored, fixture('v1_stats_predictions'), 'prediction statistics');
+    assert.deepEqual(await scores(), {
+      unpredicted: 1, first: [3, 3], half_hour: [0, 0], learned: [['once', 1, 1], ['1.0', 1, 1]], standing: [['unseen', 1, 1]], days: [[0, 2], [0, 1], [1, 0]].reverse(), misses: 0,
+    });
+    assert.deepEqual([accuracy.unpredicted, accuracy.first.flights, accuracy.first.right, accuracy.first.share], [1, 3, 3, 1]);
+    assert.deepEqual(accuracy.first, scored.week.first);
+    assert.ok(scored.week.first.eta.flights >= 2, 'the learned route gives an arrival time from the take-off on');
     const [route] = (await backend.get('/v1/routes/EZY81RP')).routes;
     assert.deepEqual([route.observations, route.days_utc], [3, [2, 3, 4]]);
     // One row for each of the four legs that landed, and no other write for the routes.
