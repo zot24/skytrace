@@ -228,7 +228,8 @@ fun publishedLeg(stops: List<String>, from: String?, to: String?): List<String>?
  * 3. **Scheduled.** [scheduled] is the route VRS standing data lists for the callsign, as the backend's
  *    `/v1/routes/{callsign}` gives it: see [RouteSource].
  *    It is shown when it fits what was observed, with progress and an arrival estimate from the aircraft's position.
- *    Of a route with stops, only the leg the flight is on is shown: see [publishedLeg].
+ *    Of a route with stops, only the leg the flight is on is shown, see [publishedLeg], and the line under it
+ *    names the whole route: "Scheduled route, one leg of ADD → FCO → IAD".
  * 4. **Published.** The backend's prediction from the same VRS data (source STANDING) says nothing the schedule
  *    does not, so it is used only when there is no schedule that fits: the lookup found none or did not answer, or
  *    the flight left from somewhere else.
@@ -264,6 +265,8 @@ fun flightRoute(
     // A prediction is for a flight in the air, under the callsign it was made for, and only until it lands.
     val predicted = leg?.predicted?.takeIf { same && leg.status == LegStatus.AIRBORNE && to == null && !onGround }
     val fits = stops.size >= 2
+    // A flight number with stops flies one leg at a time: the card shows that leg, and says what it is a leg of.
+    val whole = if (fits && listed.size > stops.size) ", one leg of ${listed.joinToString(" → ") { code -> airports[code]?.iata?.ifBlank { null } ?: code }}" else ""
     val agrees = predicted != null && fits && predicted.destination.icao == stops.last()
     // What the flight number was heard to do lately wins over a schedule that names another airport.
     val learnedElsewhere = predicted != null && predicted.source == PredictedSource.LEARNED && !agrees
@@ -279,7 +282,7 @@ fun flightRoute(
             from != null -> "departure observed"
             else -> "arrival observed"
         }
-        return describeRoute(fitted, airports, plane, onGround, now).copy(basis = "Scheduled route · $seen$usual", stops = stops)
+        return describeRoute(fitted, airports, plane, onGround, now).copy(basis = "Scheduled route$whole · $seen$usual", stops = stops)
     }
     val what = when {
         from != null && to != null -> "Observed route"
