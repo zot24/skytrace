@@ -2,7 +2,8 @@
 //! origin. `SKYTRACE_WEB_DIR` names the folder `vite build` wrote. Without it nothing is
 //! embedded and the Worker serves the API alone, which is what `cargo test` and the lints build.
 //!
-//! It also packs the VRS standing-data routes for `src/standing.rs`.
+//! It also packs the VRS standing-data routes for `src/standing.rs`, and the heliports and
+//! small airfields for `src/places.rs`.
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -13,6 +14,7 @@ const MAX_TOTAL_BYTES: u64 = 8 * 1024 * 1024;
 
 fn main() {
     standing_routes();
+    places();
     println!("cargo:rerun-if-env-changed=SKYTRACE_WEB_DIR");
     let mut files: Vec<(String, PathBuf)> = Vec::new();
     if let Some(dir) = env::var_os("SKYTRACE_WEB_DIR").filter(|d| !d.is_empty()) {
@@ -167,4 +169,49 @@ fn rest_code(rest: &str) -> Option<u64> {
     }
     let digit = |c: u8| u64::from(if c.is_ascii_digit() { c - b'0' + 1 } else { c - b'A' + 11 });
     Some((0..4).fold(0, |code, i| code * 37 + b.get(i).map_or(0, |&c| digit(c))))
+}
+
+/// Packs `data/places.tsv`, the heliports and small airfields, into `places.bin` for
+/// `src/places.rs`, which says what the bytes are. A line that does not parse fails the build.
+fn places() {
+    let manifest = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
+    let source = manifest.join("data/places.tsv");
+    println!("cargo:rerun-if-changed={}", source.display());
+    let text = fs::read_to_string(&source).unwrap_or_else(|e| panic!("{}: {e}", source.display()));
+    // (latitude and longitude in 1e-4 degrees, ident, heliport or not, name)
+    let mut rows: Vec<(i32, i32, &str, bool, &str)> = text
+        .lines()
+        .map(|line| {
+            let cols: Vec<&str> = line.split('\t').collect();
+            let bad = || panic!("{}: not a place: {line:?}", source.display());
+            let [ident, kind, lat, lon, name] = cols[..] else { bad() };
+            let degrees = |s: &str| (s.parse::<f64>().unwrap_or_else(|_| bad()) * 1e4).round() as i32;
+            if ident.is_empty() || ident.len() > 8 || !ident.is_ascii() || !matches!(kind, "H" | "S") {
+                bad()
+            }
+            (degrees(lat), degrees(lon), ident, kind == "H", name)
+        })
+        .collect();
+    rows.sort_unstable();
+    let mut by_ident: Vec<u32> = (0..rows.len() as u32).collect();
+    by_ident.sort_unstable_by_key(|&i| rows[i as usize].2);
+    assert!(by_ident.windows(2).all(|w| rows[w[0] as usize].2 != rows[w[1] as usize].2), "an ident is listed twice");
+    let mut out: Vec<u8> = (rows.len() as u32).to_le_bytes().to_vec();
+    let mut names = String::new();
+    for (lat, lon, ident, heliport, name) in &rows {
+        assert!(names.len() < 1 << 31, "the names take more than the 31 bits kept for where one starts");
+        out.extend(lat.to_le_bytes());
+        out.extend(lon.to_le_bytes());
+        out.extend((names.len() as u32 | u32::from(*heliport) << 31).to_le_bytes());
+        let mut cell = [0u8; 8];
+        cell[..ident.len()].copy_from_slice(ident.as_bytes());
+        out.extend(cell);
+        names.push_str(name);
+    }
+    for i in by_ident {
+        out.extend(i.to_le_bytes());
+    }
+    out.extend(names.as_bytes());
+    let dest = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR")).join("places.bin");
+    fs::write(dest, out).expect("write places.bin");
 }
