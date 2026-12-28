@@ -919,7 +919,19 @@ button.expect-to:hover {
   white-space: normal;
 }
 
-/* A ring marks a row that is a prediction or a published route; a solid dot, something heard. */
+/* An outline in place of the dot: an aircraft taken to be here that nobody hears on the ground. */
+.rows .outline {
+  color: var(--muted);
+  align-self: center;
+  margin-left: -3px;
+  overflow: visible;
+}
+
+.rows li.inferred b {
+  font-weight: 500;
+}
+
+/* A ring marks a row that is a prediction, a published route or an inferred landing; a solid dot, something heard. */
 .rows .swatch.ring {
   background: transparent;
   box-shadow: inset 0 0 0 1.5px currentColor;

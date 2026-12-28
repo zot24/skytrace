@@ -72,7 +72,14 @@ data class FlightLeg(
      * "adsb.lol archive": a flight from before the backend began to record. Its row in a list says so.
      */
     val source: String = "",
+    /** How the landing is known, as the backend says it. Null for a leg that has not landed, and from an older backend. */
+    val landing: Landing? = null,
+    /** What an [Landing.INFERRED] landing rests on. Null otherwise. */
+    val landingBasis: LandingBasis? = null,
 ) {
+    /** True when nobody heard the aircraft on the ground where the backend says it landed. */
+    val landingInferred: Boolean get() = landing == Landing.INFERRED
+
     /** True for a flight the backend did not hear itself. */
     val archived: Boolean get() = source.isNotEmpty()
 
@@ -81,6 +88,41 @@ data class FlightLeg(
 
     /** The landing when it was heard, or else the last fix. */
     val endMs: Long get() = landedMs ?: lastSeenMs
+}
+
+/** How a leg's landing is known. */
+enum class Landing {
+    /** A feed heard the touchdown. */
+    OBSERVED,
+    /** The aircraft was heard on that airport's ground afterwards. */
+    FOUND,
+    /** Nobody heard it on the ground: the backend worked the landing out. See [LandingBasis]. */
+    INFERRED,
+}
+
+/** What the backend inferred a landing from. */
+enum class LandingBasis {
+    /** Last heard on an approach to the airport, then not heard. */
+    APPROACH,
+    /** Last heard descending towards the airport it was predicted to. */
+    DESCENT,
+    /** Its aircraft was next heard leaving the airport. */
+    DEPARTURE,
+}
+
+/** "inferred from its approach": what an inferred landing rests on, in words. [here] is false away from that airport's board. */
+fun landingBasisWords(basis: LandingBasis?, here: Boolean = true): String = when (basis) {
+    LandingBasis.APPROACH -> "inferred from its approach"
+    LandingBasis.DESCENT -> if (here) "inferred from its descent towards here" else "inferred from its descent towards it"
+    LandingBasis.DEPARTURE -> if (here) "it next left from here" else "it next left from there"
+    null -> "inferred"
+}
+
+internal fun parseLandingBasis(word: String): LandingBasis? = when (word) {
+    "approach" -> LandingBasis.APPROACH
+    "descent" -> LandingBasis.DESCENT
+    "departure" -> LandingBasis.DEPARTURE
+    else -> null
 }
 
 private fun text(o: JSONObject, key: String): String = if (o.isNull(key)) "" else o.optString(key).trim()
@@ -163,6 +205,13 @@ fun parseLeg(o: JSONObject?): FlightLeg? {
         // Only a flight in the air has somewhere it is expected: a landed one has where it landed.
         predicted = if (status == LegStatus.AIRBORNE) parsePredicted(o.optJSONObject("predicted")) else null,
         source = text(o, "source"),
+        landing = when (text(o, "landing")) {
+            "observed" -> Landing.OBSERVED
+            "found" -> Landing.FOUND
+            "inferred" -> Landing.INFERRED
+            else -> null
+        },
+        landingBasis = if (text(o, "landing") == "inferred") parseLandingBasis(text(o, "landing_basis")) else null,
     )
 }
 

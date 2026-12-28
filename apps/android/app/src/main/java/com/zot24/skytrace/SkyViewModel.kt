@@ -98,6 +98,8 @@ data class FramePicture(
     val trackStamp: Int = 0,
     /** Parked aircraft drawn as markers and not as icons; see [collapseParked]. */
     val parked: List<ParkedMarker> = emptyList(),
+    /** Airports where aircraft are taken to stand unheard: one hollow marker each. See [InferredAirport]. */
+    val inferred: List<InferredAirport> = emptyList(),
 )
 
 /** A past flight ready to draw: its solid runs, the lines over its silences, and the aircraft to move along it. */
@@ -133,6 +135,9 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Each airport's ground as the last area reply counted it, by ident. Null against a server that does not say. */
     private var groundCounts: Map<String, GroundAirport>? = null
+
+    /** The airports of the last area reply where aircraft are taken to stand that nobody hears on the ground. */
+    private var inferredGround: List<InferredAirport> = emptyList()
 
     /**
      * [groundCounts] while every aircraft on the ground is on the map. A type filter hides some of those the backend
@@ -801,6 +806,7 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
             gaps = if (past != null) past.gaps else track?.gaps.orEmpty() + estimateGap(hex?.let { fleet.one(it, now) }),
             trackStamp = past?.stamp ?: track?.stamp ?: 0,
             parked = ground.markers,
+            inferred = inferredGround,
         )
     }
 
@@ -947,6 +953,7 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
             val rows = withContext(Dispatchers.Default) { SyntheticTraffic.rows(now) }
             acceptFresh(rows, now)
             groundCounts = null
+            inferredGround = emptyList()
             applyPendingLink()
             source = "synthetic"
             lastAnswerMs = now
@@ -986,6 +993,7 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
         if (answered) {
             lastAnswerMs = now
             groundCounts = body.ground?.associateBy { it.icao }
+            inferredGround = body.inferred
         }
         if (answered && body.src != "none" && (body.rows.isNotEmpty() || body.estimated.isNotEmpty())) {
             // Over an ocean a reply can hold estimated aircraft and nobody heard: it is an answer all the same.

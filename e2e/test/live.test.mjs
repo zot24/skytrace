@@ -3,13 +3,18 @@
 // `.out/live` is `main` as it is deployed, built with the replay feature from its own commit
 // (`run.mjs` names it). It and this build take turns on one storage folder, a day each:
 //
-//   day 0   live        hears EZY81RP fly Gatwick to Birmingham and learns the route
-//   day 1   this build  adds its tables, predicts the flight from that route and scores the landing
-//   day 2   live        must start, serve and write on beside the tables it does not know
-//   day 3   this build  must find its tally as it left it, and add to it
+//   day 0   live        hears EZY81RP fly Gatwick to Birmingham, learns the route and counts the landing
+//   day 1   this build  adds its table, predicts the flight from that route and scores the landing.
+//                       EXS9AB's touchdown at Birmingham goes unheard: its landing is inferred, the
+//                       leg is stored with a status the live build does not know, and the aircraft
+//                       stands in `inferred_stands`
+//   day 2   live        must start, serve and write on beside the table and the row it does not know
+//   day 3   this build  must find the tally with what the live build added, and the inferred
+//                       aircraft still standing
 //
-// What this build adds to the live schema must be additive: tables the live build never
-// reads, and no change to a table it does.
+// What this build adds to the live schema must be additive: a table the live build never
+// reads, and no change to a table it does. A leg with an inferred landing is not served by the
+// live build, and is as it was when this build is back.
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -30,7 +35,13 @@ const trip = (d) => aircraft({
   hex: HEX, callsign: 'EZY81RP', reg: 'G-EZTD', type: 'A320',
   phases: [[d * DAY, d * DAY + OFF - 1, taxi(EGKK, d * DAY)], [d * DAY + OFF, d * DAY + ON, flight(EGKK, EGBB, d * DAY + OFF, d * DAY + ON, 12000)], [d * DAY + ON + 1, d * DAY + ON + 3, taxi(EGBB, d * DAY + ON)]],
 });
-const fleet = [0, 1, 2, 3].map(trip);
+// Heard until 2 minutes before touchdown on day 1, at 3,000 ft and 12 km out, and not again.
+const UNHEARD = '4074b1';
+const unheard = aircraft({
+  hex: UNHEARD, callsign: 'EXS9AB', reg: 'G-JZHX', type: 'B738',
+  phases: [[DAY + 30, DAY + 32, taxi(EGKK, DAY + 30)], [DAY + 33, DAY + 61, flight(EGKK, EGBB, DAY + 33, DAY + 63, 12000)]],
+});
+const fleet = [...[0, 1, 2, 3].map(trip), unheard];
 
 const dir = mkdtempSync(path.join(tmpdir(), 'skytrace-e2e-live-'));
 const vars = { SKYTRACE_REPLAY: '1', SKYTRACE_REPLAY_START_MS: String(T0 - 5000), PERMITTED_FEEDS: 'adsb.fi,opensky' };
@@ -67,8 +78,10 @@ function sql(backend, query) {
 const SCORES = 'SELECT day_ms, source, bucket, checkpoint, n, ok, eta_n FROM prediction_scores ORDER BY day_ms, source, checkpoint';
 const legs = async (backend) => (await backend.get(`/v1/aircraft/${HEX}/flights`)).flights.map((l) => [l.status, l.origin?.icao, l.destination?.icao, l.landing_observed]);
 const route = async (backend) => (await backend.get('/v1/routes/EZY81RP')).routes.map((r) => [r.origin.icao, r.destination.icao, r.observations]);
-// The two tables of the scores, and the four of adsb.lol's archive with their index.
-const NEW = ['archive_days', 'archive_flights', 'archive_flights_callsign', 'archive_tracks', 'prediction_misses', 'prediction_scores'];
+// The aircraft taken to stand where their landing was inferred.
+const NEW = ['inferred_stands'];
+const UNHEARD_LEG = `SELECT status, dest, landed_ms FROM flights WHERE icao = ${parseInt(UNHEARD, 16)}`;
+const STANDS = 'SELECT icao, airport, how FROM inferred_stands';
 
 describe('the live backend, this build on its database, and back again', () => {
   after(async () => {
@@ -86,11 +99,12 @@ describe('the live backend, this build on its database, and back again', () => {
     assert.deepEqual(await legs(live), [['landed', 'EGKK', 'EGBB', true]]);
     assert.deepEqual(await route(live), [['EGKK', 'EGBB', 1]]);
     seen.stats = await live.get('/v1/stats');
-    assert.equal(seen.stats.predictions.accuracy, undefined, 'the live build scores nothing');
+    const counted = seen.stats.predictions.accuracy;
+    assert.deepEqual([counted.flights, counted.unpredicted, counted.first.flights], [1, 1, 0], 'heard to land, with nothing predicted');
     await live.stop();
     seen.schema = schema(live);
     assert.ok(Object.keys(seen.schema).includes('flights') && Object.keys(seen.schema).includes('routes'));
-    assert.deepEqual(NEW.filter((t) => t in seen.schema), [], 'the live build has none of them');
+    assert.deepEqual(NEW.filter((t) => t in seen.schema), [], 'the live build has no such table');
   });
 
   it('this build adds its tables and changes none, predicts from the live route and scores the landing', async () => {
@@ -100,16 +114,22 @@ describe('the live backend, this build on its database, and back again', () => {
     const [leg] = (await current.get(`/v1/aircraft/${HEX}/flights`)).flights;
     const p = leg.predicted;
     assert.deepEqual([p.destination.icao, p.source, p.confidence, p.observations, p.few_observations], ['EGBB', 'learned', 0.67, 1, true]);
-    await run(current, 1, 13, ON + 3);
+    await run(current, 1, 13, 61 + 31);
     const scored = await current.get('/v1/stats/predictions');
-    assert.deepEqual([scored.week.flights, scored.week.predicted_share, scored.week.first.flights, scored.week.first.right], [1, 1, 1, 1]);
+    // Two landings heard, the live build's with nothing predicted. The inferred one is not among them.
+    assert.deepEqual([scored.week.flights, scored.week.predicted_share, scored.week.first.flights, scored.week.first.right], [2, 0.5, 1, 1]);
+    const [down] = (await current.get(`/v1/aircraft/${UNHEARD}/flights`)).flights;
+    assert.deepEqual([down.status, down.destination.icao, down.landing, down.landing_basis, down.landing_observed], ['landed', 'EGBB', 'inferred', 'approach', false]);
+    const at = await current.get('/v1/airports/EGBB/board');
+    assert.deepEqual([at.counts.arrivals, at.counts.arrivals_inferred, at.counts.ground_inferred, at.ground_inferred.map((r) => r.icao)], [2, 1, 1, [UNHEARD]]);
     await current.stop();
+    assert.deepEqual(sql(current, UNHEARD_LEG), [[3, 'EGBB', null]]);
+    assert.deepEqual(sql(current, STANDS), [[parseInt(UNHEARD, 16), 'EGBB', 3]]);
 
     const now = schema(current);
     assert.deepEqual(Object.keys(now).filter((t) => !(t in seen.schema)), NEW, 'what this build adds');
     for (const [name, was] of Object.entries(seen.schema)) assert.deepEqual(now[name], was, `${name} is as the live build made it`);
     seen.scores = sql(current, SCORES);
-    assert.deepEqual(seen.scores.map((r) => r.slice(1)), [['learned', 0, 'first', 1, 1, 1]]);
     seen.schemaNow = now;
   });
 
@@ -119,13 +139,21 @@ describe('the live backend, this build on its database, and back again', () => {
     assert.deepEqual(await legs(live), [['landed', 'EGKK', 'EGBB', true], ['landed', 'EGKK', 'EGBB', true]], 'both legs, this build\'s too');
     assert.deepEqual(await route(live), [['EGKK', 'EGBB', 2]]);
     assert.deepEqual(Object.keys(await live.get('/v1/stats')), Object.keys(seen.stats));
+    // The leg whose landing was inferred has a status the live build does not know: it serves
+    // no such leg, and its board counts the two landings it does know.
+    assert.deepEqual((await live.get(`/v1/aircraft/${UNHEARD}/flights`)).flights, []);
+    const at = await live.get('/v1/airports/EGBB/board');
+    assert.deepEqual([at.counts.ground_inferred, at.ground_inferred], [undefined, undefined]);
     await run(live, 2, 0, ON + 3);
     assert.equal((await legs(live)).length, 3);
     assert.deepEqual(await route(live), [['EGKK', 'EGBB', 3]]);
     await live.stop();
-    // It never reads or writes the tallies: they wait as they were left, and so does the schema.
-    assert.deepEqual(sql(live, SCORES), seen.scores);
-    assert.deepEqual(sql(live, 'SELECT count(*) FROM prediction_misses'), [[0]]);
+    assert.doesNotMatch(live.log.join(''), /restore_error|restore_scores_error/);
+    // It never reads or writes the table it does not know or the leg it does not serve: both
+    // wait as they were left, and so does the schema. It goes on scoring, in its own tables.
+    assert.deepEqual(sql(live, UNHEARD_LEG), [[3, 'EGBB', null]]);
+    assert.deepEqual(sql(live, STANDS), [[parseInt(UNHEARD, 16), 'EGBB', 3]]);
+    assert.equal(sql(live, SCORES).length, seen.scores.length + 1);
     assert.deepEqual(schema(live), seen.schemaNow);
   });
 
@@ -133,19 +161,22 @@ describe('the live backend, this build on its database, and back again', () => {
     await current.start();
     assert.doesNotMatch(current.log.join(''), /restore_error|restore_scores_error/);
     const back = await current.get('/v1/stats/predictions');
-    // The landing heard under the live build is not scored: that build keeps no prediction.
-    assert.deepEqual([back.week.flights, back.week.first.flights, back.week.first.right, back.misses], [1, 1, 1, []]);
+    // Three landings heard, two of them predicted and right, one under each build.
+    assert.deepEqual([back.week.flights, back.week.first.flights, back.week.first.right, back.misses], [3, 2, 2, []]);
     assert.equal((await legs(current)).length, 3);
+    // The inferred landing is served again, and its aircraft still stands at Birmingham, two days on.
+    const [down] = (await current.get(`/v1/aircraft/${UNHEARD}/flights`)).flights;
+    assert.deepEqual([down.status, down.destination.icao, down.landing, down.landing_basis], ['landed', 'EGBB', 'inferred', 'approach']);
+    const at = await current.get('/v1/airports/EGBB/board');
+    assert.deepEqual([at.counts.ground_inferred, at.ground_inferred.map((r) => [r.icao, r.basis])], [1, [[UNHEARD, 'approach']]]);
     await run(current, 3, 0, 12);
     const [leg] = (await current.get(`/v1/aircraft/${HEX}/flights`)).flights;
     // Three flights, one of them heard by the live build: (3 + 1) / (3 + 2), still too few for a percentage.
     assert.deepEqual([leg.predicted.destination.icao, leg.predicted.confidence, leg.predicted.observations, leg.predicted.few_observations], ['EGBB', 0.8, 3, true]);
     await run(current, 3, 13, ON + 3);
     const scored = await current.get('/v1/stats/predictions');
-    assert.deepEqual([scored.week.first.flights, scored.week.first.right], [2, 2]);
-    assert.deepEqual(scored.week.sources.find((s) => s.source === 'learned').buckets.map((b) => [b.bucket, b.first.flights]), [['once', 1], ['0.8', 1]]);
+    assert.deepEqual([scored.week.first.flights, scored.week.first.right], [3, 3]);
     await current.stop();
-    assert.equal(sql(current, SCORES).length, 2);
-    assert.deepEqual(sql(current, 'SELECT count(*) FROM flights'), [[4]]);
+    assert.deepEqual(sql(current, 'SELECT count(*) FROM flights'), [[5]]);
   });
 });

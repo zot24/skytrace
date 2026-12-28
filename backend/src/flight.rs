@@ -54,6 +54,39 @@ const LOW_AIRPORT_KM: f64 = 15.0;
 /// 4,000 ft is not matched this way.
 const LOW_FT: i32 = 5_000;
 const LEVEL_FPM: i32 = 300;
+/// A leg last heard on an approach is closed as landed once it has been silent this long and
+/// the feed that heard it has looked there since and not returned it. Without such a call it
+/// waits `LOST_MS`. On 26 December 2026, in adsb.lol's archive of the whole world, an aircraft
+/// last heard as `Flight::approach` asks and then silent for 4 to 10 minutes was next heard
+/// flying nearby 482 times of 880: circuits, touch-and-goes and go-arounds. Silent for 10
+/// minutes or more it was on the ground there, or left from there later, 18,532 times of
+/// 18,622, and most of the other 90 had landed and were next heard at cruise hours later.
+pub const APPROACH_SILENT_MS: i64 = GAP_MS;
+/// The call that missed the aircraft must have held the airport this far inside its circle.
+const APPROACH_MARGIN_M: f64 = 20_000.0;
+/// No approach is flown faster than this over the ground.
+const APPROACH_MAX_KT: f32 = 250.0;
+/// Farther than this from the airport, an aircraft on an approach does not point away from
+/// it. Nearer, a circuit or a turn onto the runway can point anywhere.
+const ALIGNED_BEYOND_KM: f64 = 5.0;
+/// A helicopter's approach: this near the airport, at most this fast, and descending by at
+/// least this. They fly lower and slower, and land at places that are not in the table, so
+/// the airport must be closer. The same day: 532 of 532 right, where the thresholds of an
+/// aeroplane gave 664 of 671.
+const ROTOR_AIRPORT_KM: f64 = 5.0;
+const ROTOR_MAX_KT: f32 = 110.0;
+const ROTOR_FPM: i32 = 100;
+/// A leg silent for `LOST_MS` that was descending at or below this, at most `DESCENT_KM` from
+/// the airport it was predicted to, counts as landed there. Tenerife South hears nobody below
+/// about 5,000 ft: of 36 legs towards it on 27 December 2026 the last fix was at 4,600 to
+/// 25,100 ft and 20 to 106 km out. On the archive day, 1,073 such legs were next heard at the
+/// airport their published route named and 43 at another, half of those the other airport of
+/// the same city.
+const DESCENT_MAX_FT: i32 = 25_000;
+const DESCENT_KM: f64 = 150.0;
+/// A leg that ended with no destination, last heard descending or at or below this within
+/// `DESCENT_KM` of the airport its aircraft next leaves, landed there.
+const DEPARTED_MAX_FT: i32 = 10_000;
 /// A place the aircraft was last known on the ground counts as where it took off from when
 /// the first fix in the air is this near, however long ago it was heard there.
 const NEAR_GROUND_KM: f64 = 50.0;
@@ -232,6 +265,43 @@ pub struct Score {
     pub dropped: u32,
 }
 
+/// How a landing that nobody heard was worked out. The leg is `landed` with a destination,
+/// and no fix on the ground stands behind either.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Inferred {
+    /// Last heard on an approach to the airport, then not heard. See `Flight::approach`.
+    Approach,
+    /// Last heard descending towards the airport it was predicted to, too far out or too
+    /// high for an approach, then not heard for `LOST_MS`.
+    Descent,
+    /// Its aircraft was next heard leaving the airport.
+    Departure,
+}
+
+impl Inferred {
+    pub fn name(self) -> &'static str {
+        match self {
+            Inferred::Approach => "approach",
+            Inferred::Descent => "descent",
+            Inferred::Departure => "departure",
+        }
+    }
+
+    /// The `status` of a stored row. A build from before these codes reads such a row as
+    /// one it does not know and leaves it out, so a rollback serves no inferred landing.
+    fn code(self) -> i64 {
+        match self {
+            Inferred::Approach => 3,
+            Inferred::Descent => 4,
+            Inferred::Departure => 5,
+        }
+    }
+
+    pub fn from_code(code: i64) -> Option<Inferred> {
+        [Inferred::Approach, Inferred::Descent, Inferred::Departure].into_iter().find(|i| i.code() == code)
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Status {
     Airborne,
@@ -259,8 +329,12 @@ impl Status {
         }
     }
 
-    fn from_code(code: i64) -> Option<Status> {
-        [Status::Airborne, Status::Landed, Status::Lost].into_iter().find(|s| s.code() == code)
+    /// The status and how the landing was inferred, of a stored row's `status`.
+    fn from_code(code: i64) -> Option<(Status, Option<Inferred>)> {
+        if let Some(how) = Inferred::from_code(code) {
+            return Some((Status::Landed, Some(how)));
+        }
+        [Status::Airborne, Status::Landed, Status::Lost].into_iter().find(|s| s.code() == code).map(|s| (s, None))
     }
 }
 
@@ -274,7 +348,9 @@ pub struct FlightRow {
     pub type_code: Option<String>,
     pub takeoff_ms: Option<i64>,
     pub landed_ms: Option<i64>,
-    /// 0 airborne, 1 landed, 2 lost.
+    /// 0 airborne, 1 landed, 2 lost. Then landed with the landing inferred: 3 from an
+    /// approach, 4 from a descent towards the predicted airport, 5 from where the aircraft
+    /// next left. See `Inferred`.
     pub status: i64,
     /// Airport idents, as in `airports`.
     pub origin: Option<String>,
@@ -294,6 +370,8 @@ pub struct Who<'a> {
     pub callsign: Option<&'a str>,
     pub reg: Option<&'a str>,
     pub type_code: Option<&'a str>,
+    /// The ADS-B emitter category, which tells a helicopter whose type is not known.
+    pub category: Option<&'a str>,
 }
 
 /// Where and when an aircraft was last known on the ground: its last fix there, or where
@@ -303,6 +381,9 @@ pub struct GroundRef {
     pub at_ms: i64,
     pub lat: f64,
     pub lon: f64,
+    /// A feed heard it there. False for the airport of a landing that was inferred: it
+    /// names an origin and never dates a take-off.
+    pub heard: bool,
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -323,6 +404,9 @@ pub struct Flight {
     pub status: Status,
     pub origin: Option<AirportId>,
     pub dest: Option<AirportId>,
+    /// How `dest` was worked out when nobody heard the aircraft on the ground there. `None`
+    /// for a landing that was heard, and for a leg found on the ground later.
+    pub inferred: Option<Inferred>,
     pub max_alt_ft: Option<i32>,
     /// The last fix of the leg: the landing when it was observed, or else the last fix in
     /// the air.
@@ -375,6 +459,8 @@ pub struct Flight {
     late: bool,
     /// Its landing was heard and is not scored yet: it may still be a touch-and-go.
     pending: bool,
+    /// A helicopter, by `model::is_rotorcraft`.
+    rotor: bool,
 }
 
 impl Flight {
@@ -398,7 +484,7 @@ impl Flight {
             type_code: self.type_code.as_deref().map(str::to_string),
             takeoff_ms: self.takeoff_ms,
             landed_ms: self.landed_ms,
-            status: self.status.code(),
+            status: self.inferred.filter(|_| self.status == Status::Landed).map_or(self.status.code(), Inferred::code),
             origin: ident(self.origin),
             dest: ident(self.dest),
             max_alt_ft: self.max_alt_ft.map(i64::from),
@@ -414,8 +500,9 @@ impl Flight {
     /// `None` for a row with an address or status this code does not know. An airport that
     /// is no longer in the table reads as unknown.
     pub fn from_row(r: FlightRow, now_ms: i64) -> Option<Flight> {
-        let status = Status::from_code(r.status)?;
+        let (status, inferred) = Status::from_code(r.status)?;
         let alt = |v: Option<i64>| v.and_then(|v| i32::try_from(v).ok());
+        let rotor = crate::model::is_rotorcraft(r.type_code.as_deref(), None);
         Some(Flight {
             icao: Icao(u32::try_from(r.icao).ok()?),
             started_ms: r.started_ms,
@@ -427,6 +514,7 @@ impl Flight {
             status,
             origin: r.origin.as_deref().and_then(airports::find),
             dest: r.dest.as_deref().and_then(airports::find),
+            inferred,
             max_alt_ft: alt(r.max_alt_ft),
             last_ms: r.last_ms,
             last_lat: r.last_lat,
@@ -451,6 +539,7 @@ impl Flight {
             marks: None,
             late: true,
             pending: false,
+            rotor,
         })
     }
 
@@ -721,7 +810,7 @@ impl Flight {
     fn open(who: &Who, ground: Option<GroundRef>, fix: &Fix) -> Flight {
         let near = ground
             .filter(|g| g.at_ms < fix.at_ms && distance_m(g.lat, g.lon, fix.lat, fix.lon) <= NEAR_GROUND_KM * 1000.0);
-        let seen = near.filter(|g| fix.at_ms - g.at_ms <= GAP_MS);
+        let seen = near.filter(|g| g.heard && fix.at_ms - g.at_ms <= GAP_MS);
         let rate = fix.tele.vert_rate_fpm().map(i32::from);
         let origin = match near {
             Some(g) => airports::nearest(g.lat, g.lon, GROUND_AIRPORT_KM),
@@ -740,6 +829,7 @@ impl Flight {
             status: Status::Airborne,
             origin: origin.map(|(id, _)| id),
             dest: None,
+            inferred: None,
             max_alt_ft: None,
             last_ms: at_ms,
             last_lat: lat,
@@ -764,6 +854,7 @@ impl Flight {
             marks: None,
             late: false,
             pending: false,
+            rotor: crate::model::is_rotorcraft(who.type_code, who.category),
         };
         flight.advance(fix);
         flight
@@ -838,6 +929,7 @@ impl Flight {
         if self.type_code.is_none() {
             self.type_code = who.type_code.map(Text::new);
         }
+        self.rotor = self.rotor || crate::model::is_rotorcraft(who.type_code, who.category);
         let changed = who.callsign.is_some() && who.callsign != self.callsign.as_deref();
         if changed {
             self.callsign = who.callsign.map(Text::new);
@@ -881,13 +973,79 @@ impl Flight {
         nm / (gap_ms as f64 / HOUR_MS as f64) < STOP_SPEED_SHARE * usual_kt
     }
 
-    /// The airport the leg's last fix in the air was low by while descending. Not when that
-    /// fix is only the one a restart put back.
-    fn low_destination(&self) -> Option<AirportId> {
-        if self.unheard || self.vert_fpm.is_none_or(|v| v > -LEVEL_FPM) {
+    /// The airport the leg was on an approach to at its last fix in the air. All of:
+    ///
+    /// - at or below `LOW_FT`, and descending by `LEVEL_FPM` or more, by the rate the aircraft
+    ///   reports or else by the fix before;
+    /// - the nearest airport of the table is at most `LOW_AIRPORT_KM` away;
+    /// - no faster than `APPROACH_MAX_KT`, when the fix has a speed;
+    /// - farther than `ALIGNED_BEYOND_KM` out, its track is within 90° of the way to the
+    ///   airport, when the fix has a track. The table has no runways, so the airport's
+    ///   reference point stands for them.
+    ///
+    /// A helicopter instead: within `ROTOR_AIRPORT_KM`, at most `ROTOR_MAX_KT`, descending by
+    /// `ROTOR_FPM` or more, whatever its track.
+    ///
+    /// An approach alone is not a landing: a go-around, a low pass and a touch-and-go all
+    /// look the same up to here. The silence after it decides, see `APPROACH_SILENT_MS`.
+    /// Never for a fix that is only the one a restart put back.
+    pub fn approach(&self) -> Option<AirportId> {
+        let (max_km, min_fpm, max_kt) = if self.rotor {
+            (ROTOR_AIRPORT_KM, ROTOR_FPM, ROTOR_MAX_KT)
+        } else {
+            (LOW_AIRPORT_KM, LEVEL_FPM, APPROACH_MAX_KT)
+        };
+        if self.unheard
+            || self.last_alt_ft.is_none_or(|a| a > LOW_FT)
+            || self.vert_fpm.is_none_or(|v| v > -min_fpm)
+            || self.last_gs_kt.is_some_and(|gs| gs > max_kt)
+        {
             return None;
         }
-        low_airport(self.last_lat, self.last_lon, self.last_alt_ft).map(|(id, _)| id)
+        let (id, km) = airports::nearest(self.last_lat, self.last_lon, max_km)?;
+        let to = id.get();
+        let away = |track: f32| {
+            let off = (f64::from(track) - bearing_deg(self.last_lat, self.last_lon, to.lat, to.lon)).rem_euclid(360.0);
+            (90.0..=270.0).contains(&off)
+        };
+        let leaving = !self.rotor && km > ALIGNED_BEYOND_KM && self.course.is_some_and(|(_, track)| away(track));
+        (!leaving).then_some(id)
+    }
+
+    /// The airport a leg that went silent in a descent was on its way to: the one it was
+    /// predicted to, when its last fix was at or below `DESCENT_MAX_FT`, descending by
+    /// `LEVEL_FPM` or more and at most `DESCENT_KM` from it. The prediction is by the
+    /// callsign's earlier flights or its published route, never by this leg's own track, and
+    /// one the leg flew away from is gone by now.
+    fn descent(&self) -> Option<AirportId> {
+        let p = self.predicted.filter(|_| !self.unheard)?;
+        let to = p.dest.get();
+        let low =
+            self.last_alt_ft.is_some_and(|a| a <= DESCENT_MAX_FT) && self.vert_fpm.is_some_and(|v| v <= -LEVEL_FPM);
+        (low && great_circle_m(self.last_lat, self.last_lon, to.lat, to.lon) <= DESCENT_KM * 1000.0).then_some(p.dest)
+    }
+
+    /// Where a leg that has gone silent in the air came down, and what says so.
+    fn unheard_landing(&self) -> Option<(AirportId, Inferred)> {
+        self.approach().map(|a| (a, Inferred::Approach)).or_else(|| self.descent().map(|a| (a, Inferred::Descent)))
+    }
+
+    /// True for a leg that ended with no destination and was last heard coming down
+    /// within `DESCENT_KM` of `airport`, which its aircraft is now heard to leave.
+    fn came_down_by(&self, airport: AirportId) -> bool {
+        let to = airport.get();
+        let low =
+            self.vert_fpm.is_some_and(|v| v <= -LEVEL_FPM) || self.last_alt_ft.is_some_and(|a| a <= DEPARTED_MAX_FT);
+        self.dest.is_none()
+            && !self.unheard
+            && low
+            && great_circle_m(self.last_lat, self.last_lon, to.lat, to.lon) <= DESCENT_KM * 1000.0
+    }
+
+    /// Ends the leg as landed at `airport` with nobody having heard it there.
+    fn land_unheard(&mut self, airport: AirportId, how: Inferred) {
+        (self.status, self.dest, self.inferred) = (Status::Landed, Some(airport), Some(how));
+        self.lost_to = None;
     }
 }
 
@@ -915,6 +1073,9 @@ pub struct Flights {
     scores: [Score; 2],
     /// How the predictions of the legs heard to land turned out, by day. See `score`.
     pub accuracy: Scores,
+    /// The aircraft whose leg was closed as landed unheard since `take_unheard` was last
+    /// called: each is taken to stand at its leg's destination until it is heard again.
+    unheard: Vec<Icao>,
 }
 
 impl Flights {
@@ -943,10 +1104,23 @@ impl Flights {
         self.scores[basis as usize]
     }
 
+    /// The aircraft whose legs were closed as landed with nobody hearing them on the ground,
+    /// since this was last called.
+    pub fn take_unheard(&mut self) -> Vec<Icao> {
+        std::mem::take(&mut self.unheard)
+    }
+
     /// A leg has ended with a destination: its route is learned, and its prediction scored.
+    ///
+    /// Not when the destination is the prediction itself, `Inferred::Descent`: it would
+    /// count every such prediction as right, and teach the route it was predicted from.
     fn ended(routes: &mut Routes, scores: &mut [Score; 2], f: &mut Flight, out: &mut Vec<Write>) {
         f.pending = f.landed_ms.is_some();
-        if let (Some(p), Some(dest)) = (f.predicted.take(), f.dest) {
+        let predicted = f.predicted.take();
+        if f.inferred == Some(Inferred::Descent) {
+            return;
+        }
+        if let (Some(p), Some(dest)) = (predicted, f.dest) {
             let score = &mut scores[p.basis as usize];
             if p.dest == dest { score.right += 1 } else { score.wrong += 1 }
         }
@@ -957,6 +1131,9 @@ impl Flights {
 
     /// A leg that had ended flies on: what it taught is taken back.
     fn went_on(routes: &mut Routes, f: &Flight, out: &mut Vec<Write>) {
+        if f.inferred == Some(Inferred::Descent) {
+            return;
+        }
         match f.observation().and_then(|o| routes.unlearn(&o)) {
             Some(Undone::Row(row)) => out.push(Write::UpsertRoute { row: Box::new(row) }),
             Some(Undone::Gone { callsign, origin, dest }) => out.push(Write::DeleteRoute { callsign, origin, dest }),
@@ -993,7 +1170,18 @@ impl Flights {
         }
         match f.status {
             // Heard on the ground after all: it is not flying on.
-            Status::Landed => f.resumable = false,
+            Status::Landed if f.inferred.is_none() => f.resumable = false,
+            // Its landing was inferred, and here it is on that airport's ground: the leg is
+            // one found on the ground now. Heard on another ground, or half a day later, the
+            // aircraft has moved on unheard, and the leg stays as it was worked out.
+            Status::Landed => {
+                let here = airports::nearest(fix.lat, fix.lon, GROUND_AIRPORT_KM).map(|(id, _)| id);
+                f.resumable = false;
+                if here == f.dest && fix.at_ms - f.last_ms <= RECENT_MS {
+                    f.inferred = None;
+                    out.push(f.write());
+                }
+            }
             Status::Airborne if f.takeoff_ms.is_some_and(|off| fix.at_ms - off < MIN_AIR_MS) => {}
             Status::Airborne | Status::Lost => {
                 let unheard_ms = fix.at_ms - f.known_ms(down_from_ms);
@@ -1066,7 +1254,7 @@ impl Flights {
                 let f = self.current.get_mut(&fix.icao).expect("matched");
                 Self::went_on(&mut self.routes, f, out);
                 (f.status, f.landed_ms, f.dest, f.resumable) = (Status::Airborne, None, None, false);
-                (f.lost_to, f.pending) = (None, false);
+                (f.lost_to, f.pending, f.inferred) = (None, false, None);
                 f.touch_and_goes += u16::from(touch_and_go);
                 f.advance(fix);
                 f.name(who);
@@ -1075,9 +1263,24 @@ impl Flights {
                 out.push(f.write());
             }
             Act::New if flying => {
-                // A leg still open here stopped somewhere during the silence.
+                let mut flight = Flight::open(who, ground, fix);
+                // A leg still open here stopped somewhere during the silence: where its last
+                // fix was on an approach to, or else where the aircraft now leaves from.
                 if let Some(f) = self.current.get_mut(&fix.icao).filter(|f| f.status == Status::Airborne) {
-                    (f.status, f.dest, f.resumable) = (Status::Landed, f.low_destination(), false);
+                    let left = flight.origin.filter(|o| f.came_down_by(*o)).map(|o| (o, Inferred::Departure));
+                    (f.status, f.resumable) = (Status::Landed, false);
+                    if let Some((airport, how)) = f.approach().map(|a| (a, Inferred::Approach)).or(left) {
+                        f.land_unheard(airport, how);
+                    }
+                    out.push(f.write());
+                    Self::ended(&mut self.routes, &mut self.scores, f, out);
+                }
+                // A leg that was lost, coming down by the airport this one leaves: it landed there.
+                if let Some(f) = self.current.get_mut(&fix.icao).filter(|f| f.status == Status::Lost)
+                    && let Some(airport) = flight.origin.filter(|o| f.came_down_by(*o))
+                {
+                    f.land_unheard(airport, Inferred::Departure);
+                    f.resumable = false;
                     out.push(f.write());
                     Self::ended(&mut self.routes, &mut self.scores, f, out);
                 }
@@ -1085,7 +1288,6 @@ impl Flights {
                 if let Some(f) = self.current.get_mut(&fix.icao) {
                     f.settle(&mut self.accuracy);
                 }
-                let mut flight = Flight::open(who, ground, fix);
                 let _ = flight.predict(&self.routes, fix.track_deg, fix.at_ms);
                 flight.mark();
                 out.push(flight.write());
@@ -1143,9 +1345,13 @@ impl Flights {
         let mut lost: Vec<&mut Flight> = self.current.values_mut().map(|f| &mut **f).filter(silent).collect();
         lost.sort_unstable_by_key(|f| f.icao);
         for f in lost {
-            f.dest = f.low_destination();
-            f.status = if f.dest.is_some() { Status::Landed } else { Status::Lost };
-            f.lost_to = f.predicted.filter(|_| f.status == Status::Lost).map(|p| p.dest);
+            match f.unheard_landing() {
+                Some((airport, how)) => {
+                    f.land_unheard(airport, how);
+                    self.unheard.push(f.icao);
+                }
+                None => (f.status, f.lost_to) = (Status::Lost, f.predicted.map(|p| p.dest)),
+            }
             f.resumable = true;
             out.push(f.write());
             Self::ended(&mut self.routes, &mut self.scores, f, out);
@@ -1172,7 +1378,31 @@ impl Flights {
 
     /// Takes a successful call of `source` that covered `radius_m` around `centre`, once its
     /// fixes are taken in: the legs it missed left coverage. See `Flight::missed`.
-    pub fn on_call(&mut self, source: SourceId, centre: (f64, f64), radius_m: f64, now_ms: i64) {
+    ///
+    /// A leg last heard on an approach `APPROACH_SILENT_MS` ago or longer, by this feed, whose
+    /// airport the call held well inside its circle, is closed as landed there: the feed
+    /// looked and the aircraft was gone. It goes on as the same leg if it is heard flying
+    /// again and could have flown the silence, as a leg closed for silence does.
+    pub fn on_call(&mut self, source: SourceId, centre: (f64, f64), radius_m: f64, now_ms: i64, out: &mut Vec<Write>) {
+        let gone = |f: &Flight| {
+            let silent = f.status == Status::Airborne
+                && f.last_source == Some(source)
+                && now_ms - f.last_ms >= APPROACH_SILENT_MS;
+            let held = |a: AirportId| {
+                great_circle_m(centre.0, centre.1, a.get().lat, a.get().lon) + APPROACH_MARGIN_M <= radius_m
+            };
+            silent.then(|| f.approach()).flatten().filter(|a| held(*a))
+        };
+        let mut landed: Vec<(&mut Flight, AirportId)> =
+            self.current.values_mut().filter_map(|f| gone(f).map(|a| (&mut **f, a))).collect();
+        landed.sort_unstable_by_key(|(f, _)| f.icao);
+        for (f, airport) in landed {
+            f.land_unheard(airport, Inferred::Approach);
+            f.resumable = true;
+            self.unheard.push(f.icao);
+            out.push(f.write());
+            Self::ended(&mut self.routes, &mut self.scores, f, out);
+        }
         self.current.values_mut().for_each(|f| f.missed(source, centre, radius_m, now_ms));
     }
 
@@ -1786,11 +2016,18 @@ pub(crate) mod tests {
         let mut sim = Sim::new();
         sim.taxi(HEATHROW, T0);
         sim.fly(HEATHROW, BARCELONA, T0, TRIP_MIN, 1..TRIP_MIN - 1);
-        // Barcelona is not heard below 4,000 ft here: the last fix is 2 minutes from touchdown.
+        // Barcelona is not heard below 4,000 ft here: the last fix is 2 minutes from touchdown,
+        // slowed to an approach.
+        let f = sim.latest().clone();
+        let at = (f.last_lat + 0.1 * (BARCELONA.0 - f.last_lat), f.last_lon + 0.1 * (BARCELONA.1 - f.last_lon));
+        sim.feed(fix(f.last_ms + 10_000, at, f.last_alt_ft.map(|a| a - 300), 150.0));
         let last = sim.latest().clone();
         assert!(last.last_alt_ft.unwrap() <= 4_000 && last.vert_fpm.unwrap() < -1_000, "{last:?}");
+        assert_eq!(last.approach(), airports::find("LEBL"));
         sim.silence(last.last_ms, last.last_ms + 31 * MIN);
-        assert_eq!(sim.rows()[1..], [(0, 1, Some(60), None, name("EGLL"), name("LEBL"))]);
+        // Landed, inferred from the approach: status 3.
+        assert_eq!(sim.rows()[1..], [(0, 3, Some(60), None, name("EGLL"), name("LEBL"))]);
+        assert_eq!(sim.latest().inferred, Some(Inferred::Approach));
         // Heard flying on 40 minutes later and 400 km away, it had not landed.
         let on = last.last_ms + 40 * MIN;
         sim.feed(fix(on, (last.last_lat - 3.6, last.last_lon), Some(9_000), 330.0));
@@ -2636,5 +2873,329 @@ pub(crate) mod tests {
         assert!(sim.t.flights.latest(ICAO).is_some());
         sim.t.sweep(down + RECENT_MS + 1);
         assert_eq!(sim.t.flights.all().count(), 0);
+    }
+
+    /// One recorded sequence of `tests/fixtures/inferred`.
+    #[derive(serde::Deserialize)]
+    struct Case {
+        #[serde(default)]
+        kind: String,
+        callsign: Option<String>,
+        next_callsign: Option<String>,
+        reg: Option<String>,
+        #[serde(rename = "type")]
+        type_code: Option<String>,
+        category: Option<String>,
+        airport: Option<String>,
+        #[serde(default)]
+        silent_s: i64,
+        #[serde(default)]
+        before: Vec<Pt>,
+        after: Vec<Pt>,
+        expect: Expect,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct Expect {
+        landed_at: Option<String>,
+        how: Option<String>,
+        then: Option<String>,
+        origin: Option<String>,
+    }
+
+    /// `[at_ms, lat, lon, alt_ft or null on the ground, gs_kt, track_deg, baro_rate_fpm]`.
+    type Pt = (i64, f64, f64, Option<i32>, Option<f32>, Option<f32>, Option<i16>);
+
+    fn cases(file: &str) -> Vec<Case> {
+        #[derive(serde::Deserialize)]
+        struct File {
+            cases: Vec<Case>,
+        }
+        let path = format!("{}/tests/fixtures/inferred/{file}", env!("CARGO_MANIFEST_DIR"));
+        serde_json::from_str::<File>(&std::fs::read_to_string(path).unwrap()).unwrap().cases
+    }
+
+    fn recorded(case: &Case, callsign: Option<&String>, p: &Pt) -> Report {
+        let mut r = fix(p.0, (p.1, p.2), p.3, p.4.unwrap_or(0.0));
+        (r.fix.gs_kt, r.fix.track_deg, r.fix.tele.baro_rate_fpm) = (p.4, p.5, p.6);
+        r.callsign = callsign.map(|c| Text::new(c));
+        r.reg = case.reg.as_deref().map(Text::new);
+        r.type_code = case.type_code.as_deref().map(Text::new);
+        r.category = case.category.as_deref().map(Text::new);
+        r
+    }
+
+    /// The ticks of a silence of `case.silent_s`, 45 minutes at most: a sweep a minute, and
+    /// with `called` a call of the feed around the aircraft's last place that returns nothing.
+    fn unheard(sim: &mut Sim, case: &Case, called: bool) {
+        let last = sim.latest().clone();
+        let until = last.last_ms + (case.silent_s * 1000).min(45 * MIN);
+        let mut now = last.last_ms + MIN;
+        while now < until {
+            if called {
+                sim.call(SourceId::AdsbFi, (last.last_lat, last.last_lon), now);
+            }
+            sim.writes.extend(sim.t.sweep(now));
+            now += MIN;
+        }
+    }
+
+    /// The first helicopter of the archive's sequences, last heard on its approach and then
+    /// silent for 45 minutes: the tracker, the airport it is taken to stand at, and the time.
+    pub(crate) fn helicopter_unheard() -> (Sim, AirportId, i64) {
+        let all = cases("archive-2026-12-26.json");
+        let case = all.iter().find(|c| c.kind.starts_with("helicopter")).unwrap();
+        let mut sim = Sim::new();
+        case.before.iter().for_each(|p| sim.feed(recorded(case, None, p)));
+        unheard(&mut sim, case, true);
+        let f = sim.latest().clone();
+        (sim, f.dest.expect("landed"), f.last_ms + 45 * MIN)
+    }
+
+    fn inferred_rows(sim: &Sim) -> usize {
+        sim.flight_rows().filter(|r| r.status >= 3).count()
+    }
+
+    #[test]
+    fn real_approaches_that_went_silent_land_and_go_arounds_and_low_losses_do_not() {
+        let all = cases("archive-2026-12-26.json");
+        assert!(all.len() >= 17, "{}", all.len());
+        for case in &all {
+            let what = format!("{} {:?} {:?}", case.kind, case.type_code, case.airport);
+            let mut sim = Sim::new();
+            case.before.iter().for_each(|p| sim.feed(recorded(case, None, p)));
+            unheard(&mut sim, case, true);
+            let airport = case.expect.landed_at.as_deref().and_then(airports::find);
+            let Some(airport) = airport else {
+                // A go-around, a circuit, a low pass, or a loss far from any airport.
+                assert_eq!(inferred_rows(&sim), 0, "{what}");
+                assert!(sim.t.inferred_one(ICAO, i64::MAX / 2).is_none(), "{what}");
+                assert!(sim.latest().dest.is_none(), "{what}");
+                case.after.iter().for_each(|p| sim.feed(recorded(case, None, p)));
+                assert!(sim.flight_rows().all(|r| r.status != 3 && r.status != 4), "{what}");
+                continue;
+            };
+            let f = sim.latest().clone();
+            assert_eq!(
+                (f.status, f.dest, f.inferred),
+                (Status::Landed, Some(airport), Some(Inferred::Approach)),
+                "{what}"
+            );
+            assert_eq!((f.landed_ms, case.expect.how.as_deref()), (None, Some("approach")), "{what}");
+            let stand = sim.t.inferred_one(ICAO, f.last_ms + 20 * MIN).expect(&what).clone();
+            assert_eq!((stand.airport, stand.since_ms, stand.how), (airport, f.last_ms, Inferred::Approach), "{what}");
+            assert_eq!(stand.category.as_deref(), case.category.as_deref(), "{what}");
+            case.after.iter().for_each(|p| sim.feed(recorded(case, None, p)));
+            // Heard again: it stands there no longer, whatever it does next.
+            assert!(sim.t.inferred_one(ICAO, i64::MAX / 2).is_none(), "{what}");
+            assert!(matches!(sim.writes.last(), Some(w) if !matches!(w, Write::UpsertInferred { .. })), "{what}");
+            let first = sim.flight_rows().filter(|r| r.started_ms == f.started_ms).last().unwrap();
+            match case.expect.then.as_deref() {
+                // On that airport's ground: the leg is one found on the ground, as before.
+                Some("found on the ground") => {
+                    assert_eq!((first.status, first.dest.as_deref()), (1, Some(airport.get().ident)), "{what}")
+                }
+                Some("next leg leaves from there") => {
+                    assert_eq!((first.status, first.dest.as_deref()), (3, Some(airport.get().ident)), "{what}");
+                    let next = sim.latest();
+                    assert_eq!((next.origin, next.takeoff_ms), (Some(airport), None), "{what}");
+                    assert!(next.started_ms > f.last_ms, "{what}");
+                }
+                other => panic!("{what}: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn legs_lost_on_the_way_down_to_tenerife_south_land_there_once_the_aircraft_leaves_it() {
+        let tfs = airports::find("GCTS").unwrap();
+        let all = cases("gcts-lost-inbound.json");
+        assert!(all.len() >= 12, "{}", all.len());
+        let mut descents = 0;
+        for case in &all {
+            let what = format!("{:?}", case.callsign);
+            let mut sim = Sim::new();
+            case.before.iter().for_each(|p| sim.feed(recorded(case, case.callsign.as_ref(), p)));
+            let last = sim.latest().clone();
+            // None is an approach: 4,600 to 24,075 ft, 20 to 106 km out, some flying past.
+            assert_eq!(last.approach(), None, "{what}");
+            sim.silence(last.last_ms + MIN, last.last_ms + 31 * MIN);
+            let f = sim.latest().clone();
+            // A callsign with a published route to Tenerife South lands there by its descent,
+            // half an hour after its last fix, and stands there. The others are lost.
+            let by_descent = f.inferred == Some(Inferred::Descent);
+            descents += usize::from(by_descent);
+            if by_descent {
+                assert_eq!((f.status, f.dest), (Status::Landed, Some(tfs)), "{what}");
+                assert_eq!(sim.t.inferred_one(ICAO, last.last_ms + 32 * MIN).map(|s| s.airport), Some(tfs), "{what}");
+            } else {
+                assert_eq!((f.status, f.dest, f.inferred), (Status::Lost, None, None), "{what}");
+                assert!(sim.t.inferred_one(ICAO, last.last_ms + 32 * MIN).is_none(), "{what}");
+            }
+            // An hour or more on it climbs out of Tenerife South under its next callsign.
+            case.after.iter().for_each(|p| sim.feed(recorded(case, case.next_callsign.as_ref(), p)));
+            let row = sim.flight_rows().filter(|r| r.started_ms == f.started_ms).last().unwrap();
+            let status = if by_descent { 4 } else { 5 };
+            assert_eq!((row.status, row.dest.as_deref(), row.landed_ms), (status, Some("GCTS"), None), "{what}");
+            assert_eq!(row.last_ms, f.last_ms, "{what}");
+            assert_eq!(case.expect.landed_at.as_deref(), Some("GCTS"));
+            let next = sim.latest();
+            assert_eq!((next.origin, next.status, next.inferred), (Some(tfs), Status::Airborne, None), "{what}");
+            // It left: nothing stands there.
+            assert!(sim.t.inferred_one(ICAO, next.last_ms).is_none(), "{what}");
+        }
+        assert_eq!((descents, all.len()), (6, 14));
+    }
+
+    #[test]
+    fn a_leg_first_heard_after_leaving_gran_canaria_starts_there_when_its_aircraft_was_taken_to_stand_there() {
+        let lpa = airports::find("GCLP").unwrap();
+        let (at, all) = (lpa.get(), cases("gclp-unseen-departures.json"));
+        assert!(all.len() >= 12, "{}", all.len());
+        let mut named = 0;
+        for case in &all {
+            let what = format!("{:?}", case.callsign);
+            // It came up the approach to runway 03 two hours before, as 57 arrivals of that day
+            // did: last heard at 900 ft, 7 km out.
+            let t0 = case.after[0].0 - 120 * MIN;
+            let mut sim = Sim::new();
+            sim.track = Some(21.0);
+            for i in 0..6_i64 {
+                let k = (11 - i) as f64 * 0.012;
+                let alt = 2_400 - 300 * i as i32;
+                sim.feed(fix(t0 + i * 20_000, (at.lat - k, at.lon - k * 0.4), Some(alt), 130.0));
+            }
+            assert_eq!(sim.latest().approach(), Some(lpa), "{what}");
+            let last = sim.latest().last_ms;
+            sim.silence(last + MIN, last + 31 * MIN);
+            sim.track = None;
+            assert!(sim.t.inferred_one(ICAO, last + 60 * MIN).is_some(), "{what}");
+            case.after.iter().for_each(|p| sim.feed(recorded(case, case.callsign.as_ref(), p)));
+            let next = sim.latest();
+            assert!(next.started_ms >= case.after[0].0, "{what}");
+            match case.expect.origin.as_deref() {
+                // First heard within 50 km: it left from where it stood, the take-off unheard.
+                Some("GCLP") => {
+                    named += 1;
+                    assert_eq!((next.origin, next.takeoff_ms), (Some(lpa), None), "{what}");
+                }
+                _ => assert_ne!(next.origin, Some(lpa), "{what}"),
+            }
+        }
+        assert_eq!(named, 5);
+    }
+
+    #[test]
+    fn an_approach_is_a_landing_only_after_ten_silent_minutes_and_a_call_that_missed_it() {
+        let lebl = airports::find("LEBL").unwrap();
+        let approach = |sim: &mut Sim| {
+            sim.taxi(HEATHROW, T0);
+            sim.fly(HEATHROW, BARCELONA, T0, TRIP_MIN, 1..TRIP_MIN - 1);
+            let f = sim.latest().clone();
+            let at = (f.last_lat + 0.1 * (BARCELONA.0 - f.last_lat), f.last_lon + 0.1 * (BARCELONA.1 - f.last_lon));
+            sim.feed(fix(f.last_ms + 10_000, at, f.last_alt_ft.map(|a| a - 300), 150.0));
+            sim.latest().clone()
+        };
+        let mut sim = Sim::new();
+        let last = approach(&mut sim);
+        // Nine minutes, with the feed calling over the airport each minute: still flying.
+        for m in 1..10 {
+            sim.call(SourceId::AdsbFi, BARCELONA, last.last_ms + m * MIN);
+        }
+        assert_eq!(sim.latest().status, Status::Airborne);
+        // Another feed's call says nothing of what this one hears, and a call whose circle
+        // ends short of the airport's surroundings neither.
+        sim.call(SourceId::AdsbLol, BARCELONA, last.last_ms + 11 * MIN);
+        sim.call(SourceId::AdsbFi, (BARCELONA.0 + 4.05, BARCELONA.1), last.last_ms + 11 * MIN);
+        assert_eq!(sim.latest().status, Status::Airborne);
+        sim.call(SourceId::AdsbFi, BARCELONA, last.last_ms + 11 * MIN);
+        let f = sim.latest().clone();
+        assert_eq!(
+            (f.status, f.dest, f.inferred, f.landed_ms),
+            (Status::Landed, Some(lebl), Some(Inferred::Approach), None)
+        );
+        assert_eq!(sim.rows()[1..], [(0, 3, Some(60), None, name("EGLL"), name("LEBL"))]);
+        let stand = sim.t.inferred_one(ICAO, last.last_ms + 12 * MIN).unwrap().clone();
+        assert_eq!((stand.airport, stand.since_ms, stand.last_alt_ft), (lebl, last.last_ms, last.last_alt_ft));
+        // Never scored: nobody heard the landing.
+        sim.silence(last.last_ms + 12 * MIN, last.last_ms + 60 * MIN);
+        assert!(!sim.writes.iter().any(|w| matches!(w, Write::UpsertScore { .. } | Write::InsertMiss { .. })));
+        // What one aircraft standing there costs in memory, its place in the table apart.
+        assert_eq!(std::mem::size_of::<crate::tracker::InferredStand>(), 144);
+        // The stand is stored, and a restart puts it back.
+        let db = testing::open();
+        testing::apply(&db, &sim.writes);
+        let rows = testing::inferred(&db);
+        assert_eq!(rows.len(), 1);
+        let mut again = Tracker::new();
+        again.restore_inferred(rows);
+        assert_eq!(again.inferred_one(ICAO, last.last_ms + 12 * MIN), Some(&stand));
+        // 30 days of silence, and it is gone, from memory and from the table.
+        let late = last.last_ms + crate::tracker::PARKED_EXPIRE_MS;
+        assert!(sim.t.inferred_one(ICAO, late).is_none());
+        let swept = sim.t.sweep(late);
+        assert!(swept.contains(&Write::DeleteInferred { icao: ICAO }), "{swept:?}");
+        testing::apply(&db, &swept);
+        assert_eq!(testing::inferred(&db), []);
+
+        // A go-around: 11 minutes on it is heard climbing out 30 km away. The leg goes on.
+        let mut sim = Sim::new();
+        let last = approach(&mut sim);
+        sim.call(SourceId::AdsbFi, BARCELONA, last.last_ms + 10 * MIN + 1_000);
+        assert_eq!(sim.latest().inferred, Some(Inferred::Approach));
+        let on = last.last_ms + 11 * MIN;
+        sim.feed(fix(on, (last.last_lat - 1.2, last.last_lon), Some(9_000), 330.0));
+        let f = sim.latest().clone();
+        assert_eq!((f.status, f.dest, f.inferred, f.started_ms), (Status::Airborne, None, None, last.started_ms));
+        assert_eq!(sim.rows().last(), Some(&(0, 0, Some(60), None, name("EGLL"), None)));
+        assert!(sim.t.inferred_one(ICAO, on + MIN).is_none());
+        assert_eq!(sim.writes.iter().filter(|w| matches!(w, Write::DeleteInferred { .. })).count(), 1);
+
+        // Flying level past the airport, climbing away from it, or fast and low over it: no approach.
+        for (alt_step, gs, track) in
+            [(0, 150.0, 160.0), (300, 150.0, 160.0), (-300, 320.0, 160.0), (-300, 150.0, 340.0)]
+        {
+            let mut sim = Sim::new();
+            sim.track = Some(track);
+            sim.fly(HEATHROW, BARCELONA, T0, TRIP_MIN, 1..TRIP_MIN - 1);
+            let f = sim.latest().clone();
+            sim.feed(fix(f.last_ms + 10_000, (f.last_lat, f.last_lon + 1e-4), f.last_alt_ft.map(|a| a + alt_step), gs));
+            assert_eq!(sim.latest().approach(), None, "{alt_step} {gs} {track}");
+        }
+    }
+
+    #[test]
+    fn a_leg_lost_descending_towards_its_predicted_airport_lands_there_and_teaches_nothing() {
+        let lebl = airports::find("LEBL").unwrap();
+        // The callsign has flown Heathrow to Barcelona twice, heard to land.
+        let mut sim = Sim::named("RYR922");
+        for day in 0..2 {
+            let t0 = T0 + day * 86_400_000;
+            sim.taxi(HEATHROW, t0);
+            sim.fly(HEATHROW, BARCELONA, t0, TRIP_MIN, 1..TRIP_MIN);
+            sim.taxi(BARCELONA, t0 + (TRIP_MIN + 2) * MIN);
+        }
+        let t0 = T0 + 2 * 86_400_000;
+        sim.taxi(HEATHROW, t0);
+        // Lost 15 minutes before touchdown, descending through 30,000 ft: too high.
+        // Lost 9 minutes before, at 18,000 ft and 130 km out: on its way down to Barcelona.
+        sim.fly(HEATHROW, BARCELONA, t0, TRIP_MIN, 1..TRIP_MIN - 9);
+        let last = sim.latest().clone();
+        assert!(last.predicted.is_some_and(|p| p.dest == lebl), "{:?}", last.predicted);
+        assert_eq!((last.approach(), last.last_alt_ft), (None, Some(18_000 + 2_000 / 6)));
+        let routes = sim.t.flights.routes.len();
+        let learned = sim.writes.iter().filter(|w| matches!(w, Write::UpsertRoute { .. })).count();
+        sim.silence(last.last_ms + MIN, last.last_ms + 31 * MIN);
+        let f = sim.latest().clone();
+        assert_eq!(
+            (f.status, f.dest, f.inferred, f.landed_ms),
+            (Status::Landed, Some(lebl), Some(Inferred::Descent), None)
+        );
+        assert_eq!(sim.flight_rows().last().map(|r| r.status), Some(4));
+        assert_eq!(sim.t.inferred_one(ICAO, last.last_ms + 40 * MIN).map(|s| s.how), Some(Inferred::Descent));
+        // Its destination is the prediction: it is not counted as right, and not learned again.
+        assert_eq!(sim.t.flights.routes.len(), routes);
+        assert_eq!(sim.writes.iter().filter(|w| matches!(w, Write::UpsertRoute { .. })).count(), learned);
+        assert!(!sim.writes.iter().any(|w| matches!(w, Write::InsertMiss { .. })));
     }
 }

@@ -524,6 +524,21 @@ impl Telemetry {
     }
 }
 
+/// ICAO type designators of helicopters, by their first letters: the list the apps draw a
+/// helicopter for (`src/kinds.ts`), and the other common ones of adsb.lol's archive.
+const ROTORCRAFT: &[&str] = &[
+    "R22", "R44", "R66", "B06", "B47", "EC20", "EC30", "H269", "A139", "A169", "A189", "A109", "A119", "EC35", "EC45",
+    "EC55", "EC75", "EC25", "H60", "S76", "S92", "S61", "S70", "B412", "B429", "B407", "B505", "B212", "B214", "B222",
+    "B230", "B430", "AS50", "AS55", "AS65", "AS32", "AS3B", "AS35", "UH1", "H47", "H53", "H64", "CH47", "MI8", "MI24",
+    "MI26", "MI17", "EH10", "NH90", "H225", "H160", "BK17", "B105", "MD52", "MD60", "H500", "EN28", "EN48", "G2CA",
+    "EXPL", "LYNX", "PUMA", "GAZL", "ALO2", "ALO3", "LAMA",
+];
+
+/// True for a helicopter: by its type code, or by ADS-B emitter category `A7`, rotorcraft.
+pub fn is_rotorcraft(type_code: Option<&str>, category: Option<&str>) -> bool {
+    category == Some("A7") || type_code.is_some_and(|t| ROTORCRAFT.iter().any(|prefix| t.trim().starts_with(prefix)))
+}
+
 /// What kind of thing sends under an address. Feeds list airport vehicles and fixed
 /// transmitters next to aircraft.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

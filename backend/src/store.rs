@@ -14,7 +14,7 @@ pub const FLIGHT_RETAIN_MS: i64 = SEGMENT_RETAIN_MS;
 
 /// Creates the tables of a new database. An existing table keeps the columns it was made
 /// with, and `migrations` adds the rest.
-pub const SCHEMA: [&str; 9] = [
+pub const SCHEMA: [&str; 10] = [
     "CREATE TABLE IF NOT EXISTS stays (
         icao INTEGER NOT NULL, started_ms INTEGER NOT NULL, lat REAL NOT NULL, lon REAL NOT NULL,
         ground INTEGER NOT NULL, last_seen_ms INTEGER NOT NULL, ended_ms INTEGER, callsign TEXT,
@@ -68,6 +68,12 @@ pub const SCHEMA: [&str; 9] = [
         callsign TEXT, origin TEXT, predicted TEXT NOT NULL, actual TEXT, source TEXT NOT NULL,
         bucket INTEGER NOT NULL, at_ms INTEGER NOT NULL, eta_error_s INTEGER,
         PRIMARY KEY (landed_ms, icao, checkpoint)) WITHOUT ROWID",
+    // The aircraft taken to stand where their landing was inferred, one row each. See
+    // `tracker::InferredStand`. A build from before this table never reads it.
+    "CREATE TABLE IF NOT EXISTS inferred_stands (
+        icao INTEGER PRIMARY KEY, since_ms INTEGER NOT NULL, started_ms INTEGER NOT NULL, airport TEXT NOT NULL,
+        how INTEGER NOT NULL, last_lat REAL NOT NULL, last_lon REAL NOT NULL, last_alt_ft INTEGER,
+        callsign TEXT, reg TEXT, type_code TEXT, category TEXT) WITHOUT ROWID",
 ];
 
 /// The tables of adsb.lol's archive, apart from what this backend heard itself: the licence of
@@ -403,6 +409,21 @@ pub const INSERT_MISS: &str = "INSERT INTO prediction_misses \
 pub const RESTORE_MISSES: &str = "SELECT landed_ms, icao, checkpoint, started_ms, callsign, origin, predicted, actual, \
     source, bucket, at_ms, eta_error_s FROM prediction_misses ORDER BY landed_ms DESC, icao DESC LIMIT ?";
 
+/// Binds the columns of `inferred_stands` in order. An aircraft has one stand at most.
+pub const UPSERT_INFERRED: &str = "INSERT INTO inferred_stands \
+    (icao, since_ms, started_ms, airport, how, last_lat, last_lon, last_alt_ft, callsign, reg, type_code, category) \
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (icao) DO UPDATE SET since_ms = excluded.since_ms, \
+    started_ms = excluded.started_ms, airport = excluded.airport, how = excluded.how, last_lat = excluded.last_lat, \
+    last_lon = excluded.last_lon, last_alt_ft = excluded.last_alt_ft, callsign = excluded.callsign, \
+    reg = excluded.reg, type_code = excluded.type_code, category = excluded.category";
+
+/// Binds the address.
+pub const DELETE_INFERRED: &str = "DELETE FROM inferred_stands WHERE icao = ?";
+
+/// Every inferred stand, as a start reads them.
+pub const RESTORE_INFERRED: &str = "SELECT icao, since_ms, started_ms, airport, how, last_lat, last_lon, last_alt_ft, \
+    callsign, reg, type_code, category FROM inferred_stands";
+
 /// Binds the landing before which a miss is no longer among those kept.
 pub const PURGE_MISSES: &str = "DELETE FROM prediction_misses WHERE landed_ms < ?";
 
@@ -425,7 +446,29 @@ pub mod testing {
     use crate::model::SourceId;
     use crate::routes::RouteRow;
     use crate::score::{MissRow, ScoreRow};
-    use crate::tracker::{FeedLastRow, FeedMark, SourceHourRow, StandRow, Write};
+    use crate::tracker::{FeedLastRow, FeedMark, InferredRow, SourceHourRow, StandRow, Write};
+
+    /// The inferred stands, as a start reads them.
+    pub fn inferred(db: &Connection) -> Vec<InferredRow> {
+        let mut q = db.prepare(RESTORE_INFERRED).unwrap();
+        let row = |r: &Row| {
+            Ok(InferredRow {
+                icao: r.get("icao")?,
+                since_ms: r.get("since_ms")?,
+                started_ms: r.get("started_ms")?,
+                airport: r.get("airport")?,
+                how: r.get("how")?,
+                last_lat: r.get("last_lat")?,
+                last_lon: r.get("last_lon")?,
+                last_alt_ft: r.get("last_alt_ft")?,
+                callsign: r.get("callsign")?,
+                reg: r.get("reg")?,
+                type_code: r.get("type_code")?,
+                category: r.get("category")?,
+            })
+        };
+        q.query_map([], row).unwrap().map(Result::unwrap).collect()
+    }
 
     pub fn open() -> Connection {
         let db = Connection::open_in_memory().unwrap();
@@ -616,6 +659,29 @@ pub mod testing {
                         ],
                     )
                     .unwrap();
+                }
+                Write::UpsertInferred { row: r } => {
+                    db.execute(
+                        UPSERT_INFERRED,
+                        params![
+                            r.icao,
+                            r.since_ms,
+                            r.started_ms,
+                            r.airport,
+                            r.how,
+                            r.last_lat,
+                            r.last_lon,
+                            r.last_alt_ft,
+                            r.callsign,
+                            r.reg,
+                            r.type_code,
+                            r.category
+                        ],
+                    )
+                    .unwrap();
+                }
+                Write::DeleteInferred { icao } => {
+                    db.execute(DELETE_INFERRED, params![i64::from(icao.0)]).unwrap();
                 }
                 Write::InsertMiss { row: r } => {
                     db.execute(

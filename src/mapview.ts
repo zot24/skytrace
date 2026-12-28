@@ -46,10 +46,10 @@ type Points = { type: 'FeatureCollection'; features: unknown[] };
 const NO_POINTS: Points = { type: 'FeatureCollection', features: [] };
 
 /** `ground` holds the airports the backend counted somebody on the ground at: see ground.ts. Empty against an older backend. */
-export type Sources = { trail: Lines; tail: Lines; labels: Points; airports: Points; ground: Points; probe: Points; routes: RouteMap['lines']; routeEnds: RouteMap['ends'] };
+export type Sources = { trail: Lines; tail: Lines; labels: Points; airports: Points; ground: Points; inferred: Points; probe: Points; routes: RouteMap['lines']; routeEnds: RouteMap['ends'] };
 
 export function emptySources(): Sources {
-  return { trail: NO_LINES, tail: NO_LINES, labels: NO_POINTS, airports: NO_POINTS, ground: NO_POINTS, probe: NO_POINTS, routes: NO_ROUTES.lines, routeEnds: NO_ROUTES.ends };
+  return { trail: NO_LINES, tail: NO_LINES, labels: NO_POINTS, airports: NO_POINTS, ground: NO_POINTS, inferred: NO_POINTS, probe: NO_POINTS, routes: NO_ROUTES.lines, routeEnds: NO_ROUTES.ends };
 }
 
 export function airportPoints(airports: Airport[]): Points {
@@ -65,7 +65,9 @@ export function airportPoints(airports: Airport[]): Points {
 
 export const GROUND_LAYER = 'airport-ground';
 /** The layers a click on an airport can land on: its dot, and the count beside it. Each feature carries `icao`. */
-export const AIRPORT_LAYERS = ['airports-large', 'airports-medium', GROUND_LAYER];
+/** The hollow ring and its count at an airport where aircraft are taken to stand unheard: see ground.ts. */
+export const INFERRED_LAYER = 'airport-inferred';
+export const AIRPORT_LAYERS = ['airports-large', 'airports-medium', GROUND_LAYER, INFERRED_LAYER, `${INFERRED_LAYER}-count`];
 
 /** Adds Skytrace's own sources and layers to whatever basemap just loaded. Runs again after each style switch. */
 export function installLayers(map: MlMap, layer: PlaneLayer, id: StyleId, data: Sources) {
@@ -162,6 +164,38 @@ export function installLayers(map: MlMap, layer: PlaneLayer, id: StyleId, data: 
       'text-size': 10,
       'text-offset': [0.75, -0.75],
       'text-anchor': 'bottom-left',
+      'symbol-sort-key': ['-', 0, ['get', 'n']],
+      'text-padding': 1,
+    },
+    paint: { 'text-color': light ? '#4a5868' : '#b4ccbe', 'text-halo-color': halo, 'text-halo-width': 1.6 },
+  });
+  // Aircraft last seen landing at an airport and not heard on its ground: a hollow ring
+  // around the airport's dot and "+n" below the measured count. Hollow because nothing measured them,
+  // and one ring per airport because none of them has a position of its own.
+  map.addLayer({
+    id: INFERRED_LAYER,
+    type: 'circle',
+    source: 'inferred',
+    minzoom: 4,
+    paint: {
+      'circle-radius': ['interpolate', ['linear'], ['zoom'], 4, 6, 8, 10, 12, 13],
+      'circle-color': 'rgba(0,0,0,0)',
+      'circle-stroke-width': 1.4,
+      'circle-stroke-color': light ? '#4a5868' : '#b4ccbe',
+      'circle-stroke-opacity': 0.85,
+    },
+  });
+  map.addLayer({
+    id: `${INFERRED_LAYER}-count`,
+    type: 'symbol',
+    source: 'inferred',
+    minzoom: 4,
+    layout: {
+      'text-field': ['concat', '+', ['to-string', ['get', 'n']], '?'],
+      'text-font': ['Noto Sans Regular'],
+      'text-size': 10,
+      'text-offset': [0.75, 0.75],
+      'text-anchor': 'top-left',
       'symbol-sort-key': ['-', 0, ['get', 'n']],
       'text-padding': 1,
     },

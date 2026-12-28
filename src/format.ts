@@ -16,6 +16,15 @@ export function rateText(fpm: number): string {
   return `${fpm > 0 ? '↑' : '↓'} ${int(Math.abs(fpm))} ft/min`;
 }
 
+/**
+ * "not heard for 12 days", for an aircraft the backend still lists though it has been silent a day
+ * or longer: a parked one is kept for 30 days of silence. Empty under a day.
+ */
+export function silentFor(ms: number): string {
+  const days = Math.floor(ms / 86_400_000);
+  return days < 1 ? '' : `not heard for ${days} ${days === 1 ? 'day' : 'days'}`;
+}
+
 export function ageText(ms: number): string {
   const s = Math.max(0, Math.round(ms / 1000));
   if (s < 90) return `${s} s ago`;

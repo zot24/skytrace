@@ -230,6 +230,7 @@ fun SkyMap(
                 val routeJson = StringBuilder(4 * 1024)
                 val gapJson = StringBuilder(1024)
                 val parkedJson = StringBuilder(1024)
+                val inferredJson = StringBuilder(256)
                 val labelMetrics = LabelMetrics.forDensity(mapView.resources.displayMetrics.density)
                 holder.onStyleReady = {
                     if (holder.loadedStyle == MapStyle.SATELLITE) SatellitePrefetch.maybePrefetch(mapView.context, map)
@@ -290,7 +291,8 @@ fun SkyMap(
                                 pins.hashCode() +
                                 vm.typeChips.value.hashCode() +
                                 (vm.typeFocusLabel?.hashCode() ?: 0) +
-                                picture.parked.hashCode() * 13
+                                picture.parked.hashCode() * 13 +
+                                picture.inferred.hashCode() * 7
                             projectPlanes(map, picture.planes, holder)
                             val labels = if (zoom >= LABEL_ZOOM && vm.labelsOn.value) {
                                 placeLabels(labelSpots(picture.planes, holder.sx, holder.sy, selected, pins), labelMetrics)
@@ -325,7 +327,13 @@ fun SkyMap(
                                             appendParkedJson(parkedJson, picture.parked)
                                             parkedJson.toString()
                                         }
-                                        FrameJson(planeBody, trailJson.toString(), routeJson.toString(), gapJson.toString(), parkedBody)
+                                        val inferredBody = if (picture.inferred == holder.inferredSent) {
+                                            null
+                                        } else {
+                                            appendInferredJson(inferredJson, picture.inferred)
+                                            inferredJson.toString()
+                                        }
+                                        FrameJson(planeBody, trailJson.toString(), routeJson.toString(), gapJson.toString(), parkedBody, inferredBody)
                                     } catch (error: Exception) {
                                         Log.e("skytrace-geo", "plane frame failed", error)
                                         null
@@ -338,6 +346,10 @@ fun SkyMap(
                                                 if (built.parked != null) {
                                                     holder.parkedSource?.setGeoJson(built.parked)
                                                     holder.parkedSent = picture.parked
+                                                }
+                                                if (built.inferred != null) {
+                                                    holder.inferredSource?.setGeoJson(built.inferred)
+                                                    holder.inferredSent = picture.inferred
                                                 }
                                                 if (picture.trails.isNotEmpty() || !holder.trailClear) {
                                                     holder.trailSource?.setGeoJson(built.trail)
@@ -429,6 +441,13 @@ fun SkyMap(
                         val shift = if ((feature.getNumberProperty("n")?.toInt() ?: 1) > 1) badge else 0f
                         marks.add(TapMark(screen.x + shift, screen.y - shift, feature.getStringProperty("icao").orEmpty(), at.latitude(), at.longitude(), airport = false))
                     }
+                    // The hollow marker of the aircraft taken to stand at an airport opens that airport, where they are listed.
+                    for (feature in map.queryRenderedFeatures(box, INFERRED_LAYER_ID)) {
+                        val icao = feature.getStringProperty("icao")?.takeIf { it.isNotEmpty() } ?: continue
+                        val at = feature.geometry() as? Point ?: continue
+                        val screen = map.projection.toScreenLocation(LatLng(at.latitude(), at.longitude()))
+                        marks.add(TapMark(screen.x - badge, screen.y - badge, icao, at.latitude(), at.longitude(), airport = true))
+                    }
                     when (val pick = pickTap(tapX, tapY, hits, marks)) {
                         is TapPick.Aircraft -> vm.onPlaneHit(pick.hexes, System.currentTimeMillis())
                         is TapPick.Mark -> {
@@ -470,7 +489,7 @@ private fun fitPlaneAndTrail(map: MapLibreMap, vm: SkyViewModel, hex: String, ma
 }
 
 /** GeoJSON bodies built on skytrace-geo for one frame. */
-private class FrameJson(val planes: String, val trail: String, val route: String, val gaps: String, val parked: String?)
+private class FrameJson(val planes: String, val trail: String, val route: String, val gaps: String, val parked: String?, val inferred: String?)
 
 private class MapHolder {
     var map: MapLibreMap? = null
@@ -482,6 +501,9 @@ private class MapHolder {
     var parkedSource: GeoJsonSource? = null
     /** The markers last sent to [parkedSource], so an unchanged apron is not sent again. */
     var parkedSent: List<ParkedMarker>? = null
+    var inferredSource: GeoJsonSource? = null
+    /** The airports last sent to [inferredSource]. */
+    var inferredSent: List<InferredAirport>? = null
     /** The radar source and layer on the loaded style, named after their frame. Null when none is drawn. */
     var radarId: String? = null
     var loadedStyle: MapStyle? = null
@@ -573,6 +595,8 @@ private fun applyStyle(map: MapLibreMap, holder: MapHolder, vm: SkyViewModel, ma
         holder.gapSource = style.getSourceAs("trail-gap")
         holder.parkedSource = style.getSourceAs("parked")
         holder.parkedSent = null
+        holder.inferredSource = style.getSourceAs("inferred")
+        holder.inferredSent = null
         holder.trailClear = false
         holder.routeClear = false
         holder.gapClear = false
@@ -653,6 +677,7 @@ private fun projectPlanes(map: MapLibreMap, planes: List<VisiblePlane>, holder: 
 private fun install(style: Style, airports: List<Airport>, context: Context): PlaneSymbols {
     for (kind in Silhouette.entries) {
         style.addImage(kind.name, iconCache.getOrPut(kind) { aircraftIcon(context, kind) }, true)
+        style.addImage(HOLLOW_PREFIX + kind.name, outlineIcon(context, kind), false)
     }
     style.addSource(GeoJsonSource("airports", airportsJson(airports)))
     style.addSource(GeoJsonSource("route", EMPTY))
@@ -661,6 +686,7 @@ private fun install(style: Style, airports: List<Airport>, context: Context): Pl
     style.addSource(GeoJsonSource("me", EMPTY))
     style.addSource(GeoJsonSource("planes", EMPTY))
     style.addSource(GeoJsonSource("parked", EMPTY))
+    style.addSource(GeoJsonSource("inferred", EMPTY))
 
     val large = CircleLayer("airports-large", "airports").withFilter(
         Expression.eq(Expression.get("k"), Expression.literal("L")),
@@ -862,6 +888,7 @@ private fun install(style: Style, airports: List<Airport>, context: Context): Pl
         ),
     )
     addParkedLayers(style)
+    addInferredLayers(style)
     style.addLayer(planes)
     style.addLayer(groundLabels)
     style.addLayer(airLabels)
@@ -1020,12 +1047,61 @@ private fun addParkedLayers(style: Style) {
     counts.minZoom = PARKED_COUNT_ZOOM.toFloat()
     style.addLayer(counts)
 }
+const val INFERRED_LAYER_ID = "inferred-ground"
+private const val INFERRED_GREY = 0xFFB4CCBE.toInt()
+
+/**
+ * The aircraft the backend takes to stand at an airport without anyone hearing them on its ground: one hollow
+ * outline per airport, up and to the left of its dot, where the parked badge is up and to the right. The outline is
+ * of the one last heard, a helicopter's for a helicopter, and several carry their count. Nothing here is a measured
+ * position, so it is never an aircraft icon and never filled.
+ */
+private fun addInferredLayers(style: Style) {
+    val offset = arrayOf(-PARKED_BADGE_DP, -PARKED_BADGE_DP)
+    val layer = SymbolLayer(INFERRED_LAYER_ID, "inferred").withProperties(
+        PropertyFactory.iconImage(Expression.get("kind")),
+        PropertyFactory.iconSize(0.36f),
+        PropertyFactory.iconOpacity(0.9f),
+        PropertyFactory.iconTranslate(offset),
+        PropertyFactory.iconAllowOverlap(true),
+        PropertyFactory.iconIgnorePlacement(true),
+        PropertyFactory.textField(
+            Expression.switchCase(
+                Expression.gt(Expression.get("n"), Expression.literal(1)),
+                Expression.toString(Expression.get("n")),
+                Expression.literal(""),
+            ),
+        ),
+        PropertyFactory.textFont(arrayOf("Noto Sans Regular")),
+        PropertyFactory.textSize(9f),
+        PropertyFactory.textColor(Expression.color(INFERRED_GREY)),
+        PropertyFactory.textHaloColor("rgba(4,6,10,0.9)"),
+        PropertyFactory.textHaloWidth(1f),
+        PropertyFactory.textTranslate(arrayOf(-PARKED_BADGE_DP * 2.1f, -PARKED_BADGE_DP * 1.9f)),
+        PropertyFactory.textAllowOverlap(true),
+        PropertyFactory.textIgnorePlacement(true),
+    )
+    layer.minZoom = PARKED_COUNT_ZOOM.toFloat()
+    style.addLayer(layer)
+}
+
+private val outlineCache = java.util.concurrent.ConcurrentHashMap<Silhouette, android.graphics.Bitmap>()
+
+/** The hollow icon of [kind], for an aircraft that is not measured where it is drawn. */
+fun outlineIcon(context: Context, kind: Silhouette): android.graphics.Bitmap =
+    outlineCache.getOrPut(kind) { aircraftOutline(context.applicationContext, kind, INFERRED_GREY) }
+
 private val iconCache = java.util.concurrent.ConcurrentHashMap<Silhouette, android.graphics.Bitmap>()
 
 /** Builds the icon SDFs off the main thread, so the first style load only has to add them. */
 private fun warmIcons(context: Context) {
     val app = context.applicationContext
-    Thread({ for (kind in Silhouette.entries) iconCache.getOrPut(kind) { aircraftIcon(app, kind) } }, "skytrace-icons").start()
+    Thread({
+        for (kind in Silhouette.entries) {
+            iconCache.getOrPut(kind) { aircraftIcon(app, kind) }
+            outlineIcon(app, kind)
+        }
+    }, "skytrace-icons").start()
 }
 
 /** The icon size at [zoom]: [size], by the type's own scale, less for a parked aircraft and by [taxi] for a taxiing one. */

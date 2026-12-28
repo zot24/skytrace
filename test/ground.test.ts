@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { cleanCallsign } from '../src/callsign.ts';
-import { groundPoints, parseGround } from '../src/ground.ts';
+import { groundPoints, inferredPoints, parseGround, parseInferredAirports } from '../src/ground.ts';
 import { parseBoard, parseLeg } from '../src/legs.ts';
 import { hitsFromSearch } from '../src/search.ts';
 import { parseTraffic } from '../src/traffic.ts';
@@ -57,4 +57,15 @@ test('a callsign of filler is no callsign, whichever reply carries it', () => {
   assert.equal(parseLeg({ id: 'aaaaaa-5', icao: 'aaaaaa', callsign: '00000000', status: 'landed', first_seen_ms: 5, last_seen_ms: 9 })!.callsign, '');
   const board = parseBoard({ now_ms: 5, arrivals: [], departures: [], ground: [{ icao: 'aaaaaa', callsign: '--------', lat: 1, lon: 2, state: 'parked', since_ms: 3 }] })!;
   assert.equal(board.ground[0]!.callsign, '');
+});
+
+test('inferred aircraft are counted by airport apart from the measured ground, and a bad row is left out', () => {
+  const TFS = { icao: 'GCTS', lat: 28.0445, lon: -16.5725, inferred: 4 };
+  const LPA = { icao: 'GCLP', lat: 27.9319, lon: -15.3866, inferred: 9 };
+  const body = { now: NOW, ac: [], airports: [], airports_inferred: [TFS, LPA, { ...TFS, icao: 'GCXO', inferred: 0 }, { ...TFS, icao: '' }, { ...TFS, lat: 'x' }, null] };
+  assert.deepEqual(parseInferredAirports(body), [TFS, LPA]);
+  // The measured ground is untouched by them.
+  assert.deepEqual(parseGround(body), []);
+  assert.deepEqual(inferredPoints(parseInferredAirports(body)).features.map((f) => [f.properties.icao, f.properties.n]), [['GCLP', 9], ['GCTS', 4]]);
+  for (const none of [{ now: NOW, ac: [] }, { airports_inferred: 'GCTS' }, null, 7]) assert.deepEqual(parseInferredAirports(none), []);
 });

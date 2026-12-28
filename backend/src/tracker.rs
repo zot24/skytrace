@@ -6,8 +6,9 @@ use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 
 use crate::aim::{ActiveView, Aim, Circle, ServedFix, ViewedCell};
+use crate::airports::{self, AirportId};
 use crate::feeds::{self, Call, Config, Coverage, PollOutcome, Scheduler, SourceSchedule};
-use crate::flight::{self, FlightRow, Flights, GroundRef, Who};
+use crate::flight::{self, FlightRow, Flights, GroundRef, Inferred, Who};
 use crate::fuse::{self, Decision, fuse};
 use crate::model::{self, Bbox, Class, Fix, Icao, Latest, Report, SourceId, Telemetry, Text};
 use crate::motion::{self, Motion, StayEvent};
@@ -30,7 +31,7 @@ pub const STAY_REFRESH_MS: i64 = 30 * 60_000;
 /// seventh. Seven days keeps an airliner over a weekend or a short maintenance visit and
 /// drops the fifth of the list that is least likely to still be there. An aircraft that
 /// was there all along parks again within 5 minutes of its next fix, as a new stay.
-pub const PARKED_EXPIRE_MS: i64 = 7 * 24 * HOUR_MS;
+pub const PARKED_EXPIRE_MS: i64 = 30 * 24 * HOUR_MS;
 /// At most this many stays expire in one sweep, so the first sweep after a restart that
 /// brought back thousands of old stays does not write them all in one tick. Until a stay's
 /// turn comes, `api` already leaves it out by its age.
@@ -112,6 +113,105 @@ pub enum Write {
     InsertMiss {
         row: Box<MissRow>,
     },
+    /// An aircraft taken to stand where its landing was inferred. See `InferredStand`.
+    UpsertInferred {
+        row: Box<InferredRow>,
+    },
+    /// It was heard again, or not for `PARKED_EXPIRE_MS`.
+    DeleteInferred {
+        icao: Icao,
+    },
+}
+
+/// An aircraft that is taken to stand at an airport though no feed heard it on the ground
+/// there: its leg was closed as landed from its last fixes in the air, by an approach or by a
+/// descent towards the airport it was predicted to. It is never a stay: nothing measured it,
+/// so no route lists it among the parked aircraft, and each lists it apart, marked. It ends
+/// with the first fix of the aircraft, anywhere, and after `PARKED_EXPIRE_MS` of silence.
+#[derive(Clone, PartialEq, Debug)]
+pub struct InferredStand {
+    pub icao: Icao,
+    pub airport: AirportId,
+    pub how: Inferred,
+    /// The leg that came down: its first fix, which is its key.
+    pub started_ms: i64,
+    /// The last fix of that leg, in the air: when and where the aircraft was last heard.
+    pub since_ms: i64,
+    pub last_lat: f64,
+    pub last_lon: f64,
+    pub last_alt_ft: Option<i32>,
+    pub callsign: Option<Text>,
+    pub reg: Option<Text>,
+    pub type_code: Option<Text>,
+    pub category: Option<Text>,
+}
+
+impl InferredStand {
+    /// Where the aircraft is taken to be on the ground. It names the origin of its next leg.
+    pub fn ground_ref(&self) -> GroundRef {
+        let a = self.airport.get();
+        GroundRef { at_ms: self.since_ms, lat: a.lat, lon: a.lon, heard: false }
+    }
+
+    pub fn row(&self) -> InferredRow {
+        let text = |s: &Option<Text>| s.as_deref().map(str::to_string);
+        InferredRow {
+            icao: i64::from(self.icao.0),
+            since_ms: self.since_ms,
+            started_ms: self.started_ms,
+            airport: self.airport.get().ident.to_string(),
+            how: match self.how {
+                Inferred::Approach => 3,
+                Inferred::Descent => 4,
+                Inferred::Departure => 5,
+            },
+            last_lat: self.last_lat,
+            last_lon: self.last_lon,
+            last_alt_ft: self.last_alt_ft.map(i64::from),
+            callsign: text(&self.callsign),
+            reg: text(&self.reg),
+            type_code: text(&self.type_code),
+            category: text(&self.category),
+        }
+    }
+
+    /// `None` for a row whose address, airport or kind this code does not know.
+    pub fn from_row(r: InferredRow) -> Option<InferredStand> {
+        let text = |s: Option<String>| s.map(Text::from);
+        Some(InferredStand {
+            icao: Icao(u32::try_from(r.icao).ok()?),
+            airport: airports::find_ident(&r.airport)?,
+            how: Inferred::from_code(r.how)?,
+            started_ms: r.started_ms,
+            since_ms: r.since_ms,
+            last_lat: r.last_lat,
+            last_lon: r.last_lon,
+            last_alt_ft: r.last_alt_ft.and_then(|a| i32::try_from(a).ok()),
+            callsign: r.callsign.as_deref().and_then(model::callsign),
+            reg: text(r.reg),
+            type_code: text(r.type_code),
+            category: text(r.category),
+        })
+    }
+}
+
+/// An `inferred_stands` row, as written and as read back.
+#[derive(Clone, PartialEq, Debug, Deserialize, Serialize)]
+pub struct InferredRow {
+    pub icao: i64,
+    pub since_ms: i64,
+    pub started_ms: i64,
+    /// The airport's ident, as in `airports`.
+    pub airport: String,
+    /// As a leg's `status`: 3 from an approach, 4 from a descent.
+    pub how: i64,
+    pub last_lat: f64,
+    pub last_lon: f64,
+    pub last_alt_ft: Option<i64>,
+    pub callsign: Option<String>,
+    pub reg: Option<String>,
+    pub type_code: Option<String>,
+    pub category: Option<String>,
 }
 
 /// A `stays` row as read back from storage.
@@ -426,17 +526,22 @@ impl Craft {
     }
 
     fn who(&self) -> Who<'_> {
-        Who { callsign: self.callsign.as_deref(), reg: self.reg.as_deref(), type_code: self.type_code.as_deref() }
+        Who {
+            callsign: self.callsign.as_deref(),
+            reg: self.reg.as_deref(),
+            type_code: self.type_code.as_deref(),
+            category: self.category.as_deref(),
+        }
     }
 
     /// Where the aircraft is known to be on the ground: at its served fix, or parked.
     pub fn ground_ref(&self) -> Option<GroundRef> {
         match (self.served(), self.motion) {
             (Some(f), _) if f.ground && f.gs_kt.is_none_or(|gs| gs <= flight::GROUND_MAX_KT) => {
-                Some(GroundRef { at_ms: f.at_ms, lat: f.lat, lon: f.lon })
+                Some(GroundRef { at_ms: f.at_ms, lat: f.lat, lon: f.lon, heard: true })
             }
             (None, Motion::Stationary { anchor, last_seen_ms, ground: true, .. }) => {
-                Some(GroundRef { at_ms: last_seen_ms, lat: anchor.0, lon: anchor.1 })
+                Some(GroundRef { at_ms: last_seen_ms, lat: anchor.0, lon: anchor.1, heard: true })
             }
             _ => None,
         }
@@ -555,6 +660,8 @@ pub struct Tracker {
     pub sched: Scheduler,
     aim: Aim,
     pub flights: Flights,
+    /// The aircraft taken to stand where their landing was inferred. See `InferredStand`.
+    inferred: HashMap<Icao, InferredStand>,
     /// Per feed, when a fix of it was last taken in, or 0 when none was. After a restart it
     /// is what `restore_feed_last` made of storage: a time the feed gave no fix after.
     feed_last_ms: [i64; SourceId::COUNT],
@@ -582,6 +689,7 @@ impl Tracker {
             sched: Scheduler::default(),
             aim: Aim::default(),
             flights: Flights::default(),
+            inferred: HashMap::new(),
             feed_last_ms: [0; SourceId::COUNT],
             feed_hour: [(0, 0); SourceId::COUNT],
             feed_stored: [None; SourceId::COUNT],
@@ -849,7 +957,13 @@ impl Tracker {
             let Some(d) = fuse(&cands, craft.served(), now_ms) else { continue };
             self.stats.record(&d, now_ms);
             let fix = d.fix;
-            let ground = craft.ground_ref();
+            // Heard again, anywhere: it no longer stands where its landing was inferred, and
+            // that airport is where a leg that opens now left from.
+            let stood = self.inferred.remove(&icao);
+            if stood.is_some() {
+                out.push(Write::DeleteInferred { icao });
+            }
+            let ground = craft.ground_ref().or(stood.map(|s| s.ground_ref()));
             craft.decision = Some(d);
             craft.advance(&fix, &mut out);
             if craft.class() == Class::Aircraft {
@@ -859,10 +973,54 @@ impl Tracker {
         // Only now does a leg's last fix say whether a call returned its aircraft.
         for (source, centre) in std::mem::take(&mut self.calls) {
             if let Coverage::Circles { radius_km } = feeds::spec(source).coverage {
-                self.flights.on_call(source, centre, radius_km * 1000.0, now_ms);
+                self.flights.on_call(source, centre, radius_km * 1000.0, now_ms, &mut out);
             }
         }
+        self.stand_unheard(&HashMap::new(), &mut out);
         out
+    }
+
+    /// Stands each aircraft whose leg was just closed as landed unheard at that leg's
+    /// destination. `gone` holds the emitter category of the aircraft dropped in this sweep,
+    /// which a leg does not keep.
+    fn stand_unheard(&mut self, gone: &HashMap<Icao, Option<Text>>, out: &mut Vec<Write>) {
+        for icao in self.flights.take_unheard() {
+            let Some(f) = self.flights.latest(icao) else { continue };
+            let (Some(airport), Some(how)) = (f.dest, f.inferred) else { continue };
+            let category = self.crafts.get(&icao).map(|c| c.category.clone()).or_else(|| gone.get(&icao).cloned());
+            let stand = InferredStand {
+                icao,
+                airport,
+                how,
+                started_ms: f.started_ms,
+                since_ms: f.last_ms,
+                last_lat: f.last_lat,
+                last_lon: f.last_lon,
+                last_alt_ft: f.last_alt_ft,
+                callsign: f.callsign.clone(),
+                reg: f.reg.clone(),
+                type_code: f.type_code.clone(),
+                category: category.flatten(),
+            };
+            out.push(Write::UpsertInferred { row: Box::new(stand.row()) });
+            self.inferred.insert(icao, stand);
+        }
+    }
+
+    /// Puts the inferred stands back after a restart.
+    pub fn restore_inferred(&mut self, rows: Vec<InferredRow>) {
+        self.inferred.extend(rows.into_iter().filter_map(InferredStand::from_row).map(|s| (s.icao, s)));
+    }
+
+    /// The aircraft taken to stand where their landing was inferred, in no order: those not
+    /// heard since, for less than `PARKED_EXPIRE_MS`, whose leg may be served.
+    pub fn inferred(&self, now_ms: i64) -> impl Iterator<Item = &InferredStand> {
+        self.inferred.values().filter(move |s| now_ms - s.since_ms < PARKED_EXPIRE_MS && !self.withholds(s.started_ms))
+    }
+
+    /// The inferred stand of one aircraft, as `inferred` lists it.
+    pub fn inferred_one(&self, icao: Icao, now_ms: i64) -> Option<&InferredStand> {
+        self.inferred.get(&icao).filter(|s| now_ms - s.since_ms < PARKED_EXPIRE_MS && !self.withholds(s.started_ms))
     }
 
     /// Applies silence to every aircraft, expires stays not heard for `PARKED_EXPIRE_MS`,
@@ -873,6 +1031,7 @@ impl Tracker {
         let mut icaos: Vec<Icao> = self.crafts.keys().copied().collect();
         icaos.sort_unstable();
         let mut expired = 0;
+        let mut gone: HashMap<Icao, Option<Text>> = HashMap::new();
         for icao in icaos {
             let craft = self.crafts.get_mut(&icao).expect("listed");
             let (after, event) = motion::silence(craft.motion, now_ms);
@@ -893,10 +1052,21 @@ impl Tracker {
             }
             if craft.is_lost(now_ms) {
                 craft.close_segment(&mut out);
-                self.crafts.remove(&icao);
+                if let Some(c) = self.crafts.remove(&icao) {
+                    gone.insert(icao, c.category);
+                }
             }
         }
         self.flights.sweep(now_ms, &mut out);
+        self.stand_unheard(&gone, &mut out);
+        // An inferred stand expires as a stay does, within the same bound a sweep.
+        let mut old: Vec<Icao> =
+            self.inferred.values().filter(|s| now_ms - s.since_ms >= PARKED_EXPIRE_MS).map(|s| s.icao).collect();
+        old.sort_unstable();
+        for icao in old.into_iter().take(MAX_EXPIRED_PER_SWEEP - expired) {
+            self.inferred.remove(&icao);
+            out.push(Write::DeleteInferred { icao });
+        }
         for source in SourceId::ALL {
             let h = &mut self.stats.hours[source.index()];
             if h.dirty {

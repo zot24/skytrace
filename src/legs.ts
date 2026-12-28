@@ -37,6 +37,15 @@ export type Leg = {
   distanceKm: number;
   touchAndGoes: number;
   /**
+   * How the backend knows the landing. `observed`: a feed heard the touchdown. `found`: the aircraft
+   * was heard on that airport's ground afterwards. `inferred`: nobody heard it on the ground, and
+   * `landingBasis` says what the destination rests on. Null for a leg that has not landed, and from
+   * an older backend, which does not say.
+   */
+  landing: Landing | null;
+  /** What an inferred landing rests on. Null unless `landing` is `inferred`. */
+  landingBasis: LandingBasis | null;
+  /**
    * Empty for a leg the backend heard itself. Otherwise where the leg was read from, such as
    * "adsb.lol archive": a flight from before the backend began to record.
    */
@@ -67,6 +76,13 @@ export type Predicted = {
   /** The expected landing. Null when the backend gives none. */
   eta: number | null;
 };
+
+export type Landing = 'observed' | 'found' | 'inferred';
+/**
+ * `approach`: last heard on an approach to the airport, then silent. `descent`: last heard descending
+ * towards the airport it was expected at, then silent. `departure`: its aircraft next left from there.
+ */
+export type LandingBasis = 'approach' | 'descent' | 'departure';
 
 type Json = Record<string, unknown>;
 
@@ -116,6 +132,8 @@ export function parseLeg(v: unknown): Leg | null {
     maxAlt: num(r.max_alt_ft),
     distanceKm: num(r.distance_km) ?? 0,
     touchAndGoes: num(r.touch_and_goes) ?? 0,
+    landing: r.landing === 'observed' || r.landing === 'found' || r.landing === 'inferred' ? r.landing : null,
+    landingBasis: r.landing === 'inferred' && (r.landing_basis === 'approach' || r.landing_basis === 'descent' || r.landing_basis === 'departure') ? r.landing_basis : null,
     source: str(r.source),
   };
 }
@@ -231,18 +249,98 @@ export type GroundRow = {
   leg: Leg | null;
 };
 
+/**
+ * An aircraft the backend takes to stand at an airport though no feed heard it on the ground there:
+ * its last leg was closed as landed from its last fixes in the air. Never a measured row. `lat` and
+ * `lon` are the airport's reference point, not where the aircraft is.
+ */
+export type InferredRow = {
+  hex: string;
+  callsign: string;
+  reg: string;
+  type: string;
+  category: string;
+  /** Null from a backend that names a basis this app does not know. */
+  basis: LandingBasis | null;
+  airport: Place;
+  lat: number;
+  lon: number;
+  /** When it was last heard, in the air. */
+  since: number;
+  /** Where it was last heard: how far from the airport, and how high. Null when the backend gives neither. */
+  lastKm: number | null;
+  lastAlt: number | null;
+  /** The leg that came down there: its id, and the leg when the reply carries it. */
+  legId: string;
+  leg: Leg | null;
+};
+
+/**
+ * The inferred rows of a board's `ground_inferred` or an area reply's `inferred`. Empty when the
+ * reply has none, as from an older backend. A row that does not say `inferred: true`, or lacks its
+ * airport or the time it was last heard, is left out: it is never shown as something else.
+ */
+export function parseInferred(v: unknown): InferredRow[] {
+  const out: InferredRow[] = [];
+  for (const row of Array.isArray(v) ? (v as unknown[]) : []) {
+    const r = obj(row);
+    const hex = str(r?.icao).toLowerCase();
+    const airport = parsePlace(r?.airport);
+    const since = num(r?.since_ms);
+    if (!r || r.inferred !== true || !hex || !airport || since === null) continue;
+    const heard = obj(r.last_heard);
+    out.push({
+      hex,
+      callsign: cleanCallsign(r.callsign),
+      reg: str(r.reg),
+      type: str(r.type),
+      category: str(r.category),
+      basis: r.basis === 'approach' || r.basis === 'descent' || r.basis === 'departure' ? r.basis : null,
+      airport,
+      lat: num(r.lat) ?? airport.lat,
+      lon: num(r.lon) ?? airport.lon,
+      since,
+      lastKm: num(heard?.km),
+      lastAlt: num(heard?.alt_ft),
+      legId: str(r.flight_id),
+      leg: parseLeg(r.flight),
+    });
+  }
+  return out;
+}
+
+/** What an inferred landing rests on, in words. `here` is false where the airport is named beside it. */
+export function basisText(basis: LandingBasis | null): string {
+  if (basis === 'approach') return 'inferred from its approach';
+  if (basis === 'descent') return 'inferred from its descent towards here';
+  if (basis === 'departure') return 'inferred: it next left from here';
+  return 'inferred';
+}
+
+/** What to say of a landed leg's landing in a list: nothing when it was heard. */
+export function landingText(leg: Leg): string {
+  if (leg.landed !== null || leg.status !== 'landed') return '';
+  return leg.landing === 'inferred' ? `landing not heard: ${basisText(leg.landingBasis)}` : 'landing not heard';
+}
+
 export type AirportBoard = {
   serverNow: number;
   windowMs: number;
   /** The backend lists expected arrivals. False for an older one, which has no `inbound`. */
   predicts: boolean;
   /** How long each list is at the backend, before its `limit` cut it. */
-  counts: { arrivals: number; inbound: number; departures: number; ground: number };
+  /**
+   * `arrivalsInferred` of `arrivals` are landings nobody heard. `ground` counts only the aircraft
+   * heard on the ground: `groundInferred` are those taken to stand here unheard, never among them.
+   */
+  counts: { arrivals: number; arrivalsInferred: number; inbound: number; departures: number; ground: number; groundInferred: number };
   arrivals: Leg[];
   /** Legs in the air that are expected here, soonest first. Predictions, each with its `predicted`. Empty from an older backend. */
   inbound: Leg[];
   departures: Leg[];
   ground: GroundRow[];
+  /** Aircraft last seen landing here and not heard on the ground, newest first. Empty from an older backend. */
+  groundInferred: InferredRow[];
 };
 
 /** `/v1/airports/{code}/board` without `kind`: all four lists. */
@@ -276,20 +374,24 @@ export function parseBoard(body: unknown): AirportBoard | null {
   const counts = obj(b.counts);
   // A row here without a prediction for it is not one this app can word honestly: it is left out.
   const inbound = (legList(b.inbound) ?? []).filter((leg) => leg.predicted !== null);
+  const groundInferred = parseInferred(b.ground_inferred);
   return {
     serverNow: num(b.now_ms) ?? 0,
     windowMs: num(b.window_ms) ?? 12 * 3_600_000,
     predicts: Array.isArray(b.inbound),
     counts: {
       arrivals: num(counts?.arrivals) ?? arrivals.length,
+      arrivalsInferred: num(counts?.arrivals_inferred) ?? 0,
       inbound: Math.max(inbound.length, num(counts?.inbound) ?? 0),
       departures: num(counts?.departures) ?? departures.length,
       ground: num(counts?.ground) ?? ground.length,
+      groundInferred: Math.max(groundInferred.length, num(counts?.ground_inferred) ?? 0),
     },
     arrivals,
     inbound,
     departures,
     ground,
+    groundInferred,
   };
 }
 
@@ -544,7 +646,7 @@ export function legFacts(leg: Leg, now: number, place: (p: Place) => string, clo
   facts.push(leg.takeoff !== null ? { label: 'Took off', value: clock(leg.takeoff) } : { label: 'First heard', value: clock(leg.firstSeen) });
   if (leg.status === 'airborne') facts.push({ label: leg.takeoff !== null ? 'Time flying' : 'Tracked for', value: span(to - from) });
   else if (leg.landed !== null) facts.push({ label: 'Landed', value: `${clock(leg.landed)} after ${span(to - from)}` });
-  else if (leg.status === 'landed') facts.push({ label: 'Landed', value: 'not heard' });
+  else if (leg.status === 'landed') facts.push({ label: 'Landed', value: leg.landing === 'inferred' ? `not heard: ${basisText(leg.landingBasis)}` : leg.landing === 'found' ? 'not heard: found on the ground there later' : 'not heard' });
   else facts.push({ label: 'Last heard', value: `${clock(leg.lastSeen)} after ${span(to - from)}` });
   return facts;
 }

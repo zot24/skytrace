@@ -16,6 +16,8 @@
       "takeoff_observed": true,
       "landed_ms": null,
       "landing_observed": false,
+      "landing": null,
+      "landing_basis": null,
       "last_seen_ms": 1800184790000,
       "origin": {
         "icao": "EGLL",
