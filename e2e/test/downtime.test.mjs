@@ -74,6 +74,9 @@ describe('fifteen minutes down', () => {
     const board = await backend.get('/v1/airports/STN/board');
     assert.deepEqual(board.arrivals.map((l) => l.id), [leg.id]);
     assert.deepEqual(board.ground.map((g) => [g.icao, g.state, g.flight?.id]), [['400002', 'parked', leg.id]]);
+    // Silent for half an hour by now, it is still found by its address, with the row an area lists it with.
+    const looked = await backend.get('/v2/hex/400002');
+    assert.deepEqual(looked.ac.map((r) => [r.hex, r.alt_baro, r.lat, r.lastPosition.lat, r.parked_since, r.parked_at?.icao]), [['400002', 'ground', undefined, STAND.EGSS[0], at(UP_AT), 'EGSS']]);
   });
 
   it('keeps the stay of an aircraft parked throughout', async () => {

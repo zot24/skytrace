@@ -82,6 +82,8 @@ node e2e/browser.mjs                # --no-build, --tiles, --serve: see the top 
 
 The map is blank unless `--tiles` lets the basemap load. Screenshots go to `SKYTRACE_E2E_SHOTS`, or `skytrace-e2e-shots` in the system's temporary folder. `--serve` replays and then keeps serving, to look by hand. It is not part of `run.mjs` or of CI: it needs a browser, and takes about five minutes.
 
+`node e2e/seen.mjs` is a second run of the same kind, for what an on-screen check of the live site found wrong on 28 December 2026. It replays two earlier days and an afternoon, and at 1440x900 and 390x844 looks at: an airport's count of the landings it did not hear beside its rows, an aircraft landed by inference found by a search and opened by its link, the exact match first in a search and opened by Enter with no row's tag covered, a leg heard once and the rows of a flight number, how often a predicted landing was heard, an aircraft that stays Live through 20 s without a fix, and the list of parked aircraft with one opened by its link. It takes `--no-build` and `--serve`, and the same `SKYTRACE_E2E_SHOTS`.
+
 What it found when the two first met, each fixed with a test:
 
 - The site called `https://skytrace.skylog.lat` whatever host served it. The backend's build now sets `VITE_SKYTRACE_API=self`.
