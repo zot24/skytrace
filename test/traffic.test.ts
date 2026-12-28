@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { fade, keeps, lookupDue, lookupReplaces, noFilters, parseTraffic, positionAt, SLIP_MS, Traffic } from '../src/traffic.ts';
 import { airportBoard } from '../src/board.ts';
-import { airportsFromRows, hitsFromSearch, searchable, searchAirports, searchKey } from '../src/search.ts';
+import { airportsFromRows, hitsFromSearch, matchRank, searchable, searchAirports, searchKey } from '../src/search.ts';
 
 const NOW = 1_798_151_318_000;
 
@@ -219,4 +219,25 @@ test('an open parked aircraft the replies stop listing is looked up, and flies o
   assert.equal(now.alt, 2650);
   assert.equal(now.pinned, true);
   assert.equal(lookupReplaces(undefined, old!, NOW + 16_000), true);
+});
+
+test('an exact match comes first whichever list of the reply holds it', () => {
+  // "DAL17" on the live site: eight callsigns that begin with it, then DAL17 itself, estimated, ninth. Enter opened DAL175.
+  const live = (callsign: string, icao: string, match: string) => ({ icao, callsign, reg: null, state: 'live', lat: 40, lon: -80, alt_ft: 30000, ground: false, age_s: 2, match, field: 'callsign' });
+  const estimated = (callsign: string, icao: string, match: string) => ({ icao, callsign, reg: null, type: 'A339', estimated: true, lat: 50, lon: -40, alt_ft: 38000, gs_kt: 480, track: 70, err_m: 90000,
+    last: { fix_ms: NOW - 20 * 60_000, lat: 49, lon: -45 }, destination: { icao: 'EGLL', iata: 'LHR', lat: 51.47, lon: -0.46 }, match, field: 'callsign' });
+  const inferred = (reg: string, icao: string, match: string, field: string) => ({ icao, callsign: null, reg, type: 'A320', category: 'A3', inferred: true, basis: 'descent',
+    airport: { icao: 'GCTS', iata: 'TFS', lat: 28.0445, lon: -16.5725 }, lat: 28.0445, lon: -16.5725, position: 'airport', since_ms: NOW - 3_600_000, last_heard: { lat: 28.4, lon: -16.2, alt_ft: 9000, km: 54 }, flight_id: `${icao}-1`, match, field });
+  const prefixes = ['DAL175', 'DAL1731', 'DAL1741', 'DAL1745', 'DAL1746', 'DAL1751', 'DAL1757', 'DAL1760'].map((c, i) => live(c, `a0000${i}`, 'prefix'));
+  const hits = hitsFromSearch({ now_ms: NOW, results: prefixes, estimated: [estimated('DAL17', 'a11111', 'exact'), estimated('DAL1780', 'a22222', 'prefix')], inferred: [] }, NOW);
+  assert.deepEqual(hits.map((h) => h.craft.callsign), ['DAL17', 'DAL175', 'DAL1731', 'DAL1741', 'DAL1745', 'DAL1746', 'DAL1751', 'DAL1757', 'DAL1760', 'DAL1780']);
+  assert.deepEqual([hits[0]!.state, hits[0]!.rank, hits[9]!.state], ['estimated', 0, 'estimated']);
+  // An exact registration of an aircraft landed by inference, over heard callsigns that only contain the text.
+  const mixed = hitsFromSearch({ now_ms: NOW, results: [live('XOOSBA1', 'b00001', 'contains')], estimated: [], inferred: [inferred('OO-SBA', '44cc41', 'exact', 'reg')] }, NOW);
+  assert.deepEqual(mixed.map((h) => [h.craft.hex, h.state]), [['44cc41', 'inferred'], ['b00001', 'live']]);
+  // Matched alike, the one heard is first, and the backend's order within a list stands.
+  const tie = hitsFromSearch({ now_ms: NOW, results: [live('DAL17', 'c00002', 'exact'), live('DAL17', 'c00001', 'exact')], estimated: [estimated('DAL17', 'c00000', 'exact')] }, NOW);
+  assert.deepEqual(tie.map((h) => h.craft.hex), ['c00002', 'c00001', 'c00000']);
+  // A callsign before a registration, and the query as typed before a flight number's callsign.
+  assert.equal([matchRank({ match: 'exact', field: 'callsign' }), matchRank({ match: 'exact', field: 'reg' }), matchRank({ match: 'exact', field: 'callsign', via: 'DL' }), matchRank({ match: 'prefix', field: 'callsign' }), matchRank({})].join(), '0,1,10,100,303');
 });

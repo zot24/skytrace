@@ -1,5 +1,5 @@
 import { cleanCallsign } from './callsign.ts';
-import { craftFromEstimated, parsePlace, type Craft } from './traffic.ts';
+import { craftFromEstimated, craftFromInferred, parsePlace, type Craft } from './traffic.ts';
 import { kindFor } from './kinds.ts';
 import { cleanSquawk, emergencyOf } from './emergency.ts';
 
@@ -38,9 +38,24 @@ export function searchAirports(airports: Airport[], query: string, limit = 5): A
   return scored.slice(0, limit).map((s) => s[1]);
 }
 
-/** `estimated` is an aircraft nobody hears, at the place the backend reckons: its craft has `estimated` set. */
-export type HitState = 'live' | 'parked' | 'quiet' | 'estimated';
-export type AircraftHit = { craft: Craft; state: HitState; ageS: number; via: string };
+/**
+ * `estimated` is an aircraft nobody hears, at the place the backend reckons: its craft has `estimated` set.
+ * `inferred` is one last seen landing at an airport and not heard on its ground: its craft has `inferred` set.
+ */
+export type HitState = 'live' | 'parked' | 'quiet' | 'estimated' | 'inferred';
+/** `rank` is how well the query matched, as the backend orders its lists: smaller is better. */
+export type AircraftHit = { craft: Craft; state: HitState; ageS: number; via: string; rank: number };
+
+/**
+ * A row's place in the backend's order, from what the row says of its match: `exact` before `prefix`
+ * before `contains`, a match on the query as typed before one on a flight number's callsign, a callsign
+ * before a registration before an address. A row that says none of it, as from an older backend, ranks last.
+ */
+export function matchRank(row: { match?: unknown; field?: unknown; via?: unknown }): number {
+  const tier = row.match === 'exact' ? 0 : row.match === 'prefix' ? 1 : row.match === 'contains' ? 2 : 3;
+  const field = row.field === 'callsign' ? 0 : row.field === 'reg' ? 1 : row.field === 'icao' ? 2 : 3;
+  return tier * 100 + (typeof row.via === 'string' && row.via ? 10 : 0) + field;
+}
 
 /** Letters and digits only, upper case, as the backend compares. */
 export function searchKey(query: string): string {
@@ -67,16 +82,20 @@ export function flightNumberLike(query: string): boolean {
 type Json = Record<string, unknown>;
 
 /**
- * The reply of `/v1/search`: the aircraft heard, then those of its `estimated`, which an older backend does not
- * send. An estimated aircraft is still a `quiet` row of `results` for its first half hour of silence: it is listed
- * once, as estimated.
+ * The reply of `/v1/search` as one list, best match first: the aircraft heard, those of its `estimated` and those
+ * of its `inferred`, which an older backend does not send. Each of the three is in the backend's order, and they
+ * are merged by how each row matched, so an exact match is first whichever list holds it: appended after the
+ * rows heard, `DAL17`, estimated, came ninth under eight callsigns that only begin with it. Where two match
+ * alike the one heard comes first. An estimated or inferred aircraft is still a `quiet` row of `results` for its
+ * first half hour of silence: it is listed once, as what it is.
  */
 export function hitsFromSearch(body: unknown, clientNow: number): AircraftHit[] {
   const b = body as { results?: unknown; estimated?: unknown; now_ms?: unknown } | null;
   if (!b || !Array.isArray(b.results)) return [];
   const serverNow = typeof b.now_ms === 'number' ? b.now_ms : clientNow;
   const estimated = estimatedHits(b.estimated, clientNow, serverNow);
-  const reckoned = new Set(estimated.map((hit) => hit.craft.hex));
+  const inferred = inferredHits((b as { inferred?: unknown }).inferred, clientNow, serverNow);
+  const reckoned = new Set([...estimated, ...inferred].map((hit) => hit.craft.hex));
   const out: AircraftHit[] = [];
   for (const r of b.results as Json[]) {
     if (!r || typeof r.icao !== 'string' || typeof r.lat !== 'number' || typeof r.lon !== 'number') continue;
@@ -91,6 +110,7 @@ export function hitsFromSearch(body: unknown, clientNow: number): AircraftHit[] 
       state,
       ageS,
       via: typeof r.via === 'string' ? r.via : '',
+      rank: matchRank(r),
       craft: {
         hex: r.icao.toLowerCase(),
         callsign: cleanCallsign(r.callsign),
@@ -115,7 +135,20 @@ export function hitsFromSearch(body: unknown, clientNow: number): AircraftHit[] 
     });
   }
   const heard = new Set(out.map((hit) => hit.craft.hex));
-  return [...out, ...estimated.filter((hit) => !heard.has(hit.craft.hex))];
+  const all = [...out, ...estimated.filter((hit) => !heard.has(hit.craft.hex)), ...inferred.filter((hit) => !heard.has(hit.craft.hex))];
+  // A stable sort: within one rank the backend's order stands, and the rows heard stay first.
+  return all.map((hit, i) => ({ hit, i })).sort((a, b) => a.hit.rank - b.hit.rank || a.i - b.i).map((x) => x.hit);
+}
+
+/** Rows of an `inferred` list as hits. A row that does not say it is inferred is left out. */
+function inferredHits(rows: unknown, clientNow: number, serverNow: number): AircraftHit[] {
+  if (!Array.isArray(rows)) return [];
+  const out: AircraftHit[] = [];
+  for (const row of rows as Json[]) {
+    const craft = row && typeof row === 'object' ? craftFromInferred(row, clientNow, serverNow) : null;
+    if (craft?.inferred) out.push({ craft, state: 'inferred', ageS: (clientNow - craft.inferred.since) / 1000, via: typeof row.via === 'string' ? row.via : '', rank: matchRank(row) });
+  }
+  return out;
 }
 
 /** Rows of an `estimated` list as hits. A row that does not say it is an estimate is left out. */
@@ -124,7 +157,7 @@ function estimatedHits(rows: unknown, clientNow: number, serverNow: number): Air
   const out: AircraftHit[] = [];
   for (const row of rows as Json[]) {
     const craft = row && typeof row === 'object' ? craftFromEstimated(row, clientNow, serverNow) : null;
-    if (craft?.estimated) out.push({ craft, state: 'estimated', ageS: (clientNow - craft.estimated.lastAt) / 1000, via: typeof row.via === 'string' ? row.via : '' });
+    if (craft?.estimated) out.push({ craft, state: 'estimated', ageS: (clientNow - craft.estimated.lastAt) / 1000, via: typeof row.via === 'string' ? row.via : '', rank: matchRank(row) });
   }
   return out;
 }

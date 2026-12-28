@@ -2,7 +2,7 @@ import { getJson } from './api.ts';
 import { $, h } from './dom.ts';
 import { ageText, altText, title } from './format.ts';
 import { flightNumberLike, hitsFromSearch, searchable, searchAirports, searchKey, searchPath, type AircraftHit, type Airport } from './search.ts';
-import type { Craft } from './traffic.ts';
+import { inferredText, type Craft } from './traffic.ts';
 
 type Option = { kind: 'aircraft'; hit: AircraftHit } | { kind: 'airport'; airport: Airport } | { kind: 'callsign'; callsign: string };
 type Handlers = { aircraft: (craft: Craft) => void; airport: (airport: Airport) => void; callsign: (callsign: string) => void };
@@ -98,7 +98,7 @@ export class SearchBox {
     if (this.hits.length || this.pending) rows.push(h('li', { role: 'presentation', class: 'group', text: 'Aircraft' }));
     for (const { craft, state, ageS, via } of this.hits) {
       const at = craft.parkedAt ? ` at ${craft.parkedAt.name || craft.parkedAt.iata || craft.parkedAt.icao}` : '';
-      const where = state === 'parked' ? `parked${at}` : state === 'estimated' ? `estimated position · last heard ${ageText(ageS * 1000)}` : state === 'quiet' ? `last heard ${ageText(ageS * 1000)}` : altText(craft);
+      const where = craft.inferred ? inferredText(craft.inferred) : state === 'parked' ? `parked${at}` : state === 'estimated' ? `estimated position · last heard ${ageText(ageS * 1000)}` : state === 'quiet' ? `last heard ${ageText(ageS * 1000)}` : altText(craft);
       option(title(craft), [craft.reg !== title(craft) ? craft.reg : '', craft.type, where, via ? `flight ${via}` : ''].filter(Boolean).join(' · '), state);
     }
     if (this.pending) rows.push(h('li', { role: 'presentation', class: 'hint', text: 'Searching…' }));
