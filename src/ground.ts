@@ -10,6 +10,9 @@ export type GroundAirport = {
   moving: number;
 };
 
+/** One airport's aircraft that the backend takes to stand there though nobody hears them on its ground. */
+export type InferredAirport = { icao: string; lat: number; lon: number; inferred: number };
+
 type Json = Record<string, unknown>;
 
 const count = (v: unknown): number | null => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? Math.floor(v) : null);
@@ -34,6 +37,35 @@ export function parseGround(body: unknown): GroundAirport[] | null {
     out.push({ icao, lat: r.lat, lon: r.lon, parked, moving });
   }
   return out;
+}
+
+/**
+ * The `airports_inferred` of an area reply: per airport, how many aircraft were last seen landing
+ * there and are not heard on its ground. Empty when the reply has none, as from an older backend.
+ * These are never added to an airport's measured count.
+ */
+export function parseInferredAirports(body: unknown): InferredAirport[] {
+  if (!body || typeof body !== 'object') return [];
+  const rows = (body as Json).airports_inferred;
+  const out: InferredAirport[] = [];
+  for (const row of Array.isArray(rows) ? rows : []) {
+    if (!row || typeof row !== 'object') continue;
+    const r = row as Json;
+    const icao = typeof r.icao === 'string' ? r.icao.trim() : '';
+    const n = count(r.inferred);
+    if (!icao || typeof r.lat !== 'number' || typeof r.lon !== 'number' || !Number.isFinite(r.lat) || !Number.isFinite(r.lon) || !n) continue;
+    out.push({ icao, lat: r.lat, lon: r.lon, inferred: n });
+  }
+  return out;
+}
+
+/** A point for each airport with inferred aircraft, carrying `n` and the label `+n`. The fullest first. */
+export function inferredPoints(rows: InferredAirport[]): GroundPoints {
+  const sorted = [...rows].sort((a, b) => b.inferred - a.inferred || (a.icao < b.icao ? -1 : 1));
+  return {
+    type: 'FeatureCollection',
+    features: sorted.map((a) => ({ type: 'Feature', properties: { icao: a.icao, n: a.inferred }, geometry: { type: 'Point', coordinates: [a.lon, a.lat] } })),
+  };
 }
 
 export type GroundPoints = { type: 'FeatureCollection'; features: { type: 'Feature'; properties: { icao: string; n: number }; geometry: { type: 'Point'; coordinates: [number, number] } }[] };

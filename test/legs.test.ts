@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { groupByDay, legFacts, legSpan, parseBoard, parseLeg, parseLegTrack, parseStats, routeText, type Leg } from '../src/legs.ts';
+import { groupByDay, landingText, legFacts, legSpan, parseBoard, parseInferred, parseLeg, parseLegTrack, parseStats, routeText, type Leg } from '../src/legs.ts';
+import { silentFor } from '../src/format.ts';
 import { cleanSquawk, emergencyLabel, emergencyOf, isDistress } from '../src/emergency.ts';
 import { flightNumberLike } from '../src/search.ts';
 import { craftFromV2 } from '../src/traffic.ts';
@@ -79,7 +80,7 @@ test('a board or statistics reply that is something else is not read as empty', 
   const board = parseBoard({ now_ms: 5, arrivals: [row(), { junk: 1 }], departures: [], ground: [{ icao: 'AAA111', lat: 1, lon: 2, state: 'parked', since_ms: 3 }, { icao: 'x' }] })!;
   assert.deepEqual([board.arrivals.length, board.ground.length, board.ground[0]!.hex, board.ground[0]!.parked, board.ground[0]!.leg], [1, 1, 'aaa111', true, null]);
   // Without `counts`, the lists are as long as they are.
-  assert.deepEqual(board.counts, { arrivals: 1, inbound: 0, departures: 0, ground: 1 });
+  assert.deepEqual(board.counts, { arrivals: 1, arrivalsInferred: 0, inbound: 0, departures: 0, ground: 1, groundInferred: 0 });
 });
 
 test('legs are grouped under the day they began on, keeping their order', () => {
@@ -113,4 +114,32 @@ test('a /v2 row with squawk 7700 is an emergency whatever its status says', () =
 test('what looks like a flight number or callsign, and what does not', () => {
   for (const yes of ['BA117', 'ba 117', 'RYR6TL', 'FR1234', 'U2 8123', '4U9', 'EZY12KP', 'N123AB', 'IBE0317']) assert.equal(flightNumberLike(yes), true, yes);
   for (const no of ['', 'BA', 'BCN', 'LEBL', 'EC-MXV', '4CA6FB', 'LONDON', '12345', 'G-EUYK', 'BA12345']) assert.equal(flightNumberLike(no), false, no);
+});
+
+test('an older backend says nothing of how a landing is known, and a board of it has no inferred aircraft', () => {
+  const old = leg({ status: 'landed', destination: { icao: 'LEBL', iata: 'BCN', lat: 41.2971, lon: 2.0785 } });
+  assert.deepEqual([old.landing, old.landingBasis], [null, null]);
+  assert.equal(landingText(old), 'landing not heard');
+  // A basis is read only with an inferred landing, and one this app does not know is not guessed at.
+  assert.deepEqual([leg({ landing: 'found', landing_basis: 'approach' }).landingBasis, leg({ landing: 'inferred', landing_basis: 'tea leaves' }).landingBasis], [null, null]);
+  assert.equal(landingText(leg({ status: 'landed', landing: 'inferred', landing_basis: 'descent' })), 'landing not heard: inferred from its descent towards here');
+  assert.equal(landingText(leg({ status: 'landed', landing: 'inferred', landing_basis: 'departure' })), 'landing not heard: inferred: it next left from here');
+  assert.equal(landingText(leg({ status: 'airborne', landing: 'inferred' })), '');
+  const board = parseBoard({ now_ms: T0, arrivals: [], departures: [], ground: [], counts: { arrivals: 0, inbound: 0, departures: 0, ground: 0 } })!;
+  assert.deepEqual([board.groundInferred, board.counts.groundInferred, board.counts.arrivalsInferred], [[], 0, 0]);
+});
+
+test('a row is inferred only when it says so, with its airport and when it was last heard', () => {
+  const airport = { icao: 'GCTS', iata: 'TFS', lat: 28.0445, lon: -16.5725 };
+  const good = { icao: '4CA6FB', inferred: true, basis: 'descent', airport, since_ms: T0, type: 'EC35', category: 'A7' };
+  const rows = parseInferred([good, { ...good, inferred: false }, { ...good, inferred: undefined }, { ...good, airport: null }, { ...good, since_ms: null }, null, 7]);
+  assert.equal(rows.length, 1);
+  // With no place of its own it is put at the airport's reference point.
+  assert.deepEqual([rows[0]!.hex, rows[0]!.basis, rows[0]!.lat, rows[0]!.lon, rows[0]!.lastKm, rows[0]!.legId, rows[0]!.leg], ['4ca6fb', 'descent', 28.0445, -16.5725, null, '', null]);
+  assert.deepEqual(parseInferred(undefined), []);
+});
+
+test('a parked aircraft silent for a day or longer says for how many days', () => {
+  const DAY = 86_400_000;
+  assert.deepEqual([silentFor(0), silentFor(DAY - 1), silentFor(DAY), silentFor(12 * DAY + 5 * 3_600_000), silentFor(29.9 * DAY)], ['', '', 'not heard for 1 day', 'not heard for 12 days', 'not heard for 29 days']);
 });

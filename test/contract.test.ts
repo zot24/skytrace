@@ -4,11 +4,12 @@ import { readFileSync } from 'node:fs';
 import { countText, estimatedText, estimateFact, ESTIMATED_ALPHA, fade, parseTraffic, positionAt, Traffic } from '../src/traffic.ts';
 import { airportBoard } from '../src/board.ts';
 import { lookupPath, queryPath } from '../src/geo.ts';
-import { groundPoints, parseGround } from '../src/ground.ts';
+import { groundPoints, inferredPoints, parseGround, parseInferredAirports } from '../src/ground.ts';
+import { kindFor } from '../src/kinds.ts';
 import { hitsFromSearch, searchPath } from '../src/search.ts';
 import { latestFlight, parseHistory, splitAtGaps } from '../src/flight.ts';
 import {
-  airportRoutesPath, boardPath, callsignPath, callsignRoutesPath, EMERGENCIES_PATH, flightsPath, historyPath, joinLegs, legFacts, legPath, parseAircraftLegs, parseAirportRoutes, parseArchive, parseBoard, parseCallsignLegs,
+  airportRoutesPath, boardPath, callsignPath, callsignRoutesPath, EMERGENCIES_PATH, flightsPath, historyPath, joinLegs, legFacts, legPath, parseAircraftLegs, landingText, parseAirportRoutes, parseArchive, parseBoard, parseCallsignLegs, parseInferred,
   parseCallsignRoutes, parseEmergencies, parseLegs, parseLegTrack, parsePredicted, parseStats, routeText, STATS_PATH,
 } from '../src/legs.ts';
 import { airportRouteMap, callsignRouteMap, expectFacts, progress, publishedOnly } from '../src/expect.ts';
@@ -185,7 +186,8 @@ test('contract: a list of flights says where the page before it begins, and the 
 
 test('contract: /v1/airports/{code}/board gives arrivals, departures and the aircraft on the ground', () => {
   const board = parseBoard(fixture('v1_board'))!;
-  assert.deepEqual([board.serverNow, board.windowMs, board.counts], [1_800_007_740_000, 43_200_000, { arrivals: 1, inbound: 0, departures: 0, ground: 1 }]);
+  assert.deepEqual([board.serverNow, board.windowMs, board.counts], [1_800_007_740_000, 43_200_000, { arrivals: 1, arrivalsInferred: 0, inbound: 0, departures: 0, ground: 1, groundInferred: 0 }]);
+  assert.deepEqual([board.groundInferred, board.arrivals[0]!.landing, board.arrivals[0]!.landingBasis], [[], 'observed', null]);
   assert.deepEqual([board.arrivals.length, board.departures.length, board.ground.length], [1, 0, 1]);
   assert.deepEqual([board.arrivals[0]!.callsign, board.arrivals[0]!.origin!.iata, board.arrivals[0]!.landed], ['RYR922', 'LHR', 1_800_007_500_000]);
   const active = board.ground[0]!;
@@ -222,7 +224,7 @@ test('contract: a leg in the air carries where it is expected, apart from where 
 
 test('contract: the board lists the flights expected in, each with its prediction', () => {
   const board = parseBoard(fixture('v1_board_inbound'))!;
-  assert.deepEqual([board.predicts, board.counts, board.arrivals.length], [true, { arrivals: 0, inbound: 1, departures: 0, ground: 0 }, 0]);
+  assert.deepEqual([board.predicts, board.counts, board.arrivals.length], [true, { arrivals: 0, arrivalsInferred: 0, inbound: 1, departures: 0, ground: 0, groundInferred: 0 }, 0]);
   const [leg] = board.inbound;
   assert.deepEqual([leg!.callsign, leg!.origin!.iata, leg!.destination, leg!.predicted!.destination.iata, leg!.predicted!.source, leg!.predicted!.eta], ['BAW117', 'LHR', null, 'JFK', 'learned', 1_800_201_540_000]);
   assert.deepEqual(parseBoard(fixture('v1_board'))!.inbound, []);
@@ -469,4 +471,38 @@ test('contract: the status line counts an estimated aircraft apart from those in
   assert.equal(countText(estimated), '0 in view · 1 estimated');
   assert.equal(countText([]), '0 aircraft in view');
   assert.equal(countText(Array.from({ length: 1200 }, () => heard[0]!)), '1,200 aircraft in view');
+});
+
+test('contract: an aircraft last seen landing where nobody hears the ground is listed apart, as inferred', () => {
+  // An EC45 helicopter of adsb.lol's archive, last heard 625 ft up by Cleveland Burke Lakefront and silent for 45 minutes.
+  const board = parseBoard(fixture('v1_board_inferred'))!;
+  assert.deepEqual(board.counts, { arrivals: 1, arrivalsInferred: 1, inbound: 0, departures: 0, ground: 0, groundInferred: 1 });
+  assert.deepEqual(board.ground, [], 'never among the aircraft heard on the ground');
+  const [leg] = board.arrivals;
+  assert.deepEqual([leg!.status, leg!.landed, leg!.landing, leg!.landingBasis, leg!.destination!.icao], ['landed', null, 'inferred', 'approach', 'KBKL']);
+  assert.equal(landingText(leg!), 'landing not heard: inferred from its approach');
+  assert.deepEqual(legFacts(leg!, board.serverNow, (p) => p.icao, (ms) => String(ms)).find((f) => f.label === 'Landed'), { label: 'Landed', value: 'not heard: inferred from its approach' });
+  const [row] = board.groundInferred;
+  assert.deepEqual(
+    [row!.hex, row!.reg, row!.type, row!.category, row!.basis, row!.airport.icao, row!.lat, row!.lon, row!.since, row!.lastKm, row!.lastAlt, row!.legId, row!.leg!.id],
+    ['4ca6fb', 'N979CC', 'EC45', 'A7', 'approach', 'KBKL', 41.5175, -81.6833, leg!.lastSeen, 0.1, 625, leg!.id, leg!.id],
+  );
+  // Drawn as a helicopter, by its type and by its category alone.
+  assert.deepEqual([kindFor(row!.type, row!.category), kindFor('', row!.category)], ['heli', 'heli']);
+  // An area reply lists the same row and counts it by airport, apart from the measured ground and the aircraft.
+  for (const name of ['v2_point_inferred', 'v1_aircraft_inferred']) {
+    const body = fixture(name);
+    assert.deepEqual(parseInferredAirports(body), [{ icao: 'KBKL', lat: 41.5175, lon: -81.6833, inferred: 1 }], name);
+    assert.deepEqual(inferredPoints(parseInferredAirports(body)).features.map((f) => f.properties), [{ icao: 'KBKL', n: 1 }], name);
+    assert.deepEqual(parseGround(body), [], name);
+    assert.deepEqual(parseTraffic(body, board.serverNow), [], name);
+    const [listed] = parseInferred((body as { inferred: unknown }).inferred);
+    assert.deepEqual([listed!.hex, listed!.airport.icao, listed!.leg], ['4ca6fb', 'KBKL', null], name);
+  }
+  const [own] = parseLegs(fixture('v1_flights_inferred'))!;
+  assert.deepEqual([own!.landing, own!.landingBasis], ['inferred', 'approach']);
+  // The replies from before say nothing of it, and read as none.
+  assert.deepEqual(parseInferredAirports(fixture('v2_point')), []);
+  assert.deepEqual(parseInferredAirports(fixture('v2_hex')), []);
+  assert.deepEqual(parseBoard(fixture('v1_board_parked'))!.groundInferred, []);
 });

@@ -9,11 +9,11 @@ import { $, h, s } from './dom.ts';
 import { emergencyLabel, isDistress } from './emergency.ts';
 import { accuracyText, airportRouteMap, callsignRouteMap, distanceText, etaClock, expectFacts, expectShort, inboundBasis, kmBetween, NO_ROUTES, progress, publishedOnly, routeBounds, routeDetail, tallyText, type RouteMap } from './expect.ts';
 import { climbRate, flightFacts, latestFlight, localClock, localDay, parkedFact, parseHistory, span, type Flight, type TimedPoint } from './flight.ts';
-import { ageText, altText, headingText, rateText, speedText, title } from './format.ts';
+import { ageText, altText, headingText, rateText, silentFor, speedText, title } from './format.ts';
 import {
-  airportRoutesPath, boardPath, callsignPath, callsignRoutesPath, EMERGENCIES_PATH, flightsPath, groupByDay, historyPath, legFacts, legPath, legSpan, parseAirportRoutes, parseBoard,
+  airportRoutesPath, boardPath, callsignPath, callsignRoutesPath, EMERGENCIES_PATH, flightsPath, groupByDay, historyPath, landingText, basisText, legFacts, legPath, legSpan, parseAirportRoutes, parseBoard,
   joinLegs, parseAircraftLegs, parseCallsignLegs, parseCallsignRoutes, parseEmergencies, parseLegTrack, parseStats, routeText, STATS_PATH, STATUS_LABEL,
-  type AircraftLegs, type AirportBoard, type AirportRoutes, type ArchiveNotice, type CallsignLegs, type CallsignRoutes, type Fact, type GroundRow, type Leg, type LegTrack, type Place, type Stats,
+  type AircraftLegs, type AirportBoard, type AirportRoutes, type ArchiveNotice, type CallsignLegs, type CallsignRoutes, type Fact, type GroundRow, type InferredRow, type Leg, type LegTrack, type Place, type Stats,
 } from './legs.ts';
 import { dewpointText, parseWeather, pressureText, reportAge, weatherPath, windText, type Weather } from './weather.ts';
 import { advance, DEFAULT_SPEED, fromStep, REPLAY_SPEEDS, replayAt, toStep } from './replay.ts';
@@ -24,7 +24,7 @@ import { kindFor } from './kinds.ts';
 import { AIRPORT_LAYERS, airportPoints, emptySources, installLayers, mapCredit, setData, STYLE_IDS, styleFor, type StyleId } from './mapview.ts';
 import { PlaneLayer } from './plane-layer.ts';
 import { heldUntil, nextDelay, POINT_EVERY_MS, WIDE_EVERY_MS, waitBefore } from './poll.ts';
-import { groundPoints, parseGround, type GroundAirport } from './ground.ts';
+import { groundPoints, inferredPoints, parseGround, parseInferredAirports, type GroundAirport, type InferredAirport } from './ground.ts';
 import { airportsFromRows, type Airport, type AirportRow } from './search.ts';
 import { SearchBox } from './searchbox.ts';
 import { shapePath } from './shapes.ts';
@@ -355,7 +355,7 @@ async function poll() {
     const body = await getJson(api, queryPath(q), control.signal);
     const now = Date.now();
     store.replace(parseTraffic(body, now), now, q.kind === 'bbox', layer.animate);
-    paintGround(parseGround(body));
+    paintGround(parseGround(body), parseInferredAirports(body));
     failures = 0;
     holdUntil = 0;
     lastOk = now;
@@ -637,6 +637,8 @@ function paintAircraft() {
 
   const facts: Fact[] = [];
   if (craft.parked && craft.parkedSince !== null) facts.push({ label: 'Parked since', value: parkedFact(craft.parkedSince, now) });
+  // A parked aircraft stays listed through 30 days of silence: how long it has been says how far to trust it.
+  if (craft.parked && silentFor(heardAge)) facts.push({ label: 'Transponder', value: silentFor(heardAge) });
   if (estimate) facts.push({ label: 'Estimate', value: estimateFact(estimate) });
   // The backend's own leg names the airports and the take-off. Without one, the times are read from the track.
   const leg = currentLeg(craft);
@@ -834,11 +836,12 @@ async function loadEarlierCallsign() {
  * `expected` rows are predictions: their mark is a ring, not the solid dot of something heard.
  * A row that says a prediction, expected or not, may take two lines, so how sure it is is never cut off.
  */
-function legRow(leg: Leg, name: string, detail: string, time: string, expected = false): HTMLElement {
+function legRow(leg: Leg, name: string, detail: string, time: string, expected = false, hollow = false): HTMLElement {
   // A row that says a prediction or names an archive wraps: neither may be cut off at the end of the line.
   return h('li', null,
-    h('button', { type: 'button', class: expected || leg.source || (leg.status === 'airborne' && leg.predicted) ? 'wrap' : null, 'data-key': leg.id, 'data-leg': leg.id, onclick: () => void openLeg(leg.id, true) },
-      h('i', { class: expected ? 'swatch ring' : 'swatch', style: expected ? `color:${GREEN}` : `background:${legColour(leg)}` }),
+    h('button', { type: 'button', class: expected || hollow || leg.source || (leg.status === 'airborne' && leg.predicted) ? 'wrap' : null, 'data-key': leg.id, 'data-leg': leg.id, onclick: () => void openLeg(leg.id, true) },
+      // A ring is something worked out, a dot something heard: an inferred landing gets the ring, in grey.
+      h('i', { class: expected || hollow ? 'swatch ring' : 'swatch', style: expected ? `color:${GREEN}` : hollow ? `color:${GREY}` : `background:${legColour(leg)}` }),
       h('b', { text: name }),
       h('span', { text: detail }),
       h('time', { text: time }),
@@ -1354,7 +1357,7 @@ function paintStats() {
     h('dl', { class: 'cells stats-cells' },
       cell('In the air', st.airborne, 'Aircraft heard flying in the last 3 minutes'),
       cell('On the ground', st.onGround, 'Aircraft heard on the ground in the last 3 minutes, moving or standing'),
-      cell('Parked', st.parked, 'Aircraft standing still on the ground, heard in the last 7 days. One whose transponder is still on is counted on the ground too'),
+      cell('Parked', st.parked, 'Aircraft standing still on the ground, heard in the last 30 days. One whose transponder is still on is counted on the ground too'),
       cell('Tracked', st.tracked, 'Every aircraft the backend holds: flying, on the ground, parked or gone quiet'),
       cell('Flights today', st.flightsToday, 'Flights that began since 00:00 UTC'),
       cell('Flights in the air', st.legsAirborne, 'Flights the backend is following now'),
@@ -1504,8 +1507,28 @@ async function loadAirportRoutes(airport: Airport) {
   paintAirport();
 }
 
+/** The outline of an aircraft's shape, unfilled: something the backend inferred and nobody measured. */
+function outline(type: string, category: string): SVGElement {
+  return s('svg', { class: 'outline', viewBox: '-14 -14 28 28', width: 14, height: 14, 'aria-hidden': 'true' }, s('path', { d: shapePath(kindFor(type, category)), fill: 'none', stroke: 'currentColor', 'stroke-width': 1.6 }));
+}
+
+/** An aircraft last seen landing here that nobody hears on the ground. It opens the leg that came down: there is no live aircraft to open. */
+function inferredRow(row: InferredRow, now: number): HTMLElement {
+  const kind = kindFor(row.type, row.category);
+  const last = [row.lastKm !== null ? `${row.lastKm.toLocaleString('en-US')} km out` : '', row.lastAlt !== null ? `${Math.round(row.lastAlt).toLocaleString('en-US')} ft` : ''].filter(Boolean).join(' at ');
+  const from = placeCode(row.leg?.origin ?? null);
+  const detail = [row.type, kind === 'heli' ? 'helicopter' : '', `last heard ${ageText(now - row.since)}${last ? `, ${last}` : ''}`, basisText(row.basis), from ? `from ${from}` : ''].filter(Boolean).join(' · ');
+  const body = [outline(row.type, row.category), h('b', { text: row.callsign || row.reg || row.hex.toUpperCase() }), h('span', { text: detail })];
+  return h('li', { class: 'inferred' }, row.legId
+    ? h('button', { type: 'button', class: 'wrap', 'data-key': `inferred-${row.hex}`, 'data-leg': row.legId, title: 'Open the flight that came down here', onclick: () => void openLeg(row.legId, true) }, ...body)
+    : h('div', { class: 'bar' }, ...body));
+}
+
 function groundRow(row: GroundRow, now: number): HTMLElement {
-  const state = row.parked ? (row.since !== null ? `parked ${span(now - row.since)}` : 'parked') : (row.gs ?? 0) > 3 ? 'taxiing' : 'standing';
+  const parked = row.parked ? (row.since !== null ? `parked ${span(now - row.since)}` : 'parked') : (row.gs ?? 0) > 3 ? 'taxiing' : 'standing';
+  // Kept through 30 days of silence: a parked row says how long nobody has heard it.
+  const silent = row.parked && row.lastSeen !== null ? silentFor(now - row.lastSeen) : '';
+  const state = [parked, silent].filter(Boolean).join(', ');
   const from = placeCode(row.leg?.origin ?? null);
   return h('li', null,
     h('button', { type: 'button', 'data-key': row.hex, 'data-hex': row.hex, onclick: () => void openLinkedAircraft(row.hex, false) },
@@ -1522,7 +1545,9 @@ function paintBoard(b: AirportBoard, likely: BoardRow[]) {
   const hours = Math.round(b.windowMs / 3_600_000);
   $('#ap-n-arrivals').textContent = String(b.counts.arrivals);
   $('#ap-n-departures').textContent = String(b.counts.departures);
-  $('#ap-n-ground').textContent = String(b.counts.ground);
+  // Measured and inferred are counted apart: "3 + 2?" is three heard on the ground and two taken to be here.
+  $('#ap-n-ground').textContent = b.counts.groundInferred ? `${b.counts.ground} + ${b.counts.groundInferred}?` : String(b.counts.ground);
+  $('#ap-n-ground').title = b.counts.groundInferred ? `${b.counts.ground} heard on the ground, ${b.counts.groundInferred} last seen landing here and not heard on the ground` : '';
   $('#ap-tab-routes').hidden = !apRoutes;
   $('#ap-n-routes').textContent = apRoutes ? String(apRoutes.count) : '';
   const tab = boardTab === 'routes' && !apRoutes ? 'arrivals' : boardTab;
@@ -1558,9 +1583,10 @@ function paintBoard(b: AirportBoard, likely: BoardRow[]) {
     // An aircraft that is expected here is listed once, as expected, not again as likely.
     const expected = new Set(b.inbound.map((leg) => leg.hex));
     const approach = likely.filter((r) => !expected.has(r.craft.hex));
-    note.textContent = b.predicts
+    const unheard = b.counts.arrivalsInferred ? ` ${b.counts.arrivalsInferred} of the ${b.counts.arrivals} landings were not heard: each is inferred, and its row says from what.` : '';
+    note.textContent = (b.predicts
       ? `Flights heard landing here in the last ${hours} hours. "Expected" is a prediction, not a schedule: where each flight number usually landed before, or its published route, with a time worked out from its distance and its speed, or how long the route usually takes when that is sooner. "On approach" is read from position, height and heading.`
-      : `Flights heard landing here in the last ${hours} hours. Nothing says where a flight in the air is going, so "on approach" is read from position, height and heading.`;
+      : `Flights heard landing here in the last ${hours} hours. Nothing says where a flight in the air is going, so "on approach" is read from position, height and heading.`) + unheard;
     fillRows($('#ap-board'), [
       ...(b.predicts ? [{
         heading: 'Expected',
@@ -1576,7 +1602,7 @@ function paintBoard(b: AirportBoard, likely: BoardRow[]) {
       {
         heading: 'Landed',
         count: b.counts.arrivals,
-        rows: b.arrivals.map((leg) => legRow(leg, legTitle(leg), [leg.origin ? `from ${placeName(leg.origin)}` : 'origin not heard', leg.type, leg.landed === null ? 'landing not heard' : ''].filter(Boolean).join(' · '), localClock(leg.landed ?? leg.lastSeen))),
+        rows: b.arrivals.map((leg) => legRow(leg, legTitle(leg), [leg.origin ? `from ${placeName(leg.origin)}` : 'origin not heard', leg.type, landingText(leg)].filter(Boolean).join(' · '), localClock(leg.landed ?? leg.lastSeen), false, leg.landing === 'inferred')),
         more: Math.max(0, b.counts.arrivals - b.arrivals.length),
         empty: `No landing was heard here in the last ${hours} hours.`,
       },
@@ -1591,14 +1617,22 @@ function paintBoard(b: AirportBoard, likely: BoardRow[]) {
       empty: `No take-off was heard here in the last ${hours} hours.`,
     }]);
   } else {
-    note.textContent = 'Aircraft within 7 km of the airport, the latest to arrive first.';
+    note.textContent = b.counts.groundInferred
+      ? 'Aircraft heard within 7 km of the airport, the latest to arrive first. Below them, aircraft whose last flight was last heard coming down here: no receiver heard them on the ground, so they may have left unheard. Each goes when it is heard again anywhere.'
+      : 'Aircraft within 7 km of the airport, the latest to arrive first.';
     fillRows($('#ap-board'), [{
       heading: 'On the ground',
       count: b.counts.ground,
       rows: b.ground.map((row) => groundRow(row, now)),
       more: Math.max(0, b.counts.ground - b.ground.length),
-      empty: 'No aircraft is known on the ground here.',
-    }]);
+      empty: b.counts.groundInferred ? 'No aircraft is heard on the ground here.' : 'No aircraft is known on the ground here.',
+    }, ...(b.counts.groundInferred ? [{
+      heading: 'Last seen landing here, not heard on the ground',
+      count: b.counts.groundInferred,
+      rows: b.groundInferred.map((row) => inferredRow(row, now)),
+      more: Math.max(0, b.counts.groundInferred - b.groundInferred.length),
+      empty: '',
+    }] : [])]);
   }
 }
 
@@ -1688,7 +1722,11 @@ function tick() {
  * The count beside each airport: the backend's own, over every aircraft it holds. A reply without one,
  * from an older backend, leaves the airports as bare dots, as they were before the backend counted.
  */
-function paintGround(ground: GroundAirport[] | null) {
+function paintGround(ground: GroundAirport[] | null, inferred: InferredAirport[]) {
+  // Those the backend takes to stand at an airport unheard get a hollow ring of their own there, and
+  // are never added to the count of the aircraft heard on its ground.
+  const rings = inferredPoints(inferred);
+  if (rings.features.length || sources.inferred.features.length) setData(map, sources, 'inferred', rings);
   const points = groundPoints(ground);
   window.__skytrace.ground = points.features.length;
   if (!points.features.length && !sources.ground.features.length) return;
@@ -1889,6 +1927,7 @@ function setupControls() {
     [glyph('narrow', altitudeCss(30_000), 0.35), 'Position over 30 s old'],
     [glyph('narrow', '#ffb020'), 'Selected'],
     [glyph('dot', altitudeCss(30_000)), 'Zoomed out: on the ground, or one of a crowd'],
+    [s('svg', { viewBox: '-14 -14 28 28', width: 22, height: 22, 'aria-hidden': 'true' }, s('circle', { r: 8, fill: 'none', stroke: '#93a0b2', 'stroke-width': 1.6 })), 'Ring and "+n?" at an airport: last seen landing there, not heard on the ground'],
   ];
   legend.append(...entries.map(([icon, label]) => h('li', null, icon, h('span', { text: label }))));
   $('.ramp').style.background = `linear-gradient(90deg, ${[0, 10_000, 25_000, 40_000].map((a) => `${altitudeCss(a)} ${(a / 40_000) * 100}%`).join(', ')})`;
