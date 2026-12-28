@@ -3120,6 +3120,8 @@ pub(crate) mod tests {
         // Never scored: nobody heard the landing.
         sim.silence(last.last_ms + 12 * MIN, last.last_ms + 60 * MIN);
         assert!(!sim.writes.iter().any(|w| matches!(w, Write::UpsertScore { .. } | Write::InsertMiss { .. })));
+        // What one aircraft standing there costs in memory, its place in the table apart.
+        assert_eq!(std::mem::size_of::<crate::tracker::InferredStand>(), 144);
         // The stand is stored, and a restart puts it back.
         let db = testing::open();
         testing::apply(&db, &sim.writes);

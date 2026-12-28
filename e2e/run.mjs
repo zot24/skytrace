@@ -44,7 +44,7 @@ const DEPLOYED_REF = process.env.SKYTRACE_E2E_DEPLOYED_REF || '087f3acfd49d4a5e8
  * feature from its own `e2e/wrangler.replay.toml`. `test/live.test.mjs` runs it before and
  * after this branch's build on one database. Move the ref at each deployment.
  */
-const LIVE_REF = process.env.SKYTRACE_E2E_LIVE_REF || '30378dc5719cb99f71e081d8cd44348a1695f6ae';
+const LIVE_REF = process.env.SKYTRACE_E2E_LIVE_REF || 'a91298b086c671b6412dad29fc1a84bc9417e5d2';
 
 /**
  * Bundles the backend of an older commit: `paths` of it are taken from git into
@@ -78,8 +78,8 @@ if (!args.includes('--no-build')) {
   // The same code with the replay feature. The site is left out: the tests of it use `prod`.
   bundle('replay', 'wrangler.replay.toml', here, { SKYTRACE_WEB: '0' });
   bundleOld('deployed', DEPLOYED_REF, ['backend'], 'backend/wrangler.toml');
-  // The routes table is packed from a file outside `backend`, and the site is left out.
-  bundleOld('live', LIVE_REF, ['backend', 'e2e/wrangler.replay.toml', 'apps/android/data/vrs-routes.txt.gz'], 'e2e/wrangler.replay.toml', { SKYTRACE_WEB: '0' });
+  // The site is left out.
+  bundleOld('live', LIVE_REF, ['backend', 'e2e/wrangler.replay.toml'], 'e2e/wrangler.replay.toml', { SKYTRACE_WEB: '0' });
 }
 
 const tests = readdirSync(path.join(here, 'test'))
