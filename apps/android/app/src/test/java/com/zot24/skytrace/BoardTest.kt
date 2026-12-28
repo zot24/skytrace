@@ -99,6 +99,8 @@ class BoardTest {
             departureRow(leg(status = LegStatus.AIRBORNE, landed = null, destination = null), utc),
         )
         assertEquals("landed BCN", departureRow(leg(), utc).line)
+        // A heliport the app has no entry for is named as the backend named it.
+        assertEquals("landed Battersea Heliport", departureRow(leg(destination = LegAirport("EGLW", null, 51.47, -0.18, "Battersea Heliport", "heliport")), utc).line)
         assertEquals("landed", departureRow(leg(destination = null), utc).line)
         assertEquals("lost contact", departureRow(leg(status = LegStatus.LOST, landed = null), utc).line)
         assertEquals("Heard 08:00", departureRow(leg(takeoff = null), utc).time)

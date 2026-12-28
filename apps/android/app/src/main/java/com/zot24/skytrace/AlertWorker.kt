@@ -105,7 +105,7 @@ object FavouriteAlerts {
         manager.createNotificationChannel(NotificationChannel(CHANNEL, "Favourite aircraft", NotificationManager.IMPORTANCE_DEFAULT))
         val text = alertText(event) { end ->
             val known = airports[end.icao]
-            if (known == null) end.code else "${known.city.ifBlank { known.name }} (${end.code})"
+            if (known == null) end.label else "${known.city.ifBlank { known.name }} (${end.code})"
         }
         val hex = event.leg.hex
         val open = Intent(Intent.ACTION_VIEW, Uri.parse("skytrace://aircraft/$hex"), context, MainActivity::class.java)

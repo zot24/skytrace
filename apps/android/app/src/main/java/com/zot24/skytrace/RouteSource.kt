@@ -287,7 +287,7 @@ fun flightRoute(
         else -> "Observed arrival"
     }
     val schedule = if (planned.size >= 2) " · scheduled ${planned.joinToString(" → ") { code -> airports[code]?.iata?.ifBlank { null } ?: code }}" else ""
-    fun end(airport: LegAirport) = airports[airport.icao]?.let(::routeEnd) ?: RouteEnd(airport.code, "")
+    fun end(airport: LegAirport) = airports[airport.icao]?.let(::routeEnd) ?: RouteEnd(airport.code, airport.name)
     return FlightRoute(
         label = "${from?.code ?: "?"} → ${to?.code ?: "?"}",
         from = from?.let(::end),
@@ -318,7 +318,7 @@ private fun expectedRoute(
     now: Long,
     zone: java.util.TimeZone,
 ): FlightRoute {
-    fun end(airport: LegAirport) = airports[airport.icao]?.let(::routeEnd) ?: RouteEnd(airport.code, "")
+    fun end(airport: LegAirport) = airports[airport.icao]?.let(::routeEnd) ?: RouteEnd(airport.code, airport.name)
     val to = predicted.destination
     val leftNm = distanceNm(plane.lat, plane.lon, to.lat, to.lon)
     val pct = expectedProgressPct(from, leg.distanceKm, to, leftNm)
@@ -332,10 +332,10 @@ private fun expectedRoute(
         }
     }
     val why = when (predicted.source) {
-        PredictedSource.LEARNED -> if (predicted.few) "Expected · ${flownBefore(predicted)} to ${to.code}" else {
+        PredictedSource.LEARNED -> if (predicted.few) "Expected · ${flownBefore(predicted)} to ${to.label}" else {
             val sure = predicted.confidence?.let { " · ${confidenceLabel(predicted)} confidence" }.orEmpty()
             // Every flight since the route was first heard, not those of the last 30 days.
-            "Expected · usually flies to ${to.code}$sure · ${predicted.observations} ${if (predicted.observations == 1) "flight" else "flights"} heard"
+            "Expected · usually flies to ${to.label}$sure · ${predicted.observations} ${if (predicted.observations == 1) "flight" else "flights"} heard"
         }
         PredictedSource.STANDING -> "Expected · published route, confidence not measured"
     }
@@ -344,7 +344,7 @@ private fun expectedRoute(
         label = "${from?.code ?: "?"} → ${to.code} (expected)",
         from = from?.let(::end),
         to = end(to),
-        progress = (pct?.let { "$it% · " }.orEmpty()) + "${leftNm.toInt()} nm to go, if it lands at ${to.code}",
+        progress = (pct?.let { "$it% · " }.orEmpty()) + "${leftNm.toInt()} nm to go, if it lands at ${to.label}",
         progressPct = pct,
         eta = eta,
         credit = if (predicted.source == PredictedSource.LEARNED) RouteCredit.EXPECTED else RouteCredit.PUBLISHED,

@@ -15,10 +15,25 @@ const val FLIGHT_ROWS = 6
 /** How many flights "Show earlier flights" adds to a list. */
 const val EARLIER_ROWS = 12
 
-/** One end of a flight as a Skytrace backend observed it. [icao] is the key of the app's own airport table. */
-data class LegAirport(val icao: String, val iata: String?, val lat: Double, val lon: Double) {
+/**
+ * One end of a flight as a Skytrace backend observed it. [icao] is the key of the app's own airport table.
+ * A heliport or small airfield is not in that table: the backend then sends its [name] and its [kind], `heliport`
+ * or `airfield`. Both are blank for an airport of a leg and from an older backend. Where an aircraft is parked,
+ * [kind] can also be `airport`, with no name.
+ */
+data class LegAirport(
+    val icao: String,
+    val iata: String?,
+    val lat: Double,
+    val lon: Double,
+    val name: String = "",
+    val kind: String = "",
+) {
     /** The code a person reads: IATA when the airport has one. */
     val code: String get() = iata ?: icao
+
+    /** What a line of text calls it: the backend's name for a heliport or airfield, else [code]. */
+    val label: String get() = name.ifBlank { code }
 }
 
 /** What a prediction rests on: flights this backend heard under the callsign, or the route VRS standing data publishes for it. */
@@ -129,13 +144,14 @@ private fun text(o: JSONObject, key: String): String = if (o.isNull(key)) "" els
 
 private fun time(o: JSONObject, key: String): Long? = if (o.isNull(key)) null else o.optLong(key, 0L).takeIf { it > 0L }
 
-private fun parseLegAirport(o: JSONObject?): LegAirport? {
+/** A place a backend names: one end of a leg, or where an aircraft is parked. Null for anything else. */
+fun parseLegAirport(o: JSONObject?): LegAirport? {
     if (o == null) return null
     val icao = text(o, "icao").uppercase(Locale.US)
     val lat = o.optDouble("lat")
     val lon = o.optDouble("lon")
     if (icao.isEmpty() || !lat.isFinite() || !lon.isFinite()) return null
-    return LegAirport(icao, text(o, "iata").uppercase(Locale.US).ifBlank { null }, lat, lon)
+    return LegAirport(icao, text(o, "iata").uppercase(Locale.US).ifBlank { null }, lat, lon, text(o, "name"), text(o, "kind").lowercase(Locale.US))
 }
 
 /** Null when the key is missing, as from an older backend, or is not a prediction this app has words for. */
@@ -389,9 +405,9 @@ fun legSummary(leg: FlightLeg, nowMs: Long, zone: TimeZone = TimeZone.getDefault
     }
     val status = when (leg.status) {
         // The route keeps its "?": where it is expected is said beside it, as expected.
-        LegStatus.AIRBORNE -> leg.predicted?.let { "In the air, expected ${it.destination.code}" } ?: "In the air"
+        LegStatus.AIRBORNE -> leg.predicted?.let { "In the air, expected ${it.destination.label}" } ?: "In the air"
         LegStatus.LANDED -> if (leg.landedMs != null) "Landed" else "Landed, not seen"
         LegStatus.LOST -> "Lost contact"
     }
-    return LegSummary(date, "${leg.origin?.code ?: "?"} → ${leg.destination?.code ?: "?"}", duration, status)
+    return LegSummary(date, "${leg.origin?.label ?: "?"} → ${leg.destination?.label ?: "?"}", duration, status)
 }

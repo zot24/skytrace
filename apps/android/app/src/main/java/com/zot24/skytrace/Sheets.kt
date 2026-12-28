@@ -590,7 +590,7 @@ private fun LegList(vm: SkyViewModel, title: String, legs: List<FlightLeg>, capt
         ) {
             Column(Modifier.weight(1f)) {
                 Row {
-                    Text(summary.route, color = SheetGold, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                    Text(summary.route, color = SheetGold, fontSize = 13.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
                     Text("  ${summary.date}", color = SheetPaper, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
                 // Why a tap opened no replay is said in the row that was tapped, so it is on screen wherever the row is.
