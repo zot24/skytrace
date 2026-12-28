@@ -203,7 +203,7 @@ These routes keep the URLs and the row format of adsb.lol, from the time the app
 | Route | Returns |
 |---|---|
 | `GET /v2/point/{lat}/{lon}/{radius}?vehicles=` | Aircraft within `radius` nautical miles of the point, sorted by `hex`, up to 200 aircraft parked there, [each airport's ground](#airports-ground-in-an-area-reply) counted whole, and in `estimated` the aircraft [estimated to be there](#estimated-positions). The radius must be above 0 and at most 250, as on adsb.lol. `vehicles=1` adds parked vehicles and obstacles. |
-| `GET /v2/hex/{hex,hex,...}` | The aircraft asked for, in the order asked. An address that is not 6 hex digits is skipped. Those of them at an [estimated position](#estimated-positions) are listed apart, in `estimated`, and those [taken to stand at an airport](#inferred-in-a-lookup) where nobody hears the ground in `inferred`. |
+| `GET /v2/hex/{hex,hex,...}` | The aircraft asked for, in the order asked. An address that is not 6 hex digits is skipped. A parked aircraft, however long it has been silent, has the row `/v2/point` gives it, without `dst` and `dir`: its stand under `lastPosition`, `parked_since`, and no `lat` or `lon`. Before 28 December 2026 only aircraft heard in the last 180 s were listed, so a lookup of one parked for two days was empty. Those of them at an [estimated position](#estimated-positions) are listed apart, in `estimated`, and those [taken to stand at an airport](#inferred-in-a-lookup) where nobody hears the ground in `inferred`. |
 | `GET /v2/callsign/{callsign}` | Aircraft with that callsign, ignoring case. |
 | `GET /v2/reg/{reg}` | Aircraft with that registration, ignoring case. |
 

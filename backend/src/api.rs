@@ -1349,8 +1349,12 @@ fn with_point(mut row: Map<String, Value>, nm: f64, bearing: f64) -> Map<String,
     row
 }
 
-/// adsb.lol's `/v2/hex`, in the order asked. An aircraft that is not live is left out, so
-/// a lookup of it has an empty `ac`, as adsb.lol answers.
+/// adsb.lol's `/v2/hex`, in the order asked. An aircraft that is neither live nor parked is
+/// left out, so a lookup of it has an empty `ac`, as adsb.lol answers.
+///
+/// A parked aircraft has the row `/v2/point` lists it with: its stand under `lastPosition`
+/// and no `lat` or `lon`. Without it a lookup of an aircraft parked for two days found
+/// nothing, though a search found it and an area listed it, so its link opened nothing.
 ///
 /// `estimated` is not adsb.lol's: the rows of an area reply's `estimated` for the addresses
 /// asked, in the order asked. An estimate is never a row of `ac` and is not counted in `total`.
@@ -1359,8 +1363,10 @@ fn with_point(mut row: Map<String, Value>, nm: f64, bearing: f64) -> Map<String,
 /// order asked. An aircraft last seen landing somewhere and not heard on the ground there has
 /// no row of `ac`, so a lookup of it found nothing, and it could not be opened.
 pub fn v2_hex(t: &Tracker, icaos: &[Icao], now_ms: i64) -> Value {
-    let mut body =
-        v2_body(icaos.iter().filter_map(|&i| t.craft(i)).filter_map(|c| v2_row(c, now_ms)).collect(), now_ms);
+    let row = |c: &Craft| {
+        v2_row(c, now_ms).or_else(|| parked_stand(t, c, now_ms).map(|stand| v2_parked_row(c, &stand, now_ms)))
+    };
+    let mut body = v2_body(icaos.iter().filter_map(|&i| t.craft(i)).filter_map(row).collect(), now_ms);
     let estimated: Vec<EstimatedRow> = icaos.iter().filter_map(|&i| estimated_one(t, i, now_ms)).collect();
     body["estimated"] = json!(estimated);
     let inferred: Vec<InferredGround> =
@@ -3046,6 +3052,18 @@ mod tests {
         // Those that stood still on the ground: two airliners. 407994 and 424a66 were
         // taxiing at 10 and 11 kt.
         assert_eq!(hexes, ["40649f", "4081bc"]);
+        // A lookup of one by its address has the same row, two days on as well, and none of one taxiing then.
+        for at in [later, now + 2 * 24 * 60 * MIN] {
+            t.sweep(at);
+            let looked = v2_hex(&t, &[Icao(0x40649f), Icao(0x407994)], at);
+            let area = v2_point(&t, 51.47, -0.4543, 5.0, false, at);
+            let mut listed = area["ac"].as_array().unwrap().iter().find(|r| r["hex"] == "40649f").unwrap().clone();
+            listed.as_object_mut().unwrap().retain(|k, _| k != "dst" && k != "dir");
+            assert_eq!(looked["ac"], json!([listed]));
+            assert_eq!((&looked["total"], &looked["ac"][0]["lat"]), (&json!(1), &Value::Null));
+            assert!(looked["ac"][0]["parked_since"].is_i64() && looked["ac"][0]["lastPosition"]["lat"].is_f64());
+        }
+        t.sweep(later);
         // Two tower transmitters and a vehicle stood still too, and are listed on request.
         let with_vehicles = v2_point(&t, 51.47, -0.4543, 5.0, true, later);
         let classes: Vec<[&Value; 2]> =
@@ -3109,8 +3127,8 @@ mod tests {
             }
         );
         assert_eq!((baw["dst"].as_f64().unwrap(), baw["dir"].as_f64().unwrap()), (0.99, 280.2));
-        // Lookups list only live aircraft.
-        assert_eq!(v2_hex(&t, &[Icao(0x40649f)], later)["total"], 0);
+        // A lookup by callsign lists only live aircraft. One by address used to as well.
+        assert_eq!(v2_hex(&t, &[Icao(0x40649f)], later)["total"], 1);
         assert_eq!(v2_callsign(&t, "BAW5GU", later)["total"], 0);
     }
 

@@ -645,7 +645,7 @@ function paintAircraft() {
     const at = craft.inferred;
     const out = [at.lastKm !== null ? `${Math.round(at.lastKm).toLocaleString('en-US')} km out` : '', at.lastAlt !== null ? `at ${at.lastAlt.toLocaleString('en-US')} ft` : ''].filter(Boolean).join(' ');
     facts.push({ label: 'Where', value: inferredText(at, placeName(at.airport)) });
-    facts.push({ label: 'Last heard', value: [localClock(at.since), out].filter(Boolean).join(', ') });
+    facts.push({ label: 'Last fix', value: [localClock(at.since), out].filter(Boolean).join(', ') });
   }
   if (craft.parked && craft.parkedAt) facts.push({ label: 'Parked at', value: placeName(craft.parkedAt) });
   if (craft.parked && craft.parkedSince !== null) facts.push({ label: 'Parked since', value: parkedFact(craft.parkedSince, now) });
