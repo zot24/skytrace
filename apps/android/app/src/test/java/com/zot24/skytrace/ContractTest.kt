@@ -502,4 +502,70 @@ class ContractTest {
         )
         assertEquals((0 until listed.length()).map { "https://backend.test" + listed.getString(it) }, built)
     }
+
+    private val helipad = LegAirport("GB-0343", null, 51.5179, -0.0583, "The Royal London Hospital Helipad", "heliport")
+
+    @Test
+    fun aLegThatEndedAtAHeliportNamesIt() {
+        val utc = java.util.TimeZone.getTimeZone("UTC")
+        val leg = parseFlights(fixture("v1_flights_heliport"))!!.single()
+        assertEquals(LegAirport("EGLW", null, 51.4699, -0.1795, "London Heliport", "heliport"), leg.origin)
+        assertEquals(helipad, leg.destination)
+        assertEquals("London Heliport → The Royal London Hospital Helipad", legSummary(leg, leg.endMs, utc).route)
+        assertEquals("from London Heliport", arrivalRow(leg, utc).line)
+        assertEquals("landed The Royal London Hospital Helipad", departureRow(leg, utc).line)
+        assertEquals(
+            AlertText("HLE27 (G-LAAB) landed", "At The Royal London Hospital Helipad at 08:05 from London Heliport · flew 4 min"),
+            alertText(AlertEvent.Landed(leg), utc),
+        )
+        // The route card keeps the ident in its large type and has the name under it. Neither end is in the airport list.
+        val plane = VisiblePlane("4ca6fb", "HLE27", "EC35", "G-LAAB", 0.0, 0.0, 0.0, 51.5179, -0.0583, 1f, silhouetteFor("EC35", "A7"))
+        val route = flightRoute(null, leg, emptyMap(), plane, true, leg.endMs)!!
+        assertEquals(RouteEnd("EGLW", "London Heliport"), route.from)
+        assertEquals(RouteEnd("GB-0343", "The Royal London Hospital Helipad"), route.to)
+        // An airport of a leg has neither key, and reads by its code as before.
+        val airport = parseFlights(fixture("v1_flights"))!!.single()
+        assertEquals(listOf("", "", "LHR"), listOf(airport.origin!!.name, airport.origin!!.kind, airport.origin!!.label))
+        assertEquals("LHR → BCN", legSummary(airport, airport.endMs, utc).route)
+    }
+
+    @Test
+    fun aParkedAircraftSaysWhereItStands() {
+        val utc = java.util.TimeZone.getTimeZone("UTC")
+        val now = 1_800_003_600_000L
+        val heathrow = Airport("EGLL", "LHR", "Heathrow", 51.47, -0.4543, "large_airport", "London")
+        val row = parseFeed(fixture("v2_point_heliport"), now)!!.rows.single()
+        assertEquals(helipad, row.place)
+        assertEquals("Parked at The Royal London Hospital Helipad since 08:00 · 1 h 0 min", restingLine(row.parkedSinceMs, row.fixAtMs, now, utc, row.place))
+        // The fleet carries the place to the aircraft the sheet shows.
+        val fleet = Fleet().apply { accept(listOf(row), now, fresh = true) }
+        assertEquals(helipad, fleet.visible(now).single().place)
+        val found = parseSearch(fixture("v1_search_heliport"), now)!!.results.single()
+        assertEquals(helipad, found.row.place)
+        // The backend's place stands before the phone's own nearest airport.
+        assertEquals("EC35 · G-LAAB · parked at The Royal London Hospital Helipad for 1 h 0 min", resultLine(found, now, heathrow))
+
+        // At an airport the place has no name: the sheet line is as before, and the result names the airport's code.
+        val later = 1_795_826_716_001L
+        val atAirport = parseFeed(fixture("v2_point_parked"), later)!!.rows.first()
+        assertEquals(LegAirport("EGLL", "LHR", 51.4707, -0.4599, "", "airport"), atAirport.place)
+        assertEquals(restingLine(atAirport.parkedSinceMs, atAirport.fixAtMs, later, utc), restingLine(atAirport.parkedSinceMs, atAirport.fixAtMs, later, utc, atAirport.place))
+        val parked = parseSearch(fixture("v1_search"), later)!!.results[1]
+        assertEquals("airport", parked.row.place!!.kind)
+        assertTrue(resultLine(parked, later, null).contains("parked at LHR for "))
+
+        // An older backend sends neither key: no place, and the lines are the phone's own.
+        fun older(name: String) = org.json.JSONObject(fixture(name)).also { body ->
+            val rows = body.optJSONArray("ac") ?: body.getJSONArray("results")
+            for (i in 0 until rows.length()) rows.getJSONObject(i).apply { remove("parked_at"); remove("place") }
+        }.toString()
+        val oldRow = parseFeed(older("v2_point_heliport"), now)!!.rows.single()
+        assertNull(oldRow.place)
+        assertEquals(row.copy(place = null), oldRow)
+        assertEquals("Parked since 08:00 · 1 h 0 min", restingLine(oldRow.parkedSinceMs, oldRow.fixAtMs, now, utc, oldRow.place))
+        val oldFound = parseSearch(older("v1_search_heliport"), now)!!.results.single()
+        assertNull(oldFound.row.place)
+        assertEquals("EC35 · G-LAAB · parked at LHR for 1 h 0 min", resultLine(oldFound, now, heathrow))
+        assertEquals("EC35 · G-LAAB · parked for 1 h 0 min", resultLine(oldFound, now, null))
+    }
 }
