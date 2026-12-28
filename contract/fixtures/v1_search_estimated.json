@@ -55,5 +55,6 @@
       "field": "callsign",
       "via": "BA"
     }
-  ]
+  ],
+  "inferred": []
 }

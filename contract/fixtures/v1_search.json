@@ -61,5 +61,6 @@
       "field": "callsign"
     }
   ],
-  "estimated": []
+  "estimated": [],
+  "inferred": []
 }

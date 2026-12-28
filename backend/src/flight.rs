@@ -381,6 +381,47 @@ pub struct FlightRow {
     pub touch_and_goes: i64,
 }
 
+/// A row of `store::LAST_HEARD`: the last stored point of the track of a leg whose row
+/// says it is in the air, when that point is newer than the row.
+#[derive(Clone, PartialEq, Debug, Deserialize, Serialize)]
+pub struct LastHeardRow {
+    pub icao: i64,
+    pub at_ms: i64,
+    pub lat: f64,
+    pub lon: f64,
+    /// Feet, 0 for a point on the ground. A number as SQLite reads it out of the JSON.
+    pub alt_ft: Option<f64>,
+}
+
+/// A row of `store::LOST_THEN_LEFT`: a leg that ended `lost`, low, with no destination, and
+/// the airport its aircraft's next leg left from.
+#[derive(Clone, PartialEq, Debug, Deserialize, Serialize)]
+pub struct LostRow {
+    pub icao: i64,
+    pub started_ms: i64,
+    pub last_lat: f64,
+    pub last_lon: f64,
+    pub left_from: String,
+}
+
+/// The legs of `rows` that landed where their aircraft next left: the airport is at most
+/// `DESCENT_KM` from the leg's last fix. A start runs this over the legs stored as `lost`,
+/// which the rule in `Flights::on_air_fix` reaches only while the leg is the aircraft's
+/// latest in memory: a leg lost under a build from before that rule, or dropped from memory
+/// at a restart, stayed `lost` for good. A stored leg has no vertical rate, so only one last
+/// heard at or below `DEPARTED_MAX_FT` is asked for. Each is `(icao, started_ms, airport)`
+/// for `store::LAND_WHERE_LEFT`.
+pub fn landed_where_left(rows: &[LostRow]) -> Vec<(i64, i64, &'static str)> {
+    let near = |r: &LostRow| {
+        let to = airports::find(&r.left_from)?.get();
+        (great_circle_m(r.last_lat, r.last_lon, to.lat, to.lon) <= DESCENT_KM * 1000.0).then_some(to.ident)
+    };
+    rows.iter().filter_map(|r| Some((r.icao, r.started_ms, near(r)?))).collect()
+}
+
+/// The altitude bound of `store::LOST_THEN_LEFT`.
+pub const LOST_THEN_LEFT_MAX_FT: i64 = DEPARTED_MAX_FT as i64;
+
 /// What names an aircraft now.
 #[derive(Clone, Copy, Default, Debug)]
 pub struct Who<'a> {
@@ -1102,6 +1143,19 @@ impl Flight {
             && great_circle_m(self.last_lat, self.last_lon, to.lat, to.lon) <= DESCENT_KM * 1000.0
     }
 
+    /// Brings a leg put back in the air after a restart up to a point of its stored track
+    /// that is newer than its row. The leg is still not heard since the restart.
+    fn catch_up(&mut self, at_ms: i64, lat: f64, lon: f64, alt_ft: Option<i32>) {
+        if self.status != Status::Airborne || !self.unheard || at_ms <= self.last_ms {
+            return;
+        }
+        if let Some(a) = alt_ft.filter(|a| *a <= MAX_ALT_FT) {
+            self.max_alt_ft = Some(self.max_alt_ft.map_or(a, |m| m.max(a)));
+        }
+        self.add_distance(lat, lon, at_ms, true);
+        (self.last_ms, self.last_lat, self.last_lon, self.last_alt_ft) = (at_ms, lat, lon, alt_ft);
+    }
+
     /// Ends the leg as landed at `stop` with nobody having heard it there.
     fn land_unheard(&mut self, stop: Stop, how: Inferred) {
         (self.status, self.inferred) = (Status::Landed, Some(how));
@@ -1483,6 +1537,25 @@ impl Flights {
             Self::ended(&mut self.routes, &mut self.scores, f, out);
         }
         self.current.values_mut().for_each(|f| f.missed(source, centre, radius_m, now_ms));
+    }
+
+    /// After `restore`: a leg in the air is written when it opens and when it ends, so the
+    /// one put back knows nothing after its take-off. Its stored track does: each row is the
+    /// last point of it. Without this a leg whose aircraft landed before it was heard in the
+    /// air again ended at its first fix, a flight of no minutes.
+    pub fn catch_up(&mut self, rows: &[LastHeardRow]) -> usize {
+        let mut n = 0;
+        for r in rows {
+            let Some(f) = u32::try_from(r.icao).ok().and_then(|raw| self.current.get_mut(&Icao(raw))) else { continue };
+            // A point on the ground is stored as 0 ft: the leg in the air did not end there.
+            let alt = r.alt_ft.map(|a| a as i32);
+            if alt == Some(0) || r.at_ms <= f.last_ms {
+                continue;
+            }
+            f.catch_up(r.at_ms, r.lat, r.lon, alt);
+            n += 1;
+        }
+        n
     }
 
     /// Puts the stored legs back after a restart: those still airborne, and those of the
@@ -1872,6 +1945,110 @@ pub(crate) mod tests {
         let mut next_day = Sim::new();
         restore(&mut next_day, down + DAY_MS);
         assert_eq!(next_day.t.flights.all().count(), 0);
+    }
+
+    #[test]
+    fn a_leg_in_the_air_at_a_restart_goes_on_from_the_last_stored_point_of_its_track() {
+        // G-JZHS on 27 December 2026 left Fuerteventura, was heard for 3 h 34 min, and the
+        // backend restarted before it was heard on the ground at Leeds: its leg ended at its
+        // first fix, a flight of 0 minutes. Here the restart is 53 minutes into the trip, and
+        // the aircraft is next heard on the ground at Barcelona.
+        let db = testing::open();
+        let mut before = Sim::new();
+        before.taxi(HEATHROW, T0);
+        before.fly(HEATHROW, BARCELONA, T0, TRIP_MIN, 1..50);
+        testing::apply(&db, &before.writes);
+        let restart = T0 + 53 * MIN;
+        let mut after = Sim::new();
+        after.t.flights.restore(testing::flights(&db, store::RESTORE_FLIGHTS, &[&(restart - RECENT_MS)]), 0, restart);
+        // The row of a leg in the air is as old as its take-off.
+        assert_eq!(after.latest().last_ms, T0 + MIN);
+        let heard = testing::last_heard(&db);
+        assert_eq!(heard.len(), 1);
+        let stored_to = heard[0].at_ms;
+        assert!((T0 + 25 * MIN..T0 + 50 * MIN).contains(&stored_to), "{}", (stored_to - T0) / MIN);
+        assert_eq!(after.t.flights.catch_up(&heard), 1);
+        let f = after.latest();
+        assert_eq!((f.status, f.last_ms, f.max_alt_ft), (Status::Airborne, stored_to, Some(36_000)));
+        let so_far = distance_m(HEATHROW.0, HEATHROW.1, f.last_lat, f.last_lon) / 1000.0;
+        assert!((f.distance_km() - so_far).abs() < 3.0, "{} against {so_far}", f.distance_km());
+        // Asked again, nothing is newer.
+        assert_eq!(after.t.flights.catch_up(&heard), 0);
+        // Found on the ground at Barcelona without another fix in the air: the leg lasted
+        // until its track's last point, and its distance is the whole way.
+        let down = T0 + TRIP_MIN * MIN;
+        after.feed(fix(down, BARCELONA, None, 12.0));
+        let f = after.latest();
+        assert_eq!(
+            (f.status, f.dest, f.landed_ms, f.last_ms),
+            (Status::Landed, airports::find("LEBL"), None, stored_to)
+        );
+        let direct = distance_m(HEATHROW.0, HEATHROW.1, BARCELONA.0, BARCELONA.1) / 1000.0;
+        assert!((f.distance_km() - direct).abs() < 3.0, "{} against {direct}", f.distance_km());
+        // A leg that has ended, and a point on the ground, are left alone.
+        let ground = LastHeardRow { icao: i64::from(ICAO.0), at_ms: down + MIN, lat: 0.0, lon: 0.0, alt_ft: Some(0.0) };
+        assert_eq!((after.t.flights.catch_up(&[ground]), after.latest().last_ms), (0, stored_to));
+    }
+
+    #[test]
+    fn a_start_lands_a_stored_lost_leg_where_its_aircraft_next_left() {
+        // Lost at 8,000 ft, 60 km south of Heathrow, and the next leg left Heathrow 2 hours on.
+        let db = testing::open();
+        let mut sim = Sim::new();
+        sim.taxi(HEATHROW, T0);
+        sim.fly(HEATHROW, BARCELONA, T0, TRIP_MIN, 1..5);
+        let base = sim.flight_rows().next().unwrap().clone();
+        let lost_at = T0 + 3 * 60 * MIN;
+        let leg = |icao: i64, started_ms: i64, status: i64, origin: Option<&str>, alt: i64| FlightRow {
+            icao,
+            started_ms,
+            status,
+            origin: origin.map(str::to_string),
+            dest: None,
+            takeoff_ms: None,
+            last_ms: if status == 2 { lost_at } else { started_ms + MIN },
+            last_lat: HEATHROW.0 - 0.54,
+            last_lon: HEATHROW.1,
+            last_alt_ft: Some(alt),
+            ..base.clone()
+        };
+        let next = lost_at + 2 * 60 * MIN;
+        let rows = [
+            // The one that landed there.
+            leg(1, T0, 2, None, 8_000),
+            leg(1, next, 0, Some("EGLL"), 3_000),
+            // Its next leg left Barcelona: it did not come down by Heathrow.
+            leg(2, T0, 2, None, 8_000),
+            leg(2, next, 0, Some("LEBL"), 3_000),
+            // Lost at cruise.
+            leg(3, T0, 2, None, 36_000),
+            leg(3, next, 0, Some("EGLL"), 3_000),
+            // The next leg began 13 hours on.
+            leg(4, T0, 2, None, 8_000),
+            leg(4, lost_at + 13 * 60 * MIN, 0, Some("EGLL"), 3_000),
+            // The next leg was first heard nowhere, and the one after it left Heathrow.
+            leg(5, T0, 2, None, 8_000),
+            leg(5, next, 1, None, 3_000),
+            leg(5, next + 60 * MIN, 0, Some("EGLL"), 3_000),
+            // No leg after it.
+            leg(6, T0, 2, None, 8_000),
+        ];
+        let writes: Vec<Write> =
+            rows.into_iter().map(|row| Write::UpsertFlight { row: Box::new(row), renamed: false }).collect();
+        testing::apply(&db, &writes);
+        assert_eq!(testing::land_where_left(&db), 1);
+        let all = format!("SELECT {} FROM flights WHERE started_ms = {T0} ORDER BY icao", store::FLIGHT_COLUMNS);
+        let stored = testing::flights(&db, &all, &[]);
+        let said: Vec<(i64, Option<&str>)> = stored.iter().map(|r| (r.status, r.dest.as_deref())).collect();
+        assert_eq!(said, [(5, Some("EGLL")), (2, None), (2, None), (2, None), (2, None), (2, None)]);
+        // As the rule that runs on the legs in memory leaves one: landed, inferred, never heard to land.
+        let f = Flight::from_row(stored[0].clone(), next).unwrap();
+        assert_eq!(
+            (f.status, f.inferred, f.dest, f.landed_ms, f.last_ms),
+            (Status::Landed, Some(Inferred::Departure), airports::find("EGLL"), None, lost_at)
+        );
+        // A second start finds nothing left to do.
+        assert_eq!(testing::land_where_left(&db), 0);
     }
 
     /// Stores `before`'s legs, and one of another aircraft that opened at `alive_ms`: the
