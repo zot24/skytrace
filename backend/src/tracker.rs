@@ -715,8 +715,7 @@ impl Tracker {
         slots
     }
 
-    /// How long the next call of `source` must wait so that it starts at least the source's
-    /// `gap_ms` after the last one.
+    /// How long the next call of `source` must wait, as `Scheduler::wait_ms` says.
     pub fn wait_ms(&self, source: SourceId, now_ms: i64) -> i64 {
         self.sched.wait_ms(source, now_ms)
     }
@@ -766,9 +765,17 @@ impl Tracker {
         self.sched.note_usage(source, now_ms, usage)
     }
 
-    pub fn note_poll(&mut self, call: &Call, now_ms: i64, outcome: &PollOutcome) {
+    /// Records when the reply to the last call of `source` began to arrive, or when the
+    /// call ended without one. The source's next call waits its `reply_gap_ms` from then.
+    pub fn replied(&mut self, source: SourceId, at_ms: i64) {
+        self.sched.replied(source, at_ms);
+    }
+
+    /// Records how a call ended. Returns whether the source's round goes on in this tick,
+    /// as `Scheduler::record` decides.
+    pub fn note_poll(&mut self, call: &Call, now_ms: i64, outcome: &PollOutcome) -> bool {
         let source = call.source;
-        self.sched.record(source, now_ms, outcome);
+        let goes_on = self.sched.record(source, now_ms, outcome);
         if let (PollOutcome::Ok { .. }, Some(centre)) = (outcome, call.centre) {
             self.aim.note_polled(source, centre, now_ms);
             self.calls.push((source, centre));
@@ -776,6 +783,7 @@ impl Tracker {
         let h = self.stats.get(source, now_ms);
         h.polls += 1;
         h.errors += u32::from(matches!(outcome, PollOutcome::Failed { .. }));
+        goes_on
     }
 
     /// Keeps the newest fix per aircraft and source, and the names that came with it, once

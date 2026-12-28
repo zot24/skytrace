@@ -182,6 +182,10 @@ pub struct Hub {
     token: RefCell<Option<(String, i64)>>,
     purged_day: Cell<i64>,
     last_tick: RefCell<Value>,
+    /// When the reply to the call in flight began to arrive, if it did.
+    answered_ms: Cell<Option<i64>>,
+    /// What this tick's `429` replies carried: the feed and its rate-limit headers.
+    refusals: RefCell<Vec<Value>>,
     weather: RefCell<weather::Cache>,
     #[cfg(feature = "replay")]
     replay: RefCell<replay::Feeds>,
@@ -331,6 +335,8 @@ impl DurableObject for Hub {
             token: RefCell::new(None),
             purged_day: Cell::new(i64::MIN),
             last_tick: RefCell::new(Value::Null),
+            answered_ms: Cell::new(None),
+            refusals: RefCell::new(Vec::new()),
             weather: RefCell::default(),
             #[cfg(feature = "replay")]
             replay: RefCell::default(),
@@ -701,43 +707,47 @@ impl Hub {
                 continue;
             }
             // A tick still running when the next cron fires makes that cron a no-op, so a
-            // slow tick drops its last calls instead of costing the whole next tick.
-            if now_ms() - started > TICK_BUDGET_MS {
+            // slow tick drops its last calls instead of costing the whole next tick. The
+            // wait counts, so a pause after a `429` cannot start a call past the budget.
+            let wait = self.tracker.borrow().wait_ms(source, now_ms());
+            if now_ms() + wait - started > TICK_BUDGET_MS {
                 cut_short += 1;
                 continue;
             }
-            let wait = self.tracker.borrow().wait_ms(source, now_ms());
             if wait > 0 && cfg!(not(feature = "replay")) {
                 Delay::from(Duration::from_millis(wait as u64)).await;
             }
             // Aimed just before the fetch, so the choice sees the fixes of the call before.
             let began = now_ms();
             let call = self.tracker.borrow_mut().aim(source, began);
+            self.answered_ms.set(None);
             let (outcome, batch, usage) = self.poll(&call).await;
             counts[i].0 += 1;
             counts[i].1 += batch.len();
             let t = now_ms();
+            self.tracker.borrow_mut().replied(source, self.answered_ms.take().unwrap_or(t));
             // Stored before the fixes are taken in, and so before any row that holds one.
             let ahead = match batch.is_empty() {
                 true => None,
                 false => self.tracker.borrow_mut().feed_ahead(source, t, FEED_AHEAD_MS),
             };
             rows_written += apply(&self.state.storage().sql(), ahead.as_slice())?;
-            let (writes, spent) = {
+            let (writes, spent, goes_on) = {
                 let mut tracker = self.tracker.borrow_mut();
                 let spent = tracker.note_usage(source, t, &usage);
-                tracker.note_poll(&call, t, &outcome);
+                let goes_on = tracker.note_poll(&call, t, &outcome);
                 tracker.ingest(batch, t);
-                (tracker.settle(t), spent)
+                (tracker.settle(t), spent, goes_on)
             };
             rows_written += apply(&self.state.storage().sql(), &writes)?;
             flight_writes += flight_count(&writes);
             route_writes += route_count(&writes);
             // The rest of a failing source's round waits for its backoff, and the rest of a
-            // source's month or rate window waits once its quota is spent.
+            // source's month or rate window waits once its quota is spent. After a first
+            // `429` adsb.fi's round goes on, once `wait_ms` has paused it.
             if let PollOutcome::Failed { error, .. } = outcome {
                 errors[i].push(error);
-                stopped[i] = true;
+                stopped[i] = !goes_on;
             }
             // A follower that answers, but slowly, would take the time of its lead's calls.
             let lead_left = feeds::spec(source)
@@ -807,6 +817,7 @@ impl Hub {
             "feeds_unpermitted": feeds_unpermitted,
             "withheld_to_ms": self.tracker.borrow().withheld_to_ms(),
             "polls": polls,
+            "refusals": self.refusals.take(),
             "tracked": tracker.crafts().count(),
             "live": api::live_count(&tracker, t),
             "stationary": api::open_stay_count(&tracker),
@@ -931,6 +942,17 @@ impl Hub {
             Ok(reply) => reply,
             Err(e) => return failed(e, None),
         };
+        self.answered_ms.set(Some(reply.answered_ms));
+        if reply.status == 429 {
+            let headers: serde_json::Map<String, Value> =
+                reply.rate_headers.iter().map(|(name, value)| (name.clone(), json!(value))).collect();
+            self.refusals.borrow_mut().push(json!({
+                "feed": source.name(),
+                "at_ms": reply.answered_ms,
+                "retry_after_ms": reply.retry_after_ms,
+                "headers": headers,
+            }));
+        }
         let (outcome, fixes) = if !(200..300).contains(&reply.status) {
             (
                 PollOutcome::Failed { error: format!("HTTP {}", reply.status), retry_after_ms: reply.retry_after_ms },
@@ -1164,7 +1186,11 @@ fn key(icao: Icao) -> SqlStorageValue {
 /// What a fetch returned.
 struct Reply {
     status: u16,
+    /// When the status and the headers arrived, before the body.
+    answered_ms: i64,
     retry_after_ms: Option<i64>,
+    /// The headers of a `429` that say something of the rate limit, at most 16.
+    rate_headers: Vec<(String, String)>,
     /// This month's use and quota, from FlyItalyADSB's `x-fia-used-month` and
     /// `x-fia-quota-month`, and the rate windows, from adsb.lol's `x-ratelimit-*`, read
     /// whatever the status.
@@ -1179,6 +1205,11 @@ async fn fetch_text(req: Request) -> std::result::Result<Reply, String> {
     let work = async {
         let mut resp = Fetch::Request(req).send_with_signal(&signal).await.map_err(|e| e.to_string())?;
         let status = resp.status_code();
+        let answered_ms = now_ms();
+        let rate_headers: Vec<(String, String)> = match status {
+            429 => resp.headers().entries().filter(|(name, _)| feeds::is_rate_header(name)).take(16).collect(),
+            _ => Vec::new(),
+        };
         let header = |name: &str| resp.headers().get(name).ok().flatten();
         let retry_after_ms = feeds::retry_after_ms(
             header("x-rate-limit-retry-after-seconds").as_deref(),
@@ -1195,7 +1226,7 @@ async fn fetch_text(req: Request) -> std::result::Result<Reply, String> {
         };
         let body = resp.text().await.map_err(|e| e.to_string())?;
         usage.bytes = body.len() as u64;
-        Ok(Reply { status, retry_after_ms, usage, body })
+        Ok(Reply { status, answered_ms, retry_after_ms, rate_headers, usage, body })
     };
     let timer = Delay::from(Duration::from_millis(FETCH_TIMEOUT_MS as u64));
     match select(std::pin::pin!(work), std::pin::pin!(timer)).await {

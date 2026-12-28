@@ -23,6 +23,12 @@ pub(crate) const FT_PER_M: f64 = 3.280_84;
 pub const DUE_SLACK_MS: i64 = 5_000;
 const BACKOFF_BASE_MS: i64 = 60_000;
 const BACKOFF_CAP_MS: i64 = 30 * 60_000;
+/// After a first `429` a feed with a `rate_pause_ms` goes on in the same tick, with its gap
+/// this many times as wide for `RATE_EASE_MS`. A `429` in that time is a repeated one.
+const RATE_EASE_GAP: i64 = 2;
+const RATE_EASE_MS: i64 = 30_000;
+/// A `Retry-After` longer than this ends the round, as any other failure does.
+const RATE_PAUSE_MAX_MS: i64 = 10_000;
 const DAY_MS: i64 = 24 * 3_600_000;
 /// A feed that reports its monthly use stops for the rest of the month once the use
 /// reaches this share of its quota, in percent.
@@ -39,8 +45,8 @@ const DAILY_SPEND_PERCENT: u64 = 96;
 /// larger, and adsb.lol gets no call for the rest of 24 hours once 96% of it is used.
 const ADSBLOL_BYTES_DAY: u64 = 2_000_000_000 / 100 * DAILY_SPEND_PERCENT;
 /// A follower's call that takes longer than this ends the follower's round for the tick,
-/// while its lead still has calls to make. The lead's calls are 1.1 s apart and the tick
-/// has 53 s for 44 of them, so every second a follower takes beyond that gap is a lead call
+/// while its lead still has calls to make. The lead's calls are 1.25 s apart and the tick
+/// has 53 s for 40 of them, so every second a follower takes beyond that gap is a lead call
 /// dropped at the end of the tick.
 pub const FOLLOWER_SLOW_MS: i64 = 2_500;
 /// The most adsb.lol calls in one tick, whatever the quota, so a tick still ends in a minute.
@@ -84,6 +90,13 @@ pub struct SourceSpec {
     pub every_ms: i64,
     /// Minimum time between request starts inside one round.
     pub gap_ms: i64,
+    /// Minimum time from the first byte of a reply to the next request's start, or 0 for
+    /// none. The feed had the request by the time it answered, so this is the least time
+    /// between two requests as the feed sees them, however long either took to get there.
+    pub reply_gap_ms: i64,
+    /// How long the round pauses after a first `429` that names no wait, or 0 when a `429`
+    /// ends the round like any other failure. See `Scheduler::record`.
+    pub rate_pause_ms: i64,
     /// Calls per round.
     pub calls: usize,
     /// The source whose calls this one is spread between, and whose latest centre it reuses.
@@ -127,11 +140,16 @@ pub static SOURCES: [SourceSpec; SourceId::COUNT] = [
         coverage: Coverage::World,
         every_ms: OPENSKY_ANON_EVERY_MS,
         gap_ms: 0,
+        reply_gap_ms: 0,
+        rate_pause_ms: 0,
         calls: 1,
         follows: None,
         view_every: 0,
     },
-    // 250 nm, the most adsb.fi and adsb.lol allow. 44 calls 1.1 s apart end before the next cron tick.
+    // 250 nm, the most adsb.fi and adsb.lol allow. adsb.fi allows one request a second and
+    // counts it where it arrives. A request that travels 250 ms faster than the one before
+    // arrives that much closer to it, so the starts are 1.25 s apart, and a start is also 1 s
+    // after the last reply began. 40 calls take 39 gaps, 48.75 s, inside the tick's 53 s.
     // Every second call after the first may go to a place someone is watching now.
     SourceSpec {
         id: SourceId::AdsbFi,
@@ -142,8 +160,10 @@ pub static SOURCES: [SourceSpec; SourceId::COUNT] = [
         time_resolution_ms: 100,
         coverage: Coverage::Circles { radius_km: 463.0 },
         every_ms: 0,
-        gap_ms: 1_100,
-        calls: 44,
+        gap_ms: 1_250,
+        reply_gap_ms: 1_000,
+        rate_pause_ms: 5_000,
+        calls: 40,
         follows: None,
         view_every: 2,
     },
@@ -158,6 +178,8 @@ pub static SOURCES: [SourceSpec; SourceId::COUNT] = [
         coverage: Coverage::Circles { radius_km: 463.0 },
         every_ms: 180_000,
         gap_ms: 1_000,
+        reply_gap_ms: 0,
+        rate_pause_ms: 0,
         calls: 1,
         follows: Some(SourceId::AdsbFi),
         view_every: 2,
@@ -176,6 +198,8 @@ pub static SOURCES: [SourceSpec; SourceId::COUNT] = [
         coverage: Coverage::Circles { radius_km: 500.0 },
         every_ms: 0,
         gap_ms: 2_000,
+        reply_gap_ms: 0,
+        rate_pause_ms: 0,
         calls: 5,
         follows: Some(SourceId::AdsbFi),
         view_every: 1,
@@ -942,6 +966,18 @@ pub fn backoff_ms(prior_failures: u32, retry_after_ms: Option<i64>) -> i64 {
     exp.max(retry_after_ms.unwrap_or(0))
 }
 
+/// True for the error of a reply with status 429, as the shell words it.
+pub fn is_rate_limited(error: &str) -> bool {
+    error == "HTTP 429"
+}
+
+/// True for a reply header that says something of a rate limit: `retry-after`,
+/// `x-rate-limit-retry-after-seconds`, `ratelimit-policy`, `x-ratelimit-remaining` and the like.
+pub fn is_rate_header(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    name.contains("retry") || name.contains("ratelimit") || name.contains("rate-limit")
+}
+
 #[derive(Clone, PartialEq, Debug)]
 pub enum PollOutcome {
     Ok { fixes: usize },
@@ -967,6 +1003,12 @@ pub struct SourceSchedule {
     /// When the last call started. The next starts `gap_ms` later at the earliest, also
     /// across ticks.
     pub last_start_ms: Option<i64>,
+    /// When the last reply began to arrive, or the last call ended without one.
+    pub last_reply_ms: Option<i64>,
+    /// No call starts before this: the pause after a first `429`.
+    pub hold_until_ms: i64,
+    /// Until this the gap is `RATE_EASE_GAP` times as wide, and a `429` is a repeated one.
+    pub eased_until_ms: i64,
     /// This month's calls and quota, as the feed's last reply reported them.
     pub used_month: Option<u64>,
     pub quota_month: Option<u64>,
@@ -1084,10 +1126,21 @@ impl Scheduler {
         slots
     }
 
-    /// How long the next call of `source` must wait to start `gap_ms` after the last one.
+    /// How long the next call of `source` must wait: until `gap_ms` after the last start,
+    /// `reply_gap_ms` after the last reply began, and the end of a pause. Every bound counts
+    /// from what happened, never from a plan, so a late call makes the next one no earlier.
     pub fn wait_ms(&self, source: SourceId, now_ms: i64) -> i64 {
-        let last = self.sources[source.index()].last_start_ms;
-        last.map_or(0, |at| (at + spec(source).gap_ms - now_ms).max(0))
+        let (st, spec) = (&self.sources[source.index()], spec(source));
+        let gap_ms = if now_ms < st.eased_until_ms { spec.gap_ms * RATE_EASE_GAP } else { spec.gap_ms };
+        let after_start = st.last_start_ms.map_or(now_ms, |at| at + gap_ms);
+        let after_reply = st.last_reply_ms.map_or(now_ms, |at| at + spec.reply_gap_ms);
+        (after_start.max(after_reply).max(st.hold_until_ms) - now_ms).max(0)
+    }
+
+    /// Records when the reply to the last call of `source` began to arrive, or when the
+    /// call ended without one.
+    pub fn replied(&mut self, source: SourceId, at_ms: i64) {
+        self.sources[source.index()].last_reply_ms = Some(at_ms);
     }
 
     /// Records that a call of `source` starts now.
@@ -1146,19 +1199,42 @@ impl Scheduler {
         spent
     }
 
-    pub fn record(&mut self, source: SourceId, now_ms: i64, outcome: &PollOutcome) {
+    /// Records how a call ended. Returns whether the source's round goes on in this tick.
+    ///
+    /// A failure ends the round and the source waits out its backoff. The one exception is
+    /// a first `429` of a feed with a `rate_pause_ms`: first means that the call before it
+    /// succeeded and that no `429` came in the last `RATE_EASE_MS`. The round then pauses for
+    /// `rate_pause_ms`, or for the reply's `Retry-After` when that is longer, and goes on with
+    /// a wider gap. A `Retry-After` above `RATE_PAUSE_MAX_MS` ends the round and is waited
+    /// out. Any `429` that is not a first one backs off as every failure does, 60 s and then
+    /// doubling, so a feed that keeps refusing is asked less and less.
+    pub fn record(&mut self, source: SourceId, now_ms: i64, outcome: &PollOutcome) -> bool {
         let st = &mut self.sources[source.index()];
         match outcome {
             PollOutcome::Ok { .. } => {
                 st.failures = 0;
                 st.last_ok_ms = Some(now_ms);
+                true
             }
             PollOutcome::Failed { error, retry_after_ms } => {
+                st.last_error = Some(error.clone());
+                st.last_error_ms = Some(now_ms);
+                let pause_ms = spec(source).rate_pause_ms.max(retry_after_ms.unwrap_or(0));
+                let first = is_rate_limited(error)
+                    && spec(source).rate_pause_ms > 0
+                    && st.failures == 0
+                    && now_ms >= st.eased_until_ms;
+                if is_rate_limited(error) {
+                    st.eased_until_ms = now_ms + pause_ms.min(RATE_PAUSE_MAX_MS) + RATE_EASE_MS;
+                }
+                if first && pause_ms <= RATE_PAUSE_MAX_MS {
+                    st.hold_until_ms = now_ms + pause_ms;
+                    return true;
+                }
                 let wait = backoff_ms(st.failures, *retry_after_ms);
                 st.next_due_ms = st.next_due_ms.max(now_ms + wait);
                 st.failures += 1;
-                st.last_error = Some(error.clone());
-                st.last_error_ms = Some(now_ms);
+                false
             }
         }
     }
@@ -1720,8 +1796,8 @@ mod tests {
 
         let mut s = Scheduler::default();
         let t0 = 1_000_000_000;
-        let (fi, half) = ("f".repeat(44), "f".repeat(22));
-        // OpenSky first, then adsb.fi's 44 calls with adsb.lol's one call in the middle.
+        let (fi, half) = ("f".repeat(40), "f".repeat(20));
+        // OpenSky first, then adsb.fi's 40 calls with adsb.lol's one call in the middle.
         assert_eq!(plan(&s.claim(t0, &forced)), format!("O{half}l{half}"));
         // A minute later only adsb.fi is due. A tick that starts 2 s early still counts.
         assert_eq!(plan(&s.claim(t0 + 60_000, &forced)), fi);
@@ -1803,7 +1879,7 @@ mod tests {
         // With every feed permitted, nothing is off.
         assert_eq!(switches(None, Some("opensky,adsb.fi")).off, Config::default().disabled);
         let mut s = Scheduler::default();
-        assert_eq!(plan(&s.claim(t0, &keyed)).matches('f').count(), 44);
+        assert_eq!(plan(&s.claim(t0, &keyed)).matches('f').count(), 40);
         assert!(s.sources.iter().all(|st| !st.off));
 
         // adsb.fi off: OpenSky, then adsb.lol's call among FlyItalyADSB's five.
@@ -1819,7 +1895,7 @@ mod tests {
         let clean = Config { disabled: disabled_feeds("adsb.fi,opensky").0, adsblol_daily: Some(7_200), ..keyed };
         assert_eq!(plan(&s.claim(t0 + 180_000, &clean)), "lyylylyly");
         // Switched on again, adsb.fi leads at once.
-        assert_eq!(plan(&s.claim(t0 + 240_000, &keyed)).matches('f').count(), 44);
+        assert_eq!(plan(&s.claim(t0 + 240_000, &keyed)).matches('f').count(), 40);
         assert!(!s.sources[SourceId::AdsbFi.index()].off);
     }
 
@@ -1890,12 +1966,12 @@ mod tests {
         let t0 = 1_000_000_000;
         assert_eq!(plan(&s.claim(t0, &cfg)).matches('l').count(), 1);
         // The reply names a feeder's daily window, so the next rounds make 4 calls a tick,
-        // after adsb.fi's calls 6, 17, 28 and 39.
+        // after adsb.fi's calls 5, 15, 25 and 35.
         let rate = rate_limit(Some("600, 600;w=300, 7200;w=86400"), Some("599"), Some("12")).unwrap();
         assert!(!s.note_usage(lol, t0, &Usage { month: None, rate: Some(rate), bytes: 0 }));
         assert_eq!(s.sources[lol.index()].quota_day, Some(7_200));
         let f = |n: usize| "f".repeat(n);
-        let four = format!("{}l{}l{}l{}l{}", f(6), f(11), f(11), f(11), f(5));
+        let four = format!("{}l{}l{}l{}l{}", f(5), f(10), f(10), f(10), f(5));
         assert_eq!(plan(&s.claim(t0 + 180_000, &cfg)), four);
         assert_eq!(plan(&s.claim(t0 + 240_000, &cfg)), four);
         // `ADSBLOL_DAILY` wins over what the reply said.
@@ -1945,12 +2021,12 @@ mod tests {
         let keyed = Config { flyitaly_key: true, ..Config::default() };
         let mut s = Scheduler::default();
         let t0 = 1_000_000_000;
-        // After adsb.fi calls 4, 13, 22, 31 and 40, and adsb.lol after call 22, before FlyItalyADSB's.
+        // After adsb.fi calls 4, 12, 20, 28 and 36, and adsb.lol after call 20, before FlyItalyADSB's.
         let f = |n: usize| "f".repeat(n);
-        let spread = format!("{}y{}y{}ly{}y{}y{}", f(4), f(9), f(9), f(9), f(9), f(4));
+        let spread = format!("{}y{}y{}ly{}y{}y{}", f(4), f(8), f(8), f(8), f(8), f(4));
         assert_eq!(plan(&s.claim(t0, &keyed)), format!("O{spread}"));
         assert_eq!(plan(&s.claim(t0 + 60_000, &keyed)), spread.replace('l', ""));
-        assert_eq!(plan(&s.claim(t0 + 120_000, &Config::default())), f(44));
+        assert_eq!(plan(&s.claim(t0 + 120_000, &Config::default())), f(40));
         // Without adsb.fi, FlyItalyADSB makes its five calls on its own.
         s.sources[SourceId::AdsbFi.index()].next_due_ms = t0 + 3_600_000;
         assert_eq!(plan(&s.claim(t0 + 180_000, &keyed)), "lyyyyy");
@@ -1993,14 +2069,181 @@ mod tests {
         let t0 = 1_000_000_000;
         assert_eq!(s.wait_ms(SourceId::AdsbFi, t0), 0);
         s.started(SourceId::AdsbFi, t0);
-        assert_eq!(s.wait_ms(SourceId::AdsbFi, t0 + 400), 700);
-        assert_eq!(s.wait_ms(SourceId::AdsbFi, t0 + 1_100), 0);
+        assert_eq!(s.wait_ms(SourceId::AdsbFi, t0 + 400), 850);
+        assert_eq!(s.wait_ms(SourceId::AdsbFi, t0 + 1_250), 0);
         assert_eq!(s.wait_ms(SourceId::FlyItaly, t0 + 400), 0, "each source has its own gap");
         s.started(SourceId::FlyItaly, t0);
         assert_eq!(s.wait_ms(SourceId::FlyItaly, t0 + 1_100), 900);
+        // adsb.fi's next call also starts a second after the last reply began. The others
+        // have no such bound.
+        s.replied(SourceId::AdsbFi, t0 + 200);
+        assert_eq!(s.wait_ms(SourceId::AdsbFi, t0 + 400), 850);
+        s.replied(SourceId::AdsbFi, t0 + 900);
+        assert_eq!(s.wait_ms(SourceId::AdsbFi, t0 + 1_300), 600);
+        s.replied(SourceId::FlyItaly, t0 + 1_900);
+        assert_eq!(s.wait_ms(SourceId::FlyItaly, t0 + 1_950), 50);
         // A new tick does not reset the gap.
         s.claim(t0 + 500, &Config { flyitaly_key: true, ..Config::default() });
         assert_eq!(s.wait_ms(SourceId::FlyItaly, t0 + 500), 1_500);
+    }
+
+    /// Runs ticks as the shell does, with adsb.fi alone. Each call's request takes
+    /// `uplink(n)` ms to reach the feed, which answers 100 ms later, and the reply's body
+    /// takes 150 ms more. `refused(n, start_ms)` says whether the feed answers call `n` with
+    /// a `429`. Returns when each request reached the feed, and the errors.
+    fn run_ticks(
+        s: &mut Scheduler,
+        ticks: i64,
+        uplink: impl Fn(usize) -> i64,
+        mut refused: impl FnMut(usize, i64) -> bool,
+    ) -> (Vec<i64>, usize) {
+        const BUDGET_MS: i64 = 53_000;
+        let fi = SourceId::AdsbFi;
+        let cfg = Config { disabled: SourceId::ALL.map(|id| id != fi), ..Config::default() };
+        let t0 = 1_798_390_800_000;
+        let (mut arrivals, mut errors) = (Vec::new(), 0);
+        for tick in 0..ticks {
+            let started = t0 + tick * TICK_MS;
+            let mut now = started;
+            for source in s.claim(now, &cfg) {
+                let wait = s.wait_ms(source, now);
+                if now + wait - started > BUDGET_MS {
+                    continue;
+                }
+                now += wait;
+                s.started(source, now);
+                let n = arrivals.len();
+                arrivals.push(now + uplink(n));
+                let answered = now + uplink(n) + 100;
+                s.replied(source, answered);
+                now = answered + 150;
+                let outcome = match refused(n, now) {
+                    true => PollOutcome::Failed { error: "HTTP 429".into(), retry_after_ms: None },
+                    false => PollOutcome::Ok { fixes: 1 },
+                };
+                errors += usize::from(outcome != PollOutcome::Ok { fixes: 1 });
+                if !s.record(source, now, &outcome) {
+                    break;
+                }
+            }
+        }
+        (arrivals, errors)
+    }
+
+    /// A request's way to the feed, 20 to 2,019 ms, from a fixed sequence: mostly fast,
+    /// and one in eight as slow as a connection that had to be opened again.
+    fn uplink_ms(n: usize) -> i64 {
+        let x = (n as u64 + 1).wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407) >> 33;
+        20 + if x.is_multiple_of(8) { (x / 8 % 2_000) as i64 } else { (x / 8 % 60) as i64 }
+    }
+
+    #[test]
+    fn requests_reach_adsb_fi_at_least_a_second_apart_however_long_each_takes_to_get_there() {
+        // What the feed sees is the start plus the way there, and the way varies. Starts
+        // 1.1 s apart, which is what this backend did until 27 December 2026, reach the
+        // feed 0.82 s apart when one request takes 300 ms and the next 20 ms. A request
+        // that takes 1.5 s, answered 0.1 s later, let the next one start at once: 0.12 s.
+        let seen = |gap_ms: i64, starts_after_reply: bool, (slow, fast): (i64, i64)| {
+            let next_start = if starts_after_reply { gap_ms.max(slow + 100) } else { gap_ms };
+            next_start + fast - slow
+        };
+        assert_eq!(seen(1_100, false, (300, 20)), 820);
+        assert_eq!(seen(1_100, true, (1_500, 20)), 120);
+
+        let gaps = |arrivals: &[i64]| arrivals.windows(2).map(|w| w[1] - w[0]).collect::<Vec<i64>>();
+        // The same two requests now, and then an hour of them.
+        let (arrivals, _) = run_ticks(&mut Scheduler::default(), 1, |n| [300, 20, 1_500, 20][n % 4], |_, _| false);
+        assert_eq!(gaps(&arrivals)[..3], [1_120, 2_730, 1_120]);
+        let (arrivals, _) = run_ticks(&mut Scheduler::default(), 60, uplink_ms, |_, _| false);
+        let least = gaps(&arrivals).into_iter().min().unwrap();
+        assert!(least >= 1_000, "{least}");
+        assert!(arrivals.len() > 2_000, "{}", arrivals.len());
+        // With every request as fast as the last, a tick makes all its 40 calls, 1.25 s
+        // apart, and the last starts 48.75 s into the minute.
+        let (arrivals, _) = run_ticks(&mut Scheduler::default(), 60, |_| 20, |_, _| false);
+        assert_eq!(arrivals.len(), 2_400);
+        assert!(gaps(&arrivals[..40]).iter().all(|&g| g == 1_250));
+        assert_eq!(arrivals[39] - arrivals[0], 48_750);
+    }
+
+    #[test]
+    fn a_first_429_pauses_adsb_fi_and_a_repeated_one_backs_off() {
+        let fi = SourceId::AdsbFi;
+        let refuse = |retry_after_ms| PollOutcome::Failed { error: "HTTP 429".into(), retry_after_ms };
+        let ok = PollOutcome::Ok { fixes: 1 };
+        let t0 = 1_000_000_000;
+        let mut s = Scheduler::default();
+        s.claim(t0, &Config::default());
+        let due = s.sources[fi.index()].next_due_ms;
+        // The first: the round goes on after 5 s, then with calls 2.5 s apart for 30 s.
+        s.started(fi, t0);
+        assert!(s.record(fi, t0 + 300, &refuse(None)));
+        assert_eq!((s.sources[fi.index()].failures, s.sources[fi.index()].next_due_ms), (0, due));
+        assert_eq!(s.sources[fi.index()].last_error.as_deref(), Some("HTTP 429"));
+        assert_eq!(s.wait_ms(fi, t0 + 300), 5_000);
+        s.started(fi, t0 + 5_300);
+        assert!(s.record(fi, t0 + 5_600, &ok));
+        assert_eq!(s.wait_ms(fi, t0 + 5_600), 2_200);
+        s.started(fi, t0 + 34_000);
+        assert_eq!(s.wait_ms(fi, t0 + 35_299), 1_201);
+        assert_eq!(s.wait_ms(fi, t0 + 35_300), 0, "1.25 s again");
+        // A second inside those 30 s ends the round for 60 s, and the next ones double.
+        let mut s = Scheduler::default();
+        assert!(s.record(fi, t0, &refuse(None)));
+        assert!(s.record(fi, t0 + 6_000, &ok));
+        assert!(!s.record(fi, t0 + 9_000, &refuse(None)));
+        assert_eq!(s.sources[fi.index()].next_due_ms, t0 + 69_000);
+        assert!(!s.record(fi, t0 + 69_000, &refuse(None)));
+        assert_eq!(s.sources[fi.index()].next_due_ms, t0 + 189_000);
+        assert!(!s.record(fi, t0 + 189_000, &refuse(None)));
+        assert_eq!((s.sources[fi.index()].failures, s.sources[fi.index()].next_due_ms), (3, t0 + 429_000));
+        // After a success and 30 quiet seconds a 429 is a first one again.
+        assert!(s.record(fi, t0 + 429_000, &ok));
+        assert!(s.record(fi, t0 + 500_000, &refuse(None)));
+        // `Retry-After` is waited out: in the tick up to 10 s, and as a backoff beyond.
+        let mut s = Scheduler::default();
+        assert!(s.record(fi, t0, &refuse(Some(8_000))));
+        assert_eq!(s.wait_ms(fi, t0), 8_000);
+        let mut s = Scheduler::default();
+        assert!(!s.record(fi, t0, &refuse(Some(90_000))));
+        assert_eq!(s.sources[fi.index()].next_due_ms, t0 + 90_000);
+        // Any other failure ends adsb.fi's round, and so does a 429 after one.
+        let mut s = Scheduler::default();
+        assert!(!s.record(fi, t0, &PollOutcome::Failed { error: "timeout".into(), retry_after_ms: None }));
+        assert!(!s.record(fi, t0 + 60_000, &refuse(None)));
+        assert_eq!(s.sources[fi.index()].next_due_ms, t0 + 180_000);
+        // The other feeds have no pause: a 429 ends their round.
+        for source in [SourceId::OpenSky, SourceId::AdsbLol, SourceId::FlyItaly] {
+            assert!(!Scheduler::default().record(source, t0, &refuse(None)), "{source:?}");
+        }
+        assert!(is_rate_header("Retry-After") && is_rate_header("x-ratelimit-remaining"));
+        assert!(is_rate_header("X-Rate-Limit-Retry-After-Seconds") && !is_rate_header("cf-ray"));
+    }
+
+    /// The pattern of 27 December 2026 from 17:00 UTC: a `429` every three and a half minutes.
+    #[test]
+    fn an_hour_of_429s_every_few_minutes_keeps_nine_calls_in_ten() {
+        let hour = |every_ms: i64| {
+            let mut next = 1_798_390_800_000 + every_ms;
+            run_ticks(
+                &mut Scheduler::default(),
+                60,
+                |_| 20,
+                move |_, now| {
+                    let refused = now >= next;
+                    next += if refused { every_ms } else { 0 };
+                    refused
+                },
+            )
+        };
+        let (arrivals, errors) = hour(210_000);
+        println!("{} calls, {errors} errors", arrivals.len());
+        // Until 27 December 2026 a tick made 44 calls and a 429 ended the round and cost
+        // the next: 1,800 calls in this hour, of 2,640 without an error.
+        assert_eq!((arrivals.len(), errors), (2_241, 17));
+        // The feed refusing every call gets 7 calls in the hour, not 2,400.
+        let (arrivals, errors) = run_ticks(&mut Scheduler::default(), 60, |_| 20, |_, _| true);
+        assert_eq!((arrivals.len(), errors), (7, 7));
     }
 
     #[test]
@@ -2019,11 +2262,11 @@ mod tests {
         assert!(s.note_quota(SourceId::FlyItaly, nov_30, 285_000, 300_000), "95% of 300,000");
         let st = &s.sources[SourceId::FlyItaly.index()];
         assert_eq!((st.used_month, st.quota_month, st.next_due_ms), (Some(285_000), Some(300_000), dec_1));
-        // No FlyItalyADSB call in any tick before December. adsb.fi keeps its 44.
+        // No FlyItalyADSB call in any tick before December. adsb.fi keeps its 40.
         for t in (nov_30 + 60_000..dec_1 - DUE_SLACK_MS).step_by(60_000) {
             let slots = s.claim(t, &keyed);
             assert!(!slots.contains(&SourceId::FlyItaly), "called at {t}");
-            assert_eq!(slots.iter().filter(|&&id| id == SourceId::AdsbFi).count(), 44);
+            assert_eq!(slots.iter().filter(|&&id| id == SourceId::AdsbFi).count(), 40);
         }
         assert!(s.claim(dec_1, &keyed).contains(&SourceId::FlyItaly));
         // A failure's backoff never shortens the stop, and the stop never shortens a backoff.
