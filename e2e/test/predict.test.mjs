@@ -170,7 +170,7 @@ describe('a flight number flown once is predicted the next time, and each landin
 
     const bhx = await backend.get('/v1/airports/BHX/board');
     sameShape(bhx, fixture('v1_board_inbound'), 'board');
-    assert.deepEqual(bhx.counts, { arrivals: 0, arrivals_inferred: 0, inbound: 1, departures: 0, ground: 0, ground_inferred: 0 });
+    assert.deepEqual(bhx.counts, { arrivals: 0, arrivals_found: 0, arrivals_inferred: 0, inbound: 1, departures: 0, ground: 0, ground_inferred: 0 });
     assert.deepEqual(bhx.inbound, [third], 'inbound, with its ETA and confidence, and not among the arrivals');
     const arrivals = await backend.get('/v1/airports/BHX/board?kind=arrivals');
     assert.deepEqual([arrivals.arrivals.length, arrivals.inbound.length, 'departures' in arrivals], [0, 1, false]);
@@ -198,7 +198,7 @@ describe('a flight number flown once is predicted the next time, and each landin
     const [leg] = await legs(THIRD);
     assert.deepEqual([leg.status, leg.destination.icao, leg.predicted, leg.landed_ms], ['landed', 'EGBB', null, at(2 * DAY + ON)]);
     const bhx = await backend.get('/v1/airports/BHX/board');
-    assert.deepEqual(bhx.counts, { arrivals: 1, arrivals_inferred: 0, inbound: 0, departures: 0, ground: 1, ground_inferred: 0 });
+    assert.deepEqual(bhx.counts, { arrivals: 1, arrivals_found: 0, arrivals_inferred: 0, inbound: 0, departures: 0, ground: 1, ground_inferred: 0 });
     assert.deepEqual(bhx.arrivals.map((l) => l.id), [leg.id]);
     const live = await backend.get('/v1/aircraft?bbox=-3,50.5,3,55');
     assert.ok(live.aircraft.every((a) => !('predicted' in a)), 'nothing is predicted for an aircraft on the ground');
