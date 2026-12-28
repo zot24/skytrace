@@ -1,0 +1,36 @@
+{
+  "ac": [
+    {
+      "hex": "407fdd",
+      "flight": "HLE27",
+      "r": "G-LAAB",
+      "t": "EC35",
+      "category": "A7",
+      "alt_baro": "ground",
+      "lastPosition": {
+        "lat": 51.51791,
+        "lon": -0.05835,
+        "seen_pos": 3540.0
+      },
+      "parked_since": 1800000000000,
+      "parked_at": {
+        "icao": "GB-0343",
+        "iata": null,
+        "lat": 51.5179,
+        "lon": -0.0583,
+        "name": "The Royal London Hospital Helipad",
+        "kind": "heliport"
+      },
+      "dst": 0.0,
+      "dir": 0.0
+    }
+  ],
+  "msg": "No error",
+  "now": 1800003600000,
+  "total": 1,
+  "ctime": 1800003600000,
+  "airports": [],
+  "estimated": [],
+  "inferred": [],
+  "airports_inferred": []
+}

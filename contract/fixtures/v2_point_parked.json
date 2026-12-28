@@ -13,6 +13,13 @@
         "seen_pos": 240.63
       },
       "parked_since": 1795826475371,
+      "parked_at": {
+        "icao": "EGLL",
+        "iata": "LHR",
+        "lat": 51.4707,
+        "lon": -0.4599,
+        "kind": "airport"
+      },
       "dst": 0.99,
       "dir": 280.2
     },
@@ -27,6 +34,13 @@
         "seen_pos": 241.514
       },
       "parked_since": 1795826474487,
+      "parked_at": {
+        "icao": "EGLL",
+        "iata": "LHR",
+        "lat": 51.4707,
+        "lon": -0.4599,
+        "kind": "airport"
+      },
       "dst": 0.74,
       "dir": 92.5
     }

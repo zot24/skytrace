@@ -1,0 +1,49 @@
+{
+  "icao": "4ca6fb",
+  "now_ms": 1800000360000,
+  "count": 1,
+  "next_before_ms": null,
+  "flights": [
+    {
+      "id": "4ca6fb-1800000000000",
+      "icao": "4ca6fb",
+      "callsign": "HLE27",
+      "reg": "G-LAAB",
+      "type": "EC35",
+      "status": "landed",
+      "first_seen_ms": 1800000000000,
+      "takeoff_ms": 1800000060000,
+      "takeoff_observed": true,
+      "landed_ms": 1800000300000,
+      "landing_observed": true,
+      "landing": "observed",
+      "landing_basis": null,
+      "last_seen_ms": 1800000300000,
+      "origin": {
+        "icao": "EGLW",
+        "iata": null,
+        "lat": 51.4699,
+        "lon": -0.1795,
+        "name": "London Heliport",
+        "kind": "heliport"
+      },
+      "destination": {
+        "icao": "GB-0343",
+        "iata": null,
+        "lat": 51.5179,
+        "lon": -0.0583,
+        "name": "The Royal London Hospital Helipad",
+        "kind": "heliport"
+      },
+      "predicted": null,
+      "max_alt_ft": 900,
+      "distance_km": 9.9,
+      "touch_and_goes": 0,
+      "last": {
+        "lat": 51.51791,
+        "lon": -0.05835,
+        "alt_ft": 0
+      }
+    }
+  ]
+}

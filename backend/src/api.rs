@@ -8,10 +8,13 @@ use crate::aim::{ACTIVE_MS, Circle, ViewedCell};
 use crate::airports::{self, Airport, AirportId};
 use crate::archive;
 use crate::feeds;
-use crate::flight::{self, Basis, Flight, FlightRow, GROUND_AIRPORT_KM, Inferred, Prediction, RECENT_MS, Status};
+use crate::flight::{
+    self, Basis, Flight, FlightRow, GROUND_AIRPORT_KM, GROUND_REACH, Inferred, Prediction, RECENT_MS, Status,
+};
 use crate::fuse;
 use crate::model::{Bbox, Class, EARTH_RADIUS_M, Fix, Icao, SourceId, Squawk, Telemetry, distance_m, great_circle_m};
 use crate::motion::Motion;
+use crate::places::{self, Lands, PlaceId, Stop};
 use crate::routes::{self, Callsign};
 use crate::score::{self, Checkpoint, Entry, Scores, Source, Tally};
 use crate::search::{self, Found, Key, Query};
@@ -274,10 +277,19 @@ fn parse_icao(s: &str) -> Result<Icao, ApiError> {
     Icao::parse(s).ok_or_else(|| bad("icao must be 6 hex digits, e.g. 4ca7b5"))
 }
 
+/// A heliport or a small airfield has no board, routes or weather, and says so.
 fn parse_airport(code: &str) -> Result<AirportId, ApiError> {
-    airports::find(code).ok_or_else(|| ApiError {
-        status: 404,
-        message: format!("no airport {code}: use the ICAO or IATA code of a large or medium airport"),
+    airports::find(code).ok_or_else(|| {
+        let message = match places::find_ident(&code.trim().to_ascii_uppercase()).map(PlaceId::get) {
+            Some(p) => format!(
+                "{} is {}, a {}: only a large or medium airport has a board, routes and weather",
+                p.ident,
+                p.name,
+                p.kind.name()
+            ),
+            None => format!("no airport {code}: use the ICAO or IATA code of a large or medium airport"),
+        };
+        ApiError { status: 404, message }
     })
 }
 
@@ -916,6 +928,9 @@ struct OpenStay<'a> {
     last_seen_ms: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
     class: Option<&'static str>,
+    /// Where it stands, for a stay on the ground: see `standing_at`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    place: Option<Value>,
 }
 
 /// Open stays in the boxes, in the air too, except those not heard for `PARKED_EXPIRE_MS`.
@@ -939,6 +954,7 @@ pub fn stationary(t: &Tracker, boxes: &[Bbox], vehicles: bool, now_ms: i64) -> V
                     since_ms,
                     last_seen_ms,
                     class: class_name(c),
+                    place: ground.then(|| standing_at(c, anchor.0, anchor.1)).flatten(),
                 })
             }
             _ => None,
@@ -1262,6 +1278,7 @@ fn v2_parked_row(c: &Craft, stand: &Stand, now_ms: i64) -> Map<String, Value> {
     let (lat, lon) = stand.anchor;
     row.insert("lastPosition".into(), json!({ "lat": lat, "lon": lon, "seen_pos": age_ms as f64 / 1000.0 }));
     row.insert("parked_since".into(), json!(stand.since_ms));
+    put(&mut row, "parked_at", json!(standing_at(c, lat, lon)));
     row
 }
 
@@ -1400,6 +1417,9 @@ struct SearchRow<'a> {
     age_s: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
     parked_since_ms: Option<i64>,
+    /// Where a parked aircraft stands: see `standing_at`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    place: Option<Value>,
     #[serde(rename = "match")]
     tier: &'static str,
     field: &'static str,
@@ -1475,6 +1495,7 @@ fn search_row<'a>(
         fix_ms: 0,
         age_s: 0.0,
         parked_since_ms: None,
+        place: None,
         tier: found.tier.name(),
         field: found.field.name(),
         via: found.via.map(|i| query.flights[i].airline.iata),
@@ -1486,6 +1507,7 @@ fn search_row<'a>(
             (row.lat, row.lon) = stand.anchor;
             row.fix_ms = stand.last_seen_ms;
             row.parked_since_ms = Some(stand.since_ms);
+            row.place = standing_at(c, stand.anchor.0, stand.anchor.1);
         }
         (_, _, Some(f), _) => {
             (row.lat, row.lon, row.alt_ft, row.ground) = (f.lat, f.lon, f.alt_ft, f.ground);
@@ -1585,6 +1607,41 @@ fn airport_json(id: AirportId) -> Value {
     json!(AirportRow::of(id))
 }
 
+/// Where a leg began or ended. An airport is as `airport_json` gives it, and the apps hold
+/// its name. A heliport or small airfield has the same four keys, `iata` null, and two
+/// more: its `name`, which no app holds, and its `kind`, `heliport` or `airfield`.
+fn stop_json(stop: Stop) -> Value {
+    match stop {
+        Stop::Airport(id) => airport_json(id),
+        Stop::Place(id) => {
+            let p = id.get();
+            json!({ "icao": p.ident, "iata": null, "lat": p.lat, "lon": p.lon, "name": p.name, "kind": p.kind.name() })
+        }
+    }
+}
+
+/// Where an aircraft stands on the ground at `(lat, lon)`, for a parked row: `stop_json`
+/// with `kind` `airport` for an airport too. `None` when it is nowhere near a place it can
+/// land at.
+fn standing_at(c: &Craft, lat: f64, lon: f64) -> Option<Value> {
+    let lands = Lands::of(c.type_code.as_deref(), c.category.as_deref());
+    let (stop, _) = places::stop(lat, lon, lands, GROUND_REACH)?;
+    let mut row = stop_json(stop);
+    if stop.airport().is_some() {
+        row["kind"] = json!("airport");
+    }
+    Some(row)
+}
+
+/// Where a leg ended. A helicopter's leg that was heard to touch down with nothing named,
+/// as one stored before the heliports were known and one from the archive, ends at the
+/// heliport or small airfield its last fix on the ground is at.
+fn destination(f: &Flight) -> Option<Stop> {
+    let touched_down = f.status == Status::Landed && f.landed_ms.is_some() && f.lands() == Lands::Anywhere;
+    let found = || places::stop(f.last_lat, f.last_lon, Lands::Anywhere, GROUND_REACH).map(|(stop, _)| stop);
+    f.dest_stop().or_else(|| touched_down.then(found).flatten().filter(|stop| stop.place().is_some()))
+}
+
 /// How a leg's landing is known. `observed`: a feed heard the touchdown, and `landed_ms` is
 /// its time. `found`: the aircraft was heard on that airport's ground afterwards. `inferred`:
 /// nobody heard it on the ground, and `landing_basis` says what the destination rests on.
@@ -1617,8 +1674,8 @@ pub fn flight_json(f: &Flight, now_ms: i64) -> Value {
         "landing": landing(f),
         "landing_basis": f.inferred.filter(|_| f.status == Status::Landed).map(Inferred::name),
         "last_seen_ms": f.last_ms,
-        "origin": f.origin.map(airport_json),
-        "destination": f.dest.map(airport_json),
+        "origin": f.origin_stop().map(stop_json),
+        "destination": destination(f).map(stop_json),
         "predicted": f.prediction(now_ms).map(PredictedRow::of),
         "max_alt_ft": f.max_alt_ft,
         "distance_km": f.distance_km(),
@@ -2646,6 +2703,7 @@ mod tests {
                         | "oat" | "tat" => v.is_i64(),
                         "lastPosition" => v.is_object(),
                         "parked_since" => v.is_i64(),
+                        "parked_at" => v["icao"].is_string() && v["kind"].is_string(),
                         _ => false,
                     };
                     assert!(ok, "{k}: {v}");
@@ -2953,7 +3011,19 @@ mod tests {
         let keys: Vec<&str> = baw.as_object().unwrap().keys().map(String::as_str).collect();
         assert_eq!(
             keys,
-            ["hex", "flight", "r", "t", "category", "alt_baro", "lastPosition", "parked_since", "dst", "dir"]
+            [
+                "hex",
+                "flight",
+                "r",
+                "t",
+                "category",
+                "alt_baro",
+                "lastPosition",
+                "parked_since",
+                "parked_at",
+                "dst",
+                "dir"
+            ]
         );
         assert_eq!(baw["alt_baro"], "ground");
         assert_eq!(
@@ -3134,7 +3204,8 @@ mod tests {
         assert_eq!(
             open["stays"][0],
             json!({ "icao": "40649f", "callsign": "BAW5GU", "reg": "G-EUYK", "type": "A320", "category": "A3",
-                "lat": 51.4745, "lon": -0.4803, "ground": true, "since_ms": t0, "last_seen_ms": t0 + MIN })
+                "lat": 51.4745, "lon": -0.4803, "ground": true, "since_ms": t0, "last_seen_ms": t0 + MIN,
+                "place": { "icao": "EGLL", "iata": "LHR", "lat": 51.4707, "lon": -0.4599, "kind": "airport" } })
         );
         // From 30 days of silence on it is listed nowhere, before the tracker's sweep closes it.
         assert_eq!(listed(&t, last + 1), (0, 0, 0));
@@ -3702,6 +3773,99 @@ mod tests {
         assert_eq!(ok("/v1/stats", &[]), Route::Stats);
         assert_eq!(ok("/v1/stats/predictions", &[]), Route::PredictionStats);
         assert_eq!(route("POST", "/v1/stats", &[], now).unwrap_err().status, 405);
+    }
+
+    /// The roof of the Royal London Hospital, where London's air ambulance lands.
+    pub(super) const ROYAL_LONDON: (f64, f64) = (51.51791, -0.05835);
+
+    /// A helicopter's hop from London Heliport at Battersea to the hospital's roof, on the
+    /// ground at both ends, landed 5 minutes after `T0`.
+    pub(super) fn hospital_hop() -> Sim {
+        let (battersea, royal) = ((51.4699, -0.1795), ROYAL_LONDON);
+        let heli = |at_ms: i64, at: (f64, f64), alt_ft: Option<i32>, gs_kt: f32| {
+            let mut r = fix(at_ms, at, alt_ft, gs_kt);
+            r.callsign = Some("HLE27".into());
+            (r.reg, r.type_code, r.category) = (Some("G-LAAB".into()), Some("EC35".into()), Some("A7".into()));
+            r
+        };
+        let mut sim = Sim::new();
+        sim.feed(heli(T0, battersea, None, 0.0));
+        for i in 1..=4 {
+            let part = i as f64 / 5.0;
+            let at = (battersea.0 + (royal.0 - battersea.0) * part, battersea.1 + (royal.1 - battersea.1) * part);
+            sim.feed(heli(T0 + i * MIN, at, Some(900), 90.0));
+        }
+        sim.feed(heli(T0 + 5 * MIN, royal, None, 0.0));
+        sim
+    }
+
+    /// A tracker that holds one aircraft parked on the hospital's roof since `T0`.
+    pub(super) fn parked_on_the_roof(type_code: &str, category: &str) -> Tracker {
+        let mut stay = super::tests::open_stay(0x407fdd, ROYAL_LONDON.0, ROYAL_LONDON.1, true, T0, T0 + MIN);
+        (stay.callsign, stay.reg) = (Some("HLE27".into()), Some("G-LAAB".into()));
+        (stay.type_code, stay.category) = (Some(type_code.into()), Some(category.into()));
+        let mut t = Tracker::new();
+        t.restore_open_stays(vec![stay]);
+        t
+    }
+
+    #[test]
+    fn a_helicopters_leg_and_parked_row_name_the_heliport_and_an_airliners_never_do() {
+        let (sim, royal) = (hospital_hop(), ROYAL_LONDON);
+        let now = T0 + 6 * MIN;
+        let row = sim.flight_rows().last().unwrap().clone();
+        assert_eq!((row.status, row.origin.as_deref(), row.dest.as_deref()), (1, Some("EGLW"), Some("GB-0343")));
+        let leg = aircraft_flights(&sim.t, ICAO, vec![row.clone()], now)["flights"][0].clone();
+        assert_eq!(
+            leg["origin"],
+            json!({ "icao": "EGLW", "iata": null, "lat": 51.4699, "lon": -0.1795, "name": "London Heliport", "kind": "heliport" })
+        );
+        assert_eq!(
+            leg["destination"],
+            json!({ "icao": "GB-0343", "iata": null, "lat": 51.5179, "lon": -0.0583,
+                "name": "The Royal London Hospital Helipad", "kind": "heliport" })
+        );
+        assert_eq!((&leg["landing"], &leg["status"]), (&json!("observed"), &json!("landed")));
+        // To everything that works on airports the leg has none: no board lists it, and no route is learned.
+        assert_eq!((sim.latest().origin, sim.latest().dest), (None, None));
+        assert_eq!(sim.t.flights.routes.all().len(), 0);
+        // A leg stored before the heliports were known, or read from the archive, has no
+        // destination in its row: a helicopter's is found where it touched down. Nothing
+        // says where it began. An airliner's row with the same last fix stays unnamed.
+        let old = FlightRow { origin: None, dest: None, ..row.clone() };
+        let leg = aircraft_flights(&Tracker::new(), ICAO, vec![old.clone()], now)["flights"][0].clone();
+        assert_eq!((&leg["origin"], &leg["destination"]["icao"]), (&json!(null), &json!("GB-0343")));
+        let liner = FlightRow { type_code: Some("A320".into()), ..old };
+        let leg = aircraft_flights(&Tracker::new(), ICAO, vec![liner], now)["flights"][0].clone();
+        assert_eq!((&leg["origin"], &leg["destination"]), (&json!(null), &json!(null)));
+
+        // Parked on the roof: every parked row says where, and an airliner's there says nothing.
+        let parked = |type_code: &str, category: &str| {
+            let t = parked_on_the_roof(type_code, category);
+            let later = T0 + 60 * MIN;
+            let query = Query::parse("HLE27").unwrap();
+            (
+                stationary(&t, &[super::tests::WORLD], false, later)["stays"][0]["place"].clone(),
+                v2_point(&t, royal.0, royal.1, 5.0, false, later)["ac"][0]["parked_at"].clone(),
+                search(&t, &query, 10, false, later)["results"][0]["place"].clone(),
+            )
+        };
+        let pad = json!({ "icao": "GB-0343", "iata": null, "lat": 51.5179, "lon": -0.0583,
+            "name": "The Royal London Hospital Helipad", "kind": "heliport" });
+        assert_eq!(parked("EC35", "A7"), (pad.clone(), pad.clone(), pad));
+        assert_eq!(parked("A320", "A3"), (json!(null), json!(null), json!(null)));
+
+        // A heliport has no board, routes or weather, and the reply says what it is.
+        let err = |path: &str, query: &[(&str, &str)]| route("GET", path, &q(query), now).unwrap_err();
+        for path in ["board", "routes", "weather"] {
+            let e = err(&format!("/v1/airports/gb-0343/{path}"), &[]);
+            assert_eq!(e.status, 404);
+            assert_eq!(
+                e.message,
+                "GB-0343 is The Royal London Hospital Helipad, a heliport: only a large or medium airport has a board, routes and weather"
+            );
+        }
+        assert!(err("/v1/airports/ZZZZ/board", &[]).message.starts_with("no airport ZZZZ"));
     }
 
     #[test]
@@ -4728,7 +4892,10 @@ mod estimated {
 /// `SKYTRACE_WRITE_FIXTURES=1 cargo test contract`.
 #[cfg(test)]
 mod contract {
-    use super::tests::{MIN, first_simplifier, flown, london, open_stay, stored_segments};
+    use super::tests::{
+        MIN, ROYAL_LONDON, first_simplifier, flown, hospital_hop, london, open_stay, parked_on_the_roof,
+        stored_segments,
+    };
     use super::*;
     use crate::feeds::{PollOutcome, parse_adsbfi};
     use crate::flight::tests::{BARCELONA, ICAO, T0, fix};
@@ -4856,6 +5023,14 @@ mod contract {
         fixture("v1_aircraft_inferred", &aircraft(&heli.t, &[WORLD], then));
         let row = heli.flight_rows().last().unwrap().clone();
         fixture("v1_flights_inferred", &aircraft_flights(&heli.t, ICAO, vec![row], then));
+        // A helicopter's hop from a heliport to a hospital's roof, and the helicopter parked
+        // there an hour on: both ends of the leg and the parked row carry the place's name.
+        let hop = hospital_hop();
+        let row = hop.flight_rows().last().unwrap().clone();
+        fixture("v1_flights_heliport", &aircraft_flights(&hop.t, ICAO, vec![row], T0 + 6 * MIN));
+        let roof = parked_on_the_roof("EC35", "A7");
+        fixture("v2_point_heliport", &v2_point(&roof, ROYAL_LONDON.0, ROYAL_LONDON.1, 5.0, false, T0 + 60 * MIN));
+        fixture("v1_search_heliport", &search(&roof, &Query::parse("hle27").unwrap(), 8, false, T0 + 60 * MIN));
         // Parked at the stand after 3 minutes of silence.
         sim.feed(fix(now, BARCELONA, None, 0.0));
         sim.silence(now, now + 5 * MIN);

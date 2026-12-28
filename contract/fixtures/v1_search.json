@@ -50,6 +50,13 @@
       "fix_ms": 1795826475371,
       "age_s": 240.6,
       "parked_since_ms": 1795826475371,
+      "place": {
+        "icao": "EGLL",
+        "iata": "LHR",
+        "lat": 51.4707,
+        "lon": -0.4599,
+        "kind": "airport"
+      },
       "match": "exact",
       "field": "callsign"
     }
