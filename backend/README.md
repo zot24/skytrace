@@ -42,7 +42,7 @@ curl 'http://127.0.0.1:8789/__scheduled?cron=*+*+*+*+*'
 curl 'http://127.0.0.1:8789/v1/aircraft?bbox=-1,51,1,52'
 ```
 
-`scripts/update-airports.sh` rebuilds `data/airports.tsv` from the web app's `public/airports.json`, and needs Node. `scripts/update-vrs-routes.sh` rebuilds `data/vrs-routes.txt.gz`, the routes table of VRS standing data that `build.rs` packs into the Worker, and needs git and network access to GitHub. The apps hold no copy of it: they ask `/v1/routes/{callsign}`.
+`scripts/update-airports.sh` rebuilds `data/airports.tsv` from the web app's `public/airports.json`, and needs Node. `scripts/update-places.sh` rebuilds `data/places.tsv`, the heliports and small airfields, from the OurAirports CSV, and needs Node too. `scripts/update-vrs-routes.sh` rebuilds `data/vrs-routes.txt.gz`, the routes table of VRS standing data that `build.rs` packs into the Worker, and needs git and network access to GitHub. The apps hold no copy of it: they ask `/v1/routes/{callsign}`.
 
 `scripts/live-check.sh [ticks]` does the same for a few ticks. For each tick it prints the calls per feed and how many distinct centres adsb.fi used. At the end it prints the per-feed counters, the live aircraft by feed with each feed's share, the p50 and p90 of fix age and `err_m`, and how many open stays lie within 3 km of an airport. Set `WRANGLER` to use a local Wrangler. Set `VIEW_BBOX=minLon,minLat,maxLon,maxLat` to request `/v1/aircraft` for that box every 10 s during the ticks. The script then says for each tick whether an adsb.fi centre lay within 463 km of the box's centre.
 
@@ -374,6 +374,46 @@ After an `approach` or `descent` landing the aircraft is taken to stand at that 
 
 An airport is the nearest one in the table within 7 km of a fix on the ground. When the take-off was not heard, the origin is the nearest airport within 15 km of the first fix, but only at or below 5,000 ft and climbing at 300 ft a minute or more, by the rate the aircraft reports. A first fix that is level, or has no rate, names no origin. The table is `data/airports.tsv`: the 5,280 large and medium airports of [OurAirports](https://ourairports.com/data/) (public domain) that the web app lists in `public/airports.json`, cut down to ident, IATA code and position. The apps hold the names. `scripts/update-airports.sh` rebuilds it.
 
+### Heliports and small airfields
+
+A helicopter rarely lands at a large airport, and `data/airports.tsv` has only the 5,280 large and medium airports of OurAirports. `data/places.tsv` adds its 23,388 heliports and 42,742 small airfields, with their names, since no app holds them. `scripts/update-places.sh` rebuilds it. Closed places, seaplane bases and balloonports are left out.
+
+What an aircraft can be given follows what it is (`places::Lands`):
+
+| Aircraft | By | Can begin or end a leg at |
+|---|---|---|
+| A helicopter | emitter category `A7`, or a helicopter's type code | an airport, a small airfield or a heliport |
+| A light aircraft, a glider or an ultralight | emitter category `A1`, `B1` or `B4` | an airport or a small airfield |
+| Anything else, and anything unknown | | an airport alone |
+
+So an airliner is never given a heliport, whatever is nearest. Of the places an aircraft can be given, the nearest one within its reach is taken:
+
+| | Airport | Small airfield | Heliport |
+|---|---|---|---|
+| A fix on the ground, and a parked aircraft | 7 km | 2 km | 500 m |
+| A helicopter's last fix on an approach, or first fix in a climb | 5 km | 3 km | 1 km |
+| A light aircraft's, the same | 15 km | 2 km | |
+
+A helicopter on a hospital's roof 4 km from an airport is at the hospital's helipad, and one parked on the airport's apron is at the airport. A stop near none of them stays unnamed. A helicopter first heard climbing is now given an airport only within 5 km, not 15: it lifts off from places no table has.
+
+A place is a leg's `origin` or `destination` with two more keys than an airport, its `name` and its `kind`, `heliport` or `airfield`:
+
+```json
+{"icao": "GB-0343", "iata": null, "lat": 51.5179, "lon": -0.0583, "name": "The Royal London Hospital Helipad", "kind": "heliport"}
+```
+
+A parked row says where the aircraft stands, in the same object: `place` in `/v1/stationary` and `/v1/search`, `parked_at` in `/v2/point`. There `kind` is `airport` for an airport, which has no `name`. The key is missing when the aircraft stands near nothing it can land at.
+
+A place is no airport to anything else. It has no board, routes or weather: `/v1/airports/GB-0343/board` answers `404` with `GB-0343 is The Royal London Hospital Helipad, a heliport: only a large or medium airport has a board, routes and weather`. No route is learned to or from one and nothing is predicted to one. A landing inferred at one ends the leg there, but the aircraft is not listed in `inferred`, which is by airport. No map draws them.
+
+The `flights` table is unchanged: `origin` and `dest` hold the place's ident. The code before this reads an ident it does not know as no airport, so after a rollback such a leg has no origin or destination, and the row keeps them. A helicopter's leg stored before this, or read from the archive, has no destination in its row when no airport was near: if its touchdown was heard, the reply names the heliport or small airfield its last fix is at. Nothing says where such a leg began.
+
+**The evidence, 28 December 2026.** Of 404 helicopters standing still in `/v1/stationary`, 212 stood within 3 km of an airport of the table, 80 within 500 m of a heliport, 91 within 2 km of a small airfield and 15 nowhere near any. Of 2,050 legs of 72 of them that ended on the ground, in this backend's legs and the 30 archive days, 621 ended within 3 km of an airport, 976 within 500 m of a heliport, 208 within 2 km of a small airfield, 40 between 3 and 7 km from an airport and 205 nowhere. For the landings nobody heard, on the archive day of 26 December: of the helicopters last heard descending within 1 km of a heliport and heard again, 997 of 1,045 were next heard there, within 3 km of a small airfield 250 of 266, and of the light aircraft within 2 km of a small airfield 1,229 of 1,325. Most of the others had landed there and were next heard elsewhere hours later.
+
+**In the Canary Islands** OurAirports lists 14 heliports and 4 small airfields, and they are in the table. No source had a helicopter there to test with: none among the 4 open stays and the 44 live aircraft of the islands that day, none among the 306 aircraft the archive heard within 70 km of Tenerife South on 26 December, and none of the 72 helicopters sampled had a leg there. The feeds hear nobody below about 5,000 ft at Tenerife South, so a helicopter parked there is heard only if a receiver nearby is added.
+
+**What it costs.** `build.rs` packs the table into 3,126,569 bytes that are searched in place, sorted by latitude: no heap and nothing to do at a start. The Worker's wasm grew from 6,945,421 to 10,081,834 bytes, 3,666,074 to 5,127,403 gzipped, before `wasm-opt`. A lookup reads the band of latitudes its reach covers. Natively, `cargo test --release places_cost -- --ignored --nocapture` measured 0.14 µs for the airport alone, as before, 0.6 µs for a light aircraft and 1.0 µs for a helicopter. It runs when a leg opens or ends and once per parked row of a reply, never per fix in the air.
+
 ### A leg
 
 Every flight route lists legs in this shape:
@@ -396,7 +436,7 @@ Every flight route lists legs in this shape:
 | `landing` | `"observed"`, `"found"`, `"inferred"` or null | how the landing is known. `observed`: a feed heard the touchdown. `found`: the aircraft was heard on that airport's ground afterwards. `inferred`: nobody heard it on the ground there. Null for a leg that has not landed, and for one that stopped nobody knows where. |
 | `landing_basis` | `"approach"`, `"descent"`, `"departure"` or null | what an `inferred` landing rests on: see [Landings nobody heard](#landings-nobody-heard). Null otherwise. |
 | `last_seen_ms` | integer | the last fix of the leg: the landing when it was observed, or else the last fix in the air |
-| `origin`, `destination` | object or null | `{"icao", "iata", "lat", "lon"}`. `icao` is the ICAO code, or OurAirports' ident where the airport has none, and is the key of the apps' own airport table. `iata` is null when the airport has none. Null when no airport of the table was near, or the end was not heard low enough. |
+| `origin`, `destination` | object or null | `{"icao", "iata", "lat", "lon"}`. `icao` is the ICAO code, or OurAirports' ident where the airport has none, and is the key of the apps' own airport table. `iata` is null when the airport has none. Null when no airport of the table was near, or the end was not heard low enough. For a helicopter or a light aircraft it can be a heliport or a small airfield, with its `name` and `kind`: see [Heliports and small airfields](#heliports-and-small-airfields). |
 | `predicted` | object or null | where the leg is expected to land, only while it is `airborne` and something predicts it. Never an observation: see [Predicted destinations](#predicted-destinations). |
 | `max_alt_ft` | integer or null | the highest altitude heard in the air, barometric when the feed has it |
 | `distance_km` | number, one decimal | the distance along the fixes, in steps of 500 m or more. A silence counts as the straight line across it. |

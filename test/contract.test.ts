@@ -506,3 +506,23 @@ test('contract: an aircraft last seen landing where nobody hears the ground is l
   assert.deepEqual(parseInferredAirports(fixture('v2_hex')), []);
   assert.deepEqual(parseBoard(fixture('v1_board_parked'))!.groundInferred, []);
 });
+
+test('contract: a heliport comes with its name, on a leg and on a parked row', () => {
+  const [leg] = parseLegs(fixture('v1_flights_heliport'))!;
+  assert.deepEqual(leg!.origin, { icao: 'EGLW', iata: '', lat: 51.4699, lon: -0.1795, name: 'London Heliport', kind: 'heliport' });
+  assert.deepEqual(leg!.destination, { icao: 'GB-0343', iata: '', lat: 51.5179, lon: -0.0583, name: 'The Royal London Hospital Helipad', kind: 'heliport' });
+  assert.equal(routeText(leg!), 'London Heliport → The Royal London Hospital Helipad');
+  // An airport of a leg has neither: the app holds its name.
+  const [flown] = parseLegs(fixture('v1_flights'))!;
+  assert.deepEqual(Object.keys(flown!.destination!), ['icao', 'iata', 'lat', 'lon']);
+  const later = 1_800_003_600_000;
+  const [roof] = parseTraffic(fixture('v2_point_heliport'), later);
+  assert.deepEqual([roof!.parked, roof!.parkedAt?.name, roof!.parkedAt?.kind], [true, 'The Royal London Hospital Helipad', 'heliport']);
+  const [hit] = hitsFromSearch(fixture('v1_search_heliport'), later);
+  assert.deepEqual([hit!.state, hit!.craft.parkedAt?.icao, hit!.craft.parkedAt?.name], ['parked', 'GB-0343', 'The Royal London Hospital Helipad']);
+  // Parked at an airport, the row names the airport by its codes, and a live row names nothing.
+  const [live, parked] = hitsFromSearch(fixture('v1_search'), later);
+  assert.deepEqual([live!.craft.parkedAt, parked!.craft.parkedAt], [undefined, { icao: 'EGLL', iata: 'LHR', lat: 51.4707, lon: -0.4599, kind: 'airport' }]);
+  assert.deepEqual(parseTraffic(fixture('v2_point_parked'), later).map((c) => c.parkedAt?.icao), ['EGLL', 'EGLL']);
+  assert.ok(parseTraffic(fixture('v2_point'), later).every((c) => c.parkedAt === undefined));
+});

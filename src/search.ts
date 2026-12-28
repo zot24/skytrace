@@ -1,5 +1,5 @@
 import { cleanCallsign } from './callsign.ts';
-import { craftFromEstimated, type Craft } from './traffic.ts';
+import { craftFromEstimated, parsePlace, type Craft } from './traffic.ts';
 import { kindFor } from './kinds.ts';
 import { cleanSquawk, emergencyOf } from './emergency.ts';
 
@@ -110,6 +110,7 @@ export function hitsFromSearch(body: unknown, clientNow: number): AircraftHit[] 
         fixAt: clientNow - ageS * 1000,
         parked: state === 'parked',
         parkedSince: parkedSince === null ? null : clientNow - (serverNow - parkedSince),
+        ...(state === 'parked' && parsePlace(r.place) ? { parkedAt: parsePlace(r.place)! } : {}),
       },
     });
   }

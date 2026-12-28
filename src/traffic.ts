@@ -30,6 +30,8 @@ export type Craft = {
   parked: boolean;
   /** When the stay began, on this device's clock. */
   parkedSince: number | null;
+  /** Where a parked aircraft stands, when the backend says: an airport, a heliport or a small airfield. */
+  parkedAt?: Place;
   /**
    * Set when nobody hears the aircraft and the backend worked out where it should be: `lat`, `lon` and
    * `track` are then an estimate along the great circle to its expected destination, and `alt` and `gs`
@@ -58,6 +60,25 @@ export type Estimate = {
 };
 
 type Json = Record<string, unknown>;
+
+/**
+ * An airport, a heliport or a small airfield, as the backend names one. The app holds the names of the
+ * airports, so only a heliport or a small airfield comes with its `name`. `kind` is `heliport` or
+ * `airfield` for those, `airport` in a parked row, and missing for an airport of a leg.
+ */
+export type Place = { icao: string; iata: string; lat: number; lon: number; name?: string; kind?: string };
+
+export function parsePlace(v: unknown): Place | null {
+  const p = (v && typeof v === 'object' ? v : null) as Json | null;
+  const lat = num(p?.lat);
+  const lon = num(p?.lon);
+  const icao = str(p?.icao);
+  if (!p || !icao || lat === null || lon === null) return null;
+  const place: Place = { icao, iata: str(p.iata), lat, lon };
+  if (str(p.name)) place.name = str(p.name);
+  if (str(p.kind)) place.kind = str(p.kind);
+  return place;
+}
 
 const num = (v: unknown): number | null => (typeof v === 'number' && Number.isFinite(v) ? v : null);
 const str = (v: unknown): string => (typeof v === 'string' ? v.trim() : '');
@@ -94,6 +115,7 @@ export function craftFromV2(row: Json, clientNow: number, serverNow: number): Cr
     fixAt: clientNow - seen * 1000,
     parked: parkedSince !== null,
     parkedSince: parkedSince === null ? null : clientNow - (serverNow - parkedSince),
+    ...(parsePlace(row.parked_at) ? { parkedAt: parsePlace(row.parked_at)! } : {}),
   };
 }
 

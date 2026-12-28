@@ -636,6 +636,7 @@ function paintAircraft() {
   $('#p-pos').textContent = `${p.lat.toFixed(3)}, ${p.lon.toFixed(3)}`;
 
   const facts: Fact[] = [];
+  if (craft.parked && craft.parkedAt) facts.push({ label: 'Parked at', value: placeName(craft.parkedAt) });
   if (craft.parked && craft.parkedSince !== null) facts.push({ label: 'Parked since', value: parkedFact(craft.parkedSince, now) });
   // A parked aircraft stays listed through 30 days of silence: how long it has been says how far to trust it.
   if (craft.parked && silentFor(heardAge)) facts.push({ label: 'Transponder', value: silentFor(heardAge) });
@@ -729,14 +730,18 @@ async function ask<T>(path: string, parse: (body: unknown) => T | null): Promise
   }
 }
 
-/** "BCN · Barcelona", from the airport list bundled with the app. The backend sends codes only. */
+/**
+ * "BCN · Barcelona", from the airport list bundled with the app: the backend sends an airport's codes only.
+ * A heliport or a small airfield is not in that list, and comes with its name.
+ */
 function placeName(place: Place): string {
+  if (place.name) return place.name;
   const airport = airportByIcao.get(place.icao);
   const code = place.iata || place.icao;
   return airport ? `${code} · ${airport.city || airport.name}` : code;
 }
 
-const placeCode = (place: Place | null) => (place ? place.iata || place.icao : '');
+const placeCode = (place: Place | null) => (place ? place.iata || place.name || place.icao : '');
 const legTitle = (leg: { callsign: string; reg: string; hex: string }) => leg.callsign || leg.reg || leg.hex.toUpperCase();
 const legColour = (leg: Leg) => (leg.status === 'airborne' ? GREEN : leg.status === 'lost' ? 'var(--amber)' : GREY);
 
@@ -954,7 +959,8 @@ function paintLeg() {
   $('#g-strip').style.setProperty('--edge', leg.maxAlt === null ? GREY : altitudeCss(leg.maxAlt));
   const end = (place: Place | null, missing: string) => {
     const airport = place ? airportByIcao.get(place.icao) : undefined;
-    const body = [h('b', { text: placeCode(place) || '—' }), h('span', { text: place ? (airport ? airport.city || airport.name : 'Airport') : missing })];
+    const what = place?.kind === 'heliport' ? 'Heliport' : place?.kind === 'airfield' ? 'Airfield' : 'Airport';
+    const body = [h('b', { text: placeCode(place) || '—' }), h('span', { text: place ? (airport ? airport.city || airport.name : what) : missing })];
     return airport ? h('button', { type: 'button', title: `Open ${airport.name}`, onclick: () => selectAirport(airport, true) }, ...body) : h('div', null, ...body);
   };
   const route = $('#g-route');

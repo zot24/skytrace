@@ -314,6 +314,31 @@ mod tests {
         assert_eq!(named(stop(51.8056, 0.9170, Lands::Anywhere, GROUND)), None);
     }
 
+    /// What a lookup costs, at 20,000 points by the places of the table, where the table is
+    /// densest: the airport alone, as before this table, and then a helicopter's stop.
+    #[test]
+    #[ignore = "timing: cargo test --release places_cost -- --ignored --nocapture"]
+    fn places_cost() {
+        let points: Vec<(f64, f64)> = (0..len())
+            .step_by(len() / 20_000)
+            .map(|i| PlaceId(i as u32).get())
+            .map(|p| (p.lat + 0.003, p.lon - 0.004))
+            .collect();
+        let time = |what: &str, look: &dyn Fn(f64, f64) -> bool| {
+            let start = std::time::Instant::now();
+            let found = points.iter().filter(|p| look(p.0, p.1)).count();
+            let ns = start.elapsed().as_nanos() / points.len() as u128;
+            println!("{what}: {ns} ns a lookup, {found} of {} found", points.len());
+        };
+        time("airport within 7 km", &|lat, lon| airports::nearest(lat, lon, 7.0).is_some());
+        time("an airliner's stop on the ground", &|lat, lon| stop(lat, lon, Lands::Airports, GROUND).is_some());
+        time("a light aircraft's stop on the ground", &|lat, lon| stop(lat, lon, Lands::Airfields, GROUND).is_some());
+        time("a helicopter's stop on the ground", &|lat, lon| stop(lat, lon, Lands::Anywhere, GROUND).is_some());
+        let air = Reach { airport_km: 5.0, airfield_km: 3.0, heliport_km: 1.0 };
+        time("a helicopter's stop on an approach", &|lat, lon| stop(lat, lon, Lands::Anywhere, air).is_some());
+        println!("{} places in {} bytes, none of them on the heap", len(), BYTES.len());
+    }
+
     #[test]
     fn what_lands_where_follows_the_type_and_the_category() {
         assert_eq!(Lands::of(Some("EC35"), None), Lands::Anywhere);

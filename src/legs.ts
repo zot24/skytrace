@@ -1,6 +1,8 @@
 import { cleanCallsign } from './callsign.ts';
 import { bridgedTimes, localClock, span, type Clock, type TimedPoint } from './flight.ts';
-import { craftFromV1, type Craft } from './traffic.ts';
+import { craftFromV1, parsePlace, type Craft, type Place } from './traffic.ts';
+
+export type { Place };
 
 /**
  * The backend's flight routes: an aircraft's legs, one leg with its track, a callsign's legs across
@@ -8,8 +10,6 @@ import { craftFromV1, type Craft } from './traffic.ts';
  * that is not the reply it reads, so an older or broken backend shows as "not there", never as zeros.
  * All times are the backend's Unix milliseconds.
  */
-
-export type Place = { icao: string; iata: string; lat: number; lon: number };
 
 export type LegStatus = 'airborne' | 'landed' | 'lost';
 
@@ -89,15 +89,6 @@ type Json = Record<string, unknown>;
 const obj = (v: unknown): Json | null => (v && typeof v === 'object' && !Array.isArray(v) ? (v as Json) : null);
 const num = (v: unknown): number | null => (typeof v === 'number' && Number.isFinite(v) ? v : null);
 const str = (v: unknown): string => (typeof v === 'string' ? v.trim() : '');
-
-function parsePlace(v: unknown): Place | null {
-  const p = obj(v);
-  const lat = num(p?.lat);
-  const lon = num(p?.lon);
-  const icao = str(p?.icao);
-  if (!p || !icao || lat === null || lon === null) return null;
-  return { icao, iata: str(p.iata), lat, lon };
-}
 
 /** A leg's or an aircraft row's `predicted`. Null when it is missing, as from an older backend, or not one. */
 export function parsePredicted(v: unknown): Predicted | null {
@@ -613,7 +604,8 @@ export const airportRoutesPath = (code: string, limit = 60) => `/v1/airports/${e
 
 // ---------- words for a leg
 
-const code = (place: Place | null) => (place ? place.iata || place.icao : '');
+/** A heliport or a small airfield goes by its name: its ident, such as `GB-0343`, says nothing. */
+const code = (place: Place | null) => (place ? place.iata || place.name || place.icao : '');
 
 /** "LHR → BCN". A dash stands for an end that was not heard near an airport, or not reached yet. */
 export function routeText(leg: Leg): string {
