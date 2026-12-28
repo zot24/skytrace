@@ -328,7 +328,7 @@ impl Walk {
             handed: None,
         };
         let Some(carry) = carry else { return walk };
-        walk.ground = carry.ground.map(|(at_ms, lat, lon)| GroundRef { at_ms, lat, lon });
+        walk.ground = carry.ground.map(|(at_ms, lat, lon)| GroundRef { at_ms, lat, lon, heard: true });
         walk.callsign = carry.callsign.as_deref().map(Text::new);
         if let Some(row) = carry.row {
             walk.last_ms = Some(row.last_ms);
@@ -399,6 +399,7 @@ impl Walk {
                 callsign: self.callsign.as_deref(),
                 reg: trace.reg.as_deref(),
                 type_code: trace.type_code.as_deref(),
+                category: None,
             };
             let mut out = Vec::new();
             self.flights.on_fix(&who, self.ground, fix, &mut out);
@@ -418,7 +419,7 @@ impl Walk {
                 self.trail.as_mut().expect("set above").push(p);
             }
             if fix.ground {
-                self.ground = Some(GroundRef { at_ms: fix.at_ms, lat: fix.lat, lon: fix.lon });
+                self.ground = Some(GroundRef { at_ms: fix.at_ms, lat: fix.lat, lon: fix.lon, heard: true });
                 self.ground_point = Some(p);
             }
         }

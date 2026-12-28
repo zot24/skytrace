@@ -3200,7 +3200,7 @@ mod tests {
         let mut tug = open_stay(0x600000, jfk.0, jfk.1, true, t0, t0);
         tug.type_code = Some("GND".into());
         stays.push(tug);
-        stays.push(open_stay(0x600001, jfk.0, jfk.1, true, now - 9 * DAY_MS, now - 8 * DAY_MS));
+        stays.push(open_stay(0x600001, jfk.0, jfk.1, true, now - 35 * DAY_MS, now - 31 * DAY_MS));
         t.restore_open_stays(stays);
         // Heard 100 s ago: too old for a row of a point query, and still on the ground here.
         t.ingest(vec![low_fix(0x700001, jfk.0 - 0.004, jfk.1, true, 9.0, now - 100_000)], now - 100_000);

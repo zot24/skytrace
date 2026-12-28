@@ -24,7 +24,7 @@ use crate::model::{Icao, Report, SourceId};
 use crate::routes::{self, RouteRow};
 use crate::score::{self, MissRow, ScoreRow};
 use crate::store::{self, FLIGHT_RETAIN_MS, HOUR_COLUMNS, SEGMENT_RETAIN_MS, STAY_COLUMNS, STAY_RETAIN_MS};
-use crate::tracker::{self, FeedLastRow, FeedMark, SourceHourRow, StandRow, StayRow, Tracker, Write};
+use crate::tracker::{self, FeedLastRow, FeedMark, InferredRow, SourceHourRow, StandRow, StayRow, Tracker, Write};
 use crate::weather;
 use crate::web;
 
@@ -302,6 +302,8 @@ impl DurableObject for Hub {
             let today = today.first().map_or(0, |c| u32::try_from(c.n).unwrap_or(0));
             let counts = (stay_count, hour_count, added, flights.len());
             tracker.flights.restore(flights, today, now);
+            let inferred: Vec<InferredRow> = sql.exec(store::RESTORE_INFERRED, None)?.to_array()?;
+            tracker.restore_inferred(inferred);
             // A leg in the air whose aircraft has parked since, under code that keeps no legs.
             let stands: Vec<StandRow> =
                 sql.exec(store::FIRST_STANDS, vec![(now - flight::RECENT_MS).into()])?.to_array()?;
@@ -1127,6 +1129,24 @@ fn apply(sql: &SqlStorage, writes: &[Write]) -> Result<usize> {
                     continue;
                 }
             },
+            Write::UpsertInferred { row: r } => sql.exec(
+                store::UPSERT_INFERRED,
+                vec![
+                    r.icao.into(),
+                    r.since_ms.into(),
+                    r.started_ms.into(),
+                    r.airport.as_str().into(),
+                    r.how.into(),
+                    r.last_lat.into(),
+                    r.last_lon.into(),
+                    r.last_alt_ft.into(),
+                    r.callsign.clone().into(),
+                    r.reg.clone().into(),
+                    r.type_code.clone().into(),
+                    r.category.clone().into(),
+                ],
+            )?,
+            Write::DeleteInferred { icao } => sql.exec(store::DELETE_INFERRED, vec![key(*icao)])?,
             Write::UpsertSourceHour {
                 hour_ms,
                 source,
