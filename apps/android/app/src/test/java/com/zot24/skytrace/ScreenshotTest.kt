@@ -169,6 +169,11 @@ class ScreenshotTest {
         await("the flights of $hex") { vm.detail?.hex == hex && vm.flightsHex == hex && vm.routeLookedUp && vm.route != null }
     }
 
+    /** Stands in for the map, which takes the camera's moves: a link is looked up only once something does. */
+    private fun watchCamera() {
+        vm.viewModelScope.launch { vm.camera.collect { } }
+    }
+
     private fun expand() {
         compose.runOnIdle { vm.detailExpanded = true }
         await("the photo") { vm.photo != null }
@@ -341,6 +346,120 @@ class ScreenshotTest {
         assertTrue(note.top > compose.onNodeWithText("Past flights of EIN154").getBoundsInRoot().bottom)
         shot("tall_replay_failed")
         assertNull(vm.replay)
+    }
+
+    /** A parked aircraft the lookup by address does not list opens from its link all the same: the search holds it. */
+    @Test
+    fun aLinkToAParkedAircraftOpensIt() {
+        start()
+        watchCamera()
+        compose.runOnIdle { vm.openLink("skytrace://aircraft/${FakeBackend.STOOD}") }
+        await("the parked aircraft") { vm.detail?.hex == FakeBackend.STOOD }
+        assertEquals(true, vm.detail?.resting)
+        assertEquals(40.463252, vm.detail!!.lat, 1e-6)
+    }
+
+    /** An aircraft that landed unheard is in no list of aircraft. Its link opens its last flight, which says how it ended. */
+    @Test
+    fun aLinkToAnAircraftThatLandedUnheardOpensItsLastFlight() {
+        start()
+        watchCamera()
+        for (link in listOf("skytrace://aircraft/${FakeBackend.UNHEARD}", "https://skytrace.skylog.lat/#7.00/51.4706/-0.4619/ac/${FakeBackend.UNHEARD}")) {
+            compose.runOnIdle { vm.openLink(link) }
+            await("the last flight of $link") { vm.replay?.leg?.hex == FakeBackend.UNHEARD }
+            compose.onNodeWithText("Replay · KLM1023").assertIsDisplayed()
+            compose.onNodeWithText("Last seen landing at LHR, not heard on the ground. The landing is inferred from its approach.").assertIsDisplayed()
+            compose.runOnIdle { vm.closeReplay() }
+        }
+        // A link to one of its flights opens that flight, not the newest: here the fake backend's stand-in for any other id.
+        compose.runOnIdle { vm.openLink("https://skytrace.skylog.lat/#/flight/${FakeBackend.UNHEARD}-1700000000000") }
+        await("the linked flight") { vm.replay != null }
+        assertTrue(backend.asked.contains("https://skytrace.skylog.lat/v1/flights/${FakeBackend.UNHEARD}-1700000000000"))
+        assertEquals("EIN152", vm.replay?.leg?.callsign)
+        compose.runOnIdle { vm.closeReplay() }
+        compose.runOnIdle { vm.openLink("skytrace://aircraft/${FakeBackend.UNHEARD}") }
+        await("the last flight again") { vm.replay?.leg?.hex == FakeBackend.UNHEARD }
+        shot("link_landed_unheard")
+    }
+
+    /** The same aircraft, typed into the search by its address: the row is its last flight, and a tap replays it. */
+    @Test
+    fun anAircraftThatLandedUnheardIsFoundByItsAddress() {
+        start()
+        compose.onNode(hasSetTextAction()).performTextInput(FakeBackend.UNHEARD)
+        await("its last flight") { vm.aircraftHits.any { it is AircraftHit.LastFlight } }
+        val hit = vm.aircraftHits.single() as AircraftHit.LastFlight
+        assertEquals("KLM1023", hit.title)
+        assertTrue(hit.line, hit.line.startsWith("B738 · PH-BXA · AMS → LHR · last seen landing at LHR "))
+        assertTrue(hit.line, hit.line.endsWith(" ago, not heard on the ground"))
+        shot("search_landed_unheard")
+        compose.onNodeWithText("KLM1023").performClick()
+        await("the replay") { vm.replay?.leg?.hex == FakeBackend.UNHEARD }
+    }
+
+    /** A row of an aircraft last seen landing here, and of a landing nobody heard, opens that flight with its track. */
+    @Test
+    fun aRowOfALandingNobodyHeardOpensItsFlight() {
+        backend.unheard = true
+        start()
+        val heathrow = vm.airports.first { it.icao == "EGLL" }
+        compose.runOnIdle { vm.focusAirport(heathrow) }
+        await("the board") { vm.board?.groundInferred?.isNotEmpty() == true }
+        await("the Ground tab") { compose.onAllNodes(hasText("Ground 87 + 1 inferred")).fetchSemanticsNodes().isNotEmpty() }
+        // All three counts are on screen, whole: the longest wraps onto a line of its own instead of leaving the sheet.
+        val sheet = compose.onRoot().fetchSemanticsNode().size.width
+        for (label in listOf("Departures 298", "Arrivals 311 + 1 inferred", "Ground 87 + 1 inferred")) {
+            val chip = compose.onNodeWithText(label).assertIsDisplayed().fetchSemanticsNode()
+            assertTrue(label, chip.positionInRoot.x >= 0f && chip.positionInRoot.x + chip.size.width <= sheet)
+        }
+        compose.onNodeWithText("Ground 87 + 1 inferred").performClick()
+        compose.onNodeWithText("Last seen landing here · 1").performScrollTo().assertIsDisplayed()
+        shot("airport_ground_inferred")
+        compose.onNodeWithText("KLM1023").performScrollTo().performClick()
+        await("the replay") { vm.replay?.leg?.hex == FakeBackend.UNHEARD }
+        assertNull(vm.airportSheet)
+        assertNull(vm.boardNote)
+        compose.onNodeWithText("Last seen landing at LHR, not heard on the ground. The landing is inferred from its approach.").assertIsDisplayed()
+        shot("replay_landed_unheard")
+        assertSheetFits()
+        // The same flight, from its row under Arrivals.
+        compose.runOnIdle { vm.closeReplay(); vm.focusAirport(heathrow) }
+        await("the board again") { vm.board != null }
+        compose.runOnIdle { vm.openBoardRow(arrivalRow(vm.board!!.arrivals.first { it.landingInferred })) }
+        await("the replay") { vm.replay?.leg?.hex == FakeBackend.UNHEARD }
+        // When its track is gone, the board says so.
+        backend.lostTracks = true
+        compose.runOnIdle { vm.closeReplay(); vm.focusAirport(heathrow) }
+        await("the board a third time") { vm.board != null }
+        compose.runOnIdle { vm.openBoardRow(arrivalRow(vm.board!!.arrivals.first { it.landingInferred })) }
+        await("the note") { vm.boardNote != null }
+        assertEquals("That flight's track is not available.", vm.boardNote)
+        assertNull(vm.replay)
+    }
+
+    /** The note under a board's rows comes after the last of them, in the one scroll of the sheet, never over a row. */
+    @Test
+    fun theNoteUnderABoardFollowsItsLastRow() {
+        start()
+        compose.runOnIdle { vm.focusAirport(vm.airports.first { it.icao == "EGLL" }) }
+        await("the board and the weather") { vm.board != null && vm.weather != null }
+        await("the tabs") { compose.onAllNodes(hasText("Departures 298")).fetchSemanticsNodes().isNotEmpty() }
+        val note = compose.onNodeWithText("Take-offs observed in the last 12 h", substring = true).performScrollTo().assertIsDisplayed().getBoundsInRoot()
+        val last = compose.onNodeWithText("UAL931").assertIsDisplayed().getBoundsInRoot()
+        assertTrue("the note at ${note.top} starts under the last row, which ends at ${last.bottom}", note.top >= last.bottom)
+        shot("airport_departures_end")
+    }
+
+    /** The age of the weather report is counted while the sheet is open, and NOAA is credited beside the report. */
+    @Test
+    fun theWeatherReportAgesWhileTheSheetIsOpen() {
+        start()
+        compose.runOnIdle { vm.focusAirport(vm.airports.first { it.icao == "EGLL" }) }
+        await("the weather") { compose.onAllNodes(hasText("Report 20 min ago")).fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithText("METAR: NOAA Aviation Weather Center").assertExists()
+        // Three minutes on, with the same report held: the sheet reads the clock again, it does not keep the age it opened with.
+        compose.runOnIdle { vm.wallClock = { System.currentTimeMillis() + 3 * 60_000L } }
+        await("an older report") { compose.onAllNodes(hasText("Report 23 min ago")).fetchSemanticsNodes().isNotEmpty() }
     }
 
     /** The app is offered every link to the web app. One it cannot show goes on to a browser, and none is left waiting. */

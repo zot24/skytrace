@@ -293,6 +293,56 @@ const val ARCHIVE_NOTICE = "Contains information from adsb.lol globe_history, wh
 /** What marks an archive flight in a list, as the backend names it in `source`. */
 const val ARCHIVE_NAME = "adsb.lol archive"
 
+/** What the replay of an archive flight says under its summary: that Skytrace did not hear it, and the licence's notice. */
+const val ARCHIVE_REPLAY_NOTE = "From the $ARCHIVE_NAME: Skytrace did not hear this flight. $ARCHIVE_NOTICE"
+
+/**
+ * What a flight opened on its own says about a landing nobody heard: "Last seen landing at LPA, not heard on the
+ * ground", then what the backend inferred the landing from. Null for any other flight.
+ */
+fun landingNotice(leg: FlightLeg): String? {
+    if (!leg.landingInferred) return null
+    val at = leg.destination?.label?.let { " at $it" }.orEmpty()
+    return "Last seen landing$at, not heard on the ground. " + when (leg.landingBasis) {
+        LandingBasis.APPROACH -> "The landing is inferred from its approach."
+        LandingBasis.DESCENT -> "The landing is inferred from its descent towards there."
+        LandingBasis.DEPARTURE -> "The landing is inferred: the aircraft was next heard leaving there."
+        null -> "The landing is inferred."
+    }
+}
+
+/**
+ * The line under an aircraft that search finds only by its last flight, because nobody hears it and it is parked
+ * nowhere the backend knows: its type, registration and route, then how that flight ended and how long ago.
+ */
+fun lastFlightLine(leg: FlightLeg, nowMs: Long): String {
+    val ago = "${span(nowMs - leg.endMs)} ago"
+    val at = leg.destination?.label?.let { " at $it" }.orEmpty()
+    val ended = when {
+        leg.landingInferred -> "last seen landing$at $ago, not heard on the ground"
+        leg.status == LegStatus.LANDED -> "landed$at $ago"
+        leg.status == LegStatus.LOST -> "lost contact $ago"
+        else -> "last heard $ago"
+    }
+    val reg = leg.reg.takeIf { it.isNotBlank() && !it.equals(leg.callsign, ignoreCase = true) }
+    val route = "${leg.origin?.label ?: "?"} → ${leg.destination?.label ?: "?"}"
+    return (listOfNotNull(leg.type.ifBlank { null }, reg, route) + ended).joinToString(" · ")
+}
+
+/** The search row of an aircraft found only by [leg], its last flight. See [lastFlightLine]. */
+fun lastFlightHit(leg: FlightLeg, nowMs: Long): AircraftHit.LastFlight =
+    AircraftHit.LastFlight(leg, leg.callsign.ifBlank { leg.reg.ifBlank { leg.hex.uppercase(Locale.US) } }, lastFlightLine(leg, nowMs))
+
+/**
+ * The address a search may be for, when the backend's search found no aircraft under it: six hex digits. The
+ * aircraft's flights are then asked for, since one that landed unheard is in no list of aircraft. Null otherwise.
+ */
+fun hexForLastFlight(query: String, reply: SearchReply): String? {
+    if (reply.results.isNotEmpty() || reply.estimated.isNotEmpty()) return null
+    val compact = compactQuery(query).lowercase(Locale.US)
+    return compact.takeIf { FLIGHT_HEX.matches(it) }
+}
+
 /** What a list says under its rows when one of them is from the archive. */
 const val ARCHIVE_CAPTION = "Flights marked $ARCHIVE_NAME were not heard by Skytrace. $ARCHIVE_NOTICE"
 
@@ -357,8 +407,11 @@ fun flightUrl(base: String, id: String): String? =
  * on the ground, the last one flown. Null when the newest does not fit what the map shows, for example a take-off
  * the backend has not caught up with, so the caller falls back to what the phone can work out itself.
  */
-fun currentLeg(legs: List<FlightLeg>?, airborne: Boolean): FlightLeg? {
+fun currentLeg(legs: List<FlightLeg>?, airborne: Boolean, quiet: Boolean = false): FlightLeg? {
     val newest = legs?.firstOrNull() ?: return null
+    // An aircraft nobody hears now ([quiet]), last heard in the air, whose flight the backend closed as landed
+    // unheard: its last fix is in the air because nobody heard it land, and that flight is the one it is on.
+    if (airborne && quiet && newest.landingInferred) return newest
     return newest.takeIf { (it.status == LegStatus.AIRBORNE) == airborne }
 }
 
@@ -372,6 +425,7 @@ fun legLine(leg: FlightLeg, nowMs: Long, zone: TimeZone = TimeZone.getDefault())
     return when {
         landed != null && takeoff != null -> "Landed ${at(landed)} · flew ${span(landed - takeoff)}"
         landed != null -> "Landed ${at(landed)}"
+        leg.landingInferred -> "$began · last seen landing${leg.destination?.label?.let { " at $it" }.orEmpty()}, not heard on the ground"
         leg.status == LegStatus.LANDED -> "$began · landing not seen"
         leg.status == LegStatus.LOST -> "$began · last heard ${at(leg.lastSeenMs)}"
         takeoff != null -> "$began · flying ${span(nowMs - takeoff)}"
