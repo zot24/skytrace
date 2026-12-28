@@ -71,5 +71,7 @@
     }
   ],
   "airports": [],
-  "estimated": []
+  "estimated": [],
+  "inferred": [],
+  "airports_inferred": []
 }

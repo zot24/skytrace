@@ -19,6 +19,8 @@
       "takeoff_observed": true,
       "landed_ms": 1798247514000,
       "landing_observed": true,
+      "landing": "observed",
+      "landing_basis": null,
       "last_seen_ms": 1798247514000,
       "origin": {
         "icao": "KVNY",
@@ -55,6 +57,8 @@
       "takeoff_observed": false,
       "landed_ms": 1798161954000,
       "landing_observed": true,
+      "landing": "observed",
+      "landing_basis": null,
       "last_seen_ms": 1798161954000,
       "origin": null,
       "destination": {

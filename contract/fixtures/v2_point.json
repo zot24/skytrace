@@ -148,5 +148,7 @@
       "moving": 3
     }
   ],
-  "estimated": []
+  "estimated": [],
+  "inferred": [],
+  "airports_inferred": []
 }

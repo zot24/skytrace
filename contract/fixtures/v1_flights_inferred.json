@@ -1,0 +1,40 @@
+{
+  "icao": "4ca6fb",
+  "now_ms": 1798278087000,
+  "count": 1,
+  "next_before_ms": null,
+  "flights": [
+    {
+      "id": "4ca6fb-1798275374000",
+      "icao": "4ca6fb",
+      "callsign": null,
+      "reg": "N979CC",
+      "type": "EC45",
+      "status": "landed",
+      "first_seen_ms": 1798275374000,
+      "takeoff_ms": null,
+      "takeoff_observed": false,
+      "landed_ms": null,
+      "landing_observed": false,
+      "landing": "inferred",
+      "landing_basis": "approach",
+      "last_seen_ms": 1798275387000,
+      "origin": null,
+      "destination": {
+        "icao": "KBKL",
+        "iata": "BKL",
+        "lat": 41.5175,
+        "lon": -81.6833
+      },
+      "predicted": null,
+      "max_alt_ft": 750,
+      "distance_km": 0.2,
+      "touch_and_goes": 0,
+      "last": {
+        "lat": 41.51656,
+        "lon": -81.68235,
+        "alt_ft": 625
+      }
+    }
+  ]
+}

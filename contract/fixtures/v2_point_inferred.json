@@ -1,0 +1,45 @@
+{
+  "ac": [],
+  "msg": "No error",
+  "now": 1798278087000,
+  "total": 0,
+  "ctime": 1798278087000,
+  "airports": [],
+  "estimated": [],
+  "inferred": [
+    {
+      "icao": "4ca6fb",
+      "callsign": null,
+      "reg": "N979CC",
+      "type": "EC45",
+      "category": "A7",
+      "inferred": true,
+      "basis": "approach",
+      "airport": {
+        "icao": "KBKL",
+        "iata": "BKL",
+        "lat": 41.5175,
+        "lon": -81.6833
+      },
+      "lat": 41.5175,
+      "lon": -81.6833,
+      "position": "airport",
+      "since_ms": 1798275387000,
+      "last_heard": {
+        "lat": 41.51656,
+        "lon": -81.68235,
+        "alt_ft": 625,
+        "km": 0.1
+      },
+      "flight_id": "4ca6fb-1798275374000"
+    }
+  ],
+  "airports_inferred": [
+    {
+      "icao": "KBKL",
+      "lat": 41.5175,
+      "lon": -81.6833,
+      "inferred": 1
+    }
+  ]
+}

@@ -9,9 +9,11 @@
   "window_ms": 43200000,
   "counts": {
     "arrivals": 0,
+    "arrivals_inferred": 0,
     "inbound": 1,
     "departures": 0,
-    "ground": 0
+    "ground": 0,
+    "ground_inferred": 0
   },
   "arrivals": [],
   "inbound": [
@@ -27,6 +29,8 @@
       "takeoff_observed": true,
       "landed_ms": null,
       "landing_observed": false,
+      "landing": null,
+      "landing_basis": null,
       "last_seen_ms": 1800184790000,
       "origin": {
         "icao": "EGLL",
@@ -60,5 +64,6 @@
     }
   ],
   "departures": [],
-  "ground": []
+  "ground": [],
+  "ground_inferred": []
 }

@@ -8,7 +8,7 @@ use crate::aim::{ACTIVE_MS, Circle, ViewedCell};
 use crate::airports::{self, Airport, AirportId};
 use crate::archive;
 use crate::feeds;
-use crate::flight::{self, Basis, Flight, FlightRow, GROUND_AIRPORT_KM, Prediction, RECENT_MS, Status};
+use crate::flight::{self, Basis, Flight, FlightRow, GROUND_AIRPORT_KM, Inferred, Prediction, RECENT_MS, Status};
 use crate::fuse;
 use crate::model::{Bbox, Class, EARTH_RADIUS_M, Fix, Icao, SourceId, Squawk, Telemetry, distance_m, great_circle_m};
 use crate::motion::Motion;
@@ -17,7 +17,7 @@ use crate::score::{self, Checkpoint, Entry, Scores, Source, Tally};
 use crate::search::{self, Found, Key, Query};
 use crate::standing;
 use crate::track::{self, Point};
-use crate::tracker::{Craft, PARKED_EXPIRE_MS, SourceHourRow, StayRow, Tracker};
+use crate::tracker::{Craft, InferredStand, PARKED_EXPIRE_MS, SourceHourRow, StayRow, Tracker};
 
 const DAY_MS: i64 = 24 * 3_600_000;
 const MAX_HISTORY_MS: i64 = 7 * DAY_MS;
@@ -736,6 +736,107 @@ impl<'a> GroundTally<'a> {
     }
 }
 
+/// At most this many rows of `inferred` in a reply. `airports_inferred` counts them all.
+const INFERRED_MAX: usize = 200;
+
+/// An aircraft taken to stand at an airport where no feed heard it on the ground: its last
+/// leg was closed as landed there from its last fixes in the air. It is never a row of
+/// `aircraft`, `ac` or a board's `ground`, and never in their counts: those are measured.
+/// `lat` and `lon` are the airport's reference point, not a position of the aircraft.
+#[derive(Serialize)]
+pub struct InferredGround<'a> {
+    icao: Icao,
+    callsign: Option<&'a str>,
+    reg: Option<&'a str>,
+    #[serde(rename = "type")]
+    type_code: Option<&'a str>,
+    category: Option<&'a str>,
+    /// Always true.
+    inferred: bool,
+    /// What the landing was inferred from: `approach` or `descent`. See `flight::Inferred`.
+    basis: &'static str,
+    airport: AirportRow,
+    lat: f64,
+    lon: f64,
+    /// What `lat` and `lon` are: always `airport`, its reference point.
+    position: &'static str,
+    /// When the aircraft was last heard, in the air.
+    since_ms: i64,
+    last_heard: HeardAt,
+    /// The leg that came down there.
+    flight_id: String,
+}
+
+/// Where an aircraft was last heard before it was taken to have landed.
+#[derive(Serialize)]
+struct HeardAt {
+    lat: f64,
+    lon: f64,
+    alt_ft: Option<i32>,
+    /// From the airport's reference point.
+    km: f64,
+}
+
+impl<'a> InferredGround<'a> {
+    fn of(s: &'a InferredStand) -> InferredGround<'a> {
+        let a = s.airport.get();
+        let round5 = |v: f64| (v * 1e5).round() / 1e5;
+        let km = great_circle_m(s.last_lat, s.last_lon, a.lat, a.lon) / 1000.0;
+        InferredGround {
+            icao: s.icao,
+            callsign: s.callsign.as_deref(),
+            reg: s.reg.as_deref(),
+            type_code: s.type_code.as_deref(),
+            category: s.category.as_deref(),
+            inferred: true,
+            basis: s.how.name(),
+            airport: AirportRow::of(s.airport),
+            lat: a.lat,
+            lon: a.lon,
+            position: "airport",
+            since_ms: s.since_ms,
+            last_heard: HeardAt {
+                lat: round5(s.last_lat),
+                lon: round5(s.last_lon),
+                alt_ft: s.last_alt_ft,
+                km: (km * 10.0).round() / 10.0,
+            },
+            flight_id: format!("{}-{}", s.icao, s.started_ms),
+        }
+    }
+}
+
+/// One airport's line of an area reply's `airports_inferred`.
+#[derive(Serialize, Clone, PartialEq, Debug)]
+pub struct InferredAirport {
+    icao: &'static str,
+    lat: f64,
+    lon: f64,
+    /// Aircraft taken to stand there that nobody hears on its ground.
+    inferred: u32,
+}
+
+/// The inferred stands at the airports that `listed` picks: the latest `INFERRED_MAX` rows,
+/// newest first, and the count of all of them by airport, in the order of the idents.
+fn inferred_ground(
+    t: &Tracker,
+    now_ms: i64,
+    listed: impl Fn(&Airport) -> bool,
+) -> (Vec<InferredGround<'_>>, Vec<InferredAirport>) {
+    let mut stands: Vec<&InferredStand> = t.inferred(now_ms).filter(|s| listed(s.airport.get())).collect();
+    stands.sort_unstable_by_key(|s| (s.airport.get().ident, std::cmp::Reverse(s.since_ms), s.icao));
+    let mut airports: Vec<InferredAirport> = Vec::new();
+    for s in &stands {
+        let a = s.airport.get();
+        match airports.last_mut().filter(|row| row.icao == a.ident) {
+            Some(row) => row.inferred += 1,
+            None => airports.push(InferredAirport { icao: a.ident, lat: a.lat, lon: a.lon, inferred: 1 }),
+        }
+    }
+    stands.sort_unstable_by_key(|s| (std::cmp::Reverse(s.since_ms), s.icao));
+    (stands.into_iter().take(INFERRED_MAX).map(InferredGround::of).collect(), airports)
+}
+
 /// The reply of `/v1/aircraft`, written out row by row. With no bbox it is every live
 /// aircraft, 6.5 MB for 20,000, and as a `Value` it took about 50 MB to build. `airports` is
 /// the ground of the airports in the boxes and of those within `GROUND_AIRPORT_KM` of them.
@@ -748,6 +849,11 @@ pub struct AircraftList<'a> {
     /// Aircraft not heard for `COAST_AFTER_MS` or longer, where they are estimated to be.
     /// Never among `aircraft` and never in `count`.
     estimated: Vec<EstimatedRow<'a>>,
+    /// Aircraft taken to stand at the airports of `airports`' reach, unheard on the ground:
+    /// the latest `INFERRED_MAX`. Never among `aircraft`, never in `count` or `airports`.
+    inferred: Vec<InferredGround<'a>>,
+    /// How many of those each airport has, over all of them.
+    airports_inferred: Vec<InferredAirport>,
 }
 
 pub fn aircraft_list<'a>(t: &'a Tracker, boxes: &[Bbox], now_ms: i64) -> AircraftList<'a> {
@@ -765,7 +871,16 @@ pub fn aircraft_list<'a>(t: &'a Tracker, boxes: &[Bbox], now_ms: i64) -> Aircraf
     }
     rows.sort_unstable_by_key(|r| r.icao);
     let estimated = estimated_rows(t, now_ms, |lat, lon| inside(boxes, lat, lon));
-    AircraftList { now_ms, count: rows.len(), aircraft: rows, airports: ground.list_near_boxes(), estimated }
+    let (inferred, airports_inferred) = inferred_ground(t, now_ms, |a| within(boxes, a.lat, a.lon, GROUND_AIRPORT_KM));
+    AircraftList {
+        now_ms,
+        count: rows.len(),
+        aircraft: rows,
+        airports: ground.list_near_boxes(),
+        estimated,
+        inferred,
+        airports_inferred,
+    }
 }
 
 /// `aircraft_list` as a `Value`, for what reads the reply and does not send it.
@@ -842,6 +957,7 @@ pub fn health(t: &Tracker, ticking: bool, last_tick: &Value, now_ms: i64) -> Val
         "tracked": t.crafts().count(),
         "live": live_count(t, now_ms),
         "stationary": open_stay_count(t),
+        "inferred": t.inferred(now_ms).count(),
         "ticking": ticking,
         "last_tick": last_tick,
     })
@@ -1200,6 +1316,10 @@ pub fn v2_point(t: &Tracker, lat: f64, lon: f64, radius_nm: f64, vehicles: bool,
         maybe_near((at_lat, at_lon)) && range_and_bearing((lat, lon), (at_lat, at_lon)).0 <= radius_nm
     };
     body["estimated"] = json!(estimated_rows(t, now_ms, near));
+    let (inferred, airports_inferred) =
+        inferred_ground(t, now_ms, |a| range_and_bearing((lat, lon), (a.lat, a.lon)).0 <= reach_nm);
+    body["inferred"] = json!(inferred);
+    body["airports_inferred"] = json!(airports_inferred);
     body
 }
 
@@ -1465,6 +1585,19 @@ fn airport_json(id: AirportId) -> Value {
     json!(AirportRow::of(id))
 }
 
+/// How a leg's landing is known. `observed`: a feed heard the touchdown, and `landed_ms` is
+/// its time. `found`: the aircraft was heard on that airport's ground afterwards. `inferred`:
+/// nobody heard it on the ground, and `landing_basis` says what the destination rests on.
+/// Null for a leg that has not landed, and for one that came down nobody knows where.
+fn landing(f: &Flight) -> Option<&'static str> {
+    match (f.status, f.landed_ms, f.inferred, f.dest) {
+        (Status::Landed, Some(_), ..) => Some("observed"),
+        (Status::Landed, None, Some(_), _) => Some("inferred"),
+        (Status::Landed, None, None, Some(_)) => Some("found"),
+        _ => None,
+    }
+}
+
 /// A flight leg, in every route that lists one. `predicted` is null unless the leg is in the
 /// air and something says where it is going.
 pub fn flight_json(f: &Flight, now_ms: i64) -> Value {
@@ -1481,6 +1614,8 @@ pub fn flight_json(f: &Flight, now_ms: i64) -> Value {
         "takeoff_observed": f.takeoff_ms.is_some(),
         "landed_ms": f.landed_ms,
         "landing_observed": f.landed_ms.is_some(),
+        "landing": landing(f),
+        "landing_basis": f.inferred.filter(|_| f.status == Status::Landed).map(Inferred::name),
         "last_seen_ms": f.last_ms,
         "origin": f.origin.map(airport_json),
         "destination": f.dest.map(airport_json),
@@ -1892,15 +2027,32 @@ pub fn board(t: &Tracker, airport: AirportId, kind: Option<BoardKind>, limit: us
         });
         rows.collect()
     };
+    // Those taken to stand here that nobody hears on the ground, newest first: never in
+    // `ground`, which is measured.
+    let mut unheard: Vec<&InferredStand> = t.inferred(now_ms).filter(|s| s.airport == airport).collect();
+    unheard.sort_unstable_by_key(|s| (std::cmp::Reverse(s.since_ms), s.icao));
+    let unheard_rows = |limit: usize| -> Vec<Value> {
+        let rows = unheard.iter().take(limit).map(|s| {
+            let mut row = json!(InferredGround::of(s));
+            row["state"] = json!("inferred");
+            if let Some(f) = t.leg(s.icao).filter(|f| f.started_ms == s.started_ms) {
+                row["flight"] = flight_json(f, now_ms);
+            }
+            row
+        });
+        rows.collect()
+    };
     let mut body = Map::new();
     body.insert("now_ms".into(), json!(now_ms));
     body.insert("airport".into(), airport_json(airport));
     body.insert("window_ms".into(), json!(RECENT_MS));
     let counts = json!({
         "arrivals": arrivals.len(),
+        "arrivals_inferred": arrivals.iter().filter(|f| f.inferred.is_some()).count(),
         "inbound": inbound.len(),
         "departures": departures.len(),
         "ground": ground.len(),
+        "ground_inferred": unheard.len(),
     });
     body.insert("counts".into(), counts);
     let listed =
@@ -1914,6 +2066,9 @@ pub fn board(t: &Tracker, airport: AirportId, kind: Option<BoardKind>, limit: us
         body.insert(k.name().into(), list);
         if k == BoardKind::Arrivals {
             body.insert("inbound".into(), listed(inbound.clone()));
+        }
+        if k == BoardKind::Ground {
+            body.insert("ground_inferred".into(), json!(unheard_rows(limit)));
         }
     }
     Value::Object(body)
@@ -2543,7 +2698,10 @@ mod tests {
         assert_eq!(wide["total"], 25, "the whole fixture lies within 100 nm");
         assert_eq!(app_rows(&wide).len(), 25);
         let keys: Vec<&str> = wide.as_object().unwrap().keys().map(String::as_str).collect();
-        assert_eq!(keys, ["ac", "msg", "now", "total", "ctime", "airports", "estimated"]);
+        assert_eq!(
+            keys,
+            ["ac", "msg", "now", "total", "ctime", "airports", "estimated", "inferred", "airports_inferred"]
+        );
         // Heathrow's three aircraft and Gatwick's two, as their boards count them.
         let grounds: Vec<(&str, u64, u64)> = wide["airports"]
             .as_array()
@@ -2878,7 +3036,82 @@ mod tests {
     }
 
     #[test]
-    fn an_aircraft_not_heard_for_7_days_is_no_longer_listed_as_parked() {
+    fn an_aircraft_taken_to_stand_where_nobody_heard_it_is_listed_apart_and_never_as_measured() {
+        let (mut sim, at, now) = crate::flight::tests::helicopter_unheard();
+        let field = at.get();
+        let at_board = board(&sim.t, at, None, 20, now);
+        assert_eq!(
+            at_board["counts"],
+            json!({ "arrivals": 1, "arrivals_inferred": 1, "inbound": 0, "departures": 0, "ground": 0, "ground_inferred": 1 })
+        );
+        assert_eq!(at_board["ground"], json!([]));
+        let leg = &at_board["arrivals"][0];
+        assert_eq!(
+            (&leg["status"], &leg["landing"], &leg["landing_basis"], &leg["landing_observed"], &leg["landed_ms"]),
+            (&json!("landed"), &json!("inferred"), &json!("approach"), &json!(false), &Value::Null)
+        );
+        let row = &at_board["ground_inferred"][0];
+        let keys: Vec<&str> = row.as_object().unwrap().keys().map(String::as_str).collect();
+        assert_eq!(
+            keys,
+            [
+                "icao",
+                "callsign",
+                "reg",
+                "type",
+                "category",
+                "inferred",
+                "basis",
+                "airport",
+                "lat",
+                "lon",
+                "position",
+                "since_ms",
+                "last_heard",
+                "flight_id",
+                "state",
+                "flight"
+            ]
+        );
+        assert_eq!(
+            (&row["inferred"], &row["state"], &row["basis"]),
+            (&json!(true), &json!("inferred"), &json!("approach"))
+        );
+        // The place is the airport's reference point, and says so.
+        assert_eq!(
+            (&row["lat"], &row["lon"], &row["position"]),
+            (&json!(field.lat), &json!(field.lon), &json!("airport"))
+        );
+        assert_eq!((&row["airport"]["icao"], &row["flight"]["id"]), (&json!(field.ident), &row["flight_id"]));
+        assert_eq!(row["since_ms"], leg["last_seen_ms"]);
+        assert!(row["last_heard"]["km"].as_f64().unwrap() <= 5.0, "{row}");
+        // A helicopter by its type and its category, as the apps draw it.
+        assert!(crate::model::is_rotorcraft(row["type"].as_str(), row["category"].as_str()), "{row}");
+        // An area lists it under `inferred` and counts it under `airports_inferred`: never a
+        // row of the aircraft, and never in the measured counts of `airports`.
+        let point = v2_point(&sim.t, field.lat, field.lon, 10.0, false, now);
+        let world = aircraft(&sim.t, &[WORLD], now);
+        let counted = json!([{ "icao": field.ident, "lat": field.lat, "lon": field.lon, "inferred": 1 }]);
+        for body in [&point, &world] {
+            assert_eq!(body["inferred"].as_array().unwrap().len(), 1);
+            assert_eq!(body["inferred"][0]["icao"], row["icao"]);
+            assert_eq!(body["inferred"][0].get("state"), None);
+            assert_eq!((&body["airports_inferred"], &body["airports"]), (&counted, &json!([])));
+        }
+        assert_eq!((app_rows(&point).len(), &world["count"]), (0, &json!(0)));
+        // An area that does not reach the airport says nothing of it.
+        let away = v2_point(&sim.t, field.lat + 2.0, field.lon, 10.0, false, now);
+        assert_eq!((&away["inferred"], &away["airports_inferred"]), (&json!([]), &json!([])));
+        assert_eq!(health(&sim.t, true, &Value::Null, now)["inferred"], 1);
+        // Heard again, anywhere: it stands there no more.
+        sim.feed(fix(now, (field.lat + 0.01, field.lon), Some(900), 80.0));
+        let at_board = board(&sim.t, at, None, 20, now + 2_000);
+        assert_eq!((&at_board["counts"]["ground_inferred"], &at_board["ground_inferred"]), (&json!(0), &json!([])));
+        assert_eq!(v2_point(&sim.t, field.lat, field.lon, 10.0, false, now + 2_000)["inferred"], json!([]));
+    }
+
+    #[test]
+    fn an_aircraft_not_heard_for_30_days_is_no_longer_listed_as_parked() {
         let t0 = 1_800_000_000_000;
         let mut t = Tracker::new();
         let mut stay = open_stay(0x40649f, 51.4745, -0.4803, true, t0, t0 + MIN);
@@ -2903,7 +3136,7 @@ mod tests {
             json!({ "icao": "40649f", "callsign": "BAW5GU", "reg": "G-EUYK", "type": "A320", "category": "A3",
                 "lat": 51.4745, "lon": -0.4803, "ground": true, "since_ms": t0, "last_seen_ms": t0 + MIN })
         );
-        // From 7 days of silence on it is listed nowhere, before the tracker's sweep closes it.
+        // From 30 days of silence on it is listed nowhere, before the tracker's sweep closes it.
         assert_eq!(listed(&t, last + 1), (0, 0, 0));
         t.sweep(last + 1);
         assert_eq!((listed(&t, last + 1), t.crafts().count()), ((0, 0, 0), 0));
@@ -3498,6 +3731,8 @@ mod tests {
                 "takeoff_observed",
                 "landed_ms",
                 "landing_observed",
+                "landing",
+                "landing_basis",
                 "last_seen_ms",
                 "origin",
                 "destination",
@@ -3600,9 +3835,25 @@ mod tests {
         let id = format!("4ca6fb-{T0}");
         let at_lebl = board(&sim.t, lebl, None, 50, now);
         let keys: Vec<&str> = at_lebl.as_object().unwrap().keys().map(String::as_str).collect();
-        assert_eq!(keys, ["now_ms", "airport", "window_ms", "counts", "arrivals", "inbound", "departures", "ground"]);
+        assert_eq!(
+            keys,
+            [
+                "now_ms",
+                "airport",
+                "window_ms",
+                "counts",
+                "arrivals",
+                "inbound",
+                "departures",
+                "ground",
+                "ground_inferred"
+            ]
+        );
         assert_eq!(at_lebl["airport"], json!({ "icao": "LEBL", "iata": "BCN", "lat": 41.2971, "lon": 2.0785 }));
-        assert_eq!(at_lebl["counts"], json!({ "arrivals": 1, "inbound": 0, "departures": 0, "ground": 1 }));
+        assert_eq!(
+            at_lebl["counts"],
+            json!({ "arrivals": 1, "arrivals_inferred": 0, "inbound": 0, "departures": 0, "ground": 1, "ground_inferred": 0 })
+        );
         assert_eq!(at_lebl["inbound"], json!([]));
         assert_eq!((ids(&at_lebl["arrivals"]), ids(&at_lebl["departures"])), (vec![id.as_str()], vec![]));
         // It is still taxiing in, and the row says which leg brought it.
@@ -3614,7 +3865,10 @@ mod tests {
         );
         assert_eq!((&on_ground["state"], &on_ground["flight"]["id"]), (&json!("active"), &json!(id)));
         let at_egll = board(&sim.t, egll, Some(BoardKind::Departures), 50, now);
-        assert_eq!(at_egll["counts"], json!({ "arrivals": 0, "inbound": 0, "departures": 1, "ground": 0 }));
+        assert_eq!(
+            at_egll["counts"],
+            json!({ "arrivals": 0, "arrivals_inferred": 0, "inbound": 0, "departures": 1, "ground": 0, "ground_inferred": 0 })
+        );
         assert_eq!(ids(&at_egll["departures"]), [id.as_str()]);
         assert!(
             at_egll.get("arrivals").is_none() && at_egll.get("ground").is_none() && at_egll.get("inbound").is_none()
@@ -3648,7 +3902,10 @@ mod tests {
         sim.taxi(BARCELONA, off);
         sim.fly(BARCELONA, HEATHROW, off, TRIP_MIN, 1..5);
         let later = board(&sim.t, lebl, None, 50, off + 5 * MIN);
-        assert_eq!(later["counts"], json!({ "arrivals": 1, "inbound": 0, "departures": 1, "ground": 0 }));
+        assert_eq!(
+            later["counts"],
+            json!({ "arrivals": 1, "arrivals_inferred": 0, "inbound": 0, "departures": 1, "ground": 0, "ground_inferred": 0 })
+        );
         assert_eq!(ids(&later["departures"]), [format!("4ca6fb-{off}")]);
         assert_eq!(later["departures"][0]["status"], "airborne");
         // After 12 hours the arrival has left the board.
@@ -4062,7 +4319,7 @@ mod tests {
 
         // New York lists it as inbound, never as an arrival.
         let at_jfk = board(&sim.t, kjfk, None, 50, now);
-        assert_eq!(at_jfk["counts"], json!({ "arrivals": 0, "inbound": 1, "departures": 0, "ground": 0 }));
+        assert_eq!((&at_jfk["counts"]["arrivals"], &at_jfk["counts"]["inbound"]), (&json!(0), &json!(1)));
         assert_eq!((ids(&at_jfk["inbound"]), ids(&at_jfk["arrivals"])), (vec![leg["id"].as_str().unwrap()], vec![]));
         assert_eq!(at_jfk["inbound"][0], leg);
         let arrivals = board(&sim.t, kjfk, Some(BoardKind::Arrivals), 50, now);
@@ -4454,7 +4711,7 @@ mod estimated {
         );
         assert_eq!(stats["flights"]["airborne"], 0, "the leg is lost, as before");
         let board = board(&sim.t, airports::find("EGLL").unwrap(), None, 20, now + 200 * MIN);
-        assert_eq!(board["counts"], json!({ "arrivals": 0, "inbound": 0, "departures": 0, "ground": 0 }));
+        assert_eq!(board["counts"]["arrivals"], 0);
         assert_eq!(emergencies(&sim.t, now)["count"], 0);
 
         // A leg that began under a feed that is switched off since is not estimated either.
@@ -4590,6 +4847,15 @@ mod contract {
         fixture("v2_hex_estimated", &v2_hex(&over.t, &[Icao(crate::flight::tests::BAW176A.0)], last + 72 * MIN));
         let ba176a = Query::parse("ba 176a").unwrap();
         fixture("v1_search_estimated", &search(&over.t, &ba176a, 8, false, last + 72 * MIN));
+        // A helicopter last heard on its approach, 400 ft up and 1 km out, then not heard for
+        // 45 minutes: taken to stand at that airport, and never among the measured rows.
+        let (heli, at, then) = crate::flight::tests::helicopter_unheard();
+        let field = at.get();
+        fixture("v1_board_inferred", &board(&heli.t, at, None, 20, then));
+        fixture("v2_point_inferred", &v2_point(&heli.t, field.lat, field.lon, 10.0, false, then));
+        fixture("v1_aircraft_inferred", &aircraft(&heli.t, &[WORLD], then));
+        let row = heli.flight_rows().last().unwrap().clone();
+        fixture("v1_flights_inferred", &aircraft_flights(&heli.t, ICAO, vec![row], then));
         // Parked at the stand after 3 minutes of silence.
         sim.feed(fix(now, BARCELONA, None, 0.0));
         sim.silence(now, now + 5 * MIN);

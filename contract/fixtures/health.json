@@ -4,6 +4,7 @@
   "tracked": 25,
   "live": 25,
   "stationary": 0,
+  "inferred": 0,
   "ticking": true,
   "last_tick": null
 }

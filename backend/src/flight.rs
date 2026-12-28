@@ -2882,6 +2882,7 @@ pub(crate) mod tests {
         kind: String,
         callsign: Option<String>,
         next_callsign: Option<String>,
+        reg: Option<String>,
         #[serde(rename = "type")]
         type_code: Option<String>,
         category: Option<String>,
@@ -2918,7 +2919,7 @@ pub(crate) mod tests {
         let mut r = fix(p.0, (p.1, p.2), p.3, p.4.unwrap_or(0.0));
         (r.fix.gs_kt, r.fix.track_deg, r.fix.tele.baro_rate_fpm) = (p.4, p.5, p.6);
         r.callsign = callsign.map(|c| Text::new(c));
-        r.reg = None;
+        r.reg = case.reg.as_deref().map(Text::new);
         r.type_code = case.type_code.as_deref().map(Text::new);
         r.category = case.category.as_deref().map(Text::new);
         r
@@ -2937,6 +2938,18 @@ pub(crate) mod tests {
             sim.writes.extend(sim.t.sweep(now));
             now += MIN;
         }
+    }
+
+    /// The first helicopter of the archive's sequences, last heard on its approach and then
+    /// silent for 45 minutes: the tracker, the airport it is taken to stand at, and the time.
+    pub(crate) fn helicopter_unheard() -> (Sim, AirportId, i64) {
+        let all = cases("archive-2026-12-26.json");
+        let case = all.iter().find(|c| c.kind.starts_with("helicopter")).unwrap();
+        let mut sim = Sim::new();
+        case.before.iter().for_each(|p| sim.feed(recorded(case, None, p)));
+        unheard(&mut sim, case, true);
+        let f = sim.latest().clone();
+        (sim, f.dest.expect("landed"), f.last_ms + 45 * MIN)
     }
 
     fn inferred_rows(sim: &Sim) -> usize {

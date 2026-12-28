@@ -9,9 +9,11 @@
   "window_ms": 43200000,
   "counts": {
     "arrivals": 1,
+    "arrivals_inferred": 0,
     "inbound": 0,
     "departures": 0,
-    "ground": 1
+    "ground": 1,
+    "ground_inferred": 0
   },
   "arrivals": [
     {
@@ -26,6 +28,8 @@
       "takeoff_observed": true,
       "landed_ms": 1800007500000,
       "landing_observed": true,
+      "landing": "observed",
+      "landing_basis": null,
       "last_seen_ms": 1800007500000,
       "origin": {
         "icao": "EGLL",
@@ -76,6 +80,8 @@
         "takeoff_observed": true,
         "landed_ms": 1800007500000,
         "landing_observed": true,
+        "landing": "observed",
+        "landing_basis": null,
         "last_seen_ms": 1800007500000,
         "origin": {
           "icao": "EGLL",
@@ -100,5 +106,6 @@
         }
       }
     }
-  ]
+  ],
+  "ground_inferred": []
 }
