@@ -57,6 +57,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
@@ -695,7 +696,11 @@ fun AirportSheet(vm: SkyViewModel, airport: Airport, favourite: Boolean, modifie
             WeatherBlock(vm.weather)
             Spacer(Modifier.height(8.dp))
             val tabs = if (board != null) {
-                listOf("Departures ${board.departureCount}", "Arrivals ${board.arrivalCount}", "Ground ${board.groundCount}")
+                listOf(
+                    "Departures ${board.departureCount}",
+                    countLabel("Arrivals", board.arrivalMeasuredCount, board.arrivalInferredCount),
+                    countLabel("Ground", board.groundCount, board.groundInferredCount),
+                )
             } else {
                 listOf("Departures ${traffic.departures.size}", "Arrivals ${traffic.arrivals.size}", "Ground ${traffic.ground.size}")
             }
@@ -746,29 +751,42 @@ private fun ColumnScope.BoardList(vm: SkyViewModel, board: AirportBoard, tab: In
     val now = System.currentTimeMillis()
     // Under Arrivals, the flights expected here come first, marked as expected, then the landings that were observed.
     val inbound = if (tab == 1) board.inbound.mapNotNull { inboundRow(it) } else emptyList()
+    // Under Ground, the aircraft heard on the ground come first, then those taken to stand here that nobody heard.
+    val measured = if (tab == 2) board.ground.size else 0
+    val unheard = if (tab == 2) board.groundInferred.map { inferredGroundRow(it, now) } else emptyList()
     val rows = inbound + when (tab) {
         0 -> board.departures.map { departureRow(it) }
         1 -> board.arrivals.map { arrivalRow(it) }
-        else -> board.ground.map { groundRow(it, now) }
+        else -> board.ground.map { groundRow(it, now) } + unheard
     }
     val total = when (tab) {
         0 -> board.departureCount
         1 -> board.arrivalCount + board.inboundCount
-        else -> board.groundCount
+        else -> board.groundCount + board.groundInferredCount
     }
     val hours = board.windowMs / 3_600_000L
     if (rows.isEmpty()) {
-        Text(if (tab == 2) "Nothing heard on the ground" else "None observed in the last $hours h", color = SheetMuted, fontSize = 13.sp, modifier = Modifier.padding(vertical = 6.dp))
+        Text(if (tab == 2) "Nothing heard on the ground, and nobody last seen landing here" else "None observed in the last $hours h", color = SheetMuted, fontSize = 13.sp, modifier = Modifier.padding(vertical = 6.dp))
     }
     Column(Modifier.heightIn(max = (LocalConfiguration.current.screenHeightDp * 0.3f).dp).verticalScroll(rememberScrollState())) {
         if (inbound.isNotEmpty()) BoardHeading("Expected · ${board.inboundCount}", "predictions, not a schedule")
         rows.forEachIndexed { index, row ->
-            if (inbound.isNotEmpty() && index == inbound.size) BoardHeading("Landed · ${board.arrivalCount}", "observed")
-            Row(Modifier.fillMaxWidth().clickable { vm.openBoardRow(row.hex) }.padding(vertical = 7.dp)) {
+            if (inbound.isNotEmpty() && index == inbound.size) {
+                BoardHeading(
+                    "Landed · ${board.arrivalCount}",
+                    if (board.arrivalInferredCount > 0) "${board.arrivalMeasuredCount} observed, ${board.arrivalInferredCount} inferred" else "observed",
+                )
+            }
+            if (unheard.isNotEmpty() && index == measured) {
+                if (measured == 0) Text("Nothing heard on the ground", color = SheetMuted, fontSize = 13.sp, modifier = Modifier.padding(vertical = 6.dp))
+                BoardHeading("Last seen landing here · ${board.groundInferredCount}", "not heard on the ground")
+            }
+            Row(Modifier.fillMaxWidth().clickable { vm.openBoardRow(row.hex) }.padding(vertical = 7.dp), verticalAlignment = Alignment.CenterVertically) {
+                row.kind?.let { HollowIcon(it) }
                 Text(row.title, color = if (row.expected) SheetPaper else SheetGold, fontSize = 13.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.width(84.dp))
                 Text(row.type, color = SheetPaper, fontSize = 13.sp, maxLines = 1, modifier = Modifier.width(48.dp))
                 // What an expectation rests on is never cut off: a line that names one may take a second line.
-                Text(row.line, color = SheetMuted, fontSize = 13.sp, maxLines = if ("expected" in row.line || row.expected) 2 else 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f).padding(end = 6.dp))
+                Text(row.line, color = SheetMuted, fontSize = 13.sp, maxLines = if ("expected" in row.line || row.expected || row.inferred) 3 else 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f).padding(end = 6.dp))
                 Text(row.time, color = SheetPaper, fontSize = 13.sp, maxLines = 1)
             }
         }
@@ -777,7 +795,11 @@ private fun ColumnScope.BoardList(vm: SkyViewModel, board: AirportBoard, tab: In
     val more = if (total > rows.size) "Showing ${rows.size} of $total. " else ""
     Text(
         more + if (tab == 2) {
-            "Aircraft heard on the ground here. No schedule data."
+            if (unheard.isEmpty()) {
+                "Aircraft heard on the ground here. No schedule data."
+            } else {
+                "Aircraft heard on the ground here. Those last seen landing here were not heard on the ground: the landing is inferred from their last fixes in the air, and they may have left unheard. No schedule data."
+            }
         } else {
             when {
                 !board.predicts -> "Take-offs and landings observed in the last $hours h. No schedule data: a flight on its way here is not listed."
@@ -787,6 +809,18 @@ private fun ColumnScope.BoardList(vm: SkyViewModel, board: AirportBoard, tab: In
         },
         color = SheetMuted,
         fontSize = 10.sp,
+    )
+}
+
+/** The outline of an aircraft that is not measured on the ground here: a helicopter's for a helicopter. */
+@Composable
+private fun HollowIcon(kind: Silhouette) {
+    val context = LocalContext.current
+    val bitmap = remember(kind) { outlineIcon(context, kind).asImageBitmap() }
+    Image(
+        bitmap = bitmap,
+        contentDescription = if (kind.name.startsWith("HELI")) "helicopter, not heard on the ground" else "aircraft, not heard on the ground",
+        modifier = Modifier.padding(end = 4.dp).width(18.dp).height(18.dp),
     )
 }
 

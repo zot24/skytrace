@@ -29,6 +29,26 @@ data class GroundCraft(
 )
 
 /**
+ * An aircraft the backend takes to stand at an airport though no feed heard it on the ground there: its last flight
+ * was closed as landed from its last fixes in the air. Never a [GroundCraft]: nothing measured it on the ground.
+ */
+data class InferredCraft(
+    val hex: String,
+    val callsign: String,
+    val reg: String,
+    val type: String,
+    /** The ADS-B emitter category, which tells a helicopter whose type is not known. */
+    val category: String,
+    val basis: LandingBasis?,
+    /** When it was last heard, in the air, Unix ms. */
+    val sinceMs: Long,
+    /** How high it was then, and how far from the airport's reference point. Null when the backend does not say. */
+    val lastAltFt: Int?,
+    val lastKm: Double?,
+    val flight: FlightLeg?,
+)
+
+/**
  * An airport's board from a Skytrace backend: the flights it observed landing and leaving in the last [windowMs],
  * and the aircraft on the ground now. It has no schedule. [inbound] are the flights in the air that the backend
  * expects here, soonest first: predictions, each with its [FlightLeg.predicted], and empty from a backend that
@@ -46,7 +66,19 @@ data class AirportBoard(
     val inbound: List<FlightLeg> = emptyList(),
     val inboundCount: Int = 0,
     val predicts: Boolean = false,
-)
+    /** Aircraft taken to stand here that nobody hears on the ground, newest first. Never among [ground]. Empty from an older backend. */
+    val groundInferred: List<InferredCraft> = emptyList(),
+    val groundInferredCount: Int = 0,
+    /** How many of [arrivalCount] are landings nobody heard. */
+    val arrivalInferredCount: Int = 0,
+) {
+    /** The landings a feed heard, or found the aircraft on the ground after. */
+    val arrivalMeasuredCount: Int get() = (arrivalCount - arrivalInferredCount).coerceAtLeast(0)
+}
+
+/** "Arrivals 12", or "Arrivals 1 + 33 inferred": a count that keeps what was measured apart from what was inferred. */
+fun countLabel(title: String, measured: Int, inferred: Int): String =
+    if (inferred > 0) "$title $measured + $inferred inferred" else "$title $measured"
 
 private fun text(o: JSONObject, key: String): String = if (o.isNull(key)) "" else o.optString(key).trim()
 
@@ -78,6 +110,9 @@ fun parseBoard(json: String, icao: String): AirportBoard? {
             )
         }
     }.orEmpty()
+    val unheard = body.optJSONArray("ground_inferred")?.let { list ->
+        (0 until list.length()).mapNotNull { parseInferredCraft(list.optJSONObject(it)) }
+    }.orEmpty()
     val arrivals = legs("arrivals")
     val departures = legs("departures")
     // A row here with nothing that says why it is expected cannot be worded honestly, so it is left out.
@@ -94,6 +129,29 @@ fun parseBoard(json: String, icao: String): AirportBoard? {
         inbound = inbound,
         inboundCount = maxOf(inbound.size, counts.optInt("inbound", 0)),
         predicts = body.optJSONArray("inbound") != null,
+        groundInferred = unheard,
+        groundInferredCount = maxOf(unheard.size, counts.optInt("ground_inferred", 0)),
+        arrivalInferredCount = counts.optInt("arrivals_inferred", arrivals.count { it.landingInferred }),
+    )
+}
+
+/** A row of a board's `ground_inferred`, or of an area reply's `inferred`. Null without an address, or when it is not marked inferred. */
+internal fun parseInferredCraft(o: JSONObject?): InferredCraft? {
+    if (o == null || !o.optBoolean("inferred", false)) return null
+    val hex = text(o, "icao").lowercase(Locale.US)
+    if (hex.isEmpty()) return null
+    val last = o.optJSONObject("last_heard")
+    return InferredCraft(
+        hex = hex,
+        callsign = cleanCallsign(text(o, "callsign")),
+        reg = text(o, "reg"),
+        type = text(o, "type"),
+        category = text(o, "category"),
+        basis = parseLandingBasis(text(o, "basis")),
+        sinceMs = o.optLong("since_ms", 0L),
+        lastAltFt = last?.takeIf { !it.isNull("alt_ft") }?.optInt("alt_ft"),
+        lastKm = last?.optDouble("km")?.takeIf { it.isFinite() && it >= 0.0 },
+        flight = parseLeg(o.optJSONObject("flight")),
     )
 }
 
@@ -107,7 +165,18 @@ fun boardUrl(base: String, icao: String, limit: Int = BOARD_ROWS): String? {
 }
 
 /** One line of a board: who, what type, what it did, and when. [expected] rows are predictions, not observations. */
-data class BoardRow(val hex: String, val title: String, val type: String, val line: String, val time: String, val expected: Boolean = false)
+data class BoardRow(
+    val hex: String,
+    val title: String,
+    val type: String,
+    val line: String,
+    val time: String,
+    val expected: Boolean = false,
+    /** True for a landing nobody heard, and for an aircraft taken to stand here unheard: worded and drawn apart. */
+    val inferred: Boolean = false,
+    /** The outline drawn before an inferred aircraft's row: a helicopter's for a helicopter. Null for a row with no icon. */
+    val kind: Silhouette? = null,
+)
 
 private fun clock(zone: TimeZone) = SimpleDateFormat("HH:mm", Locale.US).apply { timeZone = zone }
 
@@ -137,7 +206,8 @@ fun arrivalRow(leg: FlightLeg, zone: TimeZone = TimeZone.getDefault()): BoardRow
         hex = leg.hex,
         title = name(leg.callsign, leg.reg, leg.hex),
         type = leg.type.ifBlank { "—" },
-        line = fromLine(leg),
+        line = if (leg.landingInferred) "${fromLine(leg)} · landing not heard: ${landingBasisWords(leg.landingBasis)}" else fromLine(leg),
+        inferred = leg.landingInferred,
         time = if (landed != null) "Landed ${clock(zone).format(Date(landed))}" else "After ${clock(zone).format(Date(leg.lastSeenMs))}",
     )
 }
@@ -189,7 +259,7 @@ fun groundRow(craft: GroundCraft, nowMs: Long): BoardRow {
         title = name(craft.callsign, craft.reg, craft.hex),
         type = craft.type.ifBlank { "—" },
         line = when {
-            craft.parked -> "parked"
+            craft.parked -> listOfNotNull("parked", notHeardFor(nowMs - craft.lastSeenMs).takeIf { craft.lastSeenMs > 0L }).joinToString(" · ")
             speed != null && speed >= 2.0 -> "moving · ${speed.roundToInt()} kt"
             else -> "stopped"
         },
@@ -198,4 +268,39 @@ fun groundRow(craft: GroundCraft, nowMs: Long): BoardRow {
             else -> craft.flight?.origin?.let { "from ${it.code}" }.orEmpty()
         },
     )
+}
+
+/**
+ * An aircraft taken to stand here that nobody hears on the ground: where it was last heard, in the air, and how long
+ * ago. "625 ft · 0.1 km out · from its approach", "45 min ago".
+ */
+fun inferredGroundRow(craft: InferredCraft, nowMs: Long): BoardRow {
+    val heard = listOfNotNull(
+        craft.lastAltFt?.let { "%,d ft".format(Locale.US, it) },
+        craft.lastKm?.let { "%.1f km out".format(Locale.US, it) },
+        when (craft.basis) {
+            LandingBasis.APPROACH -> "from its approach"
+            LandingBasis.DESCENT -> "from its descent towards here"
+            LandingBasis.DEPARTURE, null -> null
+        },
+    )
+    return BoardRow(
+        hex = craft.hex,
+        title = name(craft.callsign, craft.reg, craft.hex),
+        type = craft.type.ifBlank { "—" },
+        line = heard.joinToString(" · ").ifEmpty { "last heard in the air" },
+        time = if (craft.sinceMs > 0L) "${span(nowMs - craft.sinceMs)} ago" else "",
+        inferred = true,
+        kind = silhouetteFor(craft.type, craft.category),
+    )
+}
+
+/** "not heard for 12 days", from a day of silence on. Null before: a parked aircraft is often quiet for hours. */
+fun notHeardFor(silentMs: Long): String? {
+    val days = silentMs / 86_400_000L
+    return when {
+        days < 1L -> null
+        days == 1L -> "not heard for 1 day"
+        else -> "not heard for $days days"
+    }
 }

@@ -282,7 +282,8 @@ fun parkedLine(sinceMs: Long, nowMs: Long, zone: TimeZone = TimeZone.getDefault(
 /** The sheet line of a resting aircraft: how long it has been parked when the backend says, else its last signal. */
 fun restingLine(parkedSinceMs: Long, lastSignalMs: Long?, nowMs: Long, zone: TimeZone = TimeZone.getDefault()): String =
     if (parkedSinceMs > 0L) {
-        parkedLine(parkedSinceMs, nowMs, zone)
+        // A stay is kept for 30 days of silence: from a day on, the line says how long nobody has heard it.
+        listOfNotNull(parkedLine(parkedSinceMs, nowMs, zone), lastSignalMs?.let { notHeardFor(nowMs - it) }).joinToString(" · ")
     } else {
         "last signal ${agoLabel((nowMs - (lastSignalMs ?: nowMs)).coerceAtLeast(0L))}"
     }

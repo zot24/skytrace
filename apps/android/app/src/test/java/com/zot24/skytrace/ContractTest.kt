@@ -300,6 +300,97 @@ class ContractTest {
     }
 
     @Test
+    fun aLandingNobodyHeardIsReadAsInferredAndTheAircraftIsListedApartFromTheMeasuredGround() {
+        val now = 1_798_278_087_000L
+        val board = parseBoard(fixture("v1_board_inferred"), "KBKL")!!
+        // One arrival, and it is inferred: none was measured. Nobody is heard on the ground.
+        assertEquals(listOf(1, 1, 0, 0, 1), listOf(board.arrivalCount, board.arrivalInferredCount, board.arrivalMeasuredCount, board.groundCount, board.groundInferredCount))
+        assertTrue(board.ground.isEmpty())
+        assertEquals("Arrivals 0 + 1 inferred", countLabel("Arrivals", board.arrivalMeasuredCount, board.arrivalInferredCount))
+        assertEquals("Ground 0 + 1 inferred", countLabel("Ground", board.groundCount, board.groundInferredCount))
+        val leg = board.arrivals.single()
+        assertEquals(listOf(Landing.INFERRED, LandingBasis.APPROACH, LegStatus.LANDED, null), listOf(leg.landing, leg.landingBasis, leg.status, leg.landedMs))
+        val arrival = arrivalRow(leg, java.util.TimeZone.getTimeZone("UTC"))
+        assertTrue(arrival.inferred)
+        assertEquals("origin not heard · landing not heard: inferred from its approach", arrival.line)
+        assertEquals("After 08:56", arrival.time)
+        // The aircraft taken to stand there: a helicopter, last heard 625 ft up and 0.1 km out, 45 minutes before.
+        val craft = board.groundInferred.single()
+        assertEquals(listOf("4ca6fb", "", "N979CC", "EC45", "A7"), listOf(craft.hex, craft.callsign, craft.reg, craft.type, craft.category))
+        assertEquals(listOf(LandingBasis.APPROACH, 1_798_275_387_000L, 625, 0.1), listOf(craft.basis, craft.sinceMs, craft.lastAltFt, craft.lastKm))
+        assertEquals(leg, craft.flight)
+        val row = inferredGroundRow(craft, now)
+        assertEquals(listOf("N979CC", "EC45", "625 ft · 0.1 km out · from its approach", "45 min ago"), listOf(row.title, row.type, row.line, row.time))
+        assertTrue(row.inferred)
+        assertEquals(Silhouette.HELI_MEDIUM, row.kind)
+        // The same leg in the aircraft's list of flights.
+        assertEquals(Landing.INFERRED, parseFlights(fixture("v1_flights_inferred"))!!.single().landing)
+
+        // An area reply: no row and no measured count, and one hollow marker on the airport, a helicopter's.
+        val area = parseFeed(fixture("v2_point_inferred"), now)!!
+        assertTrue(area.rows.isEmpty())
+        assertEquals(emptyList<GroundAirport>(), area.ground)
+        assertEquals(listOf(InferredAirport("KBKL", 41.5175, -81.6833, 1, Silhouette.HELI_MEDIUM)), area.inferred)
+        val json = StringBuilder()
+        appendInferredJson(json, area.inferred)
+        val feature = org.json.JSONObject(json.toString()).getJSONArray("features").getJSONObject(0)
+        assertEquals("HOLLOW_HELI_MEDIUM", feature.getJSONObject("properties").getString("kind"))
+        assertEquals(1, feature.getJSONObject("properties").getInt("n"))
+        assertEquals(-81.6833, feature.getJSONObject("geometry").getJSONArray("coordinates").getDouble(0), 0.0)
+    }
+
+    @Test
+    fun repliesWithNothingInferredAndThoseOfAnOlderBackendReadAsBefore() {
+        // The backend of today, with nobody inferred anywhere.
+        val board = parseBoard(fixture("v1_board"), "LEBL")!!
+        assertEquals(listOf(0, 0, 1), listOf(board.arrivalInferredCount, board.groundInferredCount, board.arrivalMeasuredCount))
+        assertTrue(board.groundInferred.isEmpty())
+        assertEquals(Landing.OBSERVED, board.arrivals.single().landing)
+        assertNull(board.arrivals.single().landingBasis)
+        assertFalse(arrivalRow(board.arrivals.single()).inferred)
+        assertEquals("Ground 1", countLabel("Ground", board.groundCount, board.groundInferredCount))
+        assertTrue(parseFeed(fixture("v2_point"), 1_795_826_476_001L)!!.inferred.isEmpty())
+        assertTrue(parseFeed(fixture("v2_point_parked"), 1_795_826_716_001L)!!.inferred.isEmpty())
+        // A backend from before these fields: the same replies without them.
+        fun strip(o: Any?) {
+            when (o) {
+                is org.json.JSONObject -> {
+                    for (key in listOf("landing", "landing_basis", "ground_inferred", "arrivals_inferred", "inferred", "airports_inferred")) o.remove(key)
+                    for (key in o.keys().asSequence().toList()) strip(o.opt(key))
+                }
+                is org.json.JSONArray -> for (i in 0 until o.length()) strip(o.opt(i))
+            }
+        }
+        fun older(name: String): String = org.json.JSONObject(fixture(name)).also { strip(it) }.toString()
+        val old = parseBoard(older("v1_board_inferred"), "KBKL")!!
+        assertEquals(listOf(1, 0, 0, 0), listOf(old.arrivalCount, old.arrivalInferredCount, old.groundCount, old.groundInferredCount))
+        assertTrue(old.groundInferred.isEmpty())
+        assertNull(old.arrivals.single().landing)
+        assertEquals("origin not heard", arrivalRow(old.arrivals.single()).line)
+        // But for how the landing is known, an older backend's board is the same board.
+        fun bare(b: AirportBoard) = b.copy(arrivals = b.arrivals.map { it.copy(landing = null) }, ground = b.ground.map { g -> g.copy(flight = g.flight?.copy(landing = null)) })
+        assertEquals(bare(board), parseBoard(older("v1_board"), "LEBL")!!)
+        assertTrue(parseFeed(older("v2_point_inferred"), 1_798_278_087_000L)!!.inferred.isEmpty())
+        // A row that does not say it is inferred is never taken for one.
+        assertNull(parseInferredCraft(org.json.JSONObject("""{"icao":"4ca6fb","state":"parked"}""")))
+    }
+
+    @Test
+    fun aParkedAircraftSaysHowLongNobodyHasHeardIt() {
+        val day = 86_400_000L
+        assertNull(notHeardFor(day - 1))
+        assertEquals("not heard for 1 day", notHeardFor(day))
+        assertEquals("not heard for 12 days", notHeardFor(12 * day + 5_000L))
+        val utc = java.util.TimeZone.getTimeZone("UTC")
+        val t0 = 1_800_000_000_000L
+        assertEquals("Parked since Sat 08:00 · 13 d 0 h · not heard for 12 days", restingLine(t0 - 13 * day, t0 - 12 * day, t0, utc))
+        assertEquals("Parked since 07:00 · 1 h 0 min", restingLine(t0 - 3_600_000L, t0 - 60_000L, t0, utc))
+        val parked = parseBoard(fixture("v1_board_parked"), "LEBL")!!.ground.single()
+        assertEquals("parked", groundRow(parked, parked.lastSeenMs + 5 * 60_000L).line)
+        assertEquals("parked · not heard for 12 days", groundRow(parked, parked.lastSeenMs + 12 * day).line)
+    }
+
+    @Test
     fun aStatsReplyGivesTheCountsAndEachFeed() {
         val stats = parseStats(fixture("v1_stats"))!!
         // Nothing predicted has landed there. Where two flights have, both were scored, and the card says so.

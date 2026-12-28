@@ -14,6 +14,11 @@ data class FeedBody(
      * nothing that takes a row as a measurement meets one. Empty from an older backend.
      */
     val estimated: List<PlaneRow> = emptyList(),
+    /**
+     * Each airport where the backend takes aircraft to stand that nobody hears on the ground: see
+     * [parseInferredAirports]. Never among [rows] or in [ground], which are measured. Empty from an older backend.
+     */
+    val inferred: List<InferredAirport> = emptyList(),
 )
 
 /**
@@ -52,6 +57,60 @@ fun parseGroundAirports(body: JSONObject): List<GroundAirport>? {
     }
     return out
 }
+
+/**
+ * One airport's aircraft that the backend takes to stand there without anyone hearing them on the ground: [count]
+ * of them, at the airport's reference point, which is not a position of any of them. [kind] is the outline the map
+ * draws there: that of the one last heard, so a helicopter shows as a helicopter.
+ */
+data class InferredAirport(val icao: String, val lat: Double, val lon: Double, val count: Int, val kind: Silhouette)
+
+/**
+ * The `airports_inferred` of an area reply, with the kind of each airport's newest row of `inferred`, which the
+ * backend lists newest first. Empty when the reply has neither, as from an older backend. A row without an ident, a
+ * position or a count above zero is left out.
+ */
+fun parseInferredAirports(body: JSONObject): List<InferredAirport> {
+    val rows = body.optJSONArray("airports_inferred") ?: return emptyList()
+    val kinds = HashMap<String, Silhouette>()
+    body.optJSONArray("inferred")?.let { list ->
+        for (i in 0 until list.length()) {
+            val row = list.optJSONObject(i) ?: continue
+            val craft = parseInferredCraft(row) ?: continue
+            val at = row.optJSONObject("airport")?.optString("icao").orEmpty().trim()
+            if (at.isNotEmpty() && at !in kinds) kinds[at] = silhouetteFor(craft.type, craft.category)
+        }
+    }
+    val out = ArrayList<InferredAirport>(rows.length())
+    for (i in 0 until rows.length()) {
+        val row = rows.optJSONObject(i) ?: continue
+        val icao = if (row.isNull("icao")) "" else row.optString("icao").trim()
+        val lat = row.optDouble("lat")
+        val lon = row.optDouble("lon")
+        val count = row.optInt("inferred", 0)
+        if (icao.isEmpty() || !lat.isFinite() || !lon.isFinite() || count <= 0) continue
+        out.add(InferredAirport(icao, lat, lon, count, kinds[icao] ?: Silhouette.UNKNOWN))
+    }
+    return out
+}
+
+/** The markers of [inferred] as GeoJSON points carrying `n`, the count, `icao` and `kind`, the outline's image. */
+fun appendInferredJson(out: StringBuilder, inferred: List<InferredAirport>) {
+    out.setLength(0)
+    out.append("{\"type\":\"FeatureCollection\",\"features\":[")
+    for (i in inferred.indices) {
+        if (i > 0) out.append(',')
+        val at = inferred[i]
+        out.append("{\"type\":\"Feature\",\"properties\":{\"n\":").append(at.count)
+        out.append(",\"icao\":\"").append(at.icao.filter { it.isLetterOrDigit() || it == '-' }).append('"')
+        out.append(",\"kind\":\"").append(HOLLOW_PREFIX).append(at.kind.name).append("\"}")
+        out.append(",\"geometry\":{\"type\":\"Point\",\"coordinates\":[").append(at.lon).append(',').append(at.lat).append("]}}")
+    }
+    out.append("]}")
+}
+
+/** Before a [Silhouette]'s name: the map image that is its outline, for an aircraft nobody measured where it is drawn. */
+const val HOLLOW_PREFIX = "HOLLOW_"
 
 /**
  * A reply of the Skytrace backend's `/v2` routes, which keep the row format of readsb. The app asks only the
@@ -113,7 +172,7 @@ fun parseFeed(json: String, receivedAt: Long = System.currentTimeMillis()): Feed
     }
     val heard = rows.mapTo(HashSet(rows.size * 2)) { it.hex }
     val estimated = parseEstimated(body, receivedAt, serverNow, transitMs).filter { it.hex !in heard }
-    return FeedBody(src = SOURCE_NAME, stale = false, retryAfterMs = 0L, rows = rows, ground = parseGroundAirports(body), estimated = estimated)
+    return FeedBody(src = SOURCE_NAME, stale = false, retryAfterMs = 0L, rows = rows, ground = parseGroundAirports(body), estimated = estimated, inferred = parseInferredAirports(body))
 }
 
 /**
