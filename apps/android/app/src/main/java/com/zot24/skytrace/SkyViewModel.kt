@@ -779,7 +779,7 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private fun legFor(plane: VisiblePlane, onGround: Boolean): FlightLeg? =
-        currentLeg(flights.takeIf { flightsHex == plane.hex }, airborne = !onGround)
+        currentLeg(flights.takeIf { flightsHex == plane.hex }, airborne = !onGround, quiet = plane.resting)
 
     fun prepareFrame(now: Long, view: ViewBox, zoom: Double): FramePicture {
         box = view

@@ -48,6 +48,29 @@ class InferredLandingTest {
     }
 
     @Test
+    fun aQuietAircraftLastHeardInTheAirIsOnTheFlightThatLandedUnheard() {
+        // CFG2KF on 28 December 2026: last signal 17 minutes ago at 1,350 ft, its flight closed as landed at Gran Canaria.
+        assertEquals(unheard, currentLeg(listOf(unheard, heard), airborne = true, quiet = true))
+        assertEquals("Took off 08:01 · last seen landing at TFS, not heard on the ground", legLine(unheard, t0 + 300 * minute, utc))
+        // One that is heard in the air has taken off again: the landed flight is not the one it is on.
+        assertNull(currentLeg(listOf(unheard, heard), airborne = true, quiet = false))
+        // A landing that was heard is not a flight for an aircraft in the air, quiet or not.
+        assertNull(currentLeg(listOf(heard), airborne = true, quiet = true))
+        assertEquals(heard, currentLeg(listOf(heard), airborne = false))
+        // Its route card never calls the landing observed.
+        val fields = listOf(
+            Airport("EBBR", "BRU", "Zaventem", 50.9014, 4.4844, "L", "Brussels"),
+            Airport("GCTS", "TFS", "Tenerife South", 28.0445, -16.5725, "L", "Tenerife"),
+        ).associateBy { it.icao }
+        val plane = VisiblePlane("44cc41", "BEL7QJ", "A20N", "OO-SBA", 5_350.0, 250.0, 200.0, 27.86, -16.65, 1f, Silhouette.NARROW_BODY, resting = true)
+        val listed = flightRoute(RouteResult(listOf("EBBR", "GCTS"), RouteCredit.VRS), unheard, fields, plane, false, t0 + 300 * minute)!!
+        assertEquals("Scheduled route · departure observed, landing inferred", listed.basis)
+        val unlisted = flightRoute(null, unheard, fields, plane, false, t0 + 300 * minute)!!
+        assertEquals("Observed departure, inferred landing", unlisted.basis)
+        assertEquals("Observed route", flightRoute(null, heard, fields, plane, true, t0 + 300 * minute)!!.basis)
+    }
+
+    @Test
     fun anAircraftFoundOnlyByItsLastFlightSaysHowThatEnded() {
         val now = t0 + 327 * minute
         assertEquals("A20N · OO-SBA · BRU → TFS · last seen landing at TFS 1 h 30 min ago, not heard on the ground", lastFlightLine(unheard, now))

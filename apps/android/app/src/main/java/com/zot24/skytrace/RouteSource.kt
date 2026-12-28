@@ -257,6 +257,8 @@ fun flightRoute(
     val same = leg != null && (leg.callsign.isBlank() || plane.callsign.isBlank() || leg.callsign.equals(plane.callsign.trim(), ignoreCase = true))
     val from = leg?.origin?.takeIf { same }
     val to = leg?.destination?.takeIf { same }
+    // A landing nobody heard is the backend's inference, and is never called observed.
+    val unheard = to != null && leg?.landingInferred == true
     val listed = scheduled?.airports.orEmpty()
     // The schedule as far as the observed origin allows it, for a note beside what is shown in its place.
     val planned = publishedLeg(listed, from?.icao, null).orEmpty()
@@ -278,16 +280,16 @@ fun flightRoute(
     }
     if (fitted != null && fits) {
         val seen = when {
-            from != null && to != null -> "departure and arrival observed"
+            from != null && to != null -> if (unheard) "departure observed, landing inferred" else "departure and arrival observed"
             from != null -> "departure observed"
-            else -> "arrival observed"
+            else -> if (unheard) "landing inferred" else "arrival observed"
         }
         return describeRoute(fitted, airports, plane, onGround, now).copy(basis = "Scheduled route$whole · $seen$usual", stops = stops)
     }
     val what = when {
-        from != null && to != null -> "Observed route"
+        from != null && to != null -> if (unheard) "Observed departure, inferred landing" else "Observed route"
         from != null -> "Observed departure"
-        else -> "Observed arrival"
+        else -> if (unheard) "Inferred landing" else "Observed arrival"
     }
     val schedule = if (planned.size >= 2) " · scheduled ${planned.joinToString(" → ") { code -> airports[code]?.iata?.ifBlank { null } ?: code }}" else ""
     fun end(airport: LegAirport) = airports[airport.icao]?.let(::routeEnd) ?: RouteEnd(airport.code, airport.name)

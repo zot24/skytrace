@@ -407,8 +407,11 @@ fun flightUrl(base: String, id: String): String? =
  * on the ground, the last one flown. Null when the newest does not fit what the map shows, for example a take-off
  * the backend has not caught up with, so the caller falls back to what the phone can work out itself.
  */
-fun currentLeg(legs: List<FlightLeg>?, airborne: Boolean): FlightLeg? {
+fun currentLeg(legs: List<FlightLeg>?, airborne: Boolean, quiet: Boolean = false): FlightLeg? {
     val newest = legs?.firstOrNull() ?: return null
+    // An aircraft nobody hears now ([quiet]), last heard in the air, whose flight the backend closed as landed
+    // unheard: its last fix is in the air because nobody heard it land, and that flight is the one it is on.
+    if (airborne && quiet && newest.landingInferred) return newest
     return newest.takeIf { (it.status == LegStatus.AIRBORNE) == airborne }
 }
 
@@ -422,6 +425,7 @@ fun legLine(leg: FlightLeg, nowMs: Long, zone: TimeZone = TimeZone.getDefault())
     return when {
         landed != null && takeoff != null -> "Landed ${at(landed)} · flew ${span(landed - takeoff)}"
         landed != null -> "Landed ${at(landed)}"
+        leg.landingInferred -> "$began · last seen landing${leg.destination?.label?.let { " at $it" }.orEmpty()}, not heard on the ground"
         leg.status == LegStatus.LANDED -> "$began · landing not seen"
         leg.status == LegStatus.LOST -> "$began · last heard ${at(leg.lastSeenMs)}"
         takeoff != null -> "$began · flying ${span(nowMs - takeoff)}"
