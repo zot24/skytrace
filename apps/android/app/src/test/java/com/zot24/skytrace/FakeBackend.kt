@@ -30,6 +30,9 @@ class FakeBackend(private val photoPng: ByteArray, private val now: () -> Long =
     /** When false, the backend is one from before predictions: no leg says where it is expected, no board lists who is. */
     @Volatile
     var predictions = true
+    /** When set, Heathrow's board also holds a landing nobody heard, and the aircraft last seen landing there. */
+    @Volatile
+    var unheard = false
     /** When set, no flight's track is kept any more: `/v1/flights/{id}` answers 404. */
     var lostTracks = false
 
@@ -184,8 +187,14 @@ class FakeBackend(private val photoPng: ByteArray, private val now: () -> Long =
         leg(HERO, "EIN5BV", "EI-DVM", "A320", "landed", 2 * day + 95, 2 * day + 91, 2 * day + 10, "LEMD", "EIDW", 38_000, 1_452.0),
     )
 
+    /** The flight of [UNHEARD]: from Amsterdam, last heard on its approach to Heathrow, and closed as landed there. */
+    private fun unheardLeg(): JSONObject =
+        leg(UNHEARD, "KLM1023", "PH-BXA", "B738", "landed", 95, 90, null, "EHAM", "EGLL")
+            .put("landing", "inferred").put("landing_basis", "approach")
+
     private fun flightsOf(hex: String): JSONObject {
         val legs = when (hex) {
+            UNHEARD -> listOf(unheardLeg())
             HERO -> heroLegs()
             LONG_HAUL -> listOf(
                 leg(LONG_HAUL, "BAW117", "G-XWBA", "A35K", "airborne", 96, 92, null, "EGLL", null, 38_000, 1_120.0)
@@ -258,7 +267,7 @@ class FakeBackend(private val photoPng: ByteArray, private val now: () -> Long =
 
     /** Any flight id replays the Dublin to Heathrow leg of earlier today. */
     private fun flightTrack(id: String): JSONObject {
-        val flown = heroLegs().firstOrNull { it.getString("id") == id } ?: heroLegs()[2]
+        val flown = (heroLegs() + unheardLeg()).firstOrNull { it.getString("id") == id } ?: heroLegs()[2]
         val start = flown.getLong("first_seen_ms")
         return JSONObject().put("now_ms", now()).put("flight", flown).put("points", heroPoints(start, flown.getLong("last_seen_ms")))
     }
@@ -304,11 +313,26 @@ class FakeBackend(private val photoPng: ByteArray, private val now: () -> Long =
         onGround("a4c1f0", "AAL100", "N723AN", "B77W", 12, null, arrivals[2])
         onGround("407994", null, "G-STBO", "B77W", 380, null, null)
         onGround("4007f9", "BAW9151", "G-XLEA", "A388", 2 * day + 95, null, null)
-        return JSONObject().put("now_ms", now()).put("airport", airport(icao) ?: JSONObject().put("icao", icao))
+        val counts = JSONObject().put("arrivals", 312).put("departures", 298).put("ground", 87).also { if (predictions) it.put("inbound", 23) }
+        val board = JSONObject().put("now_ms", now()).put("airport", airport(icao) ?: JSONObject().put("icao", icao))
             .put("window_ms", 12 * 3_600_000L)
-            .put("counts", JSONObject().put("arrivals", 312).put("departures", 298).put("ground", 87).also { if (predictions) it.put("inbound", 23) })
-            .put("arrivals", JSONArray(arrivals)).put("departures", JSONArray(departures)).put("ground", ground)
+            .put("counts", counts)
+            .put("arrivals", JSONArray(if (unheard) listOf(unheardLeg()) + arrivals else arrivals)).put("departures", JSONArray(departures)).put("ground", ground)
             .also { if (predictions) it.put("inbound", JSONArray(inbound)) }
+        if (unheard) {
+            val flight = unheardLeg()
+            counts.put("arrivals_inferred", 1).put("ground_inferred", 1)
+            board.put(
+                "ground_inferred",
+                JSONArray().put(
+                    JSONObject().put("icao", UNHEARD).put("callsign", "KLM1023").put("reg", "PH-BXA").put("type", "B738").put("category", "A3")
+                        .put("inferred", true).put("basis", "approach").put("state", "inferred").put("since_ms", flight.getLong("last_seen_ms"))
+                        .put("last_heard", JSONObject().put("lat", 51.44).put("lon", -0.31).put("alt_ft", 1_400).put("km", 10.6))
+                        .put("flight_id", flight.getString("id")).put("flight", flight),
+                ),
+            )
+        }
+        return board
     }
 
     private fun emergencies(): JSONObject {
@@ -361,6 +385,21 @@ class FakeBackend(private val photoPng: ByteArray, private val now: () -> Long =
             val hit = estimated(true).getJSONObject(0).put("match", "exact").put("field", "callsign").put("via", "BA")
             return JSONObject().put("now_ms", now()).put("q", "BA176A").put("tried", JSONArray(listOf("BA176A", "BAW176A", "SHT176A")))
                 .put("airlines", JSONArray()).put("total", 0).put("results", JSONArray()).put("estimated", JSONArray().put(hit))
+        }
+        val asked = q.uppercase(Locale.US).filter { it.isLetterOrDigit() }
+        // An address is matched as an address: the aircraft parked for days is found, the one that landed unheard is not.
+        if (asked == STOOD.uppercase(Locale.US) || asked == UNHEARD.uppercase(Locale.US)) {
+            val results = JSONArray()
+            if (asked == STOOD.uppercase(Locale.US)) {
+                results.put(
+                    JSONObject().put("icao", STOOD).put("callsign", ".EC-JEJ").put("reg", "EC-JEJ").put("type", "A321").put("category", "A3")
+                        .put("state", "parked").put("lat", 40.463252).put("lon", -3.535631).put("alt_ft", JSONObject.NULL).put("ground", true)
+                        .put("gs_kt", JSONObject.NULL).put("track", JSONObject.NULL).put("fix_ms", now() - 2 * day * 60_000L)
+                        .put("age_s", 2 * day * 60.0).put("parked_since_ms", now() - 2 * day * 60_000L).put("match", "exact").put("field", "icao"),
+                )
+            }
+            return JSONObject().put("now_ms", now()).put("q", asked).put("tried", JSONArray(listOf(asked)))
+                .put("airlines", JSONArray()).put("total", results.length()).put("results", results).put("estimated", JSONArray())
         }
         fun hit(hex: String, callsign: String, reg: String, type: String, state: String, alt: Int?, gs: Double?, age: Double, via: String?) =
             JSONObject().put("icao", hex).put("callsign", callsign).put("reg", reg).put("type", type).put("category", "A5")
@@ -416,6 +455,12 @@ class FakeBackend(private val photoPng: ByteArray, private val now: () -> Long =
 
         /** British Airways BAW117, Heathrow to New York, out over the Atlantic. Nothing is wrong with it. */
         const val LONG_HAUL = "406d8a"
+
+        /** KLM1023, last heard on its approach to Heathrow: in no list of aircraft, only its flight is held. */
+        const val UNHEARD = "44cc41"
+
+        /** EC-JEJ, parked in Madrid for two days: the search finds it, the lookup by address does not. */
+        const val STOOD = "342189"
 
         /** Ryanair RYR205 over the Midlands, out of Heathrow though its published route leaves Stansted. */
         const val DIVERTED_START = "4ca4e5"
