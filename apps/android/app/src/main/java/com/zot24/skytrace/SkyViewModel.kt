@@ -1637,7 +1637,7 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
             seen = if (plane.estimate != null) {
                 estimatedLabel(plane.estimate.lastHeardMs, System.currentTimeMillis())
             } else if (plane.resting) {
-                restingLine(plane.parkedSinceMs, fleet.fixAt(plane.hex), System.currentTimeMillis())
+                restingLine(plane.parkedSinceMs, fleet.fixAt(plane.hex), System.currentTimeMillis(), place = plane.place)
             } else {
                 fleet.freshness(plane.hex, System.currentTimeMillis())?.let { seenLabel(it) }.orEmpty()
             },

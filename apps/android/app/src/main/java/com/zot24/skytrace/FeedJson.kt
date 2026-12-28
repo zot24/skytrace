@@ -163,6 +163,7 @@ fun parseFeed(json: String, receivedAt: Long = System.currentTimeMillis()): Feed
                     serverNow > 0L -> receivedAt - transitMs - (serverNow - parkedSince).coerceAtLeast(0L)
                     else -> parkedSince
                 },
+                place = if (parkedSince > 0L) parseLegAirport(ac.optJSONObject("parked_at")) else null,
                 vertRateFpm = (ac.opt("baro_rate") as? Number ?: ac.opt("geom_rate") as? Number)?.toDouble()?.takeIf { it.isFinite() },
                 squawk = ac.optString("squawk").trim(),
                 emergency = ac.optString("emergency").trim().lowercase().takeUnless { it == "none" }.orEmpty(),
