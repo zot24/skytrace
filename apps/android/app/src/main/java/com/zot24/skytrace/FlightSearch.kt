@@ -20,6 +20,8 @@ data class SearchResult(
     val state: ResultState,
     /** The IATA code, such as FR, when the aircraft was found by a flight number rather than as typed. */
     val via: String?,
+    /** Its place in the backend's order: see [matchRank]. */
+    val rank: Int = UNRANKED,
 )
 
 /** An airline the query named, with its live callsigns and how many of them end in letters. */
@@ -41,7 +43,26 @@ data class SearchReply(
     val results: List<SearchResult>,
     /** The matches the backend places by reckoning, apart from [results] and not counted in [total]. See [parseEstimated]. */
     val estimated: List<SearchResult> = emptyList(),
+    /** The matches last seen landing at an airport and not heard on its ground, apart from the rest in the same way. */
+    val inferred: List<LandedResult> = emptyList(),
 )
+
+/** An aircraft of a search's `inferred`. It has no [PlaneRow]: nobody measured where it is, and the map never draws it there. */
+data class LandedResult(val craft: InferredCraft, val via: String?, val rank: Int = UNRANKED)
+
+/** The rank of a row that says nothing of its match, as from an older backend: after every row that does. */
+const val UNRANKED = 303
+
+/**
+ * A row's place in the backend's order, smaller first, from what the row says of its match: `exact` before `prefix`
+ * before `contains`, then the query as typed before a flight number's callsign, then a callsign before a
+ * registration before an address. The reply's three lists are each in this order, and are shown as one.
+ */
+internal fun matchRank(row: JSONObject): Int {
+    val tier = when (text(row, "match")) { "exact" -> 0; "prefix" -> 1; "contains" -> 2; else -> 3 }
+    val field = when (text(row, "field")) { "callsign" -> 0; "reg" -> 1; "icao" -> 2; else -> 3 }
+    return tier * 100 + (if (text(row, "via").isEmpty()) 0 else 10) + field
+}
 
 /** Letters and digits only, as the backend compares them. */
 fun compactQuery(query: String): String =
@@ -100,7 +121,7 @@ fun parseSearch(json: String, receivedAt: Long = System.currentTimeMillis()): Se
             },
             place = if (state == ResultState.PARKED) parseLegAirport(r.optJSONObject("place")) else null,
         )
-        results.add(SearchResult(row, state, text(r, "via").ifBlank { null }))
+        results.add(SearchResult(row, state, text(r, "via").ifBlank { null }, matchRank(r)))
     }
     val tried = body.optJSONArray("tried")?.let { a -> (0 until a.length()).map { a.optString(it) }.filter { it.isNotBlank() } }.orEmpty()
     val airlines = body.optJSONArray("airlines")?.let { a ->
@@ -118,14 +139,17 @@ fun parseSearch(json: String, receivedAt: Long = System.currentTimeMillis()): Se
     }.orEmpty()
     // An aircraft heard in the same reply is not estimated. An older backend sends no list.
     val heard = results.filter { it.state != ResultState.QUIET }.mapTo(HashSet()) { it.row.hex }
-    val vias = HashMap<String, String>()
+    val matches = HashMap<String, JSONObject>()
     body.optJSONArray("estimated")?.let { a ->
-        for (i in 0 until a.length()) a.optJSONObject(i)?.let { o -> vias[text(o, "icao").lowercase(Locale.US)] = text(o, "via") }
+        for (i in 0 until a.length()) a.optJSONObject(i)?.let { o -> matches[text(o, "icao").lowercase(Locale.US)] = o }
     }
     val estimated = parseEstimated(body, receivedAt, serverNow, transitMs)
         .filter { it.hex !in heard }
-        .map { SearchResult(it, ResultState.ESTIMATED, vias[it.hex]?.ifBlank { null }) }
-    return SearchReply(tried, airlines, body.optInt("total", results.size), results, estimated)
+        .map { SearchResult(it, ResultState.ESTIMATED, matches[it.hex]?.let { o -> text(o, "via") }?.ifBlank { null }, matches[it.hex]?.let(::matchRank) ?: UNRANKED) }
+    val inferred = parseInferredRows(body, if (serverNow > 0L) heardAt - serverNow else 0L)
+        .filter { (craft, _) -> craft.hex !in heard }
+        .map { (craft, row) -> LandedResult(craft, text(row, "via").ifBlank { null }, matchRank(row)) }
+    return SearchReply(tried, airlines, body.optInt("total", results.size), results, estimated, inferred)
 }
 
 private fun text(o: JSONObject, key: String): String = if (o.isNull(key)) "" else o.optString(key).trim()
@@ -152,6 +176,17 @@ fun resultLine(result: SearchResult, nowMs: Long, near: Airport?): String {
     }
     val reg = row.reg.takeIf { it.isNotBlank() && !it.equals(row.callsign, ignoreCase = true) }
     return (listOfNotNull(airlineName(row.callsign), row.typeCode.ifBlank { null }, reg) + doing).joinToString(" · ")
+}
+
+/**
+ * The line under an aircraft that a search lists as landed unheard: "E295 · EC-OHE · last seen
+ * landing at LPA 1 h 30 min ago, not heard on the ground". It says how it was last seen, never where it is.
+ */
+fun landedLine(craft: InferredCraft, nowMs: Long): String {
+    val at = craft.airport?.label?.let { " at $it" }.orEmpty()
+    val ago = if (craft.sinceMs > 0L) " ${span((nowMs - craft.sinceMs).coerceAtLeast(0L))} ago" else ""
+    val reg = craft.reg.takeIf { it.isNotBlank() && craft.callsign.isNotBlank() && !it.equals(craft.callsign, ignoreCase = true) }
+    return (listOfNotNull(airlineName(craft.callsign), craft.type.ifBlank { null }, reg) + "last seen landing$at$ago, not heard on the ground").joinToString(" · ")
 }
 
 /** What to say when a search found nothing. [hint] is a second, quieter line. */
@@ -196,12 +231,14 @@ fun moreLine(count: Int): String =
     (if (count == 1) "1 more aircraft matches" else "$count more aircraft match") + ". Type more to narrow the list."
 
 /**
- * The rows under the search box for a backend reply: its aircraft in its order, then the ones it places by
- * reckoning, then aircraft in view that only the phone matches, such as by type, then favourites this phone saw, up to [SEARCH_ROWS]. A note follows when the
- * backend matched more than it sent, and stands alone when nothing matched. [near] names the airport by a position
- * on the ground.
+ * The rows under the search box for a backend reply: the aircraft it holds, those it places by reckoning and those
+ * last seen landing somewhere unheard, as one list with the best match first (see [matchRank]) and the ones heard
+ * first among equals. Then aircraft in view that only the phone matches, such as by type, then favourites this phone
+ * saw, up to [SEARCH_ROWS]. A note follows when the backend matched more than is shown, and stands alone when nothing
+ * matched. [near] names the airport by a position on the ground.
  *
- * An estimated aircraft is still a quiet result for its first half hour of silence: it is listed once, as estimated.
+ * An estimated aircraft, or one that landed unheard, is still a quiet result for its first half hour of silence: it is
+ * listed once, as estimated or landed.
  */
 fun searchHits(
     query: String,
@@ -213,20 +250,24 @@ fun searchHits(
 ): List<AircraftHit> {
     val hits = ArrayList<AircraftHit>(SEARCH_ROWS + 1)
     val listed = HashSet<String>()
-    val found = reply.results.take(SEARCH_ROWS)
-    val reckoned = reply.estimated.mapTo(HashSet()) { it.row.hex }
-    for (result in found) {
+    val unheard = reply.estimated.mapTo(HashSet()) { it.row.hex }.also { all -> reply.inferred.mapTo(all) { it.craft.hex } }
+    val heard = reply.results.filterNot { it.state == ResultState.QUIET && it.row.hex in unheard }
+    fun found(result: SearchResult): AircraftHit {
         val row = result.row
-        if (result.state == ResultState.QUIET && row.hex in reckoned) continue
-        if (!listed.add(row.hex)) continue
-        val airport = if (result.state == ResultState.PARKED || isOnGround(row.altFt, row.gsKt)) near(row.lat, row.lon) else null
-        hits.add(AircraftHit.Found(result, row.callsign.ifBlank { row.hex.uppercase(Locale.US) }, resultLine(result, nowMs, airport)))
+        val grounded = result.state != ResultState.ESTIMATED && (result.state == ResultState.PARKED || isOnGround(row.altFt, row.gsKt))
+        val line = resultLine(result, nowMs, if (grounded) near(row.lat, row.lon) else null)
+        return AircraftHit.Found(result, row.callsign.ifBlank { row.hex.uppercase(Locale.US) }, line)
     }
-    for (result in reply.estimated) {
-        if (hits.size >= SEARCH_ROWS) break
-        val row = result.row
-        if (listed.add(row.hex)) hits.add(AircraftHit.Found(result, row.callsign.ifBlank { row.hex.uppercase(Locale.US) }, resultLine(result, nowMs, null)))
+    // Sorting keeps the order of equals: within one rank the backend's stands, and the ones heard come first.
+    val ranked = (
+        (heard + reply.estimated).map { Triple(it.rank, it.row.hex) { found(it) } } +
+            reply.inferred.map { Triple(it.rank, it.craft.hex) { landedHit(it.craft, nowMs) } }
+        ).sortedBy { it.first }.distinctBy { it.second }
+    for ((_, hex, hit) in ranked.take(SEARCH_ROWS)) {
+        listed.add(hex)
+        hits.add(hit())
     }
+    val more = ranked.size - hits.size + (reply.total - reply.results.size).coerceAtLeast(0)
     for (plane in local) {
         if (hits.size >= SEARCH_ROWS) break
         if (listed.add(plane.hex)) hits.add(AircraftHit.Live(plane.hex, plane.callsign.ifBlank { plane.hex.uppercase(Locale.US) }, describeHit(plane)))
@@ -235,7 +276,7 @@ fun searchHits(
         if (hits.size >= SEARCH_ROWS) break
         if (listed.add(sighting.hex)) hits.add(AircraftHit.LastSeen(sighting))
     }
-    if (reply.total > found.size) hits.add(AircraftHit.More(reply.total - found.size))
+    if (more > 0) hits.add(AircraftHit.More(more))
     if (hits.isEmpty()) noMatch(query, reply)?.let { hits.add(AircraftHit.NotFound(it.title, it.hint)) }
     return hits
 }

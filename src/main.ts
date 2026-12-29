@@ -2,6 +2,7 @@ import './style.css';
 import type { Map as MlMap, MapMouseEvent, Marker } from 'maplibre-gl';
 import { altitudeCss, BANDS } from './altitude.ts';
 import { ApiError, getJson } from './api.ts';
+import { GRACE_MS, loadStyle, plainStyle, wait } from './basemap.ts';
 import { airportBoard, ARRIVE_NM, type BoardRow } from './board.ts';
 import { renderProfile } from './chart.ts';
 import { apiBase } from './config.ts';
@@ -21,7 +22,7 @@ import { distanceNm, lookupPath, MAX_POINT_NM, queryPath, sameQuery, viewQuery, 
 import { GROUPS, KIND_LABEL } from './kinds.ts';
 import { formatLink, parseLink, type Link } from './link.ts';
 import { kindFor } from './kinds.ts';
-import { AIRPORT_LAYERS, airportPoints, emptySources, installLayers, mapCredit, setData, STYLE_IDS, styleFor, type StyleId } from './mapview.ts';
+import { AIRPORT_LAYERS, airportPoints, emptySources, installLayers, mapCredit, setData, STYLE_IDS, type StyleId } from './mapview.ts';
 import { PlaneLayer } from './plane-layer.ts';
 import { heldUntil, nextDelay, POINT_EVERY_MS, WIDE_EVERY_MS, waitBefore } from './poll.ts';
 import { groundPoints, inferredPoints, parseGround, parseInferredAirports, type GroundAirport, type InferredAirport } from './ground.ts';
@@ -78,7 +79,12 @@ layer.filters = filters;
 layer.animate = !reduced.matches;
 
 let map: MlMap | undefined;
+/** The basemap someone chose, and the one the map is drawing. They differ while the chosen one loads. */
 let styleId: StyleId = readStyle();
+let shownStyle = styleId;
+let styleTurn = 0;
+/** The style of `styleId`, on its way. Asked for here, so it loads beside the map's own code. */
+let comingStyle = askStyle(styleId);
 let airports: Airport[] = [];
 let open: Open = null;
 let follow = false;
@@ -182,9 +188,11 @@ async function boot() {
   ml.setWorkerUrl(workerMod.default);
   mapLib = ml;
   const link = parseLink(location.hash);
+  const style = await Promise.race([comingStyle, wait(GRACE_MS)]);
+  nameBasemap(styleId);
   const m = new ml.Map({
     container: 'map',
-    style: styleFor(styleId),
+    style: style ?? plainStyle(styleId),
     center: link.lon !== undefined ? [link.lon, link.lat!] : START.center,
     zoom: link.zoom ?? START.zoom,
     attributionControl: false,
@@ -205,14 +213,15 @@ async function boot() {
   };
 
   m.on('style.load', () => {
-    layer.shade = styleId === 'light' ? 0.62 : 1;
-    installLayers(m, layer, styleId, sources);
+    layer.shade = shownStyle === 'light' ? 0.62 : 1;
+    installLayers(m, layer, shownStyle, sources);
     if (!window.__skytrace.ready) {
       window.__skytrace.firstMapLoadMs = Math.round(performance.now() - started);
       window.__skytrace.ready = true;
       begin(link);
     }
   });
+  if (!style) showStyle(styleId, comingStyle);
   m.on('click', onMapClick);
   m.on('mousemove', onMapHover);
   m.on('mouseout', () => (el.tip.hidden = true));
@@ -1870,6 +1879,28 @@ function readStyle(): StyleId {
   return STYLE_IDS.includes(saved as StyleId) ? (saved as StyleId) : 'dark';
 }
 
+function askStyle(id: StyleId) {
+  const turn = ++styleTurn;
+  return loadStyle(id, () => turn === styleTurn, () => toast('The background map is not loading. Aircraft are still live.'));
+}
+
+/** Colours the page for the basemap the map draws from here on, and credits it. */
+function nameBasemap(id: StyleId) {
+  shownStyle = id;
+  document.documentElement.dataset.map = id;
+  $('#map-credit').replaceChildren(...mapCredit(id));
+}
+
+/** Draws basemap `id` once its style is here. Until then the map keeps the one it has. */
+function showStyle(id: StyleId, coming: typeof comingStyle) {
+  void coming.then((style) => {
+    if (!style || !map) return;
+    nameBasemap(id);
+    // A full reload, so `style.load` fires and installLayers puts Skytrace's layers back.
+    map.setStyle(style, { diff: false });
+  });
+}
+
 function setStyle(id: StyleId) {
   if (id === styleId) return;
   styleId = id;
@@ -1878,10 +1909,8 @@ function setStyle(id: StyleId) {
   } catch {
     // Not remembered, still applied.
   }
-  document.documentElement.dataset.map = id;
-  $('#map-credit').replaceChildren(...mapCredit(id));
-  // A full reload, so `style.load` fires and installLayers puts Skytrace's layers back.
-  map?.setStyle(styleFor(id), { diff: false });
+  comingStyle = askStyle(id);
+  showStyle(id, comingStyle);
 }
 
 function closePops(except?: string) {
@@ -1893,8 +1922,7 @@ function closePops(except?: string) {
 }
 
 function setupControls() {
-  document.documentElement.dataset.map = styleId;
-  $('#map-credit').replaceChildren(...mapCredit(styleId));
+  nameBasemap(styleId);
   $('#cr-api').textContent = `Aircraft data is read from ${api}.`;
 
   for (const [button, pop] of [['#b-map', '#pop-map'], ['#b-filter', '#pop-filter']] as const) {

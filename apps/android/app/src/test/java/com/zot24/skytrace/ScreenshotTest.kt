@@ -53,6 +53,7 @@ import org.robolectric.shadows.ShadowSystemClock
 import java.io.ByteArrayOutputStream
 import java.time.Duration
 import java.util.TimeZone
+import java.util.concurrent.CopyOnWriteArrayList
 
 /**
  * Draws the real screen on the JVM, on a 360 x 640 dp phone, with a plain colour where the map would be: MapLibre
@@ -167,11 +168,6 @@ class ScreenshotTest {
     private fun open(hex: String) {
         compose.runOnIdle { vm.focusAircraft(hex) }
         await("the flights of $hex") { vm.detail?.hex == hex && vm.flightsHex == hex && vm.routeLookedUp && vm.route != null }
-    }
-
-    /** Stands in for the map, which takes the camera's moves: a link is looked up only once something does. */
-    private fun watchCamera() {
-        vm.viewModelScope.launch { vm.camera.collect { } }
     }
 
     private fun expand() {
@@ -352,7 +348,6 @@ class ScreenshotTest {
     @Test
     fun aLinkToAParkedAircraftOpensIt() {
         start()
-        watchCamera()
         compose.runOnIdle { vm.openLink("skytrace://aircraft/${FakeBackend.STOOD}") }
         await("the parked aircraft") { vm.detail?.hex == FakeBackend.STOOD }
         assertEquals(true, vm.detail?.resting)
@@ -363,7 +358,6 @@ class ScreenshotTest {
     @Test
     fun aLinkToAnAircraftThatLandedUnheardOpensItsLastFlight() {
         start()
-        watchCamera()
         for (link in listOf("skytrace://aircraft/${FakeBackend.UNHEARD}", "https://skytrace.skylog.lat/#7.00/51.4706/-0.4619/ac/${FakeBackend.UNHEARD}")) {
             compose.runOnIdle { vm.openLink(link) }
             await("the last flight of $link") { vm.replay?.leg?.hex == FakeBackend.UNHEARD }
@@ -395,6 +389,64 @@ class ScreenshotTest {
         shot("search_landed_unheard")
         compose.onNodeWithText("KLM1023").performClick()
         await("the replay") { vm.replay?.leg?.hex == FakeBackend.UNHEARD }
+    }
+
+    /** By its registration or callsign the search lists it apart: the row says how it was last seen, and a tap opens the flight that came down. */
+    @Test
+    fun anAircraftThatLandedUnheardIsFoundByItsRegistration() {
+        backend.landedListed = true
+        start()
+        open(FakeBackend.HERO)
+        for (query in listOf("KLM1023", "PH-BXA")) {
+            compose.onNode(hasSetTextAction()).performTextInput(query)
+            await("the row for $query") { vm.aircraftHits.any { it is AircraftHit.Landed } }
+            val hit = vm.aircraftHits.single() as AircraftHit.Landed
+            assertEquals("KLM1023", hit.title)
+            assertTrue(hit.line, hit.line.startsWith("KLM · B738 · PH-BXA · last seen landing at LHR ") && hit.line.endsWith(" ago, not heard on the ground"))
+            if (query == "PH-BXA") shot("search_landed_listed")
+            compose.onNodeWithText(hit.line).performClick()
+            await("the replay") { vm.replay?.leg?.hex == FakeBackend.UNHEARD }
+            // It is not put on the map as an aircraft, and the one that was open is not left under its replay.
+            assertNull(vm.fleet.one(FakeBackend.UNHEARD, System.currentTimeMillis()))
+            assertNull(vm.selected)
+            compose.runOnIdle { vm.closeReplay() }
+        }
+        // Its flight's track is gone: the airport it landed at opens, which lists it on its ground.
+        backend.lostTracks = true
+        compose.onNode(hasSetTextAction()).performTextInput("PH-BXA")
+        await("the row") { vm.aircraftHits.any { it is AircraftHit.Landed } }
+        compose.onNodeWithText((vm.aircraftHits.single() as AircraftHit.Landed).line).performClick()
+        await("the airport") { vm.airportSheet?.icao == "EGLL" }
+        assertNull(vm.replay)
+    }
+
+    /** The lookup by address says where it was last seen landing and by which flight, so a link asks for nothing else. */
+    @Test
+    fun aLinkToAnAircraftTheLookupListsAsLandedOpensThatFlight() {
+        backend.landedListed = true
+        start()
+        compose.runOnIdle { vm.openLink("skytrace://aircraft/${FakeBackend.UNHEARD}") }
+        await("the flight") { vm.replay?.leg?.hex == FakeBackend.UNHEARD }
+        assertEquals(emptyList<String>(), backend.asked.filter { "/v1/search" in it || "${FakeBackend.UNHEARD}/flights" in it })
+        assertNull(vm.fleet.one(FakeBackend.UNHEARD, System.currentTimeMillis()))
+    }
+
+    /** On a cold start a link can be known before there is a map to move: the move waits for the map, and only the last one counts. */
+    @Test
+    fun aCameraMoveWaitsForTheMap() {
+        vm.openLink("skytrace://airport/GCTS")
+        start()
+        await("the sheet") { vm.airportSheet?.icao == "GCTS" }
+        val moves = CopyOnWriteArrayList<CameraJump>()
+        vm.viewModelScope.launch { vm.camera.collect { moves += it } }
+        await("the move") { moves.isNotEmpty() }
+        val field = vm.airports.first { it.icao == "GCTS" }
+        assertEquals(listOf(CameraJump(field.lat, field.lon, 11.0)), moves.toList())
+        // Taken once: a map that comes back is not moved again.
+        val later = CopyOnWriteArrayList<CameraJump>()
+        vm.viewModelScope.launch { vm.camera.collect { later += it } }
+        compose.waitForIdle()
+        assertEquals(emptyList<CameraJump>(), later.toList())
     }
 
     /** A row of an aircraft last seen landing here, and of a landing nobody heard, opens that flight with its track. */
@@ -691,6 +743,23 @@ class ScreenshotTest {
         await("the emergencies") { vm.emergencies.size == 3 }
         compose.onNode(hasContentDescription("3 aircraft declaring an emergency")).performClick()
         shot("emergencies")
+    }
+
+    /** A style can take long to come where the tile host is slow. The word for it fits beside the emergencies and does not push the search box down. */
+    @Test
+    fun theHeaderKeepsItsHeightWhileAStyleLoads() {
+        start()
+        await("the emergencies") { vm.emergencies.size == 3 }
+        compose.waitForIdle()
+        val height = vm.mapInsets.top
+        compose.runOnIdle { vm.styleLoading = MapStyle.TERRAIN }
+        shot("style_loading")
+        assertEquals(height, vm.mapInsets.top)
+        compose.onNode(hasContentDescription("Loading the terrain map")).assertIsDisplayed()
+        compose.runOnIdle { vm.emergencies = emptyList() }
+        shot("style_loading_word")
+        assertEquals(height, vm.mapInsets.top)
+        compose.onNodeWithText("Loading…").assertIsDisplayed()
     }
 
     @Test

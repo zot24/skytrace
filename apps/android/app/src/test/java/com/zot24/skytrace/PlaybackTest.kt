@@ -226,7 +226,8 @@ class PlaybackTest {
     fun theCameraFitsTheWholeTrack() {
         val view = ViewBox(40.0, 50.0, -10.0, 10.0)
         val jump = jumpToFit(listOf(51.0 to 0.0, 41.0 to 2.0), view, 5.0)!!
-        assertEquals(46.0, jump.lat, 1e-9)
+        // Half way between them on the map, which is a little north of half way between the latitudes.
+        assertEquals(46.227, jump.lat, 1e-3)
         assertEquals(1.0, jump.lon, 1e-9)
         // The track needs more height than the view has, so the camera pulls back, but not far.
         assertTrue(jump.zoom < 5.0 && jump.zoom > 3.0)
@@ -236,11 +237,49 @@ class PlaybackTest {
         assertNull(jumpToFit(emptyList(), view, 5.0))
     }
 
+    /**
+     * EXS9CM on 29 December 2026, Glasgow to Gran Canaria, on a 720 x 1280 px phone at density 2: both ends of the
+     * track were under the header and the replay's sheet. Every end must fall in the strip of map between them.
+     */
+    @Test
+    fun theWholeTrackShowsBetweenTheHeaderAndTheSheet() {
+        val glasgow = 55.87 to -4.43
+        val grancanaria = 27.93 to -15.39
+        val insets = MapInsets(top = 328, bottom = 662)
+        // What the map showed, the Canaries at zoom 5.5, when the replay was opened.
+        val jump = jumpToFit(listOf(glasgow, 40.0 to -9.5, grancanaria), ViewBox(22.0, 34.0, -20.0, -11.0), 5.5)!!
+        val zoom = fitZoom(jump, 720, 1280, insets, 2f)
+        val world = 512.0 * 2.0 * Math.pow(2.0, zoom)
+        fun mercator(lat: Double) = Math.log(Math.tan(Math.PI / 4 + Math.toRadians(lat) / 2)) / (2 * Math.PI)
+        // The map puts the camera's target in the middle of what the insets leave.
+        val middle = (insets.top + (1280 - insets.bottom)) / 2.0
+        for ((lat, lon) in listOf(glasgow, grancanaria)) {
+            val y = middle - (mercator(lat) - mercator(jump.lat)) * world
+            val x = 360.0 + (lon - jump.lon) / 360.0 * world
+            assertTrue("$lat is drawn at $y px, zoom $zoom", y > insets.top + 30 && y < 1280 - insets.bottom - 30)
+            assertTrue("$lon is drawn at $x px", x in 20.0..700.0)
+        }
+        // It fills the strip: one zoom level more would not fit.
+        assertTrue("zoom $zoom", (mercator(glasgow.first) - mercator(grancanaria.first)) * world * 2 > 1280 - insets.bottom - insets.top)
+    }
+
+    @Test
+    fun aFitNeedsAMapWithASizeAndStaysInRange() {
+        val hop = jumpToFit(listOf(51.0 to 0.0, 51.001 to 0.001), null, null)!!
+        assertEquals(12.0, fitZoom(hop, 720, 1280, MapInsets(300, 600), 2f), 0.0)
+        // Not laid out yet, or a move that has nothing to fit: the zoom it came with.
+        assertEquals(hop.zoom, fitZoom(hop, 0, 0, MapInsets(0, 0), 2f), 0.0)
+        assertEquals(7.0, fitZoom(CameraJump(51.0, 0.0, 7.0), 720, 1280, MapInsets(300, 600), 2f), 0.0)
+        // A phone held sideways, where the header and the sheet leave nothing between them.
+        val long = jumpToFit(listOf(55.0 to 0.0, 28.0 to -15.0), null, null)!!
+        assertTrue(fitZoom(long, 1280, 720, MapInsets(330, 420), 2f) in 0.5..12.0)
+    }
+
     @Test
     fun aTrackAcrossTheDateLineIsCentredOnIt() {
         val jump = jumpToFit(listOf(10.0 to 170.0, 12.0 to 179.0, 14.0 to -172.0), null, null)!!
         assertEquals(179.0, jump.lon, 1e-9)
-        assertEquals(12.0, jump.lat, 1e-9)
+        assertEquals(12.007, jump.lat, 1e-3)
         assertTrue(jump.zoom in 1.5..12.0)
     }
 

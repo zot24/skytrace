@@ -436,11 +436,11 @@ try {
 
   // --- 7. List of aircraft in view, for people without a pointer
   await page.click('#b-list');
-  await page.waitForFunction(() => document.querySelectorAll('#l-rows button').length === 8, null, { timeout: 5000 });
+  await page.waitForFunction(() => document.querySelectorAll('#l-rows button').length === 9 && !!document.querySelector('#l-rows button[data-hex="3420cc"]'), null, { timeout: 5000 });
   await page.click('#l-rows button[data-hex="aaa005"]');
   await page.waitForFunction(() => document.querySelector('#p-title')?.textContent === 'DEP123');
   await page.click('#close');
-  ok('aircraft in view are listed and selectable');
+  ok('aircraft in view, the parked one too, are listed and selectable');
 
   // --- 8. Style switch keeps the aircraft
   await page.click('#b-map');
@@ -453,7 +453,7 @@ try {
   await page.getByText('Satellite', { exact: true }).click();
   await page.waitForFunction(() => (document.querySelector('#map-credit')?.textContent || '').includes('EOX IT Services GmbH') && !!window.__map.getLayer('planes'), null, { timeout: 10_000 });
   await page.getByText('Dark', { exact: true }).click();
-  await page.waitForFunction(() => !!window.__map.getLayer('planes'), null, { timeout: 10_000 });
+  await page.waitForFunction(() => document.documentElement.dataset.map === 'dark' && !!window.__map.getLayer('planes'), null, { timeout: 10_000 });
   await page.click('#b-map');
   ok('dark, light and satellite styles switch and keep the aircraft and credits');
 
@@ -713,8 +713,8 @@ try {
   // The observed facts name no destination: the flight has not landed.
   must(!((await desk.textContent('#p-facts')) || '').includes('BCN'), 'the expected airport is among the observed facts');
   has((await desk.textContent('#p-legs')) || '', ['MAD → —', 'in the air, expected BCN, 86%'], 'recent flights');
-  // The row that says a prediction wraps, so its confidence is not cut off; the others stay one line.
-  must((await desk.locator('#p-legs button.wrap').count()) === 1 && (await desk.locator('#p-legs button.wrap').textContent()).includes('86%'), 'the row with a prediction does not wrap');
+  // Every flight's row wraps, so neither a confidence nor a registration is cut off.
+  must((await desk.locator('#p-legs button.wrap').count()) === 4, 'a recent flight\'s row does not wrap');
   await shot(desk, 'aircraft-flights');
   // Earlier flights: the page before these joins the list, its archive flights marked, with the licence notice.
   must((await desk.isVisible('#p-legs-earlier')) && !(await desk.isVisible('#p-legs-archive')), 'a list with a page before it offers no earlier flights, or shows the archive notice with no archive flight');
@@ -724,7 +724,7 @@ try {
   has((await desk.textContent('#p-legs-archive')) || '', ['were not heard by Skytrace', 'Open Database License (ODbL)', 'Database', 'ODbL-1.0'], 'archive notice');
   must(!(await desk.isVisible('#p-legs-more')), 'the last page still offers earlier flights');
   // The mark of an archive flight is the end of its row, so the row wraps and the mark is never cut off.
-  must((await desk.locator('#p-legs button.wrap').count()) === 3, 'an archive flight\'s row does not wrap');
+  must((await desk.locator('#p-legs button.wrap').count()) === 6, 'an archive flight\'s row does not wrap');
   const pages = calls.filter((c) => /before_ms=/.test(c.path)).length;
   must(pages === 1, `earlier flights asked ${pages} times`);
   await shot(desk, 'aircraft-earlier-flights');
@@ -814,7 +814,8 @@ try {
   await desk.waitForFunction(() => document.querySelector('#c-title')?.textContent === 'VY1075' && document.querySelectorAll('#c-rows button').length === 3, null, { timeout: 10_000 });
   has(await panelText(desk), ['Also looked up as VLG1075'], 'flight number from search');
   // Another flight number, whose usual routes fail to load: the last one's are not left under it.
-  must(await desk.isVisible('#c-routes'), 'the usual routes of VY1075 are not shown');
+  // The routes come in a reply of their own, which can be later than the flights.
+  await desk.waitForSelector('#c-routes', { state: 'visible', timeout: 10_000 });
   await desk.evaluate(() => (location.hash = '#/cs/RYR922'));
   await desk.waitForFunction(() => document.querySelector('#c-title')?.textContent === 'RYR922' && (document.querySelector('#c-rows')?.textContent || '').includes('No flight was heard as RYR922'), null, { timeout: 10_000 });
   await desk.waitForTimeout(600);
@@ -986,6 +987,19 @@ try {
   must((await sideways(pBoard)) <= 0, 'the statistics scroll sideways on a phone');
   await pBoard.close();
   ok('on a phone the leg, the board, the routes, the expected box and the statistics fit the sheet');
+
+  // --- 20b. The basemap's server does not answer: the aircraft are drawn on a plain map, and the basemap joins them when it does
+  const slowStyles = [];
+  await context.route('https://tiles.openfreemap.org/styles/dark', (route) => void slowStyles.push(route));
+  const bare = await open(`/?api=${encodeURIComponent(OLD_API)}#11.00/41.3000/2.0800`);
+  await bare.waitForFunction(() => window.__skytrace.count >= 9 && !!window.__samplePlane(), null, { timeout: 10_000 });
+  must(slowStyles.length === 1, `the basemap was asked for ${slowStyles.length} times`);
+  must(await bare.evaluate(() => window.__map.getStyle().layers[0].id === 'background' && !!window.__map.getLayer('planes')), 'the aircraft are not drawn on the plain map');
+  await slowStyles[0].fulfill({ contentType: 'application/json', headers: { 'access-control-allow-origin': '*' }, body: blankStyle('#0b1016') });
+  await bare.waitForFunction(() => window.__map.getStyle()?.layers[0].id === 'bg' && !!window.__map.getLayer('planes') && !!window.__samplePlane(), null, { timeout: 10_000 });
+  await context.unroute('https://tiles.openfreemap.org/styles/dark');
+  await bare.close();
+  ok('aircraft are drawn before the basemap answers, and stay when it does');
 
   // --- 21. Speed with 10,000 simulated aircraft
   const perf = await open('/?synthetic=10000#1.80/24.0000/12.0000');

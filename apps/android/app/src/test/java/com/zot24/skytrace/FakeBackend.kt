@@ -33,6 +33,9 @@ class FakeBackend(private val photoPng: ByteArray, private val now: () -> Long =
     /** When set, Heathrow's board also holds a landing nobody heard, and the aircraft last seen landing there. */
     @Volatile
     var unheard = false
+    /** When set, the search and the lookup by address list the aircraft last seen landing somewhere, as a backend since 28 December 2026 does. */
+    @Volatile
+    var landedListed = false
     /** When set, no flight's track is kept any more: `/v1/flights/{id}` answers 404. */
     var lostTracks = false
 
@@ -49,7 +52,7 @@ class FakeBackend(private val photoPng: ByteArray, private val now: () -> Long =
             // The estimated flight is listed where it is reckoned to be, over the ocean, and to a lookup of its address.
             path.startsWith("/v2/point/") -> json(feed(AIRCRAFT).put("airports", grounds()).put("estimated", estimated(skytraceRoutes && path.split('/')[4].toDouble() < -30.0)))
             path.startsWith("/v2/hex/") -> path.substringAfterLast('/').split(',').let { asked ->
-                json(feed(AIRCRAFT.filter { it.hex in asked }).put("estimated", estimated(skytraceRoutes && OCEANIC in asked)))
+                json(feed(AIRCRAFT.filter { it.hex in asked }).put("estimated", estimated(skytraceRoutes && OCEANIC in asked)).put("inferred", landed(UNHEARD in asked)))
             }
             !path.startsWith("/v1/") || !skytraceRoutes -> notFound()
             path.startsWith("/v1/routes/") -> json(routes(path.substringAfterLast('/')))
@@ -380,7 +383,22 @@ class FakeBackend(private val photoPng: ByteArray, private val now: () -> Long =
         )
     }
 
+    /** [UNHEARD] as the `inferred` of a lookup and of a search has it: at Heathrow's reference point, which is not its position. */
+    private fun landed(asked: Boolean): JSONArray {
+        val flight = unheardLeg()
+        val row = JSONObject().put("icao", UNHEARD).put("callsign", "KLM1023").put("reg", "PH-BXA").put("type", "B738").put("category", "A3")
+            .put("inferred", true).put("basis", "approach").put("airport", airport("EGLL")).put("lat", 51.4707).put("lon", -0.4599).put("position", "airport")
+            .put("since_ms", flight.getLong("last_seen_ms")).put("last_heard", JSONObject().put("lat", 51.4775).put("lon", -0.31).put("alt_ft", 1_350).put("km", 10.4))
+            .put("flight_id", flight.getString("id"))
+        return if (asked && landedListed) JSONArray().put(row) else JSONArray()
+    }
+
     private fun search(q: String): JSONObject {
+        if (landedListed && q.uppercase(Locale.US).filter { it.isLetterOrDigit() } in setOf("PHBXA", "KLM1023")) {
+            val row = landed(true).getJSONObject(0).put("match", "exact").put("field", if ('K' in q.uppercase(Locale.US)) "callsign" else "reg")
+            return JSONObject().put("now_ms", now()).put("q", q).put("tried", JSONArray(listOf(q))).put("airlines", JSONArray())
+                .put("total", 0).put("results", JSONArray()).put("estimated", JSONArray()).put("inferred", JSONArray().put(row))
+        }
         if (q.uppercase(Locale.US).filter { it.isLetterOrDigit() } == "BA176A") {
             val hit = estimated(true).getJSONObject(0).put("match", "exact").put("field", "callsign").put("via", "BA")
             return JSONObject().put("now_ms", now()).put("q", "BA176A").put("tried", JSONArray(listOf("BA176A", "BAW176A", "SHT176A")))
