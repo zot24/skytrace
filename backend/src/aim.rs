@@ -152,6 +152,8 @@ pub struct Aim {
     alone: [bool; SourceId::COUNT],
     /// Per source, the calls aimed by demand since it last explored.
     since_explore: [usize; SourceId::COUNT],
+    /// Per source, the calls of its opening sweep so far. See `opens`.
+    opened: [usize; SourceId::COUNT],
 }
 
 impl Default for Aim {
@@ -164,6 +166,7 @@ impl Default for Aim {
             active: Vec::new(),
             alone: [false; SourceId::COUNT],
             since_explore: [0; SourceId::COUNT],
+            opened: [0; SourceId::COUNT],
         }
     }
 }
@@ -248,8 +251,8 @@ impl Aim {
     /// Picks the centre of the next call of `source`. `None` for a world source.
     ///
     /// A call that may serve a watched place goes to the one that is due, if any. Otherwise
-    /// a follower reuses its lead's latest centre in this tick. The lead's first call in a
-    /// tick explores. Every other call goes where it covers the most demand, or explores
+    /// a follower reuses its lead's latest centre in this tick. The lead sweeps every seed once
+    /// after a start, and its first call in a tick explores. Every other call goes where it covers the most demand, or explores
     /// when there is none.
     pub fn aim(
         &mut self,
@@ -267,7 +270,11 @@ impl Aim {
             let views = self.view_factors(now_ms);
             let i = source.index();
             let alone_due = self.alone[i] && self.since_explore[i] + 1 >= ALONE_EXPLORE_EVERY;
-            if (spec.follows.is_none() && self.tick[i].is_empty()) || alone_due {
+            let opens = self.opens(source);
+            if opens {
+                self.opened[i] += 1;
+            }
+            if opens || (spec.follows.is_none() && self.tick[i].is_empty()) || alone_due {
                 self.since_explore[i] = 0;
                 self.explore(source, &views)
             } else {
@@ -327,6 +334,18 @@ impl Aim {
         }
         self.followed[source.index()] = lead.len();
         Some(centre)
+    }
+
+    /// Whether the next call of `source` belongs to the sweep over every seed that a lead
+    /// makes after a start. Nothing is known then, and demand only goes back to aircraft some
+    /// feed already reported, so without the sweep the calls stay around the first seeds: a
+    /// live snapshot showed no aircraft over Europe for 12 minutes. The sweep is at most one
+    /// call per seed, so seeds that fail are left to the exploring call of later ticks.
+    fn opens(&self, source: SourceId) -> bool {
+        let i = source.index();
+        feeds::spec(source).follows.is_none()
+            && self.opened[i] < TILES.len()
+            && TILES.iter().any(|&(lat, lon)| self.polled[i][cell_of(lat, lon)] == NEVER)
     }
 
     /// The seed or viewed cell that `source` polled longest ago.
@@ -1083,6 +1102,57 @@ mod tests {
             // The first adsb.fi call of every tick explores.
             let firsts = sim.calls.iter().filter(|(t, c)| c.source == SourceId::AdsbFi && (t - T0) % MIN == 0);
             assert!(firsts.clone().count() >= 39 && firsts.clone().all(|(_, c)| TILES.contains(&c.centre.unwrap())));
+        }
+    }
+
+    #[test]
+    fn with_no_world_feed_the_first_tick_after_a_start_visits_every_seed() {
+        // Traffic at every seed, most of it at the first, which would otherwise keep the calls.
+        let mut planes = Vec::new();
+        for (i, at) in TILES.into_iter().enumerate() {
+            cluster(&mut planes, if i < 4 { 300 } else { 3 }, at, EVERY_FEED);
+        }
+        let (off, _) = feeds::disabled_feeds("OpenSky");
+        let mut sim = Sim::new(planes, Config { disabled: off, ..OPENSKY_ONCE });
+        sim.tick();
+        for seed in TILES {
+            assert!(!sim.visits(SourceId::AdsbFi, seed, T0).is_empty(), "{seed:?} not visited in the first tick");
+        }
+        // The sweep happens once. Later ticks go back to demand, with one call exploring.
+        let second = sim.now;
+        sim.tick();
+        let busy = TILES[..4].iter().map(|&at| sim.visits(SourceId::AdsbFi, at, second).len()).sum::<usize>();
+        assert!(busy > 4, "the busy places got {busy} calls in the second tick");
+    }
+
+    #[test]
+    #[ignore = "measurement: reads a snapshot of live positions named by PLANES"]
+    fn measure_the_ramp_after_a_start() {
+        let text = std::fs::read_to_string(std::env::var("PLANES").unwrap()).unwrap();
+        let mut planes = Vec::new();
+        for line in text.lines() {
+            let (lat, lon) = line.split_once('\t').unwrap();
+            cluster(&mut planes, 1, (lat.parse().unwrap(), lon.parse().unwrap()), ADSB_FI_AND_LOL);
+        }
+        let europe = |p: &Plane| (35.0..60.0).contains(&p.at.0) && (-10.0..30.0).contains(&p.at.1);
+        let (all, eu) = (planes.len(), planes.iter().filter(|p| europe(p)).count());
+        let (off, _) = feeds::disabled_feeds("OpenSky");
+        let mut sim = Sim::new(planes, Config { disabled: off, ..OPENSKY_ONCE });
+        let mut heard = std::collections::HashSet::new();
+        let mut from = 0;
+        for minute in 1..=20 {
+            sim.tick();
+            for (_, c) in &sim.calls[from..] {
+                let Some(centre) = c.centre else { continue };
+                for p in &sim.planes {
+                    if p.heard_by.contains(&c.source) && great_circle_km(centre, p.at) <= radius_km(c.source) {
+                        heard.insert(p.icao);
+                    }
+                }
+            }
+            from = sim.calls.len();
+            let e = sim.planes.iter().filter(|p| europe(p) && heard.contains(&p.icao)).count();
+            println!("minute {minute:2}: world {:3}%  Europe {:3}%", heard.len() * 100 / all, e * 100 / eu.max(1));
         }
     }
 
