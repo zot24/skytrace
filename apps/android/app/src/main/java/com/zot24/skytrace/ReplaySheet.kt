@@ -72,12 +72,15 @@ fun ReplaySheet(vm: SkyViewModel, replay: Replay, modifier: Modifier = Modifier)
             Text("×", color = SheetMuted, fontSize = 26.sp, modifier = Modifier.clickable { vm.closeReplay() }.semantics { contentDescription = "Close replay" })
         }
         Text(
-            "${summary.route} · ${summary.date} · ${summary.duration} · ${summary.status}",
+            "${summary.route} · ${summary.date} · ${summary.duration} · ${summary.status}" + if (leg.archived) " · ${leg.source}" else "",
             color = SheetPaper,
             fontSize = 13.sp,
             maxLines = 2,
             overflow = TextOverflow.Ellipsis,
         )
+        // How the flight is known, where that is not by Skytrace hearing it: a landing nobody heard, a flight from the archive.
+        landingNotice(leg)?.let { Text(it, color = SheetGold, fontSize = 11.sp, modifier = Modifier.padding(top = 2.dp)) }
+        if (leg.archived) Text(ARCHIVE_REPLAY_NOTE, color = SheetMuted, fontSize = 10.sp, lineHeight = 13.sp, modifier = Modifier.padding(top = 2.dp))
         Spacer(Modifier.height(10.dp))
         Row(Modifier.fillMaxWidth()) {
             ReplayNumber(Modifier.weight(1f), "Time", readout?.time ?: "—", TextAlign.Start)

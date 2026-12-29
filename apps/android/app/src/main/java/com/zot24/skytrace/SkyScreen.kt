@@ -461,6 +461,7 @@ private fun AircraftHitRow(vm: SkyViewModel, hit: AircraftHit, dismissSearch: ()
         ) { vm.showLastSeen(hit.sighting); dismissSearch() }
         is AircraftHit.Unknown -> AircraftRow(hit.query.uppercase(Locale.US), "not live right now, and this phone hasn't seen it") {}
         is AircraftHit.Found -> AircraftRow(hit.title, hit.line) { vm.openResult(hit.result); dismissSearch() }
+        is AircraftHit.LastFlight -> AircraftRow(hit.title, hit.line) { vm.openReplay(hit.leg); dismissSearch() }
         is AircraftHit.NotFound -> NoteRow(hit.title, hit.hint)
         is AircraftHit.More -> NoteRow(null, moreLine(hit.count))
     }

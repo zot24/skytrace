@@ -19,6 +19,8 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -590,7 +592,7 @@ private fun LegList(vm: SkyViewModel, title: String, legs: List<FlightLeg>, capt
         ) {
             Column(Modifier.weight(1f)) {
                 Row {
-                    Text(summary.route, color = SheetGold, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                    Text(summary.route, color = SheetGold, fontSize = 13.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
                     Text("  ${summary.date}", color = SheetPaper, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
                 // Why a tap opened no replay is said in the row that was tapped, so it is on screen wherever the row is.
@@ -663,6 +665,7 @@ fun PickerSheet(vm: SkyViewModel, modifier: Modifier = Modifier) {
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun AirportSheet(vm: SkyViewModel, airport: Airport, favourite: Boolean, modifier: Modifier = Modifier) {
     var tab by remember(airport.icao) { mutableIntStateOf(0) }
@@ -693,7 +696,8 @@ fun AirportSheet(vm: SkyViewModel, airport: Airport, favourite: Boolean, modifie
                 fontWeight = FontWeight.Bold,
             )
             Spacer(Modifier.height(6.dp))
-            WeatherBlock(vm.weather)
+            // The report's age is counted from the clock again at every tick, so it grows while the sheet is open.
+            WeatherBlock(vm.weather, remember(tick) { vm.wallClock() })
             Spacer(Modifier.height(8.dp))
             val tabs = if (board != null) {
                 listOf(
@@ -704,7 +708,8 @@ fun AirportSheet(vm: SkyViewModel, airport: Airport, favourite: Boolean, modifie
             } else {
                 listOf("Departures ${traffic.departures.size}", "Arrivals ${traffic.arrivals.size}", "Ground ${traffic.ground.size}")
             }
-            Row(Modifier.horizontalScroll(rememberScrollState())) {
+            // The three counts wrap onto a second line when they are wider than the sheet: none is cut off at its edge.
+            FlowRow(verticalArrangement = Arrangement.spacedBy(5.dp)) {
                 tabs.forEachIndexed { index, label ->
                     Text(
                         label,
@@ -768,7 +773,8 @@ private fun ColumnScope.BoardList(vm: SkyViewModel, board: AirportBoard, tab: In
     if (rows.isEmpty()) {
         Text(if (tab == 2) "Nothing heard on the ground, and nobody last seen landing here" else "None observed in the last $hours h", color = SheetMuted, fontSize = 13.sp, modifier = Modifier.padding(vertical = 6.dp))
     }
-    Column(Modifier.heightIn(max = (LocalConfiguration.current.screenHeightDp * 0.3f).dp).verticalScroll(rememberScrollState())) {
+    // The rows scroll with the rest of the sheet, in its one scroll, so the note under them is never drawn over a row.
+    run {
         if (inbound.isNotEmpty()) BoardHeading("Expected · ${board.inboundCount}", "predictions, not a schedule")
         rows.forEachIndexed { index, row ->
             if (inbound.isNotEmpty() && index == inbound.size) {
@@ -781,7 +787,7 @@ private fun ColumnScope.BoardList(vm: SkyViewModel, board: AirportBoard, tab: In
                 if (measured == 0) Text("Nothing heard on the ground", color = SheetMuted, fontSize = 13.sp, modifier = Modifier.padding(vertical = 6.dp))
                 BoardHeading("Last seen landing here · ${board.groundInferredCount}", "not heard on the ground")
             }
-            Row(Modifier.fillMaxWidth().clickable { vm.openBoardRow(row.hex) }.padding(vertical = 7.dp), verticalAlignment = Alignment.CenterVertically) {
+            Row(Modifier.fillMaxWidth().clickable { vm.openBoardRow(row) }.padding(vertical = 7.dp), verticalAlignment = Alignment.CenterVertically) {
                 row.kind?.let { HollowIcon(it) }
                 Text(row.title, color = if (row.expected) SheetPaper else SheetGold, fontSize = 13.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.width(84.dp))
                 Text(row.type, color = SheetPaper, fontSize = 13.sp, maxLines = 1, modifier = Modifier.width(48.dp))
@@ -1121,14 +1127,14 @@ fun Credits(style: MapStyle, feed: String?, feedLicences: String, feedLinks: Lis
 }
 
 @Composable
-private fun WeatherBlock(weather: Weather?) {
+private fun WeatherBlock(weather: Weather?, now: Long) {
     if (weather == null) return
     Row(verticalAlignment = Alignment.Bottom) {
         Text(weather.temperatureC?.let { "$it°C" } ?: "—", color = SheetPaper, fontSize = 26.sp, fontWeight = FontWeight.Bold)
         Spacer(Modifier.width(10.dp))
         Column {
             Text(weather.conditions, color = SheetPaper, fontSize = 14.sp, fontWeight = FontWeight.Bold)
-            Text("Report ${ageText(weather.ageMin())}", color = SheetMuted, fontSize = 11.sp)
+            Text("Report ${ageText(weather.ageMin(now))}", color = SheetMuted, fontSize = 11.sp)
         }
     }
     Spacer(Modifier.height(4.dp))
@@ -1139,4 +1145,5 @@ private fun WeatherBlock(weather: Weather?) {
     }
     Spacer(Modifier.height(4.dp))
     Text(weather.raw, color = SheetMuted, fontSize = 10.sp, fontFamily = FontFamily.Monospace, lineHeight = 13.sp)
+    Text(weatherCredit(weather), color = SheetMuted, fontSize = 10.sp, lineHeight = 13.sp, modifier = Modifier.padding(top = 2.dp))
 }

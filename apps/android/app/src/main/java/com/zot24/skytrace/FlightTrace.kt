@@ -271,19 +271,22 @@ fun flightLine(times: FlightTimes, nowMs: Long, zone: TimeZone = TimeZone.getDef
 /**
  * The sheet line of an aircraft the backend holds as parked, such as "Parked since 14:02 · 3 h 10 min".
  * A stay that began on an earlier day names the weekday. Times are in [zone], the phone's own by default.
+ * [place] is the heliport or airfield the backend says it stands at, by name: "Parked at Battersea Heliport since 14:02".
+ * It is null at an airport, which the sheet does not name, and when the backend names no place.
  */
-fun parkedLine(sinceMs: Long, nowMs: Long, zone: TimeZone = TimeZone.getDefault()): String {
+fun parkedLine(sinceMs: Long, nowMs: Long, zone: TimeZone = TimeZone.getDefault(), place: LegAirport? = null): String {
     val day = SimpleDateFormat("yyyyMMdd", Locale.US).apply { timeZone = zone }
     val today = day.format(Date(sinceMs)) == day.format(Date(nowMs))
     val clock = SimpleDateFormat(if (today) "HH:mm" else "EEE HH:mm", Locale.US).apply { timeZone = zone }
-    return "Parked since ${clock.format(Date(sinceMs))} · ${span(nowMs - sinceMs)}"
+    val at = place?.name?.ifBlank { null }?.let { " at $it" }.orEmpty()
+    return "Parked$at since ${clock.format(Date(sinceMs))} · ${span(nowMs - sinceMs)}"
 }
 
 /** The sheet line of a resting aircraft: how long it has been parked when the backend says, else its last signal. */
-fun restingLine(parkedSinceMs: Long, lastSignalMs: Long?, nowMs: Long, zone: TimeZone = TimeZone.getDefault()): String =
+fun restingLine(parkedSinceMs: Long, lastSignalMs: Long?, nowMs: Long, zone: TimeZone = TimeZone.getDefault(), place: LegAirport? = null): String =
     if (parkedSinceMs > 0L) {
         // A stay is kept for 30 days of silence: from a day on, the line says how long nobody has heard it.
-        listOfNotNull(parkedLine(parkedSinceMs, nowMs, zone), lastSignalMs?.let { notHeardFor(nowMs - it) }).joinToString(" · ")
+        listOfNotNull(parkedLine(parkedSinceMs, nowMs, zone, place), lastSignalMs?.let { notHeardFor(nowMs - it) }).joinToString(" · ")
     } else {
         "last signal ${agoLabel((nowMs - (lastSignalMs ?: nowMs)).coerceAtLeast(0L))}"
     }

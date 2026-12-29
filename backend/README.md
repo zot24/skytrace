@@ -42,7 +42,7 @@ curl 'http://127.0.0.1:8789/__scheduled?cron=*+*+*+*+*'
 curl 'http://127.0.0.1:8789/v1/aircraft?bbox=-1,51,1,52'
 ```
 
-`scripts/update-airports.sh` rebuilds `data/airports.tsv` from the web app's `public/airports.json`, and needs Node. `scripts/update-vrs-routes.sh` rebuilds `data/vrs-routes.txt.gz`, the routes table of VRS standing data that `build.rs` packs into the Worker, and needs git and network access to GitHub. The apps hold no copy of it: they ask `/v1/routes/{callsign}`.
+`scripts/update-airports.sh` rebuilds `data/airports.tsv` from the web app's `public/airports.json`, and needs Node. `scripts/update-places.sh` rebuilds `data/places.tsv`, the heliports and small airfields, from the OurAirports CSV, and needs Node too. `scripts/update-vrs-routes.sh` rebuilds `data/vrs-routes.txt.gz`, the routes table of VRS standing data that `build.rs` packs into the Worker, and needs git and network access to GitHub. The apps hold no copy of it: they ask `/v1/routes/{callsign}`.
 
 `scripts/live-check.sh [ticks]` does the same for a few ticks. For each tick it prints the calls per feed and how many distinct centres adsb.fi used. At the end it prints the per-feed counters, the live aircraft by feed with each feed's share, the p50 and p90 of fix age and `err_m`, and how many open stays lie within 3 km of an airport. Set `WRANGLER` to use a local Wrangler. Set `VIEW_BBOX=minLon,minLat,maxLon,maxLat` to request `/v1/aircraft` for that box every 10 s during the ticks. The script then says for each tick whether an adsb.fi centre lay within 463 km of the box's centre.
 
@@ -203,7 +203,7 @@ These routes keep the URLs and the row format of adsb.lol, from the time the app
 | Route | Returns |
 |---|---|
 | `GET /v2/point/{lat}/{lon}/{radius}?vehicles=` | Aircraft within `radius` nautical miles of the point, sorted by `hex`, up to 200 aircraft parked there, [each airport's ground](#airports-ground-in-an-area-reply) counted whole, and in `estimated` the aircraft [estimated to be there](#estimated-positions). The radius must be above 0 and at most 250, as on adsb.lol. `vehicles=1` adds parked vehicles and obstacles. |
-| `GET /v2/hex/{hex,hex,...}` | The aircraft asked for, in the order asked. An address that is not 6 hex digits is skipped. Those of them at an [estimated position](#estimated-positions) are listed apart, in `estimated`. |
+| `GET /v2/hex/{hex,hex,...}` | The aircraft asked for, in the order asked. An address that is not 6 hex digits is skipped. A parked aircraft, however long it has been silent, has the row `/v2/point` gives it, without `dst` and `dir`: its stand under `lastPosition`, `parked_since`, and no `lat` or `lon`. Before 28 December 2026 only aircraft heard in the last 180 s were listed, so a lookup of one parked for two days was empty. Those of them at an [estimated position](#estimated-positions) are listed apart, in `estimated`, and those [taken to stand at an airport](#inferred-in-a-lookup) where nobody hears the ground in `inferred`. |
 | `GET /v2/callsign/{callsign}` | Aircraft with that callsign, ignoring case. |
 | `GET /v2/reg/{reg}` | Aircraft with that registration, ignoring case. |
 
@@ -289,7 +289,7 @@ Exact matches come first, then values that start with `q`, then, when `q` has 3 
 
 A flight number with the airline's IATA code, such as `FR1234`, `FR 1234` or `ba 117`, is also read as the callsign the airline's ICAO code gives: `RYR1234`, `BAW117`. An IATA code can belong to more than one airline, and each is tried: `BA117` tries `BAW117` and `SHT117`, British Airways Shuttle. A flight number is a 2-character code, then 1 to 4 digits after any leading zeros, then at most 2 letters. The codes are the 1,375 airlines with both codes in the airlines table of [VRS standing data](https://github.com/vradarserver/standing-data) (CC0), kept in `data/airlines.tsv`. `scripts/update-airlines.sh` rebuilds that file. The mapping lives here rather than in the app, so it changes without an app release and serves every client, and the same pass over the aircraft counts each airline's callsigns, below.
 
-The body is `{"now_ms", "q", "tried", "airlines", "total", "results", "estimated"}`. `q` is the query as matched, `tried` is `q` and the callsigns its flight number stands for, `total` counts every match in `results`, `results` holds the first `limit`, and `estimated` is described [below](#estimated-in-a-search). Each row has `icao`, `callsign`, `reg`, `type`, `category`, `state`, `lat`, `lon`, `alt_ft`, `ground`, `gs_kt`, `track`, `fix_ms`, `age_s`, `match` (`exact`, `prefix` or `contains`), `field` (`callsign`, `reg` or `icao`), and `via`, the IATA code, when the match was on a flight number. Then `class` for a vehicle or obstacle, and, for a `live` row only, the [reported fields](#reported-fields-emergencies-and-class) a feed gave, `squawk` and `emergency` among them. `state` is one of:
+The body is `{"now_ms", "q", "tried", "airlines", "total", "results", "estimated", "inferred"}`. `q` is the query as matched, `tried` is `q` and the callsigns its flight number stands for, `total` counts every match in `results`, `results` holds the first `limit`, and `estimated` and `inferred` are described [below](#estimated-in-a-search). Each row has `icao`, `callsign`, `reg`, `type`, `category`, `state`, `lat`, `lon`, `alt_ft`, `ground`, `gs_kt`, `track`, `fix_ms`, `age_s`, `match` (`exact`, `prefix` or `contains`), `field` (`callsign`, `reg` or `icao`), and `via`, the IATA code, when the match was on a flight number. Then `class` for a vehicle or obstacle, and, for a `live` row only, the [reported fields](#reported-fields-emergencies-and-class) a feed gave, `squawk` and `emergency` among them. `state` is one of:
 
 - `live`: the served fix is at most 180 s old, as in `/v1/aircraft`.
 - `parked`: on the ground in an open stay, not live, and heard in the last 30 days, as a point query lists it. The position is where it stopped, `fix_ms` is when it was last heard, and `parked_since_ms` is when the stay began. `alt_ft` and `gs_kt` are null.
@@ -298,6 +298,10 @@ The body is `{"now_ms", "q", "tried", "airlines", "total", "results", "estimated
 Parked aircraft are listed because people look for a flight that has landed, and for an airframe by its registration. `/v2/callsign` answers as adsb.lol does, live aircraft only, so a parked aircraft with its transponder off is not found there: on 6 December 2026, `/v2/callsign/IBE04BH` was empty while IBE04BH stood parked at Barcelona. A parked aircraft keeps the callsign of the flight that brought it, which can be days old, so its row says `parked` and since when, and it comes after a live aircraft with the same match. That evening 7,453 of the 7,656 parked aircraft that were not live had a callsign. A stay is stored with its callsign, registration, type and category, so a search finds a parked aircraft by its registration after a restart too. A stay that a backend older than these columns stored has only its callsign until a feed hears the aircraft again.
 
 <a id="estimated-in-a-search"></a>`estimated` lists the matching aircraft at an [estimated position](#estimated-positions): a flight that went silent at cruise, such as one over an ocean. It is a list of its own, as in the area replies, at most `limit` long and best match first. Each row is the row described there, with `estimated: true`, then `match`, `field` and `via` as above. It has no `state`, `fix_ms` or `age_s`, and is never a row of `results` or counted in `total`, so a client from before the list shows none of them as heard. The aircraft is matched by the callsign and registration of the leg it was lost on. For its first 30 minutes of silence it is still held, and it is then also a `quiet` row of `results` at its last fix, as it was before: a client that reads `estimated` shows it once, as estimated.
+
+<a id="inferred-in-a-search"></a>`inferred` lists the matching aircraft [taken to stand at an airport](#inferred-in-a-lookup) where nobody hears the ground, in the same way: a list of its own, at most `limit` long, best match first, each row the row described there with `match`, `field` and `via`. None is a row of `results` or counted in `total`. The aircraft is matched by the callsign and registration of the leg that came down. Before this list a search for such an aircraft found nothing once the tracker had dropped it, half an hour after its last fix: on 28 December 2026 `OO-SBA`, landed at Tenerife South by inference, could not be found or opened.
+
+Each of the three lists is in the order above. A client that shows them as one list merges them by `match` (`exact`, `prefix`, `contains`), then a row without `via` before one with it, then `field` (`callsign`, `reg`, `icao`), and takes `results` first where those are equal. An exact match is then first whichever list holds it. The web app appended `estimated` after `results`, so `DAL17`, estimated, came ninth under eight callsigns that only begin with it.
 
 `airlines` lists each airline that `q` names, by an IATA code or by an ICAO code followed by a digit, with `icao`, and `iata` and `name` when VRS lists them. `live` counts its live aircraft whose callsign is the code and digits, perhaps with letters after them. `alphanumeric` counts those with letters after the digits, and `example` is the first in alphabetical order. Such a callsign, like easyJet's `EZY12KP`, does not carry the flight number on the ticket, so no flight number finds it. On 6 December 2026 at 21:00 UTC, 1,559 of the 7,246 live airline callsigns with an IATA code were alphanumeric: 295 of Ryanair's 320, 103 of easyJet's 105, 48 of Vueling's 56 and 27 of Iberia's 41, while Delta, American, United and Southwest had none. VRS standing data keys its routes by callsign, and its flight number column is the callsign's own digits, so it does not say which flight number an alphanumeric callsign carries. Matching routes instead would be a guess: of all 1,600 live alphanumeric callsigns, 579 had no VRS route, and 737 shared their route with two or more numeric callsigns of the same airline.
 
@@ -335,6 +339,8 @@ A flight here is one leg: from leaving the ground, or from the first fix in the 
 | A leg's aircraft is heard on the ground within 12 hours of the leg's last fix | The leg becomes `landed` there, landing not observed. |
 | It is heard on the ground later than that | A leg still in the air becomes `lost`: where the aircraft is 12 hours on is not where that leg went. No destination is set and no route is learned. |
 | At a start, a leg in the air, or `lost` in the last 12 hours, whose aircraft has a stay on the ground that began after the leg's last fix and within 12 hours of it | The leg becomes `landed` at the first such stay, landing not observed, whether that stay is still open or not. This happens after a rollback: the older code keeps stays and no legs, so it parks the aircraft and leaves the leg in the air. The first stand is used, not where the aircraft stands now: after a long rollback it may have flown on twice since. The start logs how many as `flights_landed_parked`. |
+| At a start, a leg stored as `lost` with no destination, last heard at or below 10,000 ft, whose aircraft's next leg began within 12 hours and left an airport at most 150 km from that last fix | The leg becomes `landed` there, `inferred`, basis `departure`: the rule three rows up, for the legs it never reached. That rule works on an aircraft's latest leg in memory, so a leg lost under a build from before it, or no longer in memory after a restart, stayed `lost` for good, as Tenerife South's arrivals of before 28 December 2026 did. The stored row has no vertical rate, so the altitude alone must say it was coming down, and no route is learned from it. It runs before the legs are read, changes only `status` and `dest` of such rows, and finds nothing the second time. The start logs how many as `flights_landed_where_left`. |
+| At a start, a leg in the air | It goes on from the last stored point of its track, not from its row. A leg is written when it opens and when it ends, so the row of one in the air is as old as its take-off, while its track is stored up to at most 30 minutes before the restart. Without this a leg whose aircraft was next heard on the ground ended at its first fix: G-JZHS on 27 December 2026 was heard from Fuerteventura for 3 h 34 min, the backend restarted, and its leg to Leeds was served as a flight of 0 minutes with one point. The start logs how many as `flights_caught_up`. Legs already stored that way stay as they are. |
 
 Surface vehicles and tower transmitters, by `class`, fly no legs.
 
@@ -370,9 +376,63 @@ After an `approach` or `descent` landing the aircraft is taken to stand at that 
 "airports_inferred":[{"icao":"KBKL","lat":41.5175,"lon":-81.6833,"inferred":1}]
 ```
 
-`lat` and `lon` are the airport's reference point, and `position` says so: nothing measured where the aircraft is. `since_ms` is when it was last heard, in the air, and `last_heard` where, with the distance from the reference point. `flight_id` is the leg that came down. `type` and `category` are there so that a client draws a helicopter as one. A backend older than this sends neither key. `/health` counts them as `inferred`. They are kept in the table `inferred_stands` and put back at a start. One takes 144 bytes in memory and its place in the table, so 20,000 of them about 4 MB; the load test holds none, so that is not in the figures of [Memory](#memory).
+`lat` and `lon` are the airport's reference point, and `position` says so: nothing measured where the aircraft is. `since_ms` is when it was last heard, in the air, and `last_heard` where, with the distance from the reference point. `flight_id` is the leg that came down. `type` and `category` are there so that a client draws a helicopter as one. A backend older than this sends neither key. `/health` counts them as `inferred`. They are kept in the table `inferred_stands` and put back at a start.
+
+<a id="inferred-in-a-lookup"></a>**Finding one.** Such an aircraft has no row of `ac`, `aircraft` or `results`, so it is also given where a client looks one aircraft up, each time under the key `inferred`, with the row above and `inferred: true`:
+
+| Route | `inferred` |
+|---|---|
+| `/v2/hex/{hex,...}` | a list: the rows of the addresses asked, in the order asked. Never in `ac` or `total`. |
+| `/v1/search` | a list: the matching rows, each with `match`, `field` and `via`. Never in `results` or `total`. See [Search](#inferred-in-a-search). |
+| `/v1/aircraft/{icao}` | the row, or null. The route answers for an aircraft known only by its inferred stand. |
+
+```json
+{"ac":[],"total":0,"estimated":[],"inferred":[{"icao":"4ca6fb","callsign":null,"reg":"N979CC","type":"EC45","category":"A7","inferred":true,"basis":"approach","airport":{"icao":"KBKL","iata":"BKL","lat":41.5175,"lon":-81.6833},"lat":41.5175,"lon":-81.6833,"position":"airport","since_ms":1798275387000,"last_heard":{"lat":41.51656,"lon":-81.68235,"alt_ft":625,"km":0.1},"flight_id":"4ca6fb-1798275374000"}]}
+```
+
+A client from before the key reads `ac` or `results`, finds nothing and says so, as it did. One that reads it shows the aircraft as last seen landing at `airport` and not heard on the ground, with the leg `flight_id` as its last flight, and never draws `lat` and `lon` as a position of the aircraft: `position` is `airport`. `contract/fixtures/v2_hex_inferred.json` and `v1_search_inferred.json` are the two replies. One takes 144 bytes in memory and its place in the table, so 20,000 of them about 4 MB; the load test holds none, so that is not in the figures of [Memory](#memory).
 
 An airport is the nearest one in the table within 7 km of a fix on the ground. When the take-off was not heard, the origin is the nearest airport within 15 km of the first fix, but only at or below 5,000 ft and climbing at 300 ft a minute or more, by the rate the aircraft reports. A first fix that is level, or has no rate, names no origin. The table is `data/airports.tsv`: the 5,280 large and medium airports of [OurAirports](https://ourairports.com/data/) (public domain) that the web app lists in `public/airports.json`, cut down to ident, IATA code and position. The apps hold the names. `scripts/update-airports.sh` rebuilds it.
+
+### Heliports and small airfields
+
+A helicopter rarely lands at a large airport, and `data/airports.tsv` has only the 5,280 large and medium airports of OurAirports. `data/places.tsv` adds its 23,388 heliports and 42,742 small airfields, with their names, since no app holds them. `scripts/update-places.sh` rebuilds it. Closed places, seaplane bases and balloonports are left out.
+
+What an aircraft can be given follows what it is (`places::Lands`):
+
+| Aircraft | By | Can begin or end a leg at |
+|---|---|---|
+| A helicopter | emitter category `A7`, or a helicopter's type code | an airport, a small airfield or a heliport |
+| A light aircraft, a glider or an ultralight | emitter category `A1`, `B1` or `B4` | an airport or a small airfield |
+| Anything else, and anything unknown | | an airport alone |
+
+So an airliner is never given a heliport, whatever is nearest. Of the places an aircraft can be given, the nearest one within its reach is taken:
+
+| | Airport | Small airfield | Heliport |
+|---|---|---|---|
+| A fix on the ground, and a parked aircraft | 7 km | 2 km | 500 m |
+| A helicopter's last fix on an approach, or first fix in a climb | 5 km | 3 km | 1 km |
+| A light aircraft's, the same | 15 km | 2 km | |
+
+A helicopter on a hospital's roof 4 km from an airport is at the hospital's helipad, and one parked on the airport's apron is at the airport. A stop near none of them stays unnamed. A helicopter first heard climbing is now given an airport only within 5 km, not 15: it lifts off from places no table has.
+
+A place is a leg's `origin` or `destination` with two more keys than an airport, its `name` and its `kind`, `heliport` or `airfield`:
+
+```json
+{"icao": "GB-0343", "iata": null, "lat": 51.5179, "lon": -0.0583, "name": "The Royal London Hospital Helipad", "kind": "heliport"}
+```
+
+A parked row says where the aircraft stands, in the same object: `place` in `/v1/stationary` and `/v1/search`, `parked_at` in `/v2/point`. There `kind` is `airport` for an airport, which has no `name`. The key is missing when the aircraft stands near nothing it can land at.
+
+A place is no airport to anything else. It has no board, routes or weather: `/v1/airports/GB-0343/board` answers `404` with `GB-0343 is The Royal London Hospital Helipad, a heliport: only a large or medium airport has a board, routes and weather`. No route is learned to or from one and nothing is predicted to one. A landing inferred at one ends the leg there, but the aircraft is not listed in `inferred`, which is by airport. No map draws them.
+
+The `flights` table is unchanged: `origin` and `dest` hold the place's ident. The code before this reads an ident it does not know as no airport, so after a rollback such a leg has no origin or destination, and the row keeps them. A helicopter's leg stored before this, or read from the archive, has no destination in its row when no airport was near: if its touchdown was heard, the reply names the heliport or small airfield its last fix is at. Nothing says where such a leg began.
+
+**The evidence, 28 December 2026.** Of 404 helicopters standing still in `/v1/stationary`, 212 stood within 3 km of an airport of the table, 80 within 500 m of a heliport, 91 within 2 km of a small airfield and 15 nowhere near any. Of 2,050 legs of 72 of them that ended on the ground, in this backend's legs and the 30 archive days, 621 ended within 3 km of an airport, 976 within 500 m of a heliport, 208 within 2 km of a small airfield, 40 between 3 and 7 km from an airport and 205 nowhere. For the landings nobody heard, on the archive day of 26 December: of the helicopters last heard descending within 1 km of a heliport and heard again, 997 of 1,045 were next heard there, within 3 km of a small airfield 250 of 266, and of the light aircraft within 2 km of a small airfield 1,229 of 1,325. Most of the others had landed there and were next heard elsewhere hours later.
+
+**In the Canary Islands** OurAirports lists 14 heliports and 4 small airfields, and they are in the table. No source had a helicopter there to test with: none among the 4 open stays and the 44 live aircraft of the islands that day, none among the 306 aircraft the archive heard within 70 km of Tenerife South on 26 December, and none of the 72 helicopters sampled had a leg there. The feeds hear nobody below about 5,000 ft at Tenerife South, so a helicopter parked there is heard only if a receiver nearby is added.
+
+**What it costs.** `build.rs` packs the table into 3,126,569 bytes that are searched in place, sorted by latitude: no heap and nothing to do at a start. The Worker's wasm grew from 6,945,421 to 10,081,834 bytes, 3,666,074 to 5,127,403 gzipped, before `wasm-opt`. A lookup reads the band of latitudes its reach covers. Natively, `cargo test --release places_cost -- --ignored --nocapture` measured 0.14 µs for the airport alone, as before, 0.6 µs for a light aircraft and 1.0 µs for a helicopter. It runs when a leg opens or ends and once per parked row of a reply, never per fix in the air.
 
 ### A leg
 
@@ -396,7 +456,7 @@ Every flight route lists legs in this shape:
 | `landing` | `"observed"`, `"found"`, `"inferred"` or null | how the landing is known. `observed`: a feed heard the touchdown. `found`: the aircraft was heard on that airport's ground afterwards. `inferred`: nobody heard it on the ground there. Null for a leg that has not landed, and for one that stopped nobody knows where. |
 | `landing_basis` | `"approach"`, `"descent"`, `"departure"` or null | what an `inferred` landing rests on: see [Landings nobody heard](#landings-nobody-heard). Null otherwise. |
 | `last_seen_ms` | integer | the last fix of the leg: the landing when it was observed, or else the last fix in the air |
-| `origin`, `destination` | object or null | `{"icao", "iata", "lat", "lon"}`. `icao` is the ICAO code, or OurAirports' ident where the airport has none, and is the key of the apps' own airport table. `iata` is null when the airport has none. Null when no airport of the table was near, or the end was not heard low enough. |
+| `origin`, `destination` | object or null | `{"icao", "iata", "lat", "lon"}`. `icao` is the ICAO code, or OurAirports' ident where the airport has none, and is the key of the apps' own airport table. `iata` is null when the airport has none. Null when no airport of the table was near, or the end was not heard low enough. For a helicopter or a light aircraft it can be a heliport or a small airfield, with its `name` and `kind`: see [Heliports and small airfields](#heliports-and-small-airfields). |
 | `predicted` | object or null | where the leg is expected to land, only while it is `airborne` and something predicts it. Never an observation: see [Predicted destinations](#predicted-destinations). |
 | `max_alt_ft` | integer or null | the highest altitude heard in the air, barometric when the feed has it |
 | `distance_km` | number, one decimal | the distance along the fixes, in steps of 500 m or more. A silence counts as the straight line across it. |
@@ -427,14 +487,14 @@ All times are Unix milliseconds. A leg in the air is read from memory, so it is 
 
 `GET /v1/airports/{code}/board?kind=&limit=` is an airport's board. `code` is an ICAO or IATA code, in either case, and an airport that is not in the table gets a `404`. `kind` is `arrivals`, `departures` or `ground`, and picks one list, `arrivals` with `inbound` beside it. Without it the reply has all four. `limit` cuts each list: 50 by default, at most 200. `counts` says how long each list is before the cut, whatever `kind` is.
 
-- `arrivals`: the legs that landed here in the last 12 hours, newest landing first. Each says how its landing is known in `landing`, and `counts.arrivals_inferred` is how many of them nobody heard on the ground.
+- `arrivals`: the legs that landed here in the last 12 hours, newest landing first. Each says how its landing is known in `landing`, and `counts` splits them by that same word: `arrivals_found` were found on the ground here after a touchdown nobody heard, `arrivals_inferred` were never heard on the ground, and the rest of `arrivals` were heard to touch down. On 28 December 2026 Gran Canaria's board had 75 arrivals, 57 found and 18 inferred, none heard to touch down: a client that says how many landings were not heard adds the two.
 - `inbound`: the legs in the air whose `predicted.destination` is this airport, soonest `predicted.eta_ms` first, then those with no ETA, nearest first. These are predictions: each has a null `destination`, and its `predicted` says from what and how sure. A leg leaves this list when it lands, here or elsewhere, or when it flies away.
 - `departures`: the legs that left here, newest first, whose aircraft is still in the air or whose leg ended in the last 12 hours. Their `status` says which. One in the air has its `predicted` destination when there is one.
 - `ground`: the aircraft on the ground here now, the latest to arrive first. Here means within 7 km, with this airport the nearest. Vehicles and transmitters are left out.
 - `ground_inferred`, beside `ground`: the aircraft [taken to stand here](#aircraft-taken-to-stand-where-nobody-hears-the-ground) that nobody hears on the ground, last heard first. Each is the row of an area reply's `inferred`, with `state` `inferred` and, while it is held, the leg as `flight`. `counts.ground_inferred` counts them, and `counts.ground` never does.
 
 ```json
-{"now_ms":1800007740000,"airport":{"icao":"LEBL","iata":"BCN","lat":41.2971,"lon":2.0785},"window_ms":43200000,"counts":{"arrivals":1,"arrivals_inferred":0,"inbound":1,"departures":0,"ground":2,"ground_inferred":0},"arrivals":[leg, ...],"inbound":[leg, ...],"departures":[],"ground":[
+{"now_ms":1800007740000,"airport":{"icao":"LEBL","iata":"BCN","lat":41.2971,"lon":2.0785},"window_ms":43200000,"counts":{"arrivals":1,"arrivals_found":0,"arrivals_inferred":0,"inbound":1,"departures":0,"ground":2,"ground_inferred":0},"arrivals":[leg, ...],"inbound":[leg, ...],"departures":[],"ground":[
   {"icao":"4ca6fb","callsign":"RYR922","reg":"EI-DYX","type":"B738","category":"A3","state":"active","lat":41.2971,"lon":2.0785,"last_seen_ms":1800007680000,"gs_kt":15.0,"flight":leg},
   {"icao":"40649f","callsign":"BAW5GU","reg":"G-EUYK","type":"A320","category":"A3","state":"parked","lat":41.2903,"lon":2.0704,"since_ms":1800000540000,"last_seen_ms":1800000600000}],"ground_inferred":[]}
 ```

@@ -9,7 +9,8 @@ import java.util.Locale
 sealed interface AppLink {
     /** [icao] is an ICAO code, or an IATA one from a web link. */
     data class AirportLink(val icao: String) : AppLink
-    data class AircraftLink(val hex: String) : AppLink
+    /** [flightId] is the flight a web link names, `flight/{id}`: null for a link to the aircraft itself. */
+    data class AircraftLink(val hex: String, val flightId: String? = null) : AppLink
 }
 
 /** Where the web app is served. Its links carry what is open after the `#`, so the server never sees it. */
@@ -43,7 +44,8 @@ private fun airportLink(code: String): AppLink? = code.uppercase(Locale.US).take
 
 /**
  * The web app's scheme, from its `src/link.ts`: an optional `zoom/lat/lon`, then the one thing that is open.
- * `ac/{hex}` and `apt/{code}` open here as they do there. `flight/{id}` opens the aircraft that flew it. The map
+ * `ac/{hex}` and `apt/{code}` open here as they do there. `flight/{id}` opens the aircraft that flew it, or the
+ * flight itself, as a replay, when that aircraft is neither heard nor parked anywhere. The map
  * position and the web app's other views (`cs/`, `stats`, `alerts`) have no counterpart: see [linkForBrowser].
  * Only the web app's own host is taken, whatever the path: the intent filter hands over nothing else.
  */
@@ -54,7 +56,7 @@ private fun parseWebLink(text: String): AppLink? {
     return when (parts.getOrNull(at)) {
         "ac" -> value.lowercase(Locale.US).takeIf { LINK_HEX.matches(it) }?.let { AppLink.AircraftLink(it) }
         "apt" -> value.uppercase(Locale.US).takeIf { LINK_WEB_AIRPORT.matches(it) }?.let { AppLink.AirportLink(it) }
-        "flight" -> LINK_LEG.matchEntire(value.lowercase(Locale.US))?.let { AppLink.AircraftLink(it.groupValues[1]) }
+        "flight" -> LINK_LEG.matchEntire(value.lowercase(Locale.US))?.let { AppLink.AircraftLink(it.groupValues[1], it.value) }
         else -> null
     }
 }

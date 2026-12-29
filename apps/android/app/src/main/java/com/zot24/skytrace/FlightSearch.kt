@@ -98,6 +98,7 @@ fun parseSearch(json: String, receivedAt: Long = System.currentTimeMillis()): Se
                 serverNow > 0L -> heardAt - (serverNow - parkedSince).coerceAtLeast(0L)
                 else -> parkedSince
             },
+            place = if (state == ResultState.PARKED) parseLegAirport(r.optJSONObject("place")) else null,
         )
         results.add(SearchResult(row, state, text(r, "via").ifBlank { null }))
     }
@@ -132,10 +133,12 @@ private fun text(o: JSONObject, key: String): String = if (o.isNull(key)) "" els
 /**
  * The line under a result: airline, type, registration, then what it is doing. A position the map can draw shows
  * its altitude, a parked aircraft where and how long it has stood, and any other when it was last heard.
+ * Where it stands is the backend's word when the row has one, a heliport or airfield by its name, and else [near].
  */
 fun resultLine(result: SearchResult, nowMs: Long, near: Airport?): String {
     val row = result.row
-    val at = near?.iata?.ifBlank { null }?.let { " at $it" }.orEmpty()
+    val where = row.place?.let { it.name.ifBlank { it.iata.orEmpty() } }?.ifBlank { null } ?: near?.iata?.ifBlank { null }
+    val at = where?.let { " at $it" }.orEmpty()
     val onGround = isOnGround(row.altFt, row.gsKt)
     val altitude = "${NumberFormat.getIntegerInstance(Locale.US).format(row.altFt.toLong())} ft"
     val age = (nowMs - row.fixAtMs).coerceAtLeast(0L)

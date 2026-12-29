@@ -1,0 +1,49 @@
+{
+  "now_ms": 1800003600000,
+  "q": "HLE27",
+  "tried": [
+    "HLE27"
+  ],
+  "airlines": [
+    {
+      "icao": "HLE",
+      "iata": null,
+      "name": null,
+      "live": 0,
+      "alphanumeric": 0,
+      "example": null
+    }
+  ],
+  "total": 1,
+  "results": [
+    {
+      "icao": "407fdd",
+      "callsign": "HLE27",
+      "reg": "G-LAAB",
+      "type": "EC35",
+      "category": "A7",
+      "state": "parked",
+      "lat": 51.51791,
+      "lon": -0.05835,
+      "alt_ft": null,
+      "ground": true,
+      "gs_kt": null,
+      "track": null,
+      "fix_ms": 1800000060000,
+      "age_s": 3540.0,
+      "parked_since_ms": 1800000000000,
+      "place": {
+        "icao": "GB-0343",
+        "iata": null,
+        "lat": 51.5179,
+        "lon": -0.0583,
+        "name": "The Royal London Hospital Helipad",
+        "kind": "heliport"
+      },
+      "match": "exact",
+      "field": "callsign"
+    }
+  ],
+  "estimated": [],
+  "inferred": []
+}

@@ -85,7 +85,7 @@ class BoardTest {
 
     @Test
     fun anArrivalSaysWhereFromAndWhenItLanded() {
-        assertEquals(BoardRow("4ca6fb", "RYR922", "B738", "from LHR", "Landed 10:05"), arrivalRow(leg(), utc))
+        assertEquals(BoardRow("4ca6fb", "RYR922", "B738", "from LHR", "Landed 10:05", leg = leg()), arrivalRow(leg(), utc))
         // The landing was not heard: the last fix in the air is all there is.
         assertEquals("After 09:30", arrivalRow(leg(landed = null), utc).time)
         // A leg first heard in the air has no origin. The row says so, not "from ?".
@@ -95,10 +95,12 @@ class BoardTest {
     @Test
     fun aDepartureSaysWhenItLeftAndWhatBecameOfIt() {
         assertEquals(
-            BoardRow("4ca6fb", "RYR922", "B738", "in the air", "Left 08:01"),
+            BoardRow("4ca6fb", "RYR922", "B738", "in the air", "Left 08:01", leg = leg(status = LegStatus.AIRBORNE, landed = null, destination = null)),
             departureRow(leg(status = LegStatus.AIRBORNE, landed = null, destination = null), utc),
         )
         assertEquals("landed BCN", departureRow(leg(), utc).line)
+        // A heliport the app has no entry for is named as the backend named it.
+        assertEquals("landed Battersea Heliport", departureRow(leg(destination = LegAirport("EGLW", null, 51.47, -0.18, "Battersea Heliport", "heliport")), utc).line)
         assertEquals("landed", departureRow(leg(destination = null), utc).line)
         assertEquals("lost contact", departureRow(leg(status = LegStatus.LOST, landed = null), utc).line)
         assertEquals("Heard 08:00", departureRow(leg(takeoff = null), utc).time)
@@ -117,7 +119,7 @@ class BoardTest {
         val parked = GroundCraft("40649f", "BAW5GU", "G-EUYK", "A320", true, t0, t0 + minute, null, null)
         assertEquals(BoardRow("40649f", "BAW5GU", "A320", "parked", "3 h 10 min"), groundRow(parked, t0 + 190 * minute))
         val taxiing = GroundCraft("4ca6fb", "RYR922", "EI-DYX", "B738", false, null, t0, 15.4, leg())
-        assertEquals(BoardRow("4ca6fb", "RYR922", "B738", "moving · 15 kt", "from LHR"), groundRow(taxiing, t0))
+        assertEquals(BoardRow("4ca6fb", "RYR922", "B738", "moving · 15 kt", "from LHR", leg = leg()), groundRow(taxiing, t0))
         val held = taxiing.copy(gsKt = 0.4, flight = null)
         assertEquals("stopped", groundRow(held, t0).line)
         assertEquals("", groundRow(held, t0).time)
@@ -132,7 +134,7 @@ class BoardTest {
     @Test
     fun anExpectedArrivalSaysWhatItRestsOnAndWhen() {
         val usual = inboundRow(inbound(PredictedSource.LEARNED, 0.86, t0 + 95 * minute), utc, t0)!!
-        assertEquals(BoardRow("4ca6fb", "RYR922", "B738", "from LHR · 86%", "~09:35", expected = true), usual)
+        assertEquals(BoardRow("4ca6fb", "RYR922", "B738", "from LHR · 86%", "~09:35", expected = true, leg = inbound(PredictedSource.LEARNED, 0.86, t0 + 95 * minute)), usual)
         val published = inboundRow(inbound(PredictedSource.STANDING, null, null), utc)!!
         assertEquals("from LHR · published route", published.line)
         assertEquals("412 km out", published.time)

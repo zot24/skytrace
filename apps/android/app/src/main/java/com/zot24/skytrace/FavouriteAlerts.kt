@@ -130,10 +130,10 @@ fun decodeAlertMemory(raw: String?): Map<String, AlertMemory> {
 data class AlertText(val title: String, val body: String)
 
 /**
- * The notification for [event]. [place] names an airport, such as "Barcelona (BCN)". A moment the backend did not
+ * The notification for [event]. [place] names an airport, such as "Barcelona (BCN)", or a heliport by the name the backend sent. A moment the backend did not
  * hear is said to be unheard, not given a time it does not have.
  */
-fun alertText(event: AlertEvent, zone: TimeZone = TimeZone.getDefault(), place: (LegAirport) -> String = { it.code }): AlertText {
+fun alertText(event: AlertEvent, zone: TimeZone = TimeZone.getDefault(), place: (LegAirport) -> String = { it.label }): AlertText {
     val leg = event.leg
     val clock = SimpleDateFormat("HH:mm", Locale.US).apply { timeZone = zone }
     fun at(ms: Long) = clock.format(Date(ms))

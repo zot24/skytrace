@@ -320,6 +320,9 @@ sealed interface AircraftHit {
     /** An aircraft a Skytrace backend found, anywhere in the world. */
     data class Found(val result: SearchResult, val title: String, val line: String) : AircraftHit
 
+    /** An aircraft nobody hears and no stand holds, found by the last flight the backend recorded for it. A tap replays that flight. */
+    data class LastFlight(val leg: FlightLeg, val title: String, val line: String) : AircraftHit
+
     /** A Skytrace backend found nothing. Not a link: there is nowhere to go. */
     data class NotFound(val title: String, val hint: String?) : AircraftHit
 

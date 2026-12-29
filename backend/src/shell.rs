@@ -36,7 +36,7 @@ static ALLOCATOR: crate::mem::Counting = crate::mem::Counting;
 const DAY_MS: i64 = 24 * 3_600_000;
 /// What a start put back: open stays, source hours, the columns added to each table, legs,
 /// legs landed where their aircraft parked, routes and prediction tallies.
-type Restored = (usize, usize, [usize; 2], usize, usize, usize, usize);
+type Restored = (usize, usize, [usize; 2], usize, (usize, usize, usize), usize, usize);
 /// No call starts later than this into a tick. A call may take `FETCH_TIMEOUT_MS` more.
 const TICK_BUDGET_MS: i64 = 53_000;
 /// Before a tick takes in a feed's fixes it stores that the feed may give fixes for this
@@ -293,6 +293,23 @@ impl DurableObject for Hub {
                     0
                 }
             };
+            // A leg stored as lost that came down by the airport its aircraft next left
+            // landed there. The rule works on the legs in memory, so one lost before the
+            // rule, or dropped at a restart, is ended here, before the legs are read. When
+            // it cannot be done the start goes on, and says so.
+            let left = (|| -> Result<usize> {
+                let binds = vec![flight::LOST_THEN_LEFT_MAX_FT.into(), flight::RECENT_MS.into()];
+                let lost: Vec<flight::LostRow> = sql.exec(store::LOST_THEN_LEFT, binds)?.to_array()?;
+                let landed = flight::landed_where_left(&lost);
+                for (icao, started_ms, airport) in &landed {
+                    sql.exec(store::LAND_WHERE_LEFT, vec![(*airport).into(), (*icao).into(), (*started_ms).into()])?;
+                }
+                Ok(landed.len())
+            })()
+            .unwrap_or_else(|e| {
+                console_error!("{}", json!({ "land_where_left_error": e.to_string() }));
+                0
+            });
             // Both read the whole `flights` table once: the legs in the air or ended in the
             // last 12 hours go back in memory, and today's legs are counted.
             let flights: Vec<FlightRow> =
@@ -302,6 +319,16 @@ impl DurableObject for Hub {
             let today = today.first().map_or(0, |c| u32::try_from(c.n).unwrap_or(0));
             let counts = (stay_count, hour_count, added, flights.len());
             tracker.flights.restore(flights, today, now);
+            // A leg in the air goes on from the last stored point of its track, not from its
+            // take-off. Left out when the track cannot be read.
+            let caught = (|| -> Result<usize> {
+                let heard: Vec<flight::LastHeardRow> = sql.exec(store::LAST_HEARD, None)?.to_array()?;
+                Ok(tracker.flights.catch_up(&heard))
+            })()
+            .unwrap_or_else(|e| {
+                console_error!("{}", json!({ "last_heard_error": e.to_string() }));
+                0
+            });
             let inferred: Vec<InferredRow> = sql.exec(store::RESTORE_INFERRED, None)?.to_array()?;
             tracker.restore_inferred(inferred);
             // A leg in the air whose aircraft has parked since, under code that keeps no legs.
@@ -309,7 +336,8 @@ impl DurableObject for Hub {
                 sql.exec(store::FIRST_STANDS, vec![(now - flight::RECENT_MS).into()])?.to_array()?;
             let landed = tracker.land_parked(&stands);
             apply(&sql, &landed)?;
-            Ok((counts.0, counts.1, counts.2, counts.3, landed.len(), tracker.flights.routes.len(), score_count))
+            let landed = (landed.len(), left, caught);
+            Ok((counts.0, counts.1, counts.2, counts.3, landed, tracker.flights.routes.len(), score_count))
         })();
         match restored {
             Ok((stays, hours, added, flights, landed, routes, scores)) => {
@@ -319,7 +347,9 @@ impl DurableObject for Hub {
                     "stay_columns_added": added[0],
                     "segment_columns_added": added[1],
                     "restored_flights": flights,
-                    "flights_landed_parked": landed,
+                    "flights_landed_parked": landed.0,
+                    "flights_landed_where_left": landed.1,
+                    "flights_caught_up": landed.2,
                     "restored_routes": routes,
                     "restored_prediction_scores": scores,
                     "routes_full": routes >= routes::MAX_ROUTES,

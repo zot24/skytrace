@@ -9,6 +9,7 @@
   "window_ms": 43200000,
   "counts": {
     "arrivals": 1,
+    "arrivals_found": 0,
     "arrivals_inferred": 0,
     "inbound": 0,
     "departures": 0,

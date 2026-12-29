@@ -28,14 +28,15 @@ test('a prediction is worded as expected, with how sure it is, never as fact', (
   // One flight is not "67%": where the backend says the flights were few, the count is said and no percentage.
   const once: Predicted = { ...learned, confidence: 0.67, few: true, observations: 1 };
   const thrice: Predicted = { ...once, confidence: 0.8, observations: 3 };
-  assert.equal(basisText(once), 'Flown once before to JFK');
-  assert.equal(basisText(thrice), 'Flown 3 times before to JFK');
+  // The count is of the landings this backend heard, and says so: beside it a list held 28 flights of the archive.
+  assert.equal(basisText(once), 'Heard landing at JFK once before, archive flights not counted');
+  assert.equal(basisText(thrice), 'Heard landing at JFK 3 times before, archive flights not counted');
   assert.equal(confidenceText(once), null);
-  assert.equal(expectShort(once), 'expected JFK, flown once before');
-  assert.equal(expectShort(thrice, 'JFK · New York'), 'expected JFK · New York, flown 3 times before');
-  assert.equal(inboundBasis(once), 'flown here once before');
-  assert.equal(inboundBasis(thrice), 'flown here 3 times before');
-  assert.equal(expectFacts(once, 3361.7, 1_800_184_800_000, (p) => p.iata, clock)[3]!.value, 'Flown once before to JFK');
+  assert.equal(expectShort(once), 'expected JFK, heard landing there once');
+  assert.equal(expectShort(thrice, 'JFK · New York'), 'expected JFK · New York, heard landing there 3 times');
+  assert.equal(inboundBasis(once), 'heard landing here once');
+  assert.equal(inboundBasis(thrice), 'heard landing here 3 times');
+  assert.equal(expectFacts(once, 3361.7, 1_800_184_800_000, (p) => p.iata, clock)[3]!.value, 'Heard landing at JFK once before, archive flights not counted');
   // The backend's word, not a count the app compares: an older backend does not say, and its percentage stands.
   const sent = { destination: JFK, source: 'learned', confidence: 0.75, observations: 2, distance_remaining_km: 10, eta_ms: null };
   assert.equal(parsePredicted({ ...sent, few_observations: true })?.few, true);

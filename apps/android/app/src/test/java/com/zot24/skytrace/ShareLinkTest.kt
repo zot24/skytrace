@@ -95,7 +95,7 @@ class ShareLinkTest {
             // the web app's other views open nothing here.
             val expected = when {
                 link.has("aircraft") -> AppLink.AircraftLink(link.getString("aircraft"))
-                link.has("flight") -> AppLink.AircraftLink(link.getString("flight").substringBefore('-'))
+                link.has("flight") -> link.getString("flight").let { AppLink.AircraftLink(it.substringBefore('-'), it) }
                 link.has("airport") -> AppLink.AirportLink(link.getString("airport"))
                 else -> null
             }
@@ -114,7 +114,7 @@ class ShareLinkTest {
         assertEquals(AppLink.AircraftLink("~2a91c3"), parseAppLink("https://skytrace.skylog.lat/#/ac/~2a91c3"))
         assertEquals(AppLink.AircraftLink("4ca7b5"), parseAppLink("HTTPS://Skytrace.Skylog.Lat/?utm=x#7.00/51.2346/-0.1234/ac/4ca7b5"))
         assertEquals(AppLink.AircraftLink("4ca7b5"), parseAppLink("http://skytrace.skylog.lat#ac/4ca7b5"))
-        assertEquals(AppLink.AircraftLink("4ca6fb"), parseAppLink("https://skytrace.skylog.lat/#6.00/46.4/0.8/flight/4ca6fb-1800000000000"))
+        assertEquals(AppLink.AircraftLink("4ca6fb", "4ca6fb-1800000000000"), parseAppLink("https://skytrace.skylog.lat/#6.00/46.4/0.8/flight/4ca6fb-1800000000000"))
     }
 
     @Test

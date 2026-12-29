@@ -295,7 +295,7 @@ class FlightsTest {
         // UAL1398 left Chicago, the middle of Colorado Springs, Chicago, Atlanta.
         val ual1398 = shown("UAL1398", "KCOS-KORD-KATL", heard("UAL1398", "KORD"))!!
         assertEquals("ORD → ATL", ual1398.label)
-        assertEquals("Scheduled route · departure observed", ual1398.basis)
+        assertEquals("Scheduled route, one leg of COS → ORD → ATL · departure observed", ual1398.basis)
         assertEquals(listOf("KORD", "KATL"), ual1398.stops)
         assertEquals(RouteEnd("ATL", "Atlanta"), ual1398.to)
         // UAL1170 left Los Angeles, the start of Los Angeles, Honolulu, San Francisco: Honolulu is next, not the last stop.

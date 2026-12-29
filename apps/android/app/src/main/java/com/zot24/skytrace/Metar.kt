@@ -18,6 +18,8 @@ data class Weather(
     /** When the report was observed, on this phone's clock. Null when the backend did not say. */
     val observedAtMs: Long?,
     val raw: String,
+    /** Who published the report, as the backend names it: "NOAA Aviation Weather Center". Empty when it does not say. */
+    val source: String = "",
 ) {
     fun ageMin(now: Long = System.currentTimeMillis()): Int? = observedAtMs?.let { ((now - it) / 60_000L).toInt().coerceAtLeast(0) }
 }
@@ -66,8 +68,19 @@ fun parseWeather(text: String, receivedAt: Long = System.currentTimeMillis()): W
         pressure = pressure,
         observedAtMs = if (observed > 0L && serverNow > 0L) receivedAt - (serverNow - observed).coerceAtLeast(0L) else null,
         raw = raw,
+        source = if (body.isNull("source")) "" else body.optString("source").trim(),
     )
 }
+
+/** How long an airport's weather is kept before the backend is asked for it again, also while its sheet stays open. */
+const val WEATHER_KEEP_MS = 10 * 60_000L
+
+/**
+ * The credit shown with a report, beside the weather itself: who published the METAR, in the backend's words, or
+ * the NOAA Aviation Weather Center, which is where every Skytrace backend reads it, when the reply names nobody.
+ */
+fun weatherCredit(weather: Weather): String =
+    "METAR: ${weather.source.ifBlank { "NOAA Aviation Weather Center" }}"
 
 fun ageText(min: Int?): String = when {
     min == null -> ""

@@ -22,6 +22,8 @@ data class PlaneRow(
     val fixAtMs: Long = 0L,
     /** Since when a Skytrace backend has held this aircraft parked on the ground, epoch ms; 0 when it does not say. */
     val parkedSinceMs: Long = 0L,
+    /** Where a Skytrace backend says a parked aircraft stands: an airport, heliport or airfield. Null when it does not say. */
+    val place: LegAirport? = null,
     /** Climb or descent in ft/min, barometric when the feed has it; null when the row does not say. */
     val vertRateFpm: Double? = null,
     /** The four-digit transponder code, or blank. */
@@ -64,6 +66,8 @@ data class VisiblePlane(
     val resting: Boolean = false,
     /** Set on a resting aircraft that the backend holds as parked, epoch ms; 0 otherwise. */
     val parkedSinceMs: Long = 0L,
+    /** Where the backend says a parked aircraft stands; see [PlaneRow.place]. */
+    val place: LegAirport? = null,
     val vertRateFpm: Double? = null,
     val squawk: String = "",
     val emergency: String = "",
@@ -387,6 +391,7 @@ private fun pose(item: Craft, now: Long, resting: Boolean = false): VisiblePlane
             silhouette = silhouetteFor(item.row.typeCode, item.row.category),
             resting = true,
             parkedSinceMs = item.row.parkedSinceMs,
+            place = item.row.place.takeIf { item.row.parkedSinceMs > 0L },
             squawk = item.row.squawk,
             emergency = item.row.emergency,
         )
@@ -546,6 +551,12 @@ private fun absorb(existing: Craft?, row: PlaneRow, now: Long): Craft {
             row.parkedSinceMs > 0L -> row.parkedSinceMs
             now - fixOf(row, now) >= DROP_MS -> existing.row.parkedSinceMs
             else -> 0L
+        },
+        // The place goes with the stay: kept with it, and dropped once the aircraft is heard again.
+        place = when {
+            row.parkedSinceMs > 0L -> row.place
+            now - fixOf(row, now) >= DROP_MS -> existing.row.place
+            else -> null
         },
     )
     return if (posed == null) {

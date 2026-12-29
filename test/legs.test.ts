@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { groupByDay, landingText, legFacts, legSpan, parseBoard, parseInferred, parseLeg, parseLegTrack, parseStats, routeText, type Leg } from '../src/legs.ts';
+import { durationText, groupByDay, landingText, unheardNote, legFacts, legSpan, parseBoard, parseInferred, parseLeg, parseLegTrack, parseStats, routeText, type Leg } from '../src/legs.ts';
 import { silentFor } from '../src/format.ts';
 import { cleanSquawk, emergencyLabel, emergencyOf, isDistress } from '../src/emergency.ts';
 import { flightNumberLike } from '../src/search.ts';
@@ -57,7 +57,7 @@ test('a leg that ended: landed with or without the landing heard, or lost', () =
   assert.deepEqual(legFacts(heard, T0 + 500 * MIN, name, clock).slice(-2), [{ label: 'Took off', value: '@1' }, { label: 'Landed', value: '@121 after 2 h 0 min' }]);
   assert.equal(routeText(heard), '— → BCN');
   const unheard = leg({ status: 'landed', last_seen_ms: T0 + 90 * MIN, destination: dest });
-  assert.deepEqual(legFacts(unheard, T0 + 500 * MIN, name, clock).slice(-1), [{ label: 'Landed', value: 'not heard' }]);
+  assert.deepEqual(legFacts(unheard, T0 + 500 * MIN, name, clock).slice(-2), [{ label: 'Landed', value: 'not heard' }, { label: 'Last heard', value: '@90 after 1 h 30 min' }]);
   assert.deepEqual(legSpan(unheard, T0 + 500 * MIN), { from: T0, to: T0 + 90 * MIN });
   const lost = leg({ status: 'lost', last_seen_ms: T0 + 200 * MIN });
   assert.deepEqual(legFacts(lost, T0 + 500 * MIN, name, clock).slice(-1), [{ label: 'Last heard', value: '@200 after 3 h 20 min' }]);
@@ -80,7 +80,7 @@ test('a board or statistics reply that is something else is not read as empty', 
   const board = parseBoard({ now_ms: 5, arrivals: [row(), { junk: 1 }], departures: [], ground: [{ icao: 'AAA111', lat: 1, lon: 2, state: 'parked', since_ms: 3 }, { icao: 'x' }] })!;
   assert.deepEqual([board.arrivals.length, board.ground.length, board.ground[0]!.hex, board.ground[0]!.parked, board.ground[0]!.leg], [1, 1, 'aaa111', true, null]);
   // Without `counts`, the lists are as long as they are.
-  assert.deepEqual(board.counts, { arrivals: 1, arrivalsInferred: 0, inbound: 0, departures: 0, ground: 1, groundInferred: 0 });
+  assert.deepEqual(board.counts, { arrivals: 1, arrivalsFound: 0, arrivalsInferred: 0, inbound: 0, departures: 0, ground: 1, groundInferred: 0 });
 });
 
 test('legs are grouped under the day they began on, keeping their order', () => {
@@ -122,8 +122,8 @@ test('an older backend says nothing of how a landing is known, and a board of it
   assert.equal(landingText(old), 'landing not heard');
   // A basis is read only with an inferred landing, and one this app does not know is not guessed at.
   assert.deepEqual([leg({ landing: 'found', landing_basis: 'approach' }).landingBasis, leg({ landing: 'inferred', landing_basis: 'tea leaves' }).landingBasis], [null, null]);
-  assert.equal(landingText(leg({ status: 'landed', landing: 'inferred', landing_basis: 'descent' })), 'landing not heard: inferred from its descent towards here');
-  assert.equal(landingText(leg({ status: 'landed', landing: 'inferred', landing_basis: 'departure' })), 'landing not heard: inferred: it next left from here');
+  assert.equal(landingText(leg({ status: 'landed', landing: 'inferred', landing_basis: 'descent' })), 'never heard on the ground: inferred from its descent towards here');
+  assert.equal(landingText(leg({ status: 'landed', landing: 'inferred', landing_basis: 'departure' })), 'never heard on the ground: inferred: it next left from here');
   assert.equal(landingText(leg({ status: 'airborne', landing: 'inferred' })), '');
   const board = parseBoard({ now_ms: T0, arrivals: [], departures: [], ground: [], counts: { arrivals: 0, inbound: 0, departures: 0, ground: 0 } })!;
   assert.deepEqual([board.groundInferred, board.counts.groundInferred, board.counts.arrivalsInferred], [[], 0, 0]);
@@ -142,4 +142,41 @@ test('a row is inferred only when it says so, with its airport and when it was l
 test('a parked aircraft silent for a day or longer says for how many days', () => {
   const DAY = 86_400_000;
   assert.deepEqual([silentFor(0), silentFor(DAY - 1), silentFor(DAY), silentFor(12 * DAY + 5 * 3_600_000), silentFor(29.9 * DAY)], ['', '', 'not heard for 1 day', 'not heard for 12 days', 'not heard for 29 days']);
+});
+
+test('a board says how many touchdowns nobody heard from the counts its rows are worded by', () => {
+  // Gran Canaria on 28 December 2026: "18 of the 75 landings were not heard" over 75 rows that each said
+  // "landing not heard". 57 had been found on the ground afterwards, and only the 18 inferred were counted.
+  const dest = { icao: 'GCLP', iata: 'LPA', lat: 27.9319, lon: -15.3866 };
+  const found = leg({ status: 'landed', landing: 'found', destination: dest });
+  const inferred = leg({ status: 'landed', landing: 'inferred', landing_basis: 'descent', destination: dest });
+  const heard = leg({ status: 'landed', landing: 'observed', landed_ms: T0 + 40 * MIN, destination: dest });
+  assert.equal(landingText(found), 'touchdown not heard: found on the ground later');
+  assert.equal(landingText(inferred), 'never heard on the ground: inferred from its descent towards here');
+  assert.equal(landingText(heard), '');
+  const counts = (arrivals: number, arrivalsFound: number, arrivalsInferred: number) => ({ arrivals, arrivalsFound, arrivalsInferred });
+  assert.equal(unheardNote(counts(75, 57, 18)), 'The touchdown of all 75 landings was not heard: 57 were found on the ground here later, 18 were never heard on the ground and are inferred. Each row says which.');
+  assert.equal(unheardNote(counts(80, 57, 18)), 'The touchdown of 75 of the 80 landings was not heard: 57 were found on the ground here later, 18 were never heard on the ground and are inferred. Each row says which.');
+  assert.equal(unheardNote(counts(10, 1, 0)), 'The touchdown of 1 of the 10 landings was not heard: 1 was found on the ground here later. Each row says which.');
+  assert.equal(unheardNote(counts(10, 0, 0)), '');
+  // The backend counts by the word each row carries, so the rows that say "not heard" are as many as the note says.
+  const rows = [found, found, inferred, heard];
+  const board = parseBoard({ now_ms: T0, arrivals: rows.map((l) => ({ ...row({ status: 'landed', landing: l.landing, landed_ms: l.landed, destination: dest }) })), departures: [], ground: [],
+    counts: { arrivals: 4, arrivals_found: 2, arrivals_inferred: 1, inbound: 0, departures: 0, ground: 0 } })!;
+  assert.equal(board.arrivals.filter((l) => landingText(l) !== '').length, board.counts.arrivalsFound + board.counts.arrivalsInferred);
+  // A backend from before `arrivals_found` is asked its rows.
+  const older = parseBoard({ now_ms: T0, arrivals: rows.map((l) => row({ status: 'landed', landing: l.landing, landed_ms: l.landed, destination: dest })), departures: [], ground: [], counts: { arrivals: 4, arrivals_inferred: 1 } })!;
+  assert.deepEqual([older.counts.arrivalsFound, older.counts.arrivalsInferred], [2, 1]);
+});
+
+test('a leg nobody heard land has no length, only how long it was heard', () => {
+  // G-JZHS, EXS89KP on 27 December 2026: one fix, then found on the ground at Leeds. Its row said "0 min".
+  const once = leg({ status: 'landed', landing: 'found', last_seen_ms: T0, destination: { icao: 'EGNM', iata: 'LBA', lat: 53.8659, lon: -1.6606 } });
+  assert.equal(durationText(once, T0 + 500 * MIN), 'heard for under a minute');
+  assert.deepEqual(legFacts(once, T0 + 500 * MIN, name, clock).slice(-2), [{ label: 'Landed', value: 'not heard: found on the ground there later' }, { label: 'Last heard', value: '@0' }]);
+  const found = leg({ status: 'landed', landing: 'found', takeoff_ms: T0 + MIN, last_seen_ms: T0 + 215 * MIN });
+  assert.equal(durationText(found, T0 + 500 * MIN), 'heard for 3 h 34 min');
+  const heard = leg({ status: 'landed', landing: 'observed', takeoff_ms: T0 + MIN, landed_ms: T0 + 121 * MIN, last_seen_ms: T0 + 121 * MIN });
+  assert.equal(durationText(heard, T0 + 500 * MIN), '2 h 0 min');
+  assert.equal(durationText(leg({ status: 'airborne', takeoff_ms: T0 }), T0 + 61 * MIN), '1 h 1 min');
 });

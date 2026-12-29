@@ -306,6 +306,36 @@ pub const FIRST_STANDS: &str = "SELECT s.icao AS icao, s.started_ms AS started_m
     (SELECT min(x.started_ms) FROM stays x WHERE x.icao = f.icao AND x.started_ms > f.last_ms AND x.ground = 1) \
     WHERE f.status = 0 OR (f.status = 2 AND f.last_ms >= ?)";
 
+/// For each leg whose row says it is in the air, the last point of the newest stored
+/// segment of its aircraft, when that point is newer than the row: a leg's row is as old
+/// as its take-off, and its track goes on to at most `track::SEGMENT_MAX_MS` before the
+/// restart. It reads the whole `flights` table and looks each such aircraft up in
+/// `segments` by key.
+pub const LAST_HEARD: &str = "SELECT f.icao AS icao, \
+    json_extract(s.points, '$[#-1][0]') AS at_ms, json_extract(s.points, '$[#-1][1]') AS lat, \
+    json_extract(s.points, '$[#-1][2]') AS lon, json_extract(s.points, '$[#-1][3]') AS alt_ft \
+    FROM flights f JOIN segments s ON s.icao = f.icao AND s.started_ms = \
+    (SELECT max(x.started_ms) FROM segments x WHERE x.icao = f.icao) \
+    WHERE f.status = 0 AND s.ended_ms > f.last_ms AND json_valid(s.points) \
+    AND json_type(s.points, '$[#-1][0]') = 'integer' AND json_type(s.points, '$[#-1][1]') IN ('real', 'integer') \
+    AND json_type(s.points, '$[#-1][2]') IN ('real', 'integer')";
+
+/// The legs stored as `lost` with no destination, last heard at or below the altitude
+/// bound, whose aircraft's next leg began after that last fix, at most the time bound
+/// later, and left from somewhere: see `flight::landed_where_left`. Binds the altitude and
+/// the time. It reads the whole table and looks each such leg's successor up by key.
+pub const LOST_THEN_LEFT: &str = "SELECT f.icao AS icao, f.started_ms AS started_ms, f.last_lat AS last_lat, \
+    f.last_lon AS last_lon, n.origin AS left_from \
+    FROM flights f JOIN flights n ON n.icao = f.icao AND n.started_ms = \
+    (SELECT min(x.started_ms) FROM flights x WHERE x.icao = f.icao AND x.started_ms > f.started_ms) \
+    WHERE f.status = 2 AND f.dest IS NULL AND f.last_alt_ft <= ? AND n.origin IS NOT NULL \
+    AND n.started_ms > f.last_ms AND n.started_ms - f.last_ms <= ?";
+
+/// Ends a `lost` leg as landed at an airport, the landing inferred from where the aircraft
+/// next left: status 5, `flight::Inferred::Departure`. Binds the airport and the leg's key.
+pub const LAND_WHERE_LEFT: &str =
+    "UPDATE flights SET status = 5, dest = ? WHERE icao = ? AND started_ms = ? AND status = 2";
+
 /// How many legs started at or after the time bound, under `n`. It reads the whole table.
 pub const COUNT_FLIGHTS_SINCE: &str = "SELECT count(*) AS n FROM flights WHERE started_ms >= ?";
 
@@ -839,6 +869,45 @@ pub mod testing {
             })
         };
         q.query_map([since_ms], row).unwrap().map(Result::unwrap).collect()
+    }
+
+    /// `LAST_HEARD`, as a start reads it.
+    pub fn last_heard(db: &Connection) -> Vec<crate::flight::LastHeardRow> {
+        let mut q = db.prepare(LAST_HEARD).unwrap();
+        let row = |r: &Row| {
+            Ok(crate::flight::LastHeardRow {
+                icao: r.get("icao")?,
+                at_ms: r.get("at_ms")?,
+                lat: r.get("lat")?,
+                lon: r.get("lon")?,
+                alt_ft: r.get("alt_ft")?,
+            })
+        };
+        q.query_map([], row).unwrap().map(Result::unwrap).collect()
+    }
+
+    /// What a start does with the legs stored as lost: `LOST_THEN_LEFT`, then
+    /// `LAND_WHERE_LEFT` for each that `flight::landed_where_left` keeps. How many it ended.
+    pub fn land_where_left(db: &Connection) -> usize {
+        let lost: Vec<crate::flight::LostRow> = {
+            let mut q = db.prepare(LOST_THEN_LEFT).unwrap();
+            let row = |r: &Row| {
+                Ok(crate::flight::LostRow {
+                    icao: r.get("icao")?,
+                    started_ms: r.get("started_ms")?,
+                    last_lat: r.get("last_lat")?,
+                    last_lon: r.get("last_lon")?,
+                    left_from: r.get("left_from")?,
+                })
+            };
+            let binds = params![crate::flight::LOST_THEN_LEFT_MAX_FT, crate::flight::RECENT_MS];
+            q.query_map(binds, row).unwrap().map(Result::unwrap).collect()
+        };
+        let landed = crate::flight::landed_where_left(&lost);
+        for (icao, started_ms, airport) in &landed {
+            db.execute(LAND_WHERE_LEFT, params![airport, icao, started_ms]).unwrap();
+        }
+        landed.len()
     }
 
     pub fn flights(db: &Connection, sql: &str, binds: &[&dyn ToSql]) -> Vec<FlightRow> {

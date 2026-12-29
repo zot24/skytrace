@@ -98,7 +98,7 @@ describe('a landing nobody heard is inferred, marked, and never measured', () =>
   it('it stands at Birmingham as inferred: on the board, in an area, and in no measured row or count', async () => {
     const at = await board();
     sameShape(at, fixture('v1_board_inferred'), 'a board with an inferred aircraft');
-    assert.deepEqual(at.counts, { arrivals: 1, arrivals_inferred: 1, inbound: 0, departures: 0, ground: 0, ground_inferred: 1 });
+    assert.deepEqual(at.counts, { arrivals: 1, arrivals_found: 0, arrivals_inferred: 1, inbound: 0, departures: 0, ground: 0, ground_inferred: 1 });
     assert.deepEqual([at.ground, at.arrivals.map((l) => l.landing)], [[], ['inferred']]);
     const [row] = at.ground_inferred;
     assert.deepEqual(
@@ -116,6 +116,19 @@ describe('a landing nobody heard is inferred, marked, and never measured', () =>
     assert.deepEqual([all.inferred.map((r) => r.icao), all.aircraft.some((r) => r.icao === HEX)], [[HEX], false]);
     assert.deepEqual((await backend.get('/v2/point/51.47/-0.45/20')).inferred, [], 'not at Heathrow');
     assert.equal((await backend.get('/health')).inferred, 1);
+    // The tracker dropped the aircraft half an hour after its last fix. It is still found: by its
+    // registration, its callsign and its address, each time in `inferred` and never as a row heard.
+    for (const [q, field] of [['G-JZHX', 'reg'], ['exs9ab', 'callsign'], [HEX, 'icao']]) {
+      const found = await backend.get(`/v1/search?q=${q}&limit=8`);
+      sameShape(found, fixture('v1_search_inferred'), `a search for ${q}`);
+      assert.deepEqual([found.total, found.results, found.estimated], [0, [], []], q);
+      assert.deepEqual(found.inferred.map((r) => [r.icao, r.inferred, r.airport.icao, r.basis, r.flight_id, r.match, r.field]), [[HEX, true, 'EGBB', 'approach', row.flight_id, 'exact', field]], q);
+    }
+    const looked = await backend.get(`/v2/hex/${HEX}`);
+    sameShape(looked, fixture('v2_hex_inferred'), 'a lookup of an inferred aircraft');
+    assert.deepEqual([looked.ac, looked.total, looked.inferred.map((r) => [r.icao, r.airport.icao, r.position, r.since_ms])], [[], 0, [[HEX, 'EGBB', 'airport', lastFix]]]);
+    const one = await backend.get(`/v1/aircraft/${HEX}`);
+    assert.deepEqual([one.live, one.estimated, one.inferred.airport.icao, one.inferred.flight_id], [null, null, 'EGBB', row.flight_id]);
     // Nobody heard the landing: it is not counted among the scored ones.
     const scored = await backend.get('/v1/stats/predictions');
     assert.equal(scored.week.first.flights, 0);
@@ -140,6 +153,7 @@ describe('a landing nobody heard is inferred, marked, and never measured', () =>
     const at = await board();
     assert.deepEqual([at.counts.ground_inferred, at.ground_inferred, at.counts.arrivals_inferred, at.counts.departures], [0, [], 1, 1]);
     assert.deepEqual((await world()).inferred, []);
+    assert.deepEqual([(await backend.get('/v1/search?q=G-JZHX')).inferred, (await backend.get(`/v2/hex/${HEX}`)).inferred], [[], []]);
     const [now, was] = await legs(HEX);
     assert.deepEqual([now.status, now.origin.icao, now.takeoff_observed], ['airborne', 'EGBB', false]);
     assert.deepEqual([was.status, was.destination.icao, was.landing], ['landed', 'EGBB', 'inferred']);

@@ -176,6 +176,8 @@ data class BoardRow(
     val inferred: Boolean = false,
     /** The outline drawn before an inferred aircraft's row: a helicopter's for a helicopter. Null for a row with no icon. */
     val kind: Silhouette? = null,
+    /** The flight the row is about: the one that landed or left here, or that brought the aircraft. A tap can open it. */
+    val leg: FlightLeg? = null,
 )
 
 private fun clock(zone: TimeZone) = SimpleDateFormat("HH:mm", Locale.US).apply { timeZone = zone }
@@ -183,7 +185,7 @@ private fun clock(zone: TimeZone) = SimpleDateFormat("HH:mm", Locale.US).apply {
 private fun name(callsign: String, reg: String, hex: String): String = callsign.ifBlank { reg.ifBlank { hex.uppercase(Locale.US) } }
 
 /** "from JFK", or that the leg began in the air: the backend names an origin only when it heard the take-off or the climb-out. */
-private fun fromLine(leg: FlightLeg): String = leg.origin?.let { "from ${it.code}" } ?: "origin not heard"
+private fun fromLine(leg: FlightLeg): String = leg.origin?.let { "from ${it.label}" } ?: "origin not heard"
 
 /**
  * What an expected arrival rests on, after where it left: "from DUB · 94%". A leg first heard in the air has no
@@ -193,7 +195,7 @@ private fun inboundLine(leg: FlightLeg, predicted: Predicted): String {
     val basis = confidenceLabel(predicted)
     val origin = leg.origin
     return when {
-        origin != null -> "from ${origin.code} · $basis"
+        origin != null -> "from ${origin.label} · $basis"
         basis.endsWith("%") -> "usual route · $basis"
         else -> basis
     }
@@ -208,6 +210,7 @@ fun arrivalRow(leg: FlightLeg, zone: TimeZone = TimeZone.getDefault()): BoardRow
         type = leg.type.ifBlank { "—" },
         line = if (leg.landingInferred) "${fromLine(leg)} · landing not heard: ${landingBasisWords(leg.landingBasis)}" else fromLine(leg),
         inferred = leg.landingInferred,
+        leg = leg,
         time = if (landed != null) "Landed ${clock(zone).format(Date(landed))}" else "After ${clock(zone).format(Date(leg.lastSeenMs))}",
     )
 }
@@ -231,6 +234,7 @@ fun inboundRow(leg: FlightLeg, zone: TimeZone = TimeZone.getDefault(), now: Long
             else -> "~${clock(zone).format(Date(eta))}"
         },
         expected = true,
+        leg = leg,
     )
 }
 
@@ -242,11 +246,12 @@ fun departureRow(leg: FlightLeg, zone: TimeZone = TimeZone.getDefault()): BoardR
         title = name(leg.callsign, leg.reg, leg.hex),
         type = leg.type.ifBlank { "—" },
         line = when (leg.status) {
-            LegStatus.AIRBORNE -> leg.predicted?.let { "expected ${it.destination.code} · ${confidenceLabel(it)}" } ?: "in the air"
-            LegStatus.LANDED -> leg.destination?.let { "landed ${it.code}" } ?: "landed"
+            LegStatus.AIRBORNE -> leg.predicted?.let { "expected ${it.destination.label} · ${confidenceLabel(it)}" } ?: "in the air"
+            LegStatus.LANDED -> leg.destination?.let { "landed ${it.label}" } ?: "landed"
             LegStatus.LOST -> "lost contact"
         },
         time = if (took != null) "Left ${clock(zone).format(Date(took))}" else "Heard ${clock(zone).format(Date(leg.firstSeenMs))}",
+        leg = leg,
     )
 }
 
@@ -265,8 +270,9 @@ fun groundRow(craft: GroundCraft, nowMs: Long): BoardRow {
         },
         time = when {
             craft.parked && since != null -> span(nowMs - since)
-            else -> craft.flight?.origin?.let { "from ${it.code}" }.orEmpty()
+            else -> craft.flight?.origin?.let { "from ${it.label}" }.orEmpty()
         },
+        leg = craft.flight,
     )
 }
 
@@ -292,6 +298,7 @@ fun inferredGroundRow(craft: InferredCraft, nowMs: Long): BoardRow {
         time = if (craft.sinceMs > 0L) "${span(nowMs - craft.sinceMs)} ago" else "",
         inferred = true,
         kind = silhouetteFor(craft.type, craft.category),
+        leg = craft.flight,
     )
 }
 

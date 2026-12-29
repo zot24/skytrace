@@ -1,6 +1,8 @@
 import { cleanCallsign } from './callsign.ts';
 import { bridgedTimes, localClock, span, type Clock, type TimedPoint } from './flight.ts';
-import { craftFromV1, type Craft } from './traffic.ts';
+import { craftFromV1, parsePlace, type Craft, type Place } from './traffic.ts';
+
+export type { Place };
 
 /**
  * The backend's flight routes: an aircraft's legs, one leg with its track, a callsign's legs across
@@ -8,8 +10,6 @@ import { craftFromV1, type Craft } from './traffic.ts';
  * that is not the reply it reads, so an older or broken backend shows as "not there", never as zeros.
  * All times are the backend's Unix milliseconds.
  */
-
-export type Place = { icao: string; iata: string; lat: number; lon: number };
 
 export type LegStatus = 'airborne' | 'landed' | 'lost';
 
@@ -89,15 +89,6 @@ type Json = Record<string, unknown>;
 const obj = (v: unknown): Json | null => (v && typeof v === 'object' && !Array.isArray(v) ? (v as Json) : null);
 const num = (v: unknown): number | null => (typeof v === 'number' && Number.isFinite(v) ? v : null);
 const str = (v: unknown): string => (typeof v === 'string' ? v.trim() : '');
-
-function parsePlace(v: unknown): Place | null {
-  const p = obj(v);
-  const lat = num(p?.lat);
-  const lon = num(p?.lon);
-  const icao = str(p?.icao);
-  if (!p || !icao || lat === null || lon === null) return null;
-  return { icao, iata: str(p.iata), lat, lon };
-}
 
 /** A leg's or an aircraft row's `predicted`. Null when it is missing, as from an older backend, or not one. */
 export function parsePredicted(v: unknown): Predicted | null {
@@ -317,10 +308,40 @@ export function basisText(basis: LandingBasis | null): string {
   return 'inferred';
 }
 
-/** What to say of a landed leg's landing in a list: nothing when it was heard. */
+/**
+ * What to say of a landed leg's landing in a list: nothing when the touchdown was heard. The words follow the
+ * leg's `landing`, the word a board's counts are made from, so a row and the note above the rows never disagree.
+ */
 export function landingText(leg: Leg): string {
   if (leg.landed !== null || leg.status !== 'landed') return '';
-  return leg.landing === 'inferred' ? `landing not heard: ${basisText(leg.landingBasis)}` : 'landing not heard';
+  if (leg.landing === 'inferred') return `never heard on the ground: ${basisText(leg.landingBasis)}`;
+  return leg.landing === 'found' ? 'touchdown not heard: found on the ground later' : 'landing not heard';
+}
+
+/**
+ * The sentence under a board's arrivals that says how many touchdowns nobody heard, from the same counts the
+ * rows are worded by. Empty when every landing was heard.
+ */
+export function unheardNote(counts: { arrivals: number; arrivalsFound: number; arrivalsInferred: number }): string {
+  const { arrivals, arrivalsFound: found, arrivalsInferred: inferred } = counts;
+  const unheard = found + inferred;
+  if (!unheard) return '';
+  const were = (n: number) => (n === 1 ? 'was' : 'were');
+  const parts = [
+    found ? `${found} ${were(found)} found on the ground here later` : '',
+    inferred ? `${inferred} ${were(inferred)} never heard on the ground and ${inferred === 1 ? 'is' : 'are'} inferred` : '',
+  ].filter(Boolean);
+  return `The touchdown of ${unheard === arrivals ? (arrivals === 1 ? 'the landing' : `all ${arrivals} landings`) : `${unheard} of the ${arrivals} landings`} was not heard: ${parts.join(', ')}. Each row says which.`;
+}
+
+/**
+ * How long a leg lasted, for a row. Only a leg heard to touch down has a length: of one that was not, what is
+ * known is how long it was heard, and a leg heard for one fix was "0 min" long.
+ */
+export function durationText(leg: Leg, now: number): string {
+  const { from, to } = legSpan(leg, now);
+  if (leg.status !== 'landed' || leg.landed !== null) return span(to - from);
+  return to - from < 60_000 ? 'heard for under a minute' : `heard for ${span(to - from)}`;
 }
 
 export type AirportBoard = {
@@ -330,10 +351,11 @@ export type AirportBoard = {
   predicts: boolean;
   /** How long each list is at the backend, before its `limit` cut it. */
   /**
-   * `arrivalsInferred` of `arrivals` are landings nobody heard. `ground` counts only the aircraft
-   * heard on the ground: `groundInferred` are those taken to stand here unheard, never among them.
+   * Of `arrivals`, `arrivalsFound` were found on the ground here after a touchdown nobody heard and
+   * `arrivalsInferred` were never heard on the ground. `ground` counts only the aircraft heard on the
+   * ground: `groundInferred` are those taken to stand here unheard, never among them.
    */
-  counts: { arrivals: number; arrivalsInferred: number; inbound: number; departures: number; ground: number; groundInferred: number };
+  counts: { arrivals: number; arrivalsFound: number; arrivalsInferred: number; inbound: number; departures: number; ground: number; groundInferred: number };
   arrivals: Leg[];
   /** Legs in the air that are expected here, soonest first. Predictions, each with its `predicted`. Empty from an older backend. */
   inbound: Leg[];
@@ -381,7 +403,9 @@ export function parseBoard(body: unknown): AirportBoard | null {
     predicts: Array.isArray(b.inbound),
     counts: {
       arrivals: num(counts?.arrivals) ?? arrivals.length,
-      arrivalsInferred: num(counts?.arrivals_inferred) ?? 0,
+      // A backend from before a count is asked the rows it listed.
+      arrivalsFound: num(counts?.arrivals_found) ?? arrivals.filter((leg) => leg.landing === 'found').length,
+      arrivalsInferred: num(counts?.arrivals_inferred) ?? arrivals.filter((leg) => leg.landing === 'inferred').length,
       inbound: Math.max(inbound.length, num(counts?.inbound) ?? 0),
       departures: num(counts?.departures) ?? departures.length,
       ground: num(counts?.ground) ?? ground.length,
@@ -613,7 +637,8 @@ export const airportRoutesPath = (code: string, limit = 60) => `/v1/airports/${e
 
 // ---------- words for a leg
 
-const code = (place: Place | null) => (place ? place.iata || place.icao : '');
+/** A heliport or a small airfield goes by its name: its ident, such as `GB-0343`, says nothing. */
+const code = (place: Place | null) => (place ? place.iata || place.name || place.icao : '');
 
 /** "LHR → BCN". A dash stands for an end that was not heard near an airport, or not reached yet. */
 export function routeText(leg: Leg): string {
@@ -646,7 +671,10 @@ export function legFacts(leg: Leg, now: number, place: (p: Place) => string, clo
   facts.push(leg.takeoff !== null ? { label: 'Took off', value: clock(leg.takeoff) } : { label: 'First heard', value: clock(leg.firstSeen) });
   if (leg.status === 'airborne') facts.push({ label: leg.takeoff !== null ? 'Time flying' : 'Tracked for', value: span(to - from) });
   else if (leg.landed !== null) facts.push({ label: 'Landed', value: `${clock(leg.landed)} after ${span(to - from)}` });
-  else if (leg.status === 'landed') facts.push({ label: 'Landed', value: leg.landing === 'inferred' ? `not heard: ${basisText(leg.landingBasis)}` : leg.landing === 'found' ? 'not heard: found on the ground there later' : 'not heard' });
+  else if (leg.status === 'landed') {
+    facts.push({ label: 'Landed', value: leg.landing === 'inferred' ? `not heard: ${basisText(leg.landingBasis)}` : leg.landing === 'found' ? 'not heard: found on the ground there later' : 'not heard' });
+    facts.push({ label: 'Last heard', value: to - from < 60_000 ? clock(leg.lastSeen) : `${clock(leg.lastSeen)} after ${span(to - from)}` });
+  }
   else facts.push({ label: 'Last heard', value: `${clock(leg.lastSeen)} after ${span(to - from)}` });
   return facts;
 }

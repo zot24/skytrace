@@ -30,12 +30,21 @@ export type Craft = {
   parked: boolean;
   /** When the stay began, on this device's clock. */
   parkedSince: number | null;
+  /** Where a parked aircraft stands, when the backend says: an airport, a heliport or a small airfield. */
+  parkedAt?: Place;
   /**
    * Set when nobody hears the aircraft and the backend worked out where it should be: `lat`, `lon` and
    * `track` are then an estimate along the great circle to its expected destination, and `alt` and `gs`
    * are as last heard. `fixAt` is when the estimate was made, not a fix.
    */
   estimated?: Estimate;
+  /**
+   * Set when nobody hears the aircraft and the backend takes it to stand at an airport: its last leg
+   * was closed as landed there from its last fixes in the air. `lat` and `lon` are then the airport's
+   * reference point, never a position of the aircraft, and it is not drawn on the map. `fixAt` is when
+   * it was last heard, in the air.
+   */
+  inferred?: InferredAt;
   /** When a reply last listed it, on this device's clock. Set by the store. */
   heardAt?: number;
   /** Kept through replies that leave it out: the selected aircraft, or one opened from search or a link. */
@@ -57,7 +66,40 @@ export type Estimate = {
   to: string;
 };
 
+/** Where an aircraft was last seen landing, and what that rests on. */
+export type InferredAt = {
+  airport: Place;
+  /** `approach`, `descent` or `departure`. Empty from a backend that names another. */
+  basis: string;
+  /** When it was last heard, in the air, on this device's clock. */
+  since: number;
+  /** How far from the airport it was last heard, and how high. Null when the backend gives neither. */
+  lastKm: number | null;
+  lastAlt: number | null;
+  /** The leg that came down there. */
+  legId: string;
+};
+
 type Json = Record<string, unknown>;
+
+/**
+ * An airport, a heliport or a small airfield, as the backend names one. The app holds the names of the
+ * airports, so only a heliport or a small airfield comes with its `name`. `kind` is `heliport` or
+ * `airfield` for those, `airport` in a parked row, and missing for an airport of a leg.
+ */
+export type Place = { icao: string; iata: string; lat: number; lon: number; name?: string; kind?: string };
+
+export function parsePlace(v: unknown): Place | null {
+  const p = (v && typeof v === 'object' ? v : null) as Json | null;
+  const lat = num(p?.lat);
+  const lon = num(p?.lon);
+  const icao = str(p?.icao);
+  if (!p || !icao || lat === null || lon === null) return null;
+  const place: Place = { icao, iata: str(p.iata), lat, lon };
+  if (str(p.name)) place.name = str(p.name);
+  if (str(p.kind)) place.kind = str(p.kind);
+  return place;
+}
 
 const num = (v: unknown): number | null => (typeof v === 'number' && Number.isFinite(v) ? v : null);
 const str = (v: unknown): string => (typeof v === 'string' ? v.trim() : '');
@@ -94,6 +136,7 @@ export function craftFromV2(row: Json, clientNow: number, serverNow: number): Cr
     fixAt: clientNow - seen * 1000,
     parked: parkedSince !== null,
     parkedSince: parkedSince === null ? null : clientNow - (serverNow - parkedSince),
+    ...(parsePlace(row.parked_at) ? { parkedAt: parsePlace(row.parked_at)! } : {}),
   };
 }
 
@@ -172,6 +215,76 @@ export function craftFromEstimated(row: Json, clientNow: number, serverNow: numb
   };
 }
 
+/**
+ * One row of `inferred`, in `/v2/hex` and `/v1/search`: an aircraft last seen landing at an airport and
+ * not heard on its ground. Null unless the row says it is inferred and names the airport and when the
+ * aircraft was last heard: it is never shown as something else.
+ */
+export function craftFromInferred(row: Json, clientNow: number, serverNow: number): Craft | null {
+  const hex = str(row.icao).toLowerCase();
+  const airport = parsePlace(row.airport);
+  const since = num(row.since_ms);
+  if (!hex || !airport || since === null || row.inferred !== true) return null;
+  const heard = (row.last_heard && typeof row.last_heard === 'object' ? row.last_heard : null) as Json | null;
+  const type = str(row.type);
+  const category = str(row.category);
+  const at = clientNow - Math.max(0, serverNow - since);
+  return {
+    hex,
+    callsign: cleanCallsign(row.callsign),
+    reg: str(row.reg),
+    type,
+    category,
+    kind: kindFor(type, category),
+    lat: airport.lat,
+    lon: airport.lon,
+    alt: 0,
+    ground: false,
+    gs: 0,
+    track: 0,
+    vrate: null,
+    fixAt: at,
+    parked: false,
+    parkedSince: null,
+    inferred: {
+      airport,
+      basis: row.basis === 'approach' || row.basis === 'descent' || row.basis === 'departure' ? row.basis : '',
+      since: at,
+      lastKm: num(heard?.km),
+      lastAlt: num(heard?.alt_ft),
+      legId: str(row.flight_id),
+    },
+  };
+}
+
+/** The rows of a lookup's or a search's `inferred`. Empty when there is none, as from an older backend. */
+export function inferredCrafts(rows: unknown, clientNow: number, serverNow: number): Craft[] {
+  const out: Craft[] = [];
+  for (const row of Array.isArray(rows) ? rows : []) {
+    const craft = row && typeof row === 'object' ? craftFromInferred(row as Json, clientNow, serverNow) : null;
+    if (craft) out.push(craft);
+  }
+  return out;
+}
+
+/**
+ * The reply of `/v2/hex` for the aircraft that is open: the aircraft heard or estimated, as `parseTraffic`
+ * reads them, or else the ones of its `inferred`. An area reply's `inferred` is not read this way: there it
+ * is up to 200 aircraft that stand at the airports in view, which the map marks at the airport and never draws.
+ */
+export function parseLookup(body: unknown, clientNow: number): Craft[] {
+  const found = parseTraffic(body, clientNow);
+  if (!body || typeof body !== 'object') return found;
+  const b = body as Json;
+  const have = new Set(found.map((c) => c.hex));
+  return [...found, ...inferredCrafts(b.inferred, clientNow, num(b.now) ?? num(b.now_ms) ?? clientNow).filter((c) => !have.has(c.hex))];
+}
+
+/** "Last seen landing at TFS, not heard on the ground": what a row and a panel say of such an aircraft. */
+export function inferredText(at: InferredAt, name: string = at.airport.iata || at.airport.name || at.airport.icao): string {
+  return `last seen landing at ${name}, not heard on the ground`;
+}
+
 /** "Estimated position · last heard 1 h 12 min ago": what a panel says of an estimated aircraft. */
 export function estimatedText(e: Estimate, now: number): string {
   const min = Math.max(0, Math.round((now - e.lastAt) / 60_000));
@@ -188,6 +301,7 @@ export function countText(crafts: Iterable<Craft>): string {
   let heard = 0;
   let estimated = 0;
   for (const craft of crafts) {
+    if (craft.inferred) continue;
     if (craft.estimated) estimated++;
     else heard++;
   }

@@ -207,6 +207,9 @@ class FlightTraceTest {
         assertEquals("Parked since Tue 06:00 · 3 d 2 h", parkedLine(t0 - (3 * 24 + 2) * 60 * min, t0, utc))
         // In the phone's zone: 04:50 UTC is 13:50 in Tokyo.
         assertEquals("Parked since 13:50 · 3 h 10 min", parkedLine(t0 - 190 * min, t0, TimeZone.getTimeZone("Asia/Tokyo")))
+        // A heliport or airfield the backend names is said; an airport, which has no name here, is not.
+        assertEquals("Parked at Battersea Heliport since 04:50 · 3 h 10 min", parkedLine(t0 - 190 * min, t0, utc, LegAirport("EGLW", null, 51.47, -0.18, "Battersea Heliport", "heliport")))
+        assertEquals("Parked since 04:50 · 3 h 10 min", parkedLine(t0 - 190 * min, t0, utc, LegAirport("EGLL", "LHR", 51.47, -0.46, "", "airport")))
     }
 
     @Test

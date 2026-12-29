@@ -34,8 +34,12 @@ export function progress(leg: Pick<Leg, 'origin' | 'distanceKm'>, destination: P
   return whole > 1 ? Math.max(0, Math.min(1, leg.distanceKm / whole)) : null;
 }
 
-/** "flown once before", "flown 3 times before": what stands in for a percentage where the backend says the flights were few. */
-const flownBefore = (p: Predicted, where = '') => `flown ${where}${p.observations === 1 ? 'once' : `${int(p.observations)} times`} before`;
+/**
+ * "heard landing there once", "heard landing there 3 times": what stands in for a percentage where the backend
+ * says the flights were few. The count is of the landings this backend heard under the flight number, not of its
+ * flights: "flown 2 times before" stood beside 28 flights of the archive, which teach no route and are not counted.
+ */
+const heardBefore = (p: Predicted, where = 'there') => `heard landing ${where} ${p.observations === 1 ? 'once' : `${int(p.observations)} times`}`;
 
 /** "86% confidence". A published route has none: nothing measures how often it is right. Null for a route flown too few times for one. */
 export function confidenceText(p: Predicted): string | null {
@@ -49,7 +53,7 @@ export function basisText(p: Predicted): string {
   const to = code(p.destination);
   const heard = `heard ${int(p.observations)} ${p.observations === 1 ? 'time' : 'times'}`;
   // The count is of every flight since the route was first heard, not of the last 30 days.
-  if (p.source === 'learned' && p.few) return `F${flownBefore(p).slice(1)} to ${to}`;
+  if (p.source === 'learned' && p.few) return `H${heardBefore(p, `at ${to}`).slice(1)} before, archive flights not counted`;
   if (p.source === 'learned') return `Usually flies to ${to}: ${heard}`;
   return `Route published for this flight number (VRS standing data), ${p.observations ? `${heard} here` : 'not heard here before'}`;
 }
@@ -83,16 +87,16 @@ export function expectFacts(p: Predicted, remainingKm: number, now: number, plac
   ];
 }
 
-/** For a row of a list: "expected JFK, 86%", "expected JFK, flown once before" or "expected JFK, published route". */
+/** For a row of a list: "expected JFK, 86%", "expected JFK, heard landing there once" or "expected JFK, published route". */
 export function expectShort(p: Predicted, name: string = code(p.destination)): string {
-  if (p.source === 'learned' && p.few) return `expected ${name}, ${flownBefore(p)}`;
+  if (p.source === 'learned' && p.few) return `expected ${name}, ${heardBefore(p)}`;
   return `expected ${name}, ${p.source === 'learned' && p.confidence !== null ? `${Math.round(p.confidence * 100)}%` : p.source === 'learned' ? 'usual route' : 'published route'}`;
 }
 
 /** For a row of an airport's expected arrivals, where the destination is the airport itself. */
 export function inboundBasis(p: Predicted): string {
   if (p.source === 'standing') return 'published route';
-  if (p.few) return flownBefore(p, 'here ');
+  if (p.few) return heardBefore(p, 'here');
   return p.confidence === null ? 'usually flies here' : `usually flies here, ${Math.round(p.confidence * 100)}%`;
 }
 

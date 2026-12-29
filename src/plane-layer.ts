@@ -247,6 +247,8 @@ export class PlaneLayer implements CustomLayerInterface {
     const world = 512 * 2 ** zoom;
 
     for (const craft of crafts) {
+      // Nothing was measured where it stands: the ring at its airport is its mark.
+      if (craft.inferred) continue;
       const picked = craft.hex === this.selected;
       if (filters && !picked && !keeps(craft, filters)) continue;
       const p = positionAt(craft, now, this.animate);
