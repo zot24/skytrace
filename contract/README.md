@@ -16,6 +16,8 @@
 
 `v2_hex_inferred` and `v1_search_inferred` are the replies for an aircraft last seen landing at an airport and not heard on its ground, looked up by its address and searched for by its registration: the helicopter of `v1_board_inferred`, which the tracker no longer holds. Both carry it in the list `inferred`, empty in the other fixtures, and never in `ac` or `results`. They are described in `backend/README.md` under "Aircraft taken to stand where nobody hears the ground". A board's `counts` has `arrivals_found` beside `arrivals_inferred`.
 
+`v1_board_usual` is Heathrow's board at 10:00 UTC on a Tuesday with what usually leaves and arrives there: a flight not heard leaving, one due, one that goes on Tuesdays, one due to arrive, and among the departures heard one that left 14 minutes after its usual time. Every board but `kind=ground` has the key `usual`, with empty lists in the other fixtures, and every `/v1/stats` has `habits`. They are described in `backend/README.md` under "What usually leaves and arrives".
+
 `urls.json` lists the requests each app makes. The backend test checks that every one routes, and the apps' tests check that their URL builders make them. Every path either app asks for is listed, the flight routes included.
 
 `links.json` is the link scheme the two apps share, written out in the root README under "Links". `shared` lists aircraft with the link the Android app's share sends, which is the link the web app writes for the same aircraft and place. `opens` lists links with what the web app's `parseLink` reads from each. `test/contract.test.ts` and `ShareLinkTest.kt` both read the file. The Android app opens the aircraft and airport links, and a flight link as its aircraft.

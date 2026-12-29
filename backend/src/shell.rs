@@ -36,7 +36,7 @@ static ALLOCATOR: crate::mem::Counting = crate::mem::Counting;
 const DAY_MS: i64 = 24 * 3_600_000;
 /// What a start put back: open stays, source hours, the columns added to each table, legs,
 /// legs landed where their aircraft parked, routes and prediction tallies.
-type Restored = (usize, usize, [usize; 2], usize, (usize, usize, usize), usize, usize);
+type Restored = (usize, usize, [usize; 3], usize, (usize, usize, usize), usize, usize);
 /// No call starts later than this into a tick. A call may take `FETCH_TIMEOUT_MS` more.
 const TICK_BUDGET_MS: i64 = 53_000;
 /// Before a tick takes in a feed's fixes it stores that the feed may give fixes for this
@@ -59,11 +59,11 @@ struct Count {
 /// Creates the tables and adds the columns that an older `stays` or `segments` table lacks.
 /// When a column list cannot be read, every column is tried, and one the table already has
 /// is fine. Returns how many columns each table gained, in the order of `store::Table::ALL`.
-fn migrate(sql: &SqlStorage) -> Result<[usize; 2]> {
+fn migrate(sql: &SqlStorage) -> Result<[usize; 3]> {
     for ddl in store::SCHEMA.into_iter().chain(store::ARCHIVE_SCHEMA) {
         sql.exec(ddl, None)?;
     }
-    let mut added = [0; 2];
+    let mut added = [0; 3];
     for (i, table) in store::Table::ALL.into_iter().enumerate() {
         let columns: Vec<ColumnInfo> = sql.exec(table.info(), None).and_then(|c| c.to_array()).unwrap_or_default();
         let names: Vec<&str> = columns.iter().map(|c| c.name.as_str()).collect();
@@ -293,6 +293,13 @@ impl DurableObject for Hub {
                     0
                 }
             };
+            match sql
+                .exec(store::RESTORE_HABIT_SCORES, vec![(now - score::RETAIN_MS).into()])
+                .and_then(|c| c.to_array())
+            {
+                Ok(rows) => tracker.flights.watch.restore(rows),
+                Err(e) => console_error!("{}", json!({ "restore_habit_scores_error": e.to_string() })),
+            }
             // A leg stored as lost that came down by the airport its aircraft next left
             // landed there. The rule works on the legs in memory, so one lost before the
             // rule, or dropped at a restart, is ended here, before the legs are read. When
@@ -346,6 +353,7 @@ impl DurableObject for Hub {
                     "restored_source_hours": hours,
                     "stay_columns_added": added[0],
                     "segment_columns_added": added[1],
+                    "route_columns_added": added[2],
                     "restored_flights": flights,
                     "flights_landed_parked": landed.0,
                     "flights_landed_where_left": landed.1,
@@ -894,8 +902,11 @@ impl Hub {
         tracker.flights.routes.expire(now);
         // The tallies older than they are kept, and the misses that are no longer the latest.
         let (day_ms, landed_ms) = tracker.flights.accuracy.expire(now);
+        let habits_ms = tracker.flights.watch.expire(now);
+        let purges =
+            [(store::PURGE_SCORES, day_ms), (store::PURGE_MISSES, landed_ms), (store::PURGE_HABIT_SCORES, habits_ms)];
         // A failure here costs nothing else: the other purges are done and reported.
-        for (purge, before) in [(store::PURGE_SCORES, day_ms), (store::PURGE_MISSES, landed_ms)] {
+        for (purge, before) in purges {
             if let Err(e) = sql.exec(purge, vec![before.into()]) {
                 unscored(&e);
             }
@@ -1103,6 +1114,7 @@ fn apply(sql: &SqlStorage, writes: &[Write]) -> Result<usize> {
                     r.dur_n.into(),
                     r.dep_min.into(),
                     r.days.into(),
+                    r.departures.clone().into(),
                 ],
             )?,
             Write::DeleteRoute { callsign, origin, dest } => sql.exec(
@@ -1129,6 +1141,16 @@ fn apply(sql: &SqlStorage, writes: &[Write]) -> Result<usize> {
                     r.eta_abs_s.into(),
                     r.eta_bias_s.into(),
                 ],
+            ) {
+                Ok(cursor) => cursor,
+                Err(e) => {
+                    unscored(&e);
+                    continue;
+                }
+            },
+            Write::UpsertHabitScore { row: r } => match sql.exec(
+                store::UPSERT_HABIT_SCORE,
+                vec![r.day_ms.into(), r.listed.into(), r.in_window.into(), r.outside.into(), r.unheard.into()],
             ) {
                 Ok(cursor) => cursor,
                 Err(e) => {

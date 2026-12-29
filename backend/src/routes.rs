@@ -2,7 +2,7 @@
 //! landed, how often and when. They are what a prediction rests on while a leg with the
 //! same callsign is in the air. Nothing here is a schedule: a row says what was flown.
 //!
-//! The table lives in memory, sorted, 32 bytes a route, and `routes` in SQLite keeps it over
+//! The table lives in memory, sorted, 56 bytes a route, and `routes` in SQLite keeps it over
 //! a restart: one row per callsign, origin and destination, written once for each leg that
 //! ends with both airports known.
 
@@ -32,7 +32,7 @@ pub const MIN_SHARE: f32 = 0.5;
 pub const HALF_LIFE_MS: i64 = 7 * DAY_MS;
 /// A route not flown for this long is forgotten: as long as the legs themselves are kept.
 pub const EXPIRE_MS: i64 = 30 * DAY_MS;
-/// The most routes held: 12.8 MB. VRS lists 647,282 steps for the whole world, and this
+/// The most routes held: 22.4 MB. VRS lists 647,282 steps for the whole world, and this
 /// backend learns only what it sees land. At the limit a route that is not yet held is not
 /// learned, until the daily purge has made room.
 pub const MAX_ROUTES: usize = 400_000;
@@ -40,6 +40,11 @@ pub const MAX_ROUTES: usize = 400_000;
 const TYPICAL_OVER: f32 = 10.0;
 /// A time of day is held in a `u16` as this many steps a minute.
 const DEP_STEPS: f32 = 40.0;
+/// A route holds when it was last flown, up to this many times: two weeks of a daily flight,
+/// and as long as a route is kept of one flown twice a week. `habits` reads them.
+pub const DEPARTURES: usize = 15;
+/// The days whose departures are counted, today included. See `Days`.
+const COUNTED_DAYS: usize = 30;
 
 /// A callsign that reads as an airline's flight: three letters, then 1 to 4 digits and
 /// letters that start with a digit, with the leading zeros of its number dropped, so
@@ -99,6 +104,11 @@ pub struct RouteRow {
     pub dep_min: f64,
     /// The UTC days of the week it left on: bit 0 is Monday.
     pub days: i64,
+    /// The latest departures, newest first and at most `DEPARTURES`: the newest in minutes
+    /// since 1970, then how many minutes before it each earlier one was, with commas between.
+    /// Null in a row that a build from before the column wrote. That build leaves the column as
+    /// it was when it writes the row again, and its first number is then not `last_ms`.
+    pub departures: Option<String>,
 }
 
 /// One leg that ended with both airports known.
@@ -113,15 +123,13 @@ pub struct Observation {
     pub duration_s: Option<u32>,
 }
 
-/// A learned route, 32 bytes.
+/// A learned route, 56 bytes.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Route {
     /// The callsign, then the origin in the low 16 bits.
     key: u64,
     /// Minutes since 1970.
     last_min: u32,
-    /// 0 when it was flown once.
-    prev_min: u32,
     weight: f32,
     dur_mean_s: f32,
     pub seen: u16,
@@ -130,6 +138,9 @@ pub struct Route {
     pub dest: AirportId,
     dur_n: u8,
     days: u8,
+    /// The departures before the last, newest first, each in minutes before `last_min`. 0 for
+    /// an empty place, and those are at the end.
+    before: [u16; DEPARTURES - 1],
 }
 
 fn key(callsign: Callsign, origin: AirportId) -> u64 {
@@ -147,6 +158,41 @@ impl Route {
 
     pub fn last_ms(&self) -> i64 {
         i64::from(self.last_min) * MIN_MS
+    }
+
+    /// The departures held, newest first, in minutes since 1970.
+    pub fn departures(&self) -> impl Iterator<Item = u32> + '_ {
+        let before = self.before.iter().take_while(|m| **m > 0).map(|m| self.last_min.saturating_sub(u32::from(*m)));
+        std::iter::once(self.last_min).chain(before)
+    }
+
+    /// True when it was flown more often than the departures held say, so that nothing is
+    /// known of the days before the oldest of them.
+    pub fn flown_before_those(&self) -> bool {
+        usize::from(self.seen) > self.departures().count()
+    }
+
+    /// The departure before the last.
+    fn prev_min(&self) -> Option<u32> {
+        self.departures().nth(1)
+    }
+
+    /// Takes a departure into those held, in its place. One in the same minute as another is
+    /// the same, and one too old for its place to be written down is left out.
+    fn hold(&mut self, left_min: u32) {
+        let mut all: Vec<u32> = self.departures().chain([left_min]).collect();
+        all.sort_unstable_by(|a, b| b.cmp(a));
+        all.dedup();
+        self.set_departures(&all);
+    }
+
+    /// Holds these departures, newest first.
+    fn set_departures(&mut self, all: &[u32]) {
+        let Some((last, earlier)) = all.split_first() else { return };
+        self.last_min = *last;
+        self.before = [0; DEPARTURES - 1];
+        let ages = earlier.iter().map_while(|m| u16::try_from(last - m).ok());
+        self.before.iter_mut().zip(ages).for_each(|(place, age)| *place = age);
     }
 
     /// The typical seconds from take-off to landing, when any leg had both observed.
@@ -183,21 +229,43 @@ impl Route {
             seen: i64::from(self.seen),
             weight: f64::from(self.weight),
             last_ms: self.last_ms(),
-            prev_ms: (self.prev_min > 0).then(|| i64::from(self.prev_min) * MIN_MS),
+            prev_ms: self.prev_min().map(|m| i64::from(m) * MIN_MS),
             dur_s: (self.dur_n > 0).then(|| f64::from(self.dur_mean_s)),
             dur_n: i64::from(self.dur_n),
             dep_min: f64::from(self.dep) / f64::from(DEP_STEPS),
             days: i64::from(self.days),
+            departures: Some(self.departures_text()),
         }
+    }
+
+    fn departures_text(&self) -> String {
+        let mut text = self.last_min.to_string();
+        for m in self.before.iter().take_while(|m| **m > 0) {
+            text.push(',');
+            text.push_str(&m.to_string());
+        }
+        text
+    }
+
+    /// The departures of a row, newest first. When its `departures` are missing, or are not of
+    /// its last flight because a build that does not know them has written the row since, the
+    /// last two that every build writes.
+    fn departures_of(r: &RouteRow, last_min: u32, prev_min: Option<u32>) -> Vec<u32> {
+        let mut said = r.departures.as_deref().unwrap_or("").split(',').map(|m| m.parse::<u32>().ok());
+        if said.next().flatten() != Some(last_min) {
+            return std::iter::once(last_min).chain(prev_min.filter(|p| *p < last_min)).collect();
+        }
+        let earlier = said.map_while(|m| m.filter(|m| *m > 0)).map(|m| last_min.saturating_sub(m));
+        std::iter::once(last_min).chain(earlier).collect()
     }
 
     /// `None` for a row whose callsign or airports this code does not know.
     fn from_row(r: &RouteRow) -> Option<Route> {
         let minute = |ms: i64| u32::try_from(ms.div_euclid(MIN_MS)).ok();
-        Some(Route {
+        let last_min = minute(r.last_ms)?;
+        let mut route = Route {
             key: key(Callsign::parse(&r.callsign)?, airports::find_ident(&r.origin)?),
-            last_min: minute(r.last_ms)?,
-            prev_min: r.prev_ms.and_then(minute).unwrap_or(0),
+            last_min,
             weight: r.weight as f32,
             dur_mean_s: r.dur_s.unwrap_or(0.0) as f32,
             seen: u16::try_from(r.seen).unwrap_or(u16::MAX),
@@ -205,7 +273,10 @@ impl Route {
             dest: airports::find_ident(&r.dest)?,
             dur_n: if r.dur_s.is_some() { u8::try_from(r.dur_n).unwrap_or(u8::MAX) } else { 0 },
             days: (r.days & 0x7f) as u8,
-        })
+            before: [0; DEPARTURES - 1],
+        };
+        route.set_departures(&Route::departures_of(r, last_min, r.prev_ms.and_then(minute)));
+        Some(route)
     }
 }
 
@@ -245,10 +316,47 @@ pub fn confidence(share: f32, legs: u32) -> f32 {
     (share * n + 1.0) / (n + 2.0)
 }
 
+/// How many legs left on each UTC day of the last `COUNTED_DAYS`, each day in the place of its
+/// number modulo that. It tells a day on which nothing was heard from one on which a flight
+/// did not go.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Days([(u32, u32); COUNTED_DAYS]);
+
+impl Days {
+    /// Counts a departure, in minutes since 1970.
+    pub fn count(&mut self, left_min: u32) {
+        let day = left_min / 1440;
+        let place = &mut self.0[day as usize % COUNTED_DAYS];
+        if day > place.0 {
+            *place = (day, 0);
+        }
+        place.1 += u32::from(day == place.0);
+    }
+
+    /// How many left on `day`, in days since 1970.
+    pub fn on(&self, day: i64) -> u32 {
+        let place = self.0[day.rem_euclid(COUNTED_DAYS as i64) as usize];
+        if i64::from(place.0) == day { place.1 } else { 0 }
+    }
+
+    /// How many left on the fullest day.
+    pub fn most(&self) -> u32 {
+        self.0.iter().map(|(_, n)| *n).max().unwrap_or(0)
+    }
+
+    /// Whether legs were heard on `day`: at least a quarter as many as on the fullest.
+    pub fn heard(&self, day: i64) -> bool {
+        let n = self.on(day);
+        n > 0 && n * 4 >= self.most()
+    }
+}
+
 /// Every learned route, sorted by callsign, origin and destination.
 #[derive(Clone, Debug, Default)]
 pub struct Routes {
     rows: Vec<Route>,
+    /// The days the legs learned left on, and for those before the last start the legs held.
+    left: Days,
 }
 
 impl Routes {
@@ -280,6 +388,16 @@ impl Routes {
         &self.rows[from..to]
     }
 
+    /// The days on which the legs learned left, over all airports.
+    pub fn days(&self) -> &Days {
+        &self.left
+    }
+
+    /// The routes, those of one flight number from one airport together.
+    pub fn by_flight(&self) -> impl Iterator<Item = &[Route]> {
+        self.rows.chunk_by(|a, b| a.key == b.key)
+    }
+
     fn find(&self, key: u64, dest: AirportId) -> Result<usize, usize> {
         self.rows.binary_search_by(|r| (r.key, r.dest).cmp(&(key, dest)))
     }
@@ -297,7 +415,6 @@ impl Routes {
                 let new = Route {
                     key,
                     last_min: left_min,
-                    prev_min: 0,
                     weight: 0.0,
                     dur_mean_s: 0.0,
                     seen: 0,
@@ -305,27 +422,29 @@ impl Routes {
                     dest: o.dest,
                     dur_n: 0,
                     days: 0,
+                    before: [0; DEPARTURES - 1],
                 };
                 self.rows.insert(at, new);
                 at
             }
         };
+        self.left.count(left_min);
         let r = &mut self.rows[at];
         // Not flown for so long that it was forgotten, though the daily purge has not taken
         // it yet: this leg is its first again.
         if r.seen > 0 && r.expired(o.left_ms) {
-            (r.seen, r.prev_min, r.dur_n, r.dur_mean_s, r.days) = (0, 0, 0, 0.0, 0);
+            (r.seen, r.before, r.dur_n, r.dur_mean_s, r.days) = (0, [0; DEPARTURES - 1], 0, 0.0, 0);
             (r.last_min, r.dep) = (left_min, (minute_of_day * DEP_STEPS) as u16);
         }
         if r.seen == 0 {
             r.weight = 1.0;
         } else if left_min > r.last_min {
             r.weight = r.weight_at(i64::from(left_min) * MIN_MS) + 1.0;
-            (r.prev_min, r.last_min) = (r.last_min, left_min);
+            r.hold(left_min);
         } else {
             // Learned out of order, as when the earlier leg was the longer one.
             r.weight += 1.0;
-            r.prev_min = r.prev_min.max(left_min);
+            r.hold(left_min);
         }
         r.seen = r.seen.saturating_add(1);
         r.days |= day;
@@ -356,12 +475,13 @@ impl Routes {
         }
         r.seen -= 1;
         let before = (r.weight - 1.0).max(0.0);
-        let back = (i64::from(r.last_min) - i64::from(r.prev_min)).max(0) * MIN_MS;
+        let earlier: Vec<u32> = r.departures().skip(1).collect();
         // The weight as of the leg before: undo the decay that `learn` applied up to this one.
-        r.weight = if r.prev_min > 0 { before * 2f32.powf(back as f32 / HALF_LIFE_MS as f32) } else { before };
-        if r.prev_min > 0 {
-            (r.last_min, r.prev_min) = (r.prev_min, 0);
-        }
+        r.weight = match earlier.first() {
+            Some(prev) => before * 2f32.powf((i64::from(r.last_min - prev) * MIN_MS) as f32 / HALF_LIFE_MS as f32),
+            None => before,
+        };
+        r.set_departures(&earlier);
         Some(Undone::Row(r.row()))
     }
 
@@ -445,6 +565,8 @@ impl Routes {
         self.rows.sort_unstable_by_key(|r| (r.key, r.dest));
         self.rows.dedup_by_key(|r| (r.key, r.dest));
         self.rows.shrink_to(self.rows.len() + self.rows.len() / 8);
+        self.left = Days::default();
+        self.rows.iter().flat_map(Route::departures).for_each(|m| self.left.count(m));
     }
 
     /// `(routes, bytes held, bytes of room for routes not held)`.
@@ -499,7 +621,7 @@ mod tests {
 
     #[test]
     fn a_callsign_packs_into_37_bits_and_reads_back() {
-        assert_eq!(size_of::<Route>(), 32);
+        assert_eq!(size_of::<Route>(), 56);
         for cs in ["RYR922", "BAW1", "EZY12KP", "ZZZ9ZZZ", "AAA0", "IBE317"] {
             let packed = Callsign::parse(cs).unwrap();
             assert_eq!(packed.text(), cs);
@@ -639,6 +761,33 @@ mod tests {
     }
 
     #[test]
+    fn a_route_holds_its_latest_departures_in_order() {
+        let mut routes = Routes::default();
+        let days = |routes: &Routes| -> Vec<i64> {
+            routes.all()[0].departures().map(|m| (i64::from(m) * MIN_MS - T0) / DAY_MS).collect()
+        };
+        for day in [0, 1, 3] {
+            routes.learn(&leg("RYR922", "EGLL", "LEBL", T0 + day * DAY_MS));
+        }
+        // The leg of the day between ended last. Learning a minute again adds none.
+        let row = routes.learn(&leg("RYR922", "EGLL", "LEBL", T0 + 2 * DAY_MS));
+        assert_eq!((days(&routes), row.departures), (vec![3, 2, 1, 0], Some("30004320,1440,2880,4320".into())));
+        assert!(!routes.all()[0].flown_before_those());
+        for day in 4..20 {
+            routes.learn(&leg("RYR922", "EGLL", "LEBL", T0 + day * DAY_MS));
+        }
+        assert_eq!(days(&routes), (5..20).rev().collect::<Vec<_>>());
+        assert!(routes.all()[0].flown_before_those());
+        // One taken back uncovers the one before it.
+        routes.unlearn(&leg("RYR922", "EGLL", "LEBL", T0 + 19 * DAY_MS));
+        assert_eq!(days(&routes)[..2], [18, 17]);
+        // The days are counted over all routes, and one without a flight is not a heard one.
+        let day = T0.div_euclid(DAY_MS);
+        assert_eq!([routes.days().on(day), routes.days().on(day + 18), routes.days().on(day + 20)], [1, 1, 0]);
+        assert!(routes.days().heard(day + 18) && !routes.days().heard(day + 20));
+    }
+
+    #[test]
     fn pages_put_the_table_back_as_one_read_does_and_stop_at_the_most_it_holds() {
         let row = |n: usize| RouteRow {
             callsign: format!(
@@ -657,6 +806,7 @@ mod tests {
             dur_n: 0,
             dep_min: 0.0,
             days: 1,
+            departures: None,
         };
         let rows: Vec<RouteRow> = (0..12).map(row).collect();
         let mut whole = Routes::default();
@@ -679,7 +829,7 @@ mod tests {
         // At the limit a route it holds is still learned from, and no other is.
         assert!(routes.knows(&leg("ZAA1", "EGLL", "LEBL", T0)));
         assert!(!routes.knows(&leg("RYR922", "EGLL", "LEBL", T0)));
-        assert_eq!(routes.memory().1, MAX_ROUTES * 32);
+        assert_eq!(routes.memory().1, MAX_ROUTES * 56);
     }
 
     #[test]
