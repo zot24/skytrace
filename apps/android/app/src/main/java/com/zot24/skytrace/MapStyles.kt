@@ -7,20 +7,22 @@ import org.maplibre.android.style.layers.SymbolLayer
 import org.maplibre.android.style.sources.RasterDemSource
 import org.maplibre.android.style.sources.TileSet
 
-/** Satellite is EOxCloudless (CC BY-NC-SA 4.0, non-commercial); see the README licence note. */
-enum class MapStyle(val label: String, val credit: String) {
-    DARK("Dark", "© OpenFreeMap · © OpenStreetMap contributors"),
-    SATELLITE("Satellite", EOX_ATTRIBUTION),
+/**
+ * Satellite is EOxCloudless (CC BY-NC-SA 4.0, non-commercial); see the README licence note.
+ *
+ * [url] is where the style's document is fetched from, null for the one in the app's assets. [file] is its name there,
+ * and on the phone once fetched: see [StyleDocs]. [ground] is the style's own background colour.
+ */
+enum class MapStyle(val label: String, val credit: String, val url: String?, val file: String, val ground: String) {
+    DARK("Dark", "© OpenFreeMap · © OpenStreetMap contributors", "https://tiles.openfreemap.org/styles/dark", "dark.json", "rgb(12,12,12)"),
+    SATELLITE("Satellite", EOX_ATTRIBUTION, null, "satellite.json", "#05070a"),
     TERRAIN(
         "Terrain",
         "© OpenFreeMap · © OpenStreetMap contributors · Elevation: Mapzen Terrain Tiles on AWS Open Data (SRTM, GMTED2010, ETOPO1, NED and others)",
+        "https://tiles.openfreemap.org/styles/liberty",
+        "liberty.json",
+        "#f8f4f0",
     ),
-}
-
-fun styleBuilder(style: MapStyle): Style.Builder = when (style) {
-    MapStyle.DARK -> Style.Builder().fromUri("https://tiles.openfreemap.org/styles/dark")
-    MapStyle.TERRAIN -> Style.Builder().fromUri("https://tiles.openfreemap.org/styles/liberty")
-    MapStyle.SATELLITE -> Style.Builder().fromUri(SATELLITE_STYLE_URL)
 }
 
 fun addTerrain(style: Style) {
@@ -41,5 +43,3 @@ fun addTerrain(style: Style) {
 /** Verbatim from cloudless.eox.at/license-non-commercial; it must stay fully visible while the imagery shows. */
 const val EOX_ATTRIBUTION = "EOxCloudless https://cloudless.eox.at by EOX IT Services GmbH (Contains modified Copernicus Sentinel data 2025)"
 
-/** data/satellite.json, copied into assets so the offline prefetcher can address it by URL. Native z0–14; MapLibre over-zooms. */
-const val SATELLITE_STYLE_URL = "asset://satellite.json"

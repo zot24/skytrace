@@ -41,7 +41,18 @@ import org.maplibre.android.style.sources.GeoJsonSource
 import org.maplibre.android.style.sources.RasterSource
 import org.maplibre.android.style.sources.TileSet
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import java.io.File
 import java.util.Locale
+import java.util.concurrent.TimeUnit
+import kotlin.coroutines.resume
 import kotlin.math.pow
 
 private const val EMPTY = """{"type":"FeatureCollection","features":[]}"""
@@ -102,11 +113,9 @@ fun SkyMap(
         }
     }
 
+    val docs = remember { styleDocs(context.applicationContext) }
     LaunchedEffect(mapView) {
-        vm.mapStyle.collect { wanted ->
-            holder.wantedStyle = wanted
-            holder.map?.let { loadStyle(it, holder, vm, mapView) }
-        }
+        vm.mapStyle.collectLatest { wanted -> showStyle(holder, vm, mapView, docs, wanted) }
     }
 
     LaunchedEffect(mapView) {
@@ -219,12 +228,9 @@ fun SkyMap(
                 // Each rendered frame reports whether every needed tile was drawn, so clear the cover on the first
                 // fully drawn frame of the new style instead.
                 mapView.addOnDidFinishRenderingFrameListener { fully, _, _ ->
-                    val pending = holder.coverStyle ?: return@addOnDidFinishRenderingFrameListener
-                    if (!fully || holder.style == null || holder.loadedStyle != pending) return@addOnDidFinishRenderingFrameListener
-                    Log.i(STYLE_TAG, "style=$pending fullyRenderedMs=${SystemClock.elapsedRealtime() - holder.styleStartedMs}")
-                    holder.coverStyle = null
-                    vm.styleCover = null
-                    vm.styleLoading = null
+                    // Not before the aircraft are on it: the still goes to show the new style with them.
+                    if (!fully || holder.style == null || !holder.gate.holdsAircraft) return@addOnDidFinishRenderingFrameListener
+                    uncover(holder, vm, holder.loadedStyle, "fully rendered")
                 }
                 if (BuildConfig.DEBUG) {
                     val frameListener = MapView.OnDidFinishRenderingFrameListener { _, _, _ ->
@@ -236,6 +242,7 @@ fun SkyMap(
                 map.uiSettings.isLogoEnabled = false
                 map.uiSettings.isAttributionEnabled = false
                 val planeJson = StringBuilder(64 * 1024)
+                val nameJson = StringBuilder(4 * 1024)
                 val trailJson = StringBuilder(4 * 1024)
                 val routeJson = StringBuilder(4 * 1024)
                 val gapJson = StringBuilder(1024)
@@ -251,10 +258,8 @@ fun SkyMap(
                             val clock = SystemClock.elapsedRealtime()
                             val zoom = map.cameraPosition.zoom
                             val interval = if (zoom < PLANE_CULL_ZOOM) LOW_ZOOM_PUSH_MS else HIGH_ZOOM_PUSH_MS
-                            // While the cover hides a style switch, stop re-pushing planes: each setGeoJson re-tiles the
-                            // planes source, and a frame only counts as fully drawn when no source is mid-update. Pushing
-                            // every frame kept "fully" false for seconds (Terrain timed out at 15 s under load).
-                            if (holder.pushBusy || holder.coverStyle != null || clock - holder.lastPushMs < interval) {
+                            // Never on the first style: the aircraft do not wait for its tiles. See [StyleGate].
+                            if (holder.pushBusy || holder.gate.holdsAircraft || clock - holder.lastPushMs < interval) {
                                 Choreographer.getInstance().postFrameCallback(this)
                                 return
                             }
@@ -273,6 +278,7 @@ fun SkyMap(
                             }
                             if (!holder.airportsSent && vm.airports.isNotEmpty()) {
                                 style.getSourceAs<GeoJsonSource>("airports")?.setGeoJson(airportsJson(vm.airports))
+                                style.getSourceAs<GeoJsonSource>(AIRPORT_NAMES)?.setGeoJson(airportsJson(vm.airports.filter { it.kind == "L" }))
                                 holder.airportsSent = true
                             }
                             val follow = vm.followHex
@@ -326,7 +332,8 @@ fun SkyMap(
                             try {
                                 geoExecutor.execute {
                                     val built = try {
-                                        appendPlaneJson(planeJson, picture.planes, selected, held, favourites, labels)
+                                        appendPlaneJson(planeJson, picture.planes, selected, held, favourites)
+                                        appendNameJson(nameJson, picture.planes, labels, zoom)
                                         val planeBody = planeJson.toString()
                                         appendTrailJson(trailJson, picture.trails)
                                         appendRouteJson(routeJson, picture.route)
@@ -343,22 +350,30 @@ fun SkyMap(
                                             appendInferredJson(inferredJson, picture.inferred)
                                             inferredJson.toString()
                                         }
-                                        FrameJson(planeBody, trailJson.toString(), routeJson.toString(), gapJson.toString(), parkedBody, inferredBody)
+                                        FrameJson(planeBody, nameJson.toString(), trailJson.toString(), routeJson.toString(), gapJson.toString(), parkedBody, inferredBody)
                                     } catch (error: Exception) {
                                         Log.e("skytrace-geo", "plane frame failed", error)
                                         null
                                     }
                                     val publish = Runnable {
                                         try {
-                                            if (holder.alive && built != null) {
+                                            // A frame built for the style before this one is not this one's: the next is.
+                                            if (holder.alive && built != null && holder.style === style) {
                                                 // GeoJsonSource.setGeoJson requires the UI thread. The string was built on skytrace-geo.
                                                 holder.planesSource?.setGeoJson(built.planes)
+                                                holder.namesSource?.setGeoJson(built.names)
+                                                if (!holder.gotAircraft && picture.planes.isNotEmpty()) {
+                                                    holder.gotAircraft = true
+                                                    Log.i(STYLE_TAG, "style=${holder.loadedStyle ?: "plain"} aircraftMs=${SystemClock.elapsedRealtime() - holder.styleStartedMs} count=${picture.planes.size}")
+                                                }
                                                 if (built.parked != null) {
                                                     holder.parkedSource?.setGeoJson(built.parked)
+                                                    holder.parkedCountsSource?.setGeoJson(built.parked)
                                                     holder.parkedSent = picture.parked
                                                 }
                                                 if (built.inferred != null) {
                                                     holder.inferredSource?.setGeoJson(built.inferred)
+                                                    holder.inferredCountsSource?.setGeoJson(built.inferred)
                                                     holder.inferredSent = picture.inferred
                                                 }
                                                 if (picture.trails.isNotEmpty() || !holder.trailClear) {
@@ -373,6 +388,7 @@ fun SkyMap(
                                                     holder.gapSource?.setGeoJson(built.gaps)
                                                     holder.gapClear = picture.gaps.isEmpty()
                                                 }
+                                                holder.gate.aircraftPushed()
                                                 holder.drawn.commit(picture.planes, screenX, screenY, selected, signature)
                                                 holder.drawnPlanes = picture.planes.size
                                                 holder.totalPlanes = picture.total
@@ -401,7 +417,6 @@ fun SkyMap(
                     Choreographer.getInstance().postFrameCallback(callback)
                     }
                 }
-                loadStyle(map, holder, vm, mapView)
                 map.addOnMapClickListener { latLng ->
                     val half = HIT_HALF_DP * mapView.resources.displayMetrics.density
                     val age = SystemClock.elapsedRealtime() - holder.touchAtMs
@@ -503,7 +518,7 @@ private fun fitPlaneAndTrail(map: MapLibreMap, vm: SkyViewModel, hex: String, ma
 }
 
 /** GeoJSON bodies built on skytrace-geo for one frame. */
-private class FrameJson(val planes: String, val trail: String, val route: String, val gaps: String, val parked: String?, val inferred: String?)
+private class FrameJson(val planes: String, val names: String, val trail: String, val route: String, val gaps: String, val parked: String?, val inferred: String?)
 
 private class MapHolder {
     var map: MapLibreMap? = null
@@ -511,23 +526,28 @@ private class MapHolder {
     val ready = CompletableDeferred<MapLibreMap>()
     var style: Style? = null
     var planesSource: GeoJsonSource? = null
+    var namesSource: GeoJsonSource? = null
     var trailSource: GeoJsonSource? = null
     var routeSource: GeoJsonSource? = null
     var gapSource: GeoJsonSource? = null
     var parkedSource: GeoJsonSource? = null
+    var parkedCountsSource: GeoJsonSource? = null
     /** The markers last sent to [parkedSource], so an unchanged apron is not sent again. */
     var parkedSent: List<ParkedMarker>? = null
     var inferredSource: GeoJsonSource? = null
+    var inferredCountsSource: GeoJsonSource? = null
     /** The airports last sent to [inferredSource]. */
     var inferredSent: List<InferredAirport>? = null
     /** The radar source and layer on the loaded style, named after their frame. Null when none is drawn. */
     var radarId: String? = null
+    /** The base map on the screen. Null before the first, and while [plainStyle] stands in for it. */
     var loadedStyle: MapStyle? = null
-    var wantedStyle: MapStyle = MapStyle.DARK
     var onStyleReady: (() -> Unit)? = null
     var lastFollowMs: Long = 0L
     var styleStartedMs: Long = 0L
-    var coverStyle: MapStyle? = null
+    val gate = StyleGate()
+    /** The style on the map has been handed aircraft. */
+    var gotAircraft: Boolean = false
     var inViewPlanes: Int = 0
     var pinsInView: Int = 0
     var pinsDrawn: Int = 0
@@ -563,64 +583,88 @@ private class MapHolder {
     val frameWindowStartMs = AtomicLong(0L)
 }
 
-private fun loadStyle(map: MapLibreMap, holder: MapHolder, vm: SkyViewModel, mapView: MapView) {
-    val wanted = holder.wantedStyle
-    if (holder.loadedStyle == wanted) return
-    val first = holder.loadedStyle == null
-    holder.loadedStyle = wanted
-    if (first) {
-        applyStyle(map, holder, vm, mapView, wanted)
-        return
+/**
+ * Puts [wanted] on the map. Its document may not have arrived: the first one is then stood in for by its plain
+ * background, so the aircraft are on the map as soon as the backend answers, and on a switch the old style stays, with
+ * its aircraft moving. Cancelled when another style is picked.
+ */
+private suspend fun showStyle(holder: MapHolder, vm: SkyViewModel, mapView: MapView, docs: StyleDocs, wanted: MapStyle) = coroutineScope {
+    if (holder.loadedStyle == wanted) {
+        vm.styleLoading = null
+        return@coroutineScope
     }
-    // Keep a still of the old style on screen until the new one has drawn every tile.
-    val t0 = SystemClock.elapsedRealtime()
-    map.snapshot { bitmap ->
-        if (!holder.alive || holder.loadedStyle != wanted) return@snapshot
-        vm.styleCover = bitmap.asImageBitmap()
+    val saved = docs.saved(wanted)
+    // Asked for while the map is still being made, so on a good connection it is here first.
+    val fetched = if (saved == null) async { docs.fetched(wanted) } else null
+    val map = holder.ready.await()
+    if (fetched != null && !fetched.isCompleted) {
+        vm.styleLoading = wanted
+        if (holder.style == null) applyStyle(map, holder, vm, mapView, wanted, plainStyle(wanted), plain = true)
+    }
+    val document = saved ?: fetched!!.await()
+    if (holder.loadedStyle != null) {
+        // Keep a still of the old style on screen while the new one draws its tiles.
+        val t0 = SystemClock.elapsedRealtime()
+        val still = suspendCancellableCoroutine { next -> map.snapshot { if (next.isActive) next.resume(it) } }
+        if (!holder.alive) return@coroutineScope
+        vm.styleCover = still.asImageBitmap()
         vm.styleLoading = wanted
         Log.i(STYLE_TAG, "style=$wanted snapshotMs=${SystemClock.elapsedRealtime() - t0}")
-        applyStyle(map, holder, vm, mapView, wanted)
     }
+    applyStyle(map, holder, vm, mapView, wanted, document, plain = false)
+    if (vm.styleCover == null) vm.styleLoading = null
+    docs.refresh(wanted)
 }
 
-private fun applyStyle(map: MapLibreMap, holder: MapHolder, vm: SkyViewModel, mapView: MapView, wanted: MapStyle) {
+/** Hands [document] to the map and puts the app's own layers on it. [plain] when it only stands in for [wanted]. */
+private fun applyStyle(map: MapLibreMap, holder: MapHolder, vm: SkyViewModel, mapView: MapView, wanted: MapStyle, document: String, plain: Boolean) {
     holder.style = null
+    holder.loadedStyle = wanted.takeUnless { plain }
+    holder.gotAircraft = false
     val started = SystemClock.elapsedRealtime()
     holder.styleStartedMs = started
-    holder.coverStyle = wanted
-    mapView.postDelayed({
-        if (holder.coverStyle == wanted && vm.styleCover != null) {
-            Log.i(STYLE_TAG, "style=$wanted cover timeout after ${SystemClock.elapsedRealtime() - started}ms")
-            holder.coverStyle = null
-            vm.styleCover = null
-            vm.styleLoading = null
-        }
-    }, 15_000L)
-    map.setStyle(styleBuilder(wanted)) { style ->
-        Log.i(STYLE_TAG, "style=$wanted styleLoadedMs=${SystemClock.elapsedRealtime() - started}")
-        if (holder.loadedStyle != wanted || !holder.alive) return@setStyle
-        if (wanted == MapStyle.TERRAIN) addTerrain(style)
+    val covered = vm.styleCover != null
+    holder.gate.begin(wanted, covered)
+    if (covered) mapView.postDelayed({ if (holder.styleStartedMs == started) uncover(holder, vm, wanted, "cover timeout") }, StyleGate.COVER_MS)
+    map.setStyle(Style.Builder().fromJson(document)) { style ->
+        Log.i(STYLE_TAG, "style=${if (plain) "plain" else wanted} styleLoadedMs=${SystemClock.elapsedRealtime() - started}")
+        if (holder.styleStartedMs != started || !holder.alive) return@setStyle
+        if (wanted == MapStyle.TERRAIN && !plain) addTerrain(style)
         vm.planeSymbols = install(style, vm.airports, mapView.context)
+        if (!plain) vm.styleShown = wanted
         holder.radarId = null
         showRadar(style, holder, vm.radarFrame)
         showMe(style, vm.myFix)
         holder.airportsSent = vm.airports.isNotEmpty()
         holder.planesSource = style.getSourceAs("planes")
+        holder.namesSource = style.getSourceAs(PLANE_NAMES)
         holder.trailSource = style.getSourceAs("trail")
         holder.routeSource = style.getSourceAs("route")
         holder.gapSource = style.getSourceAs("trail-gap")
         holder.parkedSource = style.getSourceAs("parked")
+        holder.parkedCountsSource = style.getSourceAs(PARKED_COUNTS)
         holder.parkedSent = null
         holder.inferredSource = style.getSourceAs("inferred")
+        holder.inferredCountsSource = style.getSourceAs(INFERRED_COUNTS)
         holder.inferredSent = null
         holder.trailClear = false
         holder.routeClear = false
         holder.gapClear = false
         holder.drawn.reset()
+        // The aircraft are owed to the new style now, not a push interval from now.
+        holder.lastPushMs = 0L
         holder.style = style
         if (!holder.appliedOpening) applyOpening(map, holder)
         holder.onStyleReady?.invoke()
     }
+}
+
+/** Takes the still of the old style away, once [style] has drawn its tiles or its time is up. */
+private fun uncover(holder: MapHolder, vm: SkyViewModel, style: MapStyle?, why: String) {
+    if (!holder.gate.lift(style)) return
+    Log.i(STYLE_TAG, "style=$style $why ms=${SystemClock.elapsedRealtime() - holder.styleStartedMs}")
+    vm.styleCover = null
+    vm.styleLoading = null
 }
 
 private fun applyOpening(map: MapLibreMap, holder: MapHolder) {
@@ -629,6 +673,22 @@ private fun applyOpening(map: MapLibreMap, holder: MapHolder) {
     val jump = holder.desired
     map.moveCamera(CameraUpdateFactory.newLatLngZoom(LatLng(jump.lat, jump.lon), jump.zoom))
     holder.appliedOpening = true
+}
+
+/** The style documents of this phone. The hosts are the tile hosts the map itself asks. */
+private fun styleDocs(app: Context): StyleDocs {
+    val client = OkHttpClient.Builder().callTimeout(30, TimeUnit.SECONDS).build()
+    return StyleDocs(File(app.filesDir, "styles"), { name -> app.assets.open(name).bufferedReader().use { it.readText() } }) { url ->
+        withContext(Dispatchers.IO) {
+            try {
+                client.newCall(Request.Builder().url(url).header("Accept", "application/json").header("User-Agent", USER_AGENT).build()).execute().use { response ->
+                    if (response.isSuccessful) response.body?.string() else null
+                }
+            } catch (_: Exception) {
+                null
+            }
+        }
+    }
 }
 
 private fun noteRenderedFrame(
@@ -691,19 +751,28 @@ private fun projectPlanes(map: MapLibreMap, planes: List<VisiblePlane>, holder: 
     }
 }
 
+/**
+ * The names and counts drawn beside the airports, the aircraft and the markers, each apart from what it names. The map
+ * shows nothing of a source's tile until the fonts of every text in it have arrived from the tile host, so an icon
+ * that shares a source with a label is not drawn until then.
+ */
+private const val AIRPORT_NAMES = "airport-names"
+private const val PLANE_NAMES = "plane-names"
+private const val PARKED_COUNTS = "parked-counts"
+private const val INFERRED_COUNTS = "inferred-counts"
+
 private fun install(style: Style, airports: List<Airport>, context: Context): PlaneSymbols {
     for (kind in Silhouette.entries) {
         style.addImage(kind.name, iconCache.getOrPut(kind) { aircraftIcon(context, kind) }, true)
         style.addImage(HOLLOW_PREFIX + kind.name, outlineIcon(context, kind), false)
     }
     style.addSource(GeoJsonSource("airports", airportsJson(airports)))
+    style.addSource(GeoJsonSource(AIRPORT_NAMES, airportsJson(airports.filter { it.kind == "L" })))
     style.addSource(GeoJsonSource("route", EMPTY))
     style.addSource(GeoJsonSource("trail-gap", EMPTY))
     style.addSource(GeoJsonSource("trail", EMPTY))
     style.addSource(GeoJsonSource("me", EMPTY))
-    style.addSource(GeoJsonSource("planes", EMPTY))
-    style.addSource(GeoJsonSource("parked", EMPTY))
-    style.addSource(GeoJsonSource("inferred", EMPTY))
+    for (id in listOf("planes", PLANE_NAMES, "parked", PARKED_COUNTS, "inferred", INFERRED_COUNTS)) style.addSource(GeoJsonSource(id, EMPTY))
 
     val large = CircleLayer("airports-large", "airports").withFilter(
         Expression.eq(Expression.get("k"), Expression.literal("L")),
@@ -740,9 +809,7 @@ private fun install(style: Style, airports: List<Airport>, context: Context): Pl
         ),
     )
     medium.minZoom = 4f
-    val labels = SymbolLayer("airport-labels", "airports").withFilter(
-        Expression.eq(Expression.get("k"), Expression.literal("L")),
-    ).withProperties(
+    val labels = SymbolLayer("airport-labels", AIRPORT_NAMES).withProperties(
         PropertyFactory.textField(
             Expression.switchCase(
                 Expression.neq(Expression.get("iata"), Expression.literal("")),
@@ -857,7 +924,7 @@ private fun install(style: Style, airports: List<Airport>, context: Context): Pl
     style.addLayer(line("trail-glow", altitudeColor(), 0.35f, 1.5f, Expression.stop(1, 10), Expression.stop(6, 14), Expression.stop(10, 18), Expression.stop(14, 24)))
     style.addLayer(line("trail-casing", Expression.color(0xFF1A1004.toInt()), 0.95f, 0f, Expression.stop(1, 6), Expression.stop(6, 8), Expression.stop(10, 11), Expression.stop(14, 15)))
     style.addLayer(line("trail-core", altitudeColor(), 1f, 0f, Expression.stop(1, 3), Expression.stop(6, 4), Expression.stop(10, 5.5), Expression.stop(14, 7.5)))
-    val groundLabels = SymbolLayer("ground-labels", "planes").withFilter(Expression.eq(Expression.get("gnd"), true)).withProperties(
+    val groundLabels = SymbolLayer("ground-labels", PLANE_NAMES).withFilter(Expression.eq(Expression.get("gnd"), true)).withProperties(
         PropertyFactory.textField(Expression.get("cs")),
         PropertyFactory.textFont(arrayOf("Noto Sans Regular")),
         PropertyFactory.textSize(10f),
@@ -872,7 +939,7 @@ private fun install(style: Style, airports: List<Airport>, context: Context): Pl
     groundLabels.minZoom = GROUND_ZOOM.toFloat()
     // Airborne callsigns. [placeLabels] picks which, so the selected aircraft and favourites win a crowded spot and no
     // label lands on another aircraft; the map's own collision check stays on behind it.
-    val airLabels = SymbolLayer("air-labels", "planes").withFilter(Expression.eq(Expression.get("lbl"), true)).withProperties(
+    val airLabels = SymbolLayer("air-labels", PLANE_NAMES).withFilter(Expression.neq(Expression.get("gnd"), true)).withProperties(
         PropertyFactory.textField(Expression.get("cs")),
         PropertyFactory.textFont(arrayOf("Noto Sans Regular")),
         PropertyFactory.textSize(10f),
@@ -1052,7 +1119,7 @@ private fun addParkedLayers(style: Style) {
             ),
         ),
     )
-    val counts = SymbolLayer("parked-counts", "parked").withFilter(several).withProperties(
+    val counts = SymbolLayer("parked-counts", PARKED_COUNTS).withFilter(several).withProperties(
         PropertyFactory.textField(Expression.toString(Expression.get("n"))),
         PropertyFactory.textFont(arrayOf("Noto Sans Regular")),
         PropertyFactory.textSize(9.5f),
@@ -1082,13 +1149,10 @@ private fun addInferredLayers(style: Style) {
         PropertyFactory.iconTranslate(offset),
         PropertyFactory.iconAllowOverlap(true),
         PropertyFactory.iconIgnorePlacement(true),
-        PropertyFactory.textField(
-            Expression.switchCase(
-                Expression.gt(Expression.get("n"), Expression.literal(1)),
-                Expression.toString(Expression.get("n")),
-                Expression.literal(""),
-            ),
-        ),
+    )
+    val several = Expression.gt(Expression.get("n"), Expression.literal(1))
+    val counts = SymbolLayer("inferred-counts", INFERRED_COUNTS).withFilter(several).withProperties(
+        PropertyFactory.textField(Expression.toString(Expression.get("n"))),
         PropertyFactory.textFont(arrayOf("Noto Sans Regular")),
         PropertyFactory.textSize(9f),
         PropertyFactory.textColor(Expression.color(INFERRED_GREY)),
@@ -1098,8 +1162,10 @@ private fun addInferredLayers(style: Style) {
         PropertyFactory.textAllowOverlap(true),
         PropertyFactory.textIgnorePlacement(true),
     )
-    layer.minZoom = PARKED_COUNT_ZOOM.toFloat()
-    style.addLayer(layer)
+    for (part in listOf(layer, counts)) {
+        part.minZoom = PARKED_COUNT_ZOOM.toFloat()
+        style.addLayer(part)
+    }
 }
 
 private val outlineCache = java.util.concurrent.ConcurrentHashMap<Silhouette, android.graphics.Bitmap>()

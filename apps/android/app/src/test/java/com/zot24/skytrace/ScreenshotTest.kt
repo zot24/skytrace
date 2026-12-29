@@ -745,6 +745,23 @@ class ScreenshotTest {
         shot("emergencies")
     }
 
+    /** A style can take long to come where the tile host is slow. The word for it fits beside the emergencies and does not push the search box down. */
+    @Test
+    fun theHeaderKeepsItsHeightWhileAStyleLoads() {
+        start()
+        await("the emergencies") { vm.emergencies.size == 3 }
+        compose.waitForIdle()
+        val height = vm.mapInsets.top
+        compose.runOnIdle { vm.styleLoading = MapStyle.TERRAIN }
+        shot("style_loading")
+        assertEquals(height, vm.mapInsets.top)
+        compose.onNode(hasContentDescription("Loading the terrain map")).assertIsDisplayed()
+        compose.runOnIdle { vm.emergencies = emptyList() }
+        shot("style_loading_word")
+        assertEquals(height, vm.mapInsets.top)
+        compose.onNodeWithText("Loading…").assertIsDisplayed()
+    }
+
     @Test
     fun aboutWithStatsAndAlerts() {
         start()

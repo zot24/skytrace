@@ -106,9 +106,10 @@ class LabelsTest {
     fun theMapIsToldWhichAircraftToLabel() {
         val out = StringBuilder()
         val planes = listOf(plane("a", "DLH4AB", 34_000.0, 450.0), plane("b", "KLM1", 20_000.0, 400.0))
-        appendPlaneJson(out, planes, null, emptySet(), emptySet(), setOf("b"))
+        appendNameJson(out, planes, setOf("b"), LABEL_ZOOM)
         val features = org.json.JSONObject(out.toString()).getJSONArray("features")
-        assertFalse(features.getJSONObject(0).getJSONObject("properties").getBoolean("lbl"))
-        assertTrue(features.getJSONObject(1).getJSONObject("properties").getBoolean("lbl"))
+        assertEquals(1, features.length())
+        assertEquals("KLM1", features.getJSONObject(0).getJSONObject("properties").getString("cs"))
+        assertFalse(features.getJSONObject(0).getJSONObject("properties").getBoolean("gnd"))
     }
 }

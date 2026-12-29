@@ -235,6 +235,8 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
     var mapInsets by mutableStateOf(MapInsets(0, 0))
     var styleCover by mutableStateOf<androidx.compose.ui.graphics.ImageBitmap?>(null)
     var styleLoading by mutableStateOf<MapStyle?>(null)
+    /** The base map on the screen, whose credit is due: a style just picked can take a while to come. Null before the first. */
+    var styleShown by mutableStateOf<MapStyle?>(null)
     var picker by mutableStateOf<List<PickerRow>>(emptyList())
     var airportSheet by mutableStateOf<Airport?>(null)
     /** The open airport's weather, from the backend. Null until it answers, and when it has none. */
