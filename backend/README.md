@@ -987,6 +987,8 @@ Each call goes to the centre of the cell whose circle covers the most demand. A 
 
 The first adsb.fi call of every tick explores, and so does any call when no cell has demand. Exploring goes to the target that the feed polled longest ago. The targets are the 40 seeds in `TILES` and the cells that people view. At one call a minute, each seed is visited at least every 40 minutes.
 
+After a start the lead first sweeps every seed once, at most 40 calls, so one tick. Nothing is known then, and demand only goes back to aircraft some feed already reported. OpenSky's world call used to say where the traffic is. With it off, the calls stayed around the first seeds, which are in the United States. In a simulation over 8,462 live positions from 29 December 2026, no aircraft over Europe was heard for 12 minutes after a start. With the sweep, 74% of them are heard after 1 minute and 93% after 2. To measure it again, run `PLANES=positions.tsv cargo test measure_the_ramp -- --ignored --nocapture` with one `lat<TAB>lon` per line.
+
 `views` sums the recent `/v1/aircraft`, `/v1/stationary`, and `/v2/point` requests whose `bbox` overlaps the cell. For `/v2/point` the box is the one around its circle. A view counts 1 when new and halves every 10 minutes. Views older than 30 minutes do not count, and at most 2,000 are kept. Requests without a `bbox`, or wider or taller than 30°, are ignored. A cell's `views` is capped at 8.
 
 adsb.fi leads, and adsb.lol and FlyItalyADSB follow it. A follower's calls fall evenly between adsb.fi's calls. Each one reuses the centre of adsb.fi's latest call, with the follower's own radius, unless it serves a watched place, below. When adsb.fi has no call this tick, or its round stopped after a failure, a follower aims by its own demand.

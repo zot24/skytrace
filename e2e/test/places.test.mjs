@@ -4,9 +4,9 @@
 //   407fdd HLE27  an EC135 from London Heliport at Battersea to the roof of the Royal London
 //                 Hospital, heard on the ground at both ends, and left standing there.
 //
-// This build stores the leg with the idents of the heliport and the helipad, which the live
-// build has in no table. The live build must start on that database, serve the leg with no
-// origin and no destination, and leave the row as it is. This build then names both again.
+// This build stores the leg with the idents of the heliport and the helipad. The live build
+// must start on that database, name both ends of the leg as this build does, and leave the
+// row as it is. This build then names both again.
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -93,11 +93,11 @@ describe('a helicopter between a heliport and a hospital roof, and the live buil
     assert.deepEqual(sql(current, LEG), [[1, 'EGLW', 'GB-0343']]);
   });
 
-  it('the live build starts on that database, serves the leg without the places it does not know, and leaves the row', async () => {
+  it('the live build starts on that database, names both ends too, and leaves the row', async () => {
     await live.start();
     assert.equal((await live.get('/health')).ok, true);
     const [leg, ...more] = await legs(live);
-    assert.deepEqual([more, leg.status, leg.origin, leg.destination], [[], 'landed', null, null]);
+    assert.deepEqual([more, leg.status, leg.origin.name, leg.destination], [[], 'landed', 'London Heliport', pad]);
     await run(live, 31, 40);
     await live.stop();
     assert.doesNotMatch(live.log.join(''), /restore_error/);

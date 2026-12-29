@@ -138,13 +138,13 @@ describe('the live backend, this build on its database, and back again', () => {
     assert.deepEqual(await route(live), [['EGKK', 'EGBB', 2]]);
     assert.deepEqual(Object.keys(await live.get('/v1/stats')), Object.keys(seen.stats));
     // The leg whose landing this build inferred, and its aircraft, are served by the live build
-    // as this build left them. Its board has no `arrivals_found`: that count is this build's.
+    // as this build left them.
     const [down] = (await live.get(`/v1/aircraft/${UNHEARD}/flights`)).flights;
     assert.deepEqual([down.status, down.destination.icao, down.landing, down.landing_basis], ['landed', 'EGBB', 'inferred', 'approach']);
     const at = await live.get('/v1/airports/EGBB/board');
-    assert.deepEqual([at.counts.ground_inferred, at.ground_inferred.map((r) => r.icao), at.counts.arrivals_found], [1, [UNHEARD], undefined]);
-    // It finds the aircraft by no search and no lookup: those lists are this build's too.
-    assert.deepEqual([(await live.get('/v1/search?q=G-JZHX')).inferred, (await live.get(`/v2/hex/${UNHEARD}`)).inferred], [undefined, undefined]);
+    assert.deepEqual([at.counts.ground_inferred, at.ground_inferred.map((r) => r.icao), at.counts.arrivals_found], [1, [UNHEARD], 0]);
+    // It finds the aircraft by its registration and by its address.
+    assert.deepEqual([(await live.get('/v1/search?q=G-JZHX')).inferred.map((r) => r.icao), (await live.get(`/v2/hex/${UNHEARD}`)).inferred.map((r) => r.icao)], [[UNHEARD], [UNHEARD]]);
     await run(live, 2, 0, ON + 3);
     assert.equal((await legs(live)).length, 3);
     assert.deepEqual(await route(live), [['EGKK', 'EGBB', 3]]);
