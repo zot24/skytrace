@@ -132,12 +132,16 @@ class InferredLandingTest {
         assertEquals("FCO → IAD", route.label)
         assertEquals(listOf("LIRF", "KIAD"), route.stops)
         assertEquals("Scheduled route, one leg of ADD → FCO → IAD · departure observed", route.basis)
-        // Before anything is observed the whole route is the card, and there is nothing to add.
+        // Nobody heard where it left: the card's two ends are those of the whole route, so the line under them names every stop.
         val unseen = flightRoute(listed, null, fields, plane, false, t0)!!
         assertEquals("ADD → FCO → IAD", unseen.label)
-        assertEquals("Scheduled route", unseen.basis)
+        assertEquals("ADD" to "IAD", unseen.from?.code to unseen.to?.code)
+        assertEquals("Scheduled route ADD → FCO → IAD, flown one leg at a time", unseen.basis)
+        // The same for a leg the backend holds whose take-off nobody heard.
+        assertEquals(unseen.basis, flightRoute(listed, leg.copy(origin = null), fields, plane, false, t0)!!.basis)
         // A route of one leg says nothing about legs.
         val direct = flightRoute(RouteResult(listOf("LIRF", "KIAD"), RouteCredit.VRS), leg, fields, plane, false, t0 + 600 * minute)!!
         assertEquals("Scheduled route · departure observed", direct.basis)
+        assertEquals("Scheduled route", flightRoute(RouteResult(listOf("LIRF", "KIAD"), RouteCredit.VRS), null, fields, plane, false, t0)!!.basis)
     }
 }
