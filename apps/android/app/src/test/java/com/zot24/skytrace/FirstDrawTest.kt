@@ -91,14 +91,15 @@ class FirstDrawTest {
 
     @Test
     fun aKeptStyleIsFetchedAgainOnceADayAndAFailureLosesNothing() = runTest {
-        var now = System.currentTimeMillis()
+        // The clock runs on: one that stood still would be behind the time the file is written at.
+        var ahead = 0L
         var reply: String? = dark
         var asked = 0
-        val docs = docs({ now }) { asked++; reply }
+        val docs = docs({ System.currentTimeMillis() + ahead }) { asked++; reply }
         docs.fetched(MapStyle.DARK)
         docs.refresh(MapStyle.DARK)
         assertEquals(1, asked)
-        now += 25 * 3_600_000L
+        ahead = 25 * 3_600_000L
         reply = null
         docs.refresh(MapStyle.DARK)
         assertEquals(2, asked)
