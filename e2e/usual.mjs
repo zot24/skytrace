@@ -87,7 +87,9 @@ async function stop(code) {
 }
 
 await backend.start();
-for (const d of [-14, ...lastDays(7)]) for (let m = 30; m <= 300; m++) await tick(d * DAY + m);
+// To minute 330, so that whatever minute of the hour this starts at, a full hour comes 2 hours after
+// the window of RYR922: only then does the backend count how a flight it listed turned out.
+for (const d of [-14, ...lastDays(7)]) for (let m = 30; m <= 330; m++) await tick(d * DAY + m);
 for (let m = 0; m <= NOW; m++) await tick(m);
 ticker = setInterval(() => {
   const nowMs = Math.max(Date.now(), T0 + NOW * MIN + 2000);
