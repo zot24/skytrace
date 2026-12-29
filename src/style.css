@@ -921,6 +921,11 @@ button.expect-to:hover {
   white-space: normal;
 }
 
+/* What a list is, said between its heading and its rows. */
+#panel .note.over {
+  margin-bottom: 8px;
+}
+
 /* An outline in place of the dot: an aircraft taken to be here that nobody hears on the ground. */
 .rows .outline {
   color: var(--muted);

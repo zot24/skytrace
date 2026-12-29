@@ -14,8 +14,9 @@ import { ageText, altText, headingText, rateText, silentFor, speedText, title } 
 import {
   airportRoutesPath, boardPath, callsignPath, callsignRoutesPath, EMERGENCIES_PATH, flightsPath, groupByDay, historyPath, landingText, basisText, durationText, unheardNote, legFacts, legPath, legSpan, parseAirportRoutes, parseBoard,
   joinLegs, parseAircraftLegs, parseCallsignLegs, parseCallsignRoutes, parseEmergencies, parseLegTrack, parseStats, routeText, STATS_PATH, STATUS_LABEL,
-  type AircraftLegs, type AirportBoard, type AirportRoutes, type ArchiveNotice, type CallsignLegs, type CallsignRoutes, type Fact, type GroundRow, type InferredRow, type Leg, type LegTrack, type Place, type Stats,
+  type AircraftLegs, type AirportBoard, type AirportRoutes, type ArchiveNotice, type CallsignLegs, type CallsignRoutes, type Fact, type GroundRow, type InferredRow, type Leg, type LegTrack, type Place, type Stats, type Usual,
 } from './legs.ts';
+import { habitTallyText, offText, usualDetail, usualEmpty, usualNote, usualTime, type Way } from './usual.ts';
 import { dewpointText, parseWeather, pressureText, reportAge, weatherPath, windText, type Weather } from './weather.ts';
 import { advance, DEFAULT_SPEED, fromStep, REPLAY_SPEEDS, replayAt, toStep } from './replay.ts';
 import { distanceNm, lookupPath, MAX_POINT_NM, queryPath, sameQuery, viewQuery, type ViewQuery } from './geo.ts';
@@ -121,6 +122,8 @@ const WEATHER_EVERY_MS = 10 * 60_000;
 let board: AirportBoard | null = null;
 let boardAt = 0;
 let boardTab: BoardTab = 'arrivals';
+/** The whole list of what usually leaves or arrives is shown, not the first rows alone. */
+let usualAll = false;
 /** Where the open airport's departures were heard to land. Null until read, and on a backend without the route. */
 let apRoutes: AirportRoutes | null = null;
 let apRoutesAt = 0;
@@ -531,6 +534,7 @@ function selectAirport(airport: Airport, fly: boolean) {
   show({ kind: 'airport', airport });
   // The routes are read after the board: until then the tab is not there to stay on.
   if (boardTab === 'routes') setBoardTab('arrivals');
+  usualAll = false;
   if (fly) flyTo(airport.lat, airport.lon, Math.max(map?.getZoom() ?? 0, 10));
   else if (!syntheticCount) schedule(0);
   paintAirport();
@@ -1395,6 +1399,7 @@ function paintStats() {
     st.busiest.length ? h('ul', { class: 'rows legs' }, ...st.busiest.map(airportRow)) : h('p', { class: 'empty', text: 'No take-off or landing was heard in that time.' }),
     h('p', { class: 'note', text: 'The number is take-offs and landings together, counted from what the feeds heard. An airport without a receiver nearby shows fewer than it had.' }),
     ...predictionParts(st),
+    ...habitParts(st),
   ];
   const focused = (document.activeElement as HTMLElement | null)?.dataset?.key;
   const hadFocus = !!focused && $('#s-body').contains(document.activeElement);
@@ -1426,6 +1431,16 @@ function predictionParts(st: Stats): HTMLElement[] {
   ];
 }
 
+/** How many of the flights the boards listed as usually leaving did. Nothing from a backend that lists none. */
+function habitParts(st: Stats): HTMLElement[] {
+  if (!st.habits) return [];
+  return [
+    h('h3', null, 'Usual flights'),
+    h('p', { class: 'note', text: habitTallyText(st.habits) ?? 'None of the flights listed as usually leaving has been counted yet.' }),
+    h('p', { class: 'note', text: 'An airport lists flight numbers that left around the same time on the days before. That is habit, not a schedule, and this is how often it held.' }),
+  ];
+}
+
 // ---------- airport and list panels
 
 function rowFor(row: BoardRow, detail: string): HTMLElement {
@@ -1440,12 +1455,14 @@ function rowFor(row: BoardRow, detail: string): HTMLElement {
 }
 
 /** `count` is the number beside a heading: the rows by default, another number, or null for none. */
-function fillRows(host: HTMLElement, sections: { heading: string; rows: HTMLElement[]; empty: string; more?: number; count?: number | null }[]) {
+function fillRows(host: HTMLElement, sections: { heading: string; rows: HTMLElement[]; empty: string; more?: number; count?: number | null; note?: string; tail?: HTMLElement | null }[]) {
   const focused = (document.activeElement as HTMLElement | null)?.dataset?.key;
   const hadFocus = !!focused && host.contains(document.activeElement);
   host.replaceChildren(...sections.flatMap((sec) => [
     sec.heading ? h('h3', null, sec.heading, sec.count === null ? null : h('span', { class: 'count', text: String(sec.count ?? sec.rows.length + (sec.more ?? 0)) })) : null,
+    sec.note && sec.rows.length ? h('p', { class: 'note over', text: sec.note }) : null,
     sec.rows.length ? h('ul', { class: 'rows' }, ...sec.rows) : sec.empty ? h('p', { class: 'empty', text: sec.empty }) : null,
+    sec.tail ?? null,
     sec.more ? h('p', { class: 'note', text: `and ${sec.more} more` }) : null,
   ]).filter((node) => node !== null));
   if (hadFocus) host.querySelector<HTMLElement>(`[data-key="${CSS.escape(focused)}"]`)?.focus({ preventScroll: true });
@@ -1565,6 +1582,34 @@ function groundRow(row: GroundRow, now: number): HTMLElement {
   );
 }
 
+/** How many usual flights are shown before the button for the rest: the flights heard are under them. */
+const USUAL_FIRST = 6;
+
+/** What usually leaves or arrives here in the next hours. Nothing from a backend that does not say. */
+function usualSection(usual: Usual | null, way: Way, now: number) {
+  if (!usual) return [];
+  const all = usual[way];
+  const shown = usualAll ? all : all.slice(0, USUAL_FIRST);
+  return [{
+    heading: way === 'departures' ? 'Usually leaves' : 'Usually arrives',
+    count: usual.counts[way],
+    note: usualNote(usual, way),
+    rows: shown.map((row) => h('li', null,
+      h('button', { type: 'button', class: 'wrap', 'data-key': `usual-${row.callsign}-${row.leaves}`, title: 'Open the flights heard under this flight number', onclick: () => void openCallsign(row.callsign) },
+        h('i', { class: 'swatch ring', style: `color:${row.late ? GREY : 'var(--gold)'}` }),
+        h('b', { text: row.callsign }),
+        h('span', { text: usualDetail(row, way, now, placeName) }),
+        h('time', { text: usualTime(row) }),
+      ),
+    )),
+    tail: shown.length < all.length
+      ? h('div', { class: 'actions' }, h('button', { type: 'button', 'data-key': 'usual-all', onclick: () => { usualAll = true; paintAirport(); } }, `Show ${all.length - shown.length} more`))
+      : null,
+    more: usualAll ? Math.max(0, usual.counts[way] - all.length) : 0,
+    empty: usualEmpty(usual, way),
+  }];
+}
+
 /** The board the backend recorded: what landed, what left, what stands here. */
 function paintBoard(b: AirportBoard, likely: BoardRow[]) {
   const now = b.serverNow || Date.now();
@@ -1625,6 +1670,7 @@ function paintBoard(b: AirportBoard, likely: BoardRow[]) {
         empty: 'No flight in the air is expected here right now.',
       }] : []),
       ...(approach.length ? [{ heading: 'Likely on approach', rows: approach.slice(0, 20).map((r) => rowFor(r, `${Math.round(r.distNm)} nm out · about ${r.etaMin} min`)), empty: '' }] : []),
+      ...usualSection(b.usual, 'arrivals', now),
       {
         heading: 'Landed',
         count: b.counts.arrivals,
@@ -1635,10 +1681,10 @@ function paintBoard(b: AirportBoard, likely: BoardRow[]) {
     ]);
   } else if (tab === 'departures') {
     note.textContent = `Flights heard leaving here in the last ${hours} hours, newest first. A destination is known once the flight has landed${b.predicts ? ': until then "expected" is a prediction from earlier flights or the published route' : ''}.`;
-    fillRows($('#ap-board'), [{
+    fillRows($('#ap-board'), [...usualSection(b.usual, 'departures', now), {
       heading: 'Departed',
       count: b.counts.departures,
-      rows: b.departures.map((leg) => legRow(leg, legTitle(leg), [leg.destination ? `to ${placeName(leg.destination)}` : leg.predicted ? expectShort(leg.predicted, placeName(leg.predicted.destination)) : leg.status === 'airborne' ? 'in the air' : leg.status === 'lost' ? 'contact lost' : 'landing not heard near an airport', leg.type].filter(Boolean).join(' · '), localClock(leg.takeoff ?? leg.firstSeen))),
+      rows: b.departures.map((leg) => legRow(leg, legTitle(leg), [leg.destination ? `to ${placeName(leg.destination)}` : leg.predicted ? expectShort(leg.predicted, placeName(leg.predicted.destination)) : leg.status === 'airborne' ? 'in the air' : leg.status === 'lost' ? 'contact lost' : 'landing not heard near an airport', leg.type, leg.habit ? offText(leg.habit) : ''].filter(Boolean).join(' · '), localClock(leg.takeoff ?? leg.firstSeen))),
       more: Math.max(0, b.counts.departures - b.departures.length),
       empty: `No take-off was heard here in the last ${hours} hours.`,
     }]);
