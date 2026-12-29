@@ -91,6 +91,9 @@ class InferredLandingTest {
         assertNull(hexForLastFlight("44cc4", nothing))
         val row = PlaneRow("44cc41", "BEL7QJ", 28.0, -16.5, 0.0, 0.0, 0.0, "A20N", "OO-SBA", "A3", t0)
         assertNull(hexForLastFlight("44cc41", nothing.copy(total = 1, results = listOf(SearchResult(row, ResultState.PARKED, null)))))
+        // One the search lists as landed unheard has its flight in the reply already.
+        val craft = InferredCraft("44cc41", "BEL7QJ", "OO-SBA", "A20N", "A3", LandingBasis.DESCENT, t0, 5_350, 21.6, null, tfs, "44cc41-$t0")
+        assertNull(hexForLastFlight("44cc41", nothing.copy(inferred = listOf(LandedResult(craft, null)))))
     }
 
     @Test

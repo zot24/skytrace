@@ -397,6 +397,35 @@ class ScreenshotTest {
         await("the replay") { vm.replay?.leg?.hex == FakeBackend.UNHEARD }
     }
 
+    /** By its registration or callsign the search lists it apart: the row says how it was last seen, and a tap opens the flight that came down. */
+    @Test
+    fun anAircraftThatLandedUnheardIsFoundByItsRegistration() {
+        backend.landedListed = true
+        start()
+        open(FakeBackend.HERO)
+        for (query in listOf("KLM1023", "PH-BXA")) {
+            compose.onNode(hasSetTextAction()).performTextInput(query)
+            await("the row for $query") { vm.aircraftHits.any { it is AircraftHit.Landed } }
+            val hit = vm.aircraftHits.single() as AircraftHit.Landed
+            assertEquals("KLM1023", hit.title)
+            assertTrue(hit.line, hit.line.startsWith("KLM · B738 · PH-BXA · last seen landing at LHR ") && hit.line.endsWith(" ago, not heard on the ground"))
+            if (query == "PH-BXA") shot("search_landed_listed")
+            compose.onNodeWithText(hit.line).performClick()
+            await("the replay") { vm.replay?.leg?.hex == FakeBackend.UNHEARD }
+            // It is not put on the map as an aircraft, and the one that was open is not left under its replay.
+            assertNull(vm.fleet.one(FakeBackend.UNHEARD, System.currentTimeMillis()))
+            assertNull(vm.selected)
+            compose.runOnIdle { vm.closeReplay() }
+        }
+        // Its flight's track is gone: the airport it landed at opens, which lists it on its ground.
+        backend.lostTracks = true
+        compose.onNode(hasSetTextAction()).performTextInput("PH-BXA")
+        await("the row") { vm.aircraftHits.any { it is AircraftHit.Landed } }
+        compose.onNodeWithText((vm.aircraftHits.single() as AircraftHit.Landed).line).performClick()
+        await("the airport") { vm.airportSheet?.icao == "EGLL" }
+        assertNull(vm.replay)
+    }
+
     /** A row of an aircraft last seen landing here, and of a landing nobody heard, opens that flight with its track. */
     @Test
     fun aRowOfALandingNobodyHeardOpensItsFlight() {

@@ -423,6 +423,22 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
         focusAircraft(row.hex, if (rowOnGround(row)) 11.0 else 7.0)
     }
 
+    /**
+     * Opens the flight that brought [craft] down where nobody heard it land. It is not put on the map as an aircraft:
+     * nothing measured where it is. When the flight's track is gone, the airport it landed at opens, which lists it.
+     */
+    fun openLanded(craft: InferredCraft) {
+        airportSheet = null
+        picker = emptyList()
+        closeDetail()
+        val airport = craft.airport?.let { at -> airports.firstOrNull { it.icao == at.icao } }
+        if (flightUrl(baseUrl, craft.flightId) == null) {
+            airport?.let(::focusAirport)
+            return
+        }
+        openFlight(craft.flightId, craft.hex, "", fromBoard = false) { airport?.let(::focusAirport) }
+    }
+
     fun onPlaneHit(hexes: List<String>, now: Long) {
         val planes = hexes.mapNotNull { fleet.one(it, now) }
         if (planes.isEmpty()) return
@@ -617,7 +633,8 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
                     // On a cold start the reply can beat the map, and a camera move nobody collects is lost.
                     camera.subscriptionCount.first { it > 0 }
                     // A linked aircraft nobody hears now opens where the backend reckons it is.
-                    val row = fetchFeed(hexesUrl(baseUrl, listOf(link.hex)))?.second?.let { it.rows + it.estimated }?.firstOrNull { it.hex == link.hex }
+                    val body = fetchFeed(hexesUrl(baseUrl, listOf(link.hex)))?.second
+                    val row = body?.let { it.rows + it.estimated }?.firstOrNull { it.hex == link.hex }
                     if (pendingLink != link) return@launch
                     if (row != null) {
                         pendingLink = null
@@ -626,18 +643,21 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
                         return@launch
                     }
                     if (!onSkytrace()) return@launch
-                    // The lookup by address lists the aircraft heard lately. One parked for days is in the search.
-                    val found = fetchSearch(link.hex)?.let { it.results + it.estimated }?.firstOrNull { it.row.hex == link.hex }
-                    if (pendingLink != link) return@launch
-                    if (found != null) {
-                        pendingLink = null
-                        showLinkedAircraft()
-                        openResult(found)
-                        return@launch
+                    // One that landed unheard is listed apart, with the flight that came down and no position of its own.
+                    val landed = body?.landed?.firstOrNull { it.hex == link.hex }
+                    if (landed == null) {
+                        // An older backend's lookup by address lists only the aircraft heard lately. One parked for days is in the search.
+                        val found = fetchSearch(link.hex)?.let { it.results + it.estimated }?.firstOrNull { it.row.hex == link.hex }
+                        if (pendingLink != link) return@launch
+                        if (found != null) {
+                            pendingLink = null
+                            showLinkedAircraft()
+                            openResult(found)
+                            return@launch
+                        }
                     }
-                    // One that landed unheard is in no list of aircraft: its flights are what the backend holds of it.
-                    // A link to a flight opens that one, and any other the last the aircraft flew.
-                    val flight = link.flightId?.takeIf { flightUrl(baseUrl, it) != null }
+                    // What the backend holds of it is its flights. A link to a flight opens that one, and any other the last the aircraft flew.
+                    val flight = link.flightId?.takeIf { flightUrl(baseUrl, it) != null } ?: landed?.flightId?.takeIf { flightUrl(baseUrl, it) != null }
                     val last = if (flight == null) lastFlight(link.hex) else null
                     if (pendingLink != link || (flight == null && last == null)) return@launch
                     pendingLink = null
@@ -1274,10 +1294,17 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
         }
         val from = airportSheet?.icao
         viewModelScope.launch {
-            val row = fetchFeed(hexesUrl(baseUrl, listOf(hex)))?.second?.rows?.firstOrNull { it.hex == hex }
+            val body = fetchFeed(hexesUrl(baseUrl, listOf(hex)))?.second
+            val row = body?.rows?.firstOrNull { it.hex == hex }
             if (airportSheet?.icao != from) return@launch
             if (row == null) {
-                if (leg != null) openReplay(leg, fromBoard = true) else boardNote = "That aircraft is not being heard right now."
+                // A row has its flight only while the backend holds it. The lookup still names the one that came down here unheard.
+                val flight = body?.landed?.firstOrNull { it.hex == hex }?.flightId?.takeIf { flightUrl(baseUrl, it) != null }
+                when {
+                    leg != null -> openReplay(leg, fromBoard = true)
+                    flight != null -> openFlight(flight, hex, "", fromBoard = true, null)
+                    else -> boardNote = "That aircraft is not being heard right now."
+                }
                 return@launch
             }
             airportSheet = null
