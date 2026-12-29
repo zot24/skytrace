@@ -322,6 +322,34 @@ class FakeBackend(private val photoPng: ByteArray, private val now: () -> Long =
             .put("counts", counts)
             .put("arrivals", JSONArray(if (unheard) listOf(unheardLeg()) + arrivals else arrivals)).put("departures", JSONArray(departures)).put("ground", ground)
             .also { if (predictions) it.put("inbound", JSONArray(inbound)) }
+        if (predictions) {
+            // Eight that usually leave, one of them not heard and one on Tuesdays alone, and two that usually arrive.
+            fun usually(callsign: String, from: String, to: String?, inMin: Int, seen: Int, of: Int, state: String = "due", arrives: Int? = null, weekday: JSONObject? = null) =
+                JSONObject().put("callsign", callsign).put("origin", airport(from)).put("destination", to?.let { airport(it) } ?: JSONObject.NULL)
+                    .put("usual_ms", now() + min(arrives ?: inMin)).put("window_min", 25).put("basis", "habit").put("state", state)
+                    .put("seen", seen).put("of", of).put("weekday", weekday ?: JSONObject.NULL).put("days_utc", JSONArray(listOf(1, 2, 3, 4, 5)))
+                    .put("last_left_ms", now() - min(day)).also { if (arrives != null) it.put("usual_departure_ms", now() + min(inMin)) }
+            val leaving = listOf(
+                usually("BAW1476", icao, "EGPH", -47, 5, 5, "late"),
+                usually("EIN163", icao, "EIDW", 10, 4, 5),
+                usually("BAW552", icao, null, 25, 6, 7),
+                usually("DLH2FM", icao, "EDDF", 40, 7, 7),
+                usually("TOM9CB", icao, "LEMD", 65, 1, 7, weekday = JSONObject().put("seen", 2).put("of", 2)),
+                usually("KLM1012", icao, "EHAM", 95, 7, 7),
+                usually("AFR1781", icao, "LFPG", 140, 5, 6),
+                usually("VLG7823", icao, "LEBL", 200, 3, 3),
+            )
+            val landing = listOf(
+                usually("EIN170", "EIDW", icao, -40, 5, 5, "late", arrives = 25),
+                usually("BAW478", "LEBL", icao, 15, 6, 7, arrives = 130),
+            )
+            departures[0].put("habit", JSONObject().put("usual_ms", now() - min(18)).put("off_min", 12).put("window_min", 25))
+            board.put(
+                "usual",
+                JSONObject().put("basis", "habit").put("ahead_ms", 4 * 3_600_000L).put("counts", JSONObject().put("departures", 41).put("arrivals", 2))
+                    .put("departures_heard", true).put("arrivals_heard", true).put("departures", JSONArray(leaving)).put("arrivals", JSONArray(landing)),
+            )
+        }
         if (unheard) {
             val flight = unheardLeg()
             counts.put("arrivals_inferred", 1).put("ground_inferred", 1)

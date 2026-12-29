@@ -583,6 +583,11 @@ private fun StatsCard(stats: BackendStats) {
             Spacer(Modifier.height(6.dp))
             Text(measured, color = Muted, fontSize = 12.sp, lineHeight = 16.sp)
         }
+        // And how often a flight number listed at an airport as usually leaving did.
+        stats.habits?.let(::habitTallyText)?.let { held ->
+            Spacer(Modifier.height(6.dp))
+            Text(held, color = Muted, fontSize = 12.sp, lineHeight = 16.sp)
+        }
     }
 }
 

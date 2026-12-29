@@ -625,6 +625,7 @@ class ScreenshotTest {
         await("the Arrivals tab") { compose.onAllNodes(hasText("Arrivals 312")).fetchSemanticsNodes().isNotEmpty() }
         compose.onNodeWithText("Arrivals 312").performClick()
         compose.onAllNodes(hasText("Expected", substring = true)).assertCountEquals(0)
+        compose.onAllNodes(hasText("Usually", substring = true)).assertCountEquals(0)
         shot("airport_arrivals_older_backend")
     }
 
@@ -674,7 +675,18 @@ class ScreenshotTest {
         assertEquals(true, vm.board?.predicts)
         // The tabs are drawn a frame after the board arrives.
         await("the Arrivals tab") { compose.onAllNodes(hasText("Arrivals 312")).fetchSemanticsNodes().isNotEmpty() }
-        compose.onNodeWithText("Arrivals 312").performClick()
+        // What usually leaves comes first, as habit, and the flights heard follow under a heading of their own.
+        compose.onNodeWithText("Usually leaves · 41").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText("not heard leaving, 47 min past its usual time", substring = true).performScrollTo().assertIsDisplayed()
+        shot("airport_usually_leaves")
+        compose.onAllNodes(hasText("VLG7823")).assertCountEquals(0)
+        compose.onNodeWithText("Show 2 more").performScrollTo().performClick()
+        compose.onNodeWithText("VLG7823").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText("Departed · 298").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText("left 12 min after its usual time", substring = true).performScrollTo().assertIsDisplayed()
+        shot("airport_departed_from_habit")
+        compose.onNodeWithText("Arrivals 312").performScrollTo().performClick()
+        compose.onNodeWithText("Usually arrives · 2").assertExists()
         compose.onNodeWithText("Expected · 23").assertIsDisplayed()
         compose.onNodeWithText("from DUB · 94%").assertIsDisplayed()
         compose.onNodeWithText("from MAD · published route").assertExists()

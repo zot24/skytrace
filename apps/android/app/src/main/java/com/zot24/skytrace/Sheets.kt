@@ -770,14 +770,22 @@ private fun ColumnScope.BoardList(vm: SkyViewModel, board: AirportBoard, tab: In
         else -> board.groundCount + board.groundInferredCount
     }
     val hours = board.windowMs / 3_600_000L
+    // What usually leaves or arrives stands between what is expected and what was heard, or first where nothing is expected.
+    val usual = board.usual.takeIf { tab != 2 }
     if (rows.isEmpty()) {
+        usual?.let {
+            UsualList(it, board.icao, tab == 1, now)
+            BoardHeading(if (tab == 1) "Landed · 0" else "Departed · 0", "observed")
+        }
         Text(if (tab == 2) "Nothing heard on the ground, and nobody last seen landing here" else "None observed in the last $hours h", color = SheetMuted, fontSize = 13.sp, modifier = Modifier.padding(vertical = 6.dp))
     }
     // The rows scroll with the rest of the sheet, in its one scroll, so the note under them is never drawn over a row.
     run {
         if (inbound.isNotEmpty()) BoardHeading("Expected · ${board.inboundCount}", "predictions, not a schedule")
         rows.forEachIndexed { index, row ->
-            if (inbound.isNotEmpty() && index == inbound.size) {
+            if (index == inbound.size) usual?.let { UsualList(it, board.icao, tab == 1, now) }
+            if (tab == 0 && index == 0 && usual != null) BoardHeading("Departed · ${board.departureCount}", "observed")
+            if (tab == 1 && index == inbound.size && (inbound.isNotEmpty() || usual != null)) {
                 BoardHeading(
                     "Landed · ${board.arrivalCount}",
                     if (board.arrivalInferredCount > 0) "${board.arrivalMeasuredCount} observed, ${board.arrivalInferredCount} inferred" else "observed",
@@ -792,10 +800,12 @@ private fun ColumnScope.BoardList(vm: SkyViewModel, board: AirportBoard, tab: In
                 Text(row.title, color = if (row.expected) SheetPaper else SheetGold, fontSize = 13.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.width(84.dp))
                 Text(row.type, color = SheetPaper, fontSize = 13.sp, maxLines = 1, modifier = Modifier.width(48.dp))
                 // What an expectation rests on is never cut off: a line that names one may take a second line.
-                Text(row.line, color = SheetMuted, fontSize = 13.sp, maxLines = if ("expected" in row.line || row.expected || row.inferred) 3 else 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f).padding(end = 6.dp))
+                Text(row.line, color = SheetMuted, fontSize = 13.sp, maxLines = if (row.leg?.habit != null) Int.MAX_VALUE else if ("expected" in row.line || row.expected || row.inferred) 3 else 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f).padding(end = 6.dp))
                 Text(row.time, color = SheetPaper, fontSize = 13.sp, maxLines = 1)
             }
         }
+        // Flights are expected here and none was heard to land: the list that would stand before the landings ends this one.
+        if (inbound.isNotEmpty() && inbound.size == rows.size) usual?.let { UsualList(it, board.icao, tab == 1, now) }
     }
     vm.boardNote?.let { Text(it, color = SheetAlert, fontSize = 11.sp) }
     val more = if (total > rows.size) "Showing ${rows.size} of $total. " else ""
@@ -816,6 +826,49 @@ private fun ColumnScope.BoardList(vm: SkyViewModel, board: AirportBoard, tab: In
         color = SheetMuted,
         fontSize = 10.sp,
     )
+}
+
+/** How many usual flights are shown before the line that shows the rest: the flights heard are under them. */
+private const val USUAL_FIRST = 6
+
+/**
+ * The flight numbers that usually leave here, or arrive, in the next hours. Habit from the days before, and not
+ * tappable: there is no aircraft and no flight yet to open.
+ */
+@Composable
+private fun ColumnScope.UsualList(usual: Usual, icao: String, arrivals: Boolean, now: Long) {
+    var all by remember(icao, arrivals) { mutableStateOf(false) }
+    val list = if (arrivals) usual.arrivals else usual.departures
+    val count = if (arrivals) usual.arrivalCount else usual.departureCount
+    val shown = if (all) list else list.take(USUAL_FIRST)
+    BoardHeading("${if (arrivals) "Usually arrives" else "Usually leaves"} · $count", "habit, not a schedule")
+    Text(
+        if (list.isEmpty()) usualEmpty(usual, arrivals) else usualNote(usual, arrivals),
+        color = SheetMuted,
+        fontSize = 11.sp,
+        lineHeight = 15.sp,
+        modifier = Modifier.padding(bottom = 4.dp),
+    )
+    for (row in shown) {
+        Column(Modifier.fillMaxWidth().padding(vertical = 6.dp)) {
+            Row(Modifier.fillMaxWidth()) {
+                Text(row.callsign, color = if (row.late) SheetMuted else SheetPaper, fontSize = 13.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+                Text(usualTime(row), color = SheetPaper, fontSize = 13.sp, maxLines = 1)
+            }
+            Text(usualLine(row, arrivals, now), color = SheetMuted, fontSize = 12.sp, lineHeight = 16.sp)
+        }
+    }
+    if (shown.size < list.size) {
+        Text(
+            "Show ${list.size - shown.size} more",
+            color = SheetGold,
+            fontSize = 13.sp,
+            fontWeight = FontWeight.Bold,
+            modifier = Modifier.clickable { all = true }.padding(vertical = 10.dp),
+        )
+    } else if (count > list.size) {
+        Text("and ${count - list.size} more", color = SheetMuted, fontSize = 12.sp, modifier = Modifier.padding(vertical = 6.dp))
+    }
 }
 
 /** The outline of an aircraft that is not measured on the ground here: a helicopter's for a helicopter. */

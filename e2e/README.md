@@ -85,6 +85,8 @@ The map is blank unless `--tiles` lets the basemap load. Screenshots go to `SKYT
 
 `node e2e/seen.mjs` is a second run of the same kind, for what an on-screen check of the live site found wrong on 28 December 2026. It replays two earlier days and an afternoon, and at 1440x900 and 390x844 looks at: an airport's count of the landings it did not hear beside its rows, an aircraft landed by inference found by a search and opened by its link, the exact match first in a search and opened by Enter with no row's tag covered, a leg heard once and the rows of a flight number, how often a predicted landing was heard, an aircraft that stays Live through 20 s without a fix, and the list of parked aircraft with one opened by its link. It takes `--no-build` and `--serve`, and the same `SKYTRACE_E2E_SHOTS`.
 
+`node e2e/usual.mjs` is a third, for what usually leaves and arrives. It replays the last 7 days and the same day two weeks ago, then looks at 1440x900 and 390x844 at what usually leaves Heathrow and arrives at Birmingham, at Edinburgh, where nothing is learned to leave, and at the line in the statistics: the words, their order, that nothing is clipped, and that nothing says "scheduled", "delayed" or "cancelled". Add `--serve` to keep the replay Worker up afterwards, for the Android app on the emulator.
+
 What it found when the two first met, each fixed with a test:
 
 - The site called `https://skytrace.skylog.lat` whatever host served it. The backend's build now sets `VITE_SKYTRACE_API=self`.
