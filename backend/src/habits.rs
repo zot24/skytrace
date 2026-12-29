@@ -68,6 +68,8 @@ const HEARD_MIN: u32 = 10;
 /// With this many habits whose window closed, fewer than half of them heard leaving means the
 /// airport is not heard.
 const CLOSED_MIN: usize = 4;
+/// A flight taken down is counted within this long after its two late hours, or not at all.
+const JUDGED_WITHIN_MIN: i64 = 6 * 60;
 /// Under this many flights on its fullest day an airport can have a day without any.
 const FEW_A_DAY: u32 = 6;
 
@@ -541,7 +543,9 @@ impl Watch {
             std::mem::take(&mut self.waiting).into_iter().partition(|h| h.closes_min() + LATE_MS / MIN_MS <= now);
         self.waiting = waiting;
         let mut changed: Vec<HabitRow> = Vec::new();
-        for h in over {
+        // The legs of one that was due long ago, over a silence of the backend, are not held any more.
+        let judged = |h: &Habit| h.closes_min() + LATE_MS / MIN_MS + JUDGED_WITHIN_MIN > now;
+        for h in over.into_iter().filter(judged) {
             let off = heard.left(&h, &[]).flatten().map(|m| m - h.usual_min);
             let in_window = off.is_some_and(|m| m.abs() <= h.window_min);
             let near = off.is_some_and(|m| (-TIGHT_FAR_MIN..=h.window_min + LATE_MS / MIN_MS).contains(&m));
@@ -945,6 +949,10 @@ mod tests {
         assert_eq!(rows.last(), Some(&day));
         assert_eq!(watch.since(day.day_ms), day);
         assert_eq!(watch.since(day.day_ms + 1).listed, 0);
+        // Taken down at 07:00 and next asked 10 hours later: whether they left is not known.
+        let mut paused = Watch::default();
+        assert!(paused.step(&routes, [].into_iter(), at(4, 7, 0) * MIN_MS).is_empty());
+        assert!(paused.step(&routes, [].into_iter(), at(4, 17, 0) * MIN_MS).is_empty());
         // Put back after a restart it goes on counting from there.
         let mut back = Watch::default();
         back.restore(vec![day]);

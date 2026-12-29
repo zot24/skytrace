@@ -643,7 +643,7 @@ By airport it was 73% (São Paulo) to 88% (Amsterdam). Usual arrival times were 
 "habits":{"from_ms":1800403200000,"listed":40,"in_window":33,"outside":4,"unheard":3,"share":0.825}
 ```
 
-`share` is `in_window` of `listed`, and null before the first is judged. The rows are in `habit_scores`, one a day. What was taken down and not yet judged is lost at a restart, and counts for nothing.
+`share` is `in_window` of `listed`, and null before the first is judged. The rows are in `habit_scores`, one a day. What was taken down and not yet judged is lost at a restart, and counts for nothing. So does what could only be judged over 6 hours late, after a silence of the backend.
 
 **What it costs.** Measured natively on 29 December 2026 with a release build: 2.7 ms for the busiest airport of a table of 82,000 routes and 50,000 legs, 13.5 ms at 400,000 and 100,000, and 25 ms and 109 ms for the hourly count. `cargo test --release habits_cost -- --ignored --nocapture` prints them. In workerd it takes longer. A route grew from 32 to 56 bytes in memory: 2 MB more at 82,000 routes, 9.6 MB more at the most a start reads.
 

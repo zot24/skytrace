@@ -1595,7 +1595,7 @@ function usualSection(usual: Usual | null, way: Way, now: number) {
     count: usual.counts[way],
     note: usualNote(usual, way),
     rows: shown.map((row) => h('li', null,
-      h('button', { type: 'button', class: 'wrap', 'data-key': `usual-${row.callsign}-${row.leaves}`, title: 'Open the flights heard under this flight number', onclick: () => void openCallsign(row.callsign) },
+      h('button', { type: 'button', class: 'wrap usual', 'data-key': `usual-${row.callsign}-${row.leaves}`, title: 'Open the flights heard under this flight number', onclick: () => void openCallsign(row.callsign) },
         h('i', { class: 'swatch ring', style: `color:${row.late ? GREY : 'var(--gold)'}` }),
         h('b', { text: row.callsign }),
         h('span', { text: usualDetail(row, way, now, placeName) }),
