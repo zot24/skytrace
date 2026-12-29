@@ -11,8 +11,9 @@
 //   day 3   this build  must find the tally with what the live build added, and the inferred
 //                       aircraft still standing
 //
-// The live build infers landings too, so this build adds no table and changes none: the schema
-// is the same under both. What this build does to stored legs at a start is in `start.test.mjs`.
+// This build adds the table `habit_scores` and the column `departures` to `routes`, which the
+// live build leaves as it finds them: it learns day 2's flight without the column, and this
+// build then takes that flight from the columns both write. What this build does to stored legs at a start is in `start.test.mjs`.
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -76,8 +77,10 @@ function sql(backend, query) {
 const SCORES = 'SELECT day_ms, source, bucket, checkpoint, n, ok, eta_n FROM prediction_scores ORDER BY day_ms, source, checkpoint';
 const legs = async (backend) => (await backend.get(`/v1/aircraft/${HEX}/flights`)).flights.map((l) => [l.status, l.origin?.icao, l.destination?.icao, l.landing_observed]);
 const route = async (backend) => (await backend.get('/v1/routes/EZY81RP')).routes.map((r) => [r.origin.icao, r.destination.icao, r.observations]);
-// What this build adds to the live schema: nothing.
-const NEW = [];
+// The table this build adds to the live schema, and the column it adds to `routes`.
+const NEW = ['habit_scores'];
+const COLUMN = 'departures TEXT';
+const DEPARTURES = "SELECT departures FROM routes WHERE callsign = 'EZY81RP'";
 const UNHEARD_LEG = `SELECT status, dest, landed_ms FROM flights WHERE icao = ${parseInt(UNHEARD, 16)}`;
 const STANDS = 'SELECT icao, airport, how FROM inferred_stands';
 
@@ -105,7 +108,7 @@ describe('the live backend, this build on its database, and back again', () => {
     assert.ok('inferred_stands' in seen.schema, 'the live build keeps the aircraft it infers on the ground');
   });
 
-  it('this build changes no table, predicts from the live route and scores the landing', async () => {
+  it('this build adds a table and a column, predicts from the live route and scores the landing', async () => {
     await current.start();
     assert.deepEqual(await legs(current), [['landed', 'EGKK', 'EGBB', true]], 'the leg the live build stored');
     await run(current, 1, 0, 12);
@@ -126,7 +129,12 @@ describe('the live backend, this build on its database, and back again', () => {
 
     const now = schema(current);
     assert.deepEqual(Object.keys(now).filter((t) => !(t in seen.schema)), NEW, 'what this build adds');
-    for (const [name, was] of Object.entries(seen.schema)) assert.deepEqual(now[name], was, `${name} is as the live build made it`);
+    for (const [name, was] of Object.entries(seen.schema)) {
+      const same = name === 'routes' ? [now[name][0], [...was[1], COLUMN]] : was;
+      assert.deepEqual(now[name], same, `${name} is as the live build made it`);
+    }
+    const left = T0 / MIN + OFF;
+    assert.deepEqual(sql(current, DEPARTURES), [[`${left + DAY},${DAY}`]], 'the flight the live build heard is held too');
     seen.scores = sql(current, SCORES);
     seen.schemaNow = now;
   });
@@ -155,6 +163,7 @@ describe('the live backend, this build on its database, and back again', () => {
     assert.deepEqual(sql(live, STANDS), [[parseInt(UNHEARD, 16), 'EGBB', 3]]);
     assert.equal(sql(live, SCORES).length, seen.scores.length + 1);
     assert.deepEqual(schema(live), seen.schemaNow);
+    assert.deepEqual(sql(live, DEPARTURES), [[`${T0 / MIN + OFF + DAY},${DAY}`]], 'the live build does not write the column');
   });
 
   it('this build takes up its tally and what the live build left, and adds to it', async () => {
@@ -180,5 +189,6 @@ describe('the live backend, this build on its database, and back again', () => {
     assert.deepEqual([scored.week.first.flights, scored.week.first.right], [3, 3]);
     await current.stop();
     assert.deepEqual(sql(current, 'SELECT count(*) FROM flights'), [[5]]);
+    assert.deepEqual(sql(current, DEPARTURES), [[`${T0 / MIN + OFF + 3 * DAY},${DAY},${2 * DAY}`]], 'day 2, which the live build learned, is held again');
   });
 });

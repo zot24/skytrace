@@ -4931,8 +4931,8 @@ mod tests {
     /// leaves at 09:10 and was not heard, BAW117 left 14 minutes after its usual time, RYR922
     /// is due to leave, TOM9CB goes on Tuesdays, and BAW2773 is due to arrive.
     pub(super) fn with_habits() -> (Tracker, i64) {
-        // Monday 18 January 2027, 00:00 UTC.
-        let monday = 20_836 * DAY_MS;
+        // Sunday 17 January 2027, 00:00 UTC.
+        let sunday = 20_835 * DAY_MS;
         let mut t = Tracker::new();
         let flights = [
             ("BAW283", "EGLL", "KJFK", 9 * 60 + 10, 1),
@@ -4943,7 +4943,7 @@ mod tests {
         ];
         for (callsign, origin, dest, minute, every) in flights {
             for day in (0..8).filter(|d| (8 - d) % every == 0) {
-                let left_ms = monday + (day + 1) * DAY_MS + (minute + day % 3) * MIN;
+                let left_ms = sunday + (day + 1) * DAY_MS + (minute + day % 3) * MIN;
                 let find = |code| airports::find(code).unwrap();
                 t.flights.routes.learn(&routes::Observation {
                     callsign: Callsign::parse(callsign).unwrap(),
@@ -4955,7 +4955,7 @@ mod tests {
             }
         }
         // The Tuesday flight went the week before too.
-        let tuesday = monday + 9 * DAY_MS;
+        let tuesday = sunday + 9 * DAY_MS;
         t.flights.routes.learn(&routes::Observation {
             callsign: Callsign::parse("TOM9CB").unwrap(),
             origin: airports::find("EGLL").unwrap(),

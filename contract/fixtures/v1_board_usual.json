@@ -1,5 +1,5 @@
 {
-  "now_ms": 1801044000000,
+  "now_ms": 1800957600000,
   "airport": {
     "icao": "EGLL",
     "iata": "LHR",
@@ -20,20 +20,20 @@
   "inbound": [],
   "departures": [
     {
-      "id": "4ca6fb-1801042720000",
+      "id": "4ca6fb-1800956320000",
       "icao": "4ca6fb",
       "callsign": "BAW117",
       "reg": "G-EUYK",
       "type": "A320",
       "status": "airborne",
-      "first_seen_ms": 1801042720000,
-      "takeoff_ms": 1801042740000,
+      "first_seen_ms": 1800956320000,
+      "takeoff_ms": 1800956340000,
       "takeoff_observed": true,
       "landed_ms": null,
       "landing_observed": false,
       "landing": null,
       "landing_basis": null,
-      "last_seen_ms": 1801043995000,
+      "last_seen_ms": 1800957595000,
       "origin": {
         "icao": "EGLL",
         "iata": "LHR",
@@ -51,7 +51,7 @@
         "alt_ft": 31000
       },
       "habit": {
-        "usual_ms": 1801041900000,
+        "usual_ms": 1800955500000,
         "off_min": 14,
         "window_min": 25
       }
@@ -83,7 +83,7 @@
           "lat": 40.6394,
           "lon": -73.7793
         },
-        "usual_ms": 1801041000000,
+        "usual_ms": 1800954600000,
         "window_min": 25,
         "basis": "habit",
         "state": "late",
@@ -99,7 +99,7 @@
           6,
           7
         ],
-        "last_left_ms": 1800954660000
+        "last_left_ms": 1800868260000
       },
       {
         "callsign": "RYR922",
@@ -115,7 +115,7 @@
           "lat": 41.2971,
           "lon": 2.0785
         },
-        "usual_ms": 1801047900000,
+        "usual_ms": 1800961500000,
         "window_min": 25,
         "basis": "habit",
         "state": "due",
@@ -131,7 +131,7 @@
           6,
           7
         ],
-        "last_left_ms": 1800961560000
+        "last_left_ms": 1800875160000
       },
       {
         "callsign": "TOM9CB",
@@ -147,7 +147,7 @@
           "lat": 41.9046,
           "lon": 2.7618
         },
-        "usual_ms": 1801054800000,
+        "usual_ms": 1800968400000,
         "window_min": 25,
         "basis": "habit",
         "state": "due",
@@ -158,9 +158,9 @@
           "of": 2
         },
         "days_utc": [
-          3
+          2
         ],
-        "last_left_ms": 1800450060000
+        "last_left_ms": 1800363660000
       }
     ],
     "arrivals": [
@@ -178,7 +178,7 @@
           "lat": 51.4707,
           "lon": -0.4599
         },
-        "usual_ms": 1801053600000,
+        "usual_ms": 1800967200000,
         "window_min": 25,
         "basis": "habit",
         "state": "due",
@@ -194,8 +194,8 @@
           6,
           7
         ],
-        "last_left_ms": 1800960060000,
-        "usual_departure_ms": 1801046400000
+        "last_left_ms": 1800873660000,
+        "usual_departure_ms": 1800960000000
       }
     ]
   }
