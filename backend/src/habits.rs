@@ -47,6 +47,8 @@ const PRIOR: f32 = 0.6;
 /// A flight is listed when it is this likely to be kept, and was kept on two days or more.
 const MIN_LIKELY: f32 = 0.6;
 const MIN_DAYS: u32 = 2;
+/// Or when it left on each of this many last days: see `Habit::daily`.
+const DAILY: i64 = 5;
 /// The window is three times the mean distance from the usual time, as if three departures
 /// more had been 12 minutes off, and never under 25 minutes or over an hour.
 const WINDOW_MIN: (i64, i64) = (25, KEPT_MIN);
@@ -98,6 +100,9 @@ pub struct Habit {
     pub kept: u32,
     /// How likely it is to be kept this time, from the days before.
     pub likely: f32,
+    /// It left on each of the last `DAILY` days, so that it did not a week ago says little. It
+    /// says more when it did not two weeks ago either: some fly on every day but one.
+    pub daily: bool,
     /// It left on neither of the last two days, and did on both the same days a week before.
     pub stopped: bool,
     /// The typical seconds from take-off to landing.
@@ -127,7 +132,7 @@ impl Habit {
     /// Whether it is likely enough to be listed, on days that a row can name.
     pub fn sure(&self) -> bool {
         let nameable = self.days.seen > 0 || self.weekday.is_some();
-        self.kept >= MIN_DAYS && self.likely >= MIN_LIKELY && !self.stopped && nameable
+        self.kept >= MIN_DAYS && (self.likely >= MIN_LIKELY || self.daily) && !self.stopped && nameable
     }
 
     fn closes_min(&self) -> i64 {
@@ -262,6 +267,7 @@ fn habits(routes: &[Route], at_min: i64, from_min: i64, heard: &dyn Fn(i64) -> b
             days_utc: (1..=LOOK_DAYS).filter(|d| kept_on(*d)).fold(0, |set, d| set | 1 << day_of_week(d)),
             kept: kept.count_ones(),
             likely: yes / all,
+            daily: (1..=DAILY).all(kept_on) && (kept_on(14) || !counts(14)),
             stopped: (1..=2).all(|d| counts(d) && !kept_on(d) && kept_on(d + 7)),
             typical_s: dest.and_then(|d| routes.iter().find(|r| r.dest == d)?.typical_duration_s()),
             last_left_min: part.iter().map(|l| l.0).max().unwrap_or(anchor),
@@ -786,6 +792,20 @@ mod tests {
         assert_eq!(u.departures[0].0.weekday, None);
         assert_eq!(u.departures[1].0.weekday, Some(Seen { seen: 3, of: 3 }));
         assert_eq!(u.departures[1].0.days_utc(), [5]);
+    }
+
+    #[test]
+    fn a_flight_of_the_last_five_days_is_listed_though_it_did_not_fly_a_week_ago() {
+        let mut routes = Routes::default();
+        heard_daily(&mut routes, 2..15);
+        for day in 10..15 {
+            fly(&mut routes, "RYR922", "EGKK", "LEBL", at(day, 8, 0));
+        }
+        let listed = |routes: &Routes, day: i64| board(routes, &[], "EGKK", at(day, 6, 0)).departures.len();
+        assert_eq!([listed(&routes, 14), listed(&routes, 15)], [0, 1]);
+        // Two weeks ago flights were heard and it was not among them.
+        heard_daily(&mut routes, 1..2);
+        assert_eq!(listed(&routes, 15), 0);
     }
 
     #[test]

@@ -619,6 +619,7 @@ A leg in `departures` whose take-off was heard has `habit`, `{"usual_ms", "off_m
 - The window is three times the mean distance from it, as if three more flights had left 12 minutes off. So a flight seen twice gets a wide window, and a punctual one 25 minutes.
 - A day counts for it when it left within an hour of that time, and against it when it did not and the airport was heard that day: at least a quarter as many flights as on its fullest. A day the backend was down counts for nothing.
 - It is listed when it was kept on 2 days or more and the days say it is at least 60% likely to go. A day counts half for every 5 days of its age, and the same weekday 16 times. So a new record goes by the last days, and once there is a week the same weekday decides. Nothing has to be changed for that.
+- It is listed as well when it left on each of the last 5 days though not a week ago, unless it was missed two weeks ago too: a flight that goes on every day but one is like that on the day it does not go.
 - It is not listed when it left on neither of the last two days and did on both the same days a week before: it stopped. Of 35 such flights 11 left.
 
 One whose callsign goes elsewhere now keeps its time and changes its destination.
@@ -629,7 +630,7 @@ The code of `src/habits.rs` then ran over the same flights as `Watch` runs, day 
 
 | | Listed | Left in its window | Left outside it | Not heard | Of all that left, listed |
 |---|---|---|---|---|---|
-| 33 days | 1,660 | 1,372 (83%) | 142 | 146 | 57% of 2,410 |
+| 33 days | 1,738 | 1,432 (82%) | 151 | 155 | 59% of 2,410 |
 | 28 and 29 December, only what the live backend had learned in 3 days | 88 | 65 (74%) | 18 | 5 | about 36% of 181 |
 
 By airport it was 73% (São Paulo) to 88% (Amsterdam). Usual arrival times were 12 minutes off at the median and 30 at the 80th percentile. Of the flights not gone when their window ended, about half still left, and 2 hours later 1 in 10.
