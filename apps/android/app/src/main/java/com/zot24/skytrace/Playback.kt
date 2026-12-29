@@ -7,6 +7,8 @@ import java.util.Locale
 import java.util.TimeZone
 import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.atan
+import kotlin.math.exp
 import kotlin.math.ln
 import kotlin.math.roundToInt
 import kotlin.math.tan
@@ -174,10 +176,38 @@ fun playbackReadout(frame: PlaybackFrame, zone: TimeZone = TimeZone.getDefault()
 
 private fun mercator(lat: Double): Double = ln(tan(PI / 4.0 + Math.toRadians(lat.coerceIn(-85.0, 85.0)) / 2.0))
 
+/** The ground a track covers. [east] is past 180 for one that crosses the date line. */
+data class TrackBox(val south: Double, val north: Double, val west: Double, val east: Double)
+
+/** How far a fitted track stays from the header, the sheet and the map's sides. */
+private const val FIT_MARGIN_DP = 16f
+/** The least of the map, each way, that a track is fitted into where the header and the sheet leave less. */
+private const val FIT_LEAST_DP = 96f
+/** Wide enough for Glasgow to the Canaries in the 145 dp a small phone has between the header and a replay's sheet. */
+private const val FIT_ZOOM_MIN = 0.5
+private const val FIT_ZOOM_MAX = 12.0
+
 /**
- * A camera move that shows all of [track], given as lat/lon pairs in flown order. The zoom is worked out from
- * what the map shows now, [view] at [zoom], and left at a wide guess when the map has not reported one. The
- * track gets under half the screen each way, since sheets cover part of it. Null for an empty track.
+ * The zoom at which all of [CameraJump.fit] shows on a map of [widthPx] by [heightPx] pixels of which the header and
+ * the sheet cover [insets]. The map keeps its camera's target in the middle of what they leave. The jump's own zoom
+ * when it has nothing to fit, or the map has no size yet.
+ */
+fun fitZoom(jump: CameraJump, widthPx: Int, heightPx: Int, insets: MapInsets, density: Float): Double {
+    val track = jump.fit ?: return jump.zoom
+    if (widthPx <= 0 || heightPx <= 0) return jump.zoom
+    fun room(px: Int) = (px / density - 2 * FIT_MARGIN_DP).coerceAtLeast(FIT_LEAST_DP).toDouble()
+    // At zoom 0 the world is a square of 512 dp.
+    val wide = (track.east - track.west) / 360.0 * 512.0
+    val tall = (mercator(track.north) - mercator(track.south)) / (2 * PI) * 512.0
+    val scale = minOf(room(widthPx) / wide.coerceAtLeast(1e-9), room(heightPx - insets.top - insets.bottom) / tall.coerceAtLeast(1e-9))
+    return (ln(scale) / ln(2.0)).coerceIn(FIT_ZOOM_MIN, FIT_ZOOM_MAX)
+}
+
+/**
+ * A camera move that shows all of [track], given as lat/lon pairs in flown order. The map works out the zoom from
+ * [CameraJump.fit] and what is covered when it moves: see [fitZoom]. The one given here says roughly how much will
+ * show, for asking for its aircraft, from what the map shows now, [view] at [zoom], and is a wide guess when the map
+ * has not reported one. Null for an empty track.
  */
 fun jumpToFit(track: List<Pair<Double, Double>>, view: ViewBox?, zoom: Double?): CameraJump? {
     val first = track.firstOrNull() ?: return null
@@ -194,7 +224,8 @@ fun jumpToFit(track: List<Pair<Double, Double>>, view: ViewBox?, zoom: Double?):
         west = minOf(west, lon)
         east = maxOf(east, lon)
     }
-    val centreLat = (south + north) / 2.0
+    // Half way up the map between the two, which on a long track is well north of half way between the latitudes.
+    val centreLat = Math.toDegrees(2.0 * atan(exp((mercator(south) + mercator(north)) / 2.0)) - PI / 2.0)
     val centreLon = wrapLon((west + east) / 2.0)
     val lonNeed = ((east - west) * 2.0).coerceAtLeast(0.05)
     val latNeed = ((mercator(north) - mercator(south)) * 2.6).coerceAtLeast(0.001)
@@ -205,5 +236,5 @@ fun jumpToFit(track: List<Pair<Double, Double>>, view: ViewBox?, zoom: Double?):
     } else {
         ln(360.0 / lonNeed) / ln(2.0) - 1.0
     }
-    return CameraJump(centreLat, centreLon, fitted.coerceIn(1.5, 12.0))
+    return CameraJump(centreLat, centreLon, fitted.coerceIn(FIT_ZOOM_MIN, FIT_ZOOM_MAX), TrackBox(south, north, west, east))
 }

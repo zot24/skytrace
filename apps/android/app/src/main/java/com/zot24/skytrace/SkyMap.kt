@@ -40,6 +40,7 @@ import org.maplibre.android.style.layers.SymbolLayer
 import org.maplibre.android.style.sources.GeoJsonSource
 import org.maplibre.android.style.sources.RasterSource
 import org.maplibre.android.style.sources.TileSet
+import kotlinx.coroutines.CompletableDeferred
 import java.util.Locale
 import kotlin.math.pow
 
@@ -109,14 +110,21 @@ fun SkyMap(
     }
 
     LaunchedEffect(mapView) {
+        // A move asked for before there is a map waits in the view model until this takes it.
+        val map = holder.ready.await()
         vm.camera.collect { jump ->
             holder.followJump = true
             holder.jump = jump
-            holder.jumpEndsAtMs = SystemClock.elapsedRealtime() + JUMP_MS
-            holder.map?.animateCamera(
-                CameraUpdateFactory.newLatLngZoom(LatLng(jump.lat, jump.lon), jump.zoom),
-                JUMP_MS.toInt(),
-            )
+            val to = CameraUpdateFactory.newLatLngZoom(LatLng(jump.lat, jump.lon), zoomFor(jump, mapView, vm.mapInsets))
+            if (holder.appliedOpening) {
+                holder.jumpEndsAtMs = SystemClock.elapsedRealtime() + JUMP_MS
+                map.animateCamera(to, JUMP_MS.toInt())
+            } else {
+                // The app was opened on a link: the map opens there, not on the last view with a flight across to it.
+                holder.jumpEndsAtMs = SystemClock.elapsedRealtime()
+                holder.appliedOpening = true
+                map.moveCamera(to)
+            }
         }
     }
 
@@ -132,8 +140,9 @@ fun SkyMap(
                 holder.jump = null
                 return@collect
             }
+            // A sheet that has grown leaves a track less room, so its zoom is worked out again.
             map.animateCamera(
-                CameraUpdateFactory.newLatLngZoom(LatLng(jump.lat, jump.lon), jump.zoom),
+                CameraUpdateFactory.newLatLngZoom(LatLng(jump.lat, jump.lon), zoomFor(jump, mapView, insets)),
                 left.coerceAtLeast(JUMP_MIN_MS).toInt(),
             )
         }
@@ -174,6 +183,7 @@ fun SkyMap(
             mapView.getMapAsync { map ->
                 SatellitePrefetch.setUpCache(mapView.context)
                 holder.map = map
+                holder.ready.complete(map)
                 padTo(map, vm.mapInsets)
                 map.addOnCameraMoveStartedListener { reason ->
                     vm.cameraMoving(byUser = reason == MapLibreMap.OnCameraMoveStartedListener.REASON_API_GESTURE)
@@ -475,6 +485,10 @@ private fun padTo(map: MapLibreMap, insets: MapInsets) {
     map.moveCamera(CameraUpdateFactory.paddingTo(0.0, insets.top.toDouble(), 0.0, insets.bottom.toDouble()))
 }
 
+/** The zoom [jump] lands on with [insets] of the map covered. */
+private fun zoomFor(jump: CameraJump, mapView: MapView, insets: MapInsets): Double =
+    fitZoom(jump, mapView.width, mapView.height, insets, mapView.resources.displayMetrics.density)
+
 /** Pans so the plane and its trail sit in the uncovered part of the map, zooming out only if they would not fit. */
 private fun fitPlaneAndTrail(map: MapLibreMap, vm: SkyViewModel, hex: String, marginPx: Float) {
     val now = System.currentTimeMillis()
@@ -493,6 +507,8 @@ private class FrameJson(val planes: String, val trail: String, val route: String
 
 private class MapHolder {
     var map: MapLibreMap? = null
+    /** [map], for what has to wait until there is one. */
+    val ready = CompletableDeferred<MapLibreMap>()
     var style: Style? = null
     var planesSource: GeoJsonSource? = null
     var trailSource: GeoJsonSource? = null
@@ -608,7 +624,8 @@ private fun applyStyle(map: MapLibreMap, holder: MapHolder, vm: SkyViewModel, ma
 }
 
 private fun applyOpening(map: MapLibreMap, holder: MapHolder) {
-    if (holder.userMoved) return
+    // A link's or a search's move says where to look: the last view is not put back over it.
+    if (holder.userMoved || holder.followJump) return
     val jump = holder.desired
     map.moveCamera(CameraUpdateFactory.newLatLngZoom(LatLng(jump.lat, jump.lon), jump.zoom))
     holder.appliedOpening = true
