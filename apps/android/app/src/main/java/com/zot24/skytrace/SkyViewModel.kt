@@ -20,11 +20,13 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -55,7 +57,8 @@ private const val MAX_PHOTO_BYTES = 2 * 1024 * 1024
 
 data class ViewBox(val south: Double, val north: Double, val west: Double, val east: Double)
 
-data class CameraJump(val lat: Double, val lon: Double, val zoom: Double)
+/** A camera move. With [fit], the map works the zoom out itself, so that all of it shows between the header and the sheet. */
+data class CameraJump(val lat: Double, val lon: Double, val zoom: Double, val fit: TrackBox? = null)
 
 val BUSY_OPENING = CameraJump(40.72, -73.98, 6.0)
 
@@ -232,6 +235,8 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
     var mapInsets by mutableStateOf(MapInsets(0, 0))
     var styleCover by mutableStateOf<androidx.compose.ui.graphics.ImageBitmap?>(null)
     var styleLoading by mutableStateOf<MapStyle?>(null)
+    /** The base map on the screen, whose credit is due: a style just picked can take a while to come. Null before the first. */
+    var styleShown by mutableStateOf<MapStyle?>(null)
     var picker by mutableStateOf<List<PickerRow>>(emptyList())
     var airportSheet by mutableStateOf<Airport?>(null)
     /** The open airport's weather, from the backend. Null until it answers, and when it has none. */
@@ -276,7 +281,12 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
     /** Set while the search box names a kind of aircraft, such as 737 or helicopter. */
     var typeFocusLabel by mutableStateOf<String?>(null)
     private var typeFocus: TypeMatch? = null
-    val camera = MutableSharedFlow<CameraJump>(extraBufferCapacity = 1)
+    private val moves = Channel<CameraJump>(Channel.CONFLATED)
+    /**
+     * Where the camera is to go. A move waits here until the map takes it, and only the newest does: a link can be
+     * known before there is a map to move, as on a cold start.
+     */
+    val camera: Flow<CameraJump> = moves.receiveAsFlow()
     val opening = MutableStateFlow(BUSY_OPENING)
 
     private var box: ViewBox? = null
@@ -421,6 +431,22 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
             if (!drawable && row.hex !in favouriteAircraft.value) searchRested = row.hex
         }
         focusAircraft(row.hex, if (rowOnGround(row)) 11.0 else 7.0)
+    }
+
+    /**
+     * Opens the flight that brought [craft] down where nobody heard it land. It is not put on the map as an aircraft:
+     * nothing measured where it is. When the flight's track is gone, the airport it landed at opens, which lists it.
+     */
+    fun openLanded(craft: InferredCraft) {
+        airportSheet = null
+        picker = emptyList()
+        closeDetail()
+        val airport = craft.airport?.let { at -> airports.firstOrNull { it.icao == at.icao } }
+        if (flightUrl(baseUrl, craft.flightId) == null) {
+            airport?.let(::focusAirport)
+            return
+        }
+        openFlight(craft.flightId, craft.hex, "", fromBoard = false) { airport?.let(::focusAirport) }
     }
 
     fun onPlaneHit(hexes: List<String>, now: Long) {
@@ -614,10 +640,9 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
                 linkAsked = link.hex
                 viewModelScope.launch {
                     prefsLoaded.await()
-                    // On a cold start the reply can beat the map, and a camera move nobody collects is lost.
-                    camera.subscriptionCount.first { it > 0 }
                     // A linked aircraft nobody hears now opens where the backend reckons it is.
-                    val row = fetchFeed(hexesUrl(baseUrl, listOf(link.hex)))?.second?.let { it.rows + it.estimated }?.firstOrNull { it.hex == link.hex }
+                    val body = fetchFeed(hexesUrl(baseUrl, listOf(link.hex)))?.second
+                    val row = body?.let { it.rows + it.estimated }?.firstOrNull { it.hex == link.hex }
                     if (pendingLink != link) return@launch
                     if (row != null) {
                         pendingLink = null
@@ -626,18 +651,21 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
                         return@launch
                     }
                     if (!onSkytrace()) return@launch
-                    // The lookup by address lists the aircraft heard lately. One parked for days is in the search.
-                    val found = fetchSearch(link.hex)?.let { it.results + it.estimated }?.firstOrNull { it.row.hex == link.hex }
-                    if (pendingLink != link) return@launch
-                    if (found != null) {
-                        pendingLink = null
-                        showLinkedAircraft()
-                        openResult(found)
-                        return@launch
+                    // One that landed unheard is listed apart, with the flight that came down and no position of its own.
+                    val landed = body?.landed?.firstOrNull { it.hex == link.hex }
+                    if (landed == null) {
+                        // An older backend's lookup by address lists only the aircraft heard lately. One parked for days is in the search.
+                        val found = fetchSearch(link.hex)?.let { it.results + it.estimated }?.firstOrNull { it.row.hex == link.hex }
+                        if (pendingLink != link) return@launch
+                        if (found != null) {
+                            pendingLink = null
+                            showLinkedAircraft()
+                            openResult(found)
+                            return@launch
+                        }
                     }
-                    // One that landed unheard is in no list of aircraft: its flights are what the backend holds of it.
-                    // A link to a flight opens that one, and any other the last the aircraft flew.
-                    val flight = link.flightId?.takeIf { flightUrl(baseUrl, it) != null }
+                    // What the backend holds of it is its flights. A link to a flight opens that one, and any other the last the aircraft flew.
+                    val flight = link.flightId?.takeIf { flightUrl(baseUrl, it) != null } ?: landed?.flightId?.takeIf { flightUrl(baseUrl, it) != null }
                     val last = if (flight == null) lastFlight(link.hex) else null
                     if (pendingLink != link || (flight == null && last == null)) return@launch
                     pendingLink = null
@@ -1274,10 +1302,17 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
         }
         val from = airportSheet?.icao
         viewModelScope.launch {
-            val row = fetchFeed(hexesUrl(baseUrl, listOf(hex)))?.second?.rows?.firstOrNull { it.hex == hex }
+            val body = fetchFeed(hexesUrl(baseUrl, listOf(hex)))?.second
+            val row = body?.rows?.firstOrNull { it.hex == hex }
             if (airportSheet?.icao != from) return@launch
             if (row == null) {
-                if (leg != null) openReplay(leg, fromBoard = true) else boardNote = "That aircraft is not being heard right now."
+                // A row has its flight only while the backend holds it. The lookup still names the one that came down here unheard.
+                val flight = body?.landed?.firstOrNull { it.hex == hex }?.flightId?.takeIf { flightUrl(baseUrl, it) != null }
+                when {
+                    leg != null -> openReplay(leg, fromBoard = true)
+                    flight != null -> openFlight(flight, hex, "", fromBoard = true, null)
+                    else -> boardNote = "That aircraft is not being heard right now."
+                }
                 return@launch
             }
             airportSheet = null
@@ -1509,7 +1544,7 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
     private fun jump(to: CameraJump) {
         if (locate is LocateState.Centred) locate = LocateState.Idle
         area.jumpTo(viewForJump(box, boxZoom, to))
-        camera.tryEmit(to)
+        moves.trySend(to)
     }
 
     /** The camera stopped. A view that has moved somewhere new is fetched once it stays still [SETTLE_MS]. */

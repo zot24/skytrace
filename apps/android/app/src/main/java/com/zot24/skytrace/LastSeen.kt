@@ -323,6 +323,9 @@ sealed interface AircraftHit {
     /** An aircraft nobody hears and no stand holds, found by the last flight the backend recorded for it. A tap replays that flight. */
     data class LastFlight(val leg: FlightLeg, val title: String, val line: String) : AircraftHit
 
+    /** An aircraft last seen landing at an airport and not heard on its ground. A tap replays the flight that came down there. */
+    data class Landed(val craft: InferredCraft, val title: String, val line: String) : AircraftHit
+
     /** A Skytrace backend found nothing. Not a link: there is nowhere to go. */
     data class NotFound(val title: String, val hint: String?) : AircraftHit
 

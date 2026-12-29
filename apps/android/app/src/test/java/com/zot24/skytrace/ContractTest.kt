@@ -87,7 +87,7 @@ class ContractTest {
         assertEquals(listOf(row), looked.estimated)
         val reply = parseSearch(fixture("v1_search_estimated"), now)!!
         assertEquals(listOf(0, 0), listOf(reply.total, reply.results.size))
-        assertEquals(listOf(SearchResult(row, ResultState.ESTIMATED, "BA")), reply.estimated)
+        assertEquals(listOf(SearchResult(row, ResultState.ESTIMATED, "BA", rank = 10)), reply.estimated)
         assertEquals(emptyList<SearchResult>(), parseSearch(fixture("v1_search"), 1_795_826_716_001L)!!.estimated)
         val hit = searchHits("BA 176A", reply, emptyList(), emptyList(), now) { _, _ -> null }.single() as AircraftHit.Found
         assertEquals(listOf("BAW176A", "British Airways · B772 · estimated position · last heard 1 h 12 min ago"), listOf(hit.title, hit.line))
@@ -337,6 +337,24 @@ class ContractTest {
         assertEquals("HOLLOW_HELI_MEDIUM", feature.getJSONObject("properties").getString("kind"))
         assertEquals(1, feature.getJSONObject("properties").getInt("n"))
         assertEquals(-81.6833, feature.getJSONObject("geometry").getJSONArray("coordinates").getDouble(0), 0.0)
+    }
+
+    @Test
+    fun anAircraftThatLandedUnheardIsFoundByItsAddressAndByItsRegistration() {
+        val now = 1_798_278_087_000L
+        val lookup = parseFeed(fixture("v2_hex_inferred"), now)!!
+        // No row: nothing measured where it is.
+        assertTrue(lookup.rows.isEmpty() && lookup.estimated.isEmpty())
+        val craft = lookup.landed.single()
+        assertEquals(listOf("4ca6fb", "N979CC", "KBKL", "4ca6fb-1798275374000"), listOf(craft.hex, craft.reg, craft.airport?.icao, craft.flightId))
+        val search = parseSearch(fixture("v1_search_inferred"), now)!!
+        assertEquals(listOf(0, 0), listOf(search.total, search.results.size))
+        assertEquals(craft, search.inferred.single().craft)
+        val hit = searchHits("N979CC", search, emptyList(), emptyList(), now) { _, _ -> null }.single() as AircraftHit.Landed
+        assertEquals("N979CC", hit.title)
+        assertEquals("EC45 · last seen landing at BKL 45 min ago, not heard on the ground", hit.line)
+        // The flight it opens is one the app can ask for.
+        assertEquals("https://sky.example/v1/flights/4ca6fb-1798275374000", flightUrl("https://sky.example", craft.flightId))
     }
 
     @Test

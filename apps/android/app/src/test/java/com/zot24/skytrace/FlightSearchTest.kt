@@ -132,6 +132,53 @@ class FlightSearchTest {
         assertEquals(emptyList<SearchResult>(), parseSearch(body, serverNow)!!.estimated)
     }
 
+    /** EC-OHE of 29 December 2026, last seen landing at Gran Canaria, as `inferred` lists it. */
+    private fun unheard(hex: String = "3480c3", callsign: String = "IBB81VJ", match: String = "exact", field: String = "reg") = """
+        {"icao": "$hex", "callsign": "$callsign", "reg": "EC-OHE", "type": "E295", "category": "A3", "inferred": true, "basis": "approach",
+         "airport": {"icao": "GCLP", "iata": "LPA", "lat": 27.931900, "lon": -15.386600}, "lat": 27.931900, "lon": -15.386600,
+         "position": "airport", "since_ms": ${serverNow - 90 * 60_000L}, "last_heard": {"lat": 27.99, "lon": -15.37, "alt_ft": 1350, "km": 6.6},
+         "flight_id": "$hex-1798547203158", "match": "$match", "field": "$field"}"""
+
+    @Test
+    fun anAircraftThatLandedUnheardIsFoundAndSaidToBeInferred() {
+        val reply = parseSearch("""{"now_ms": $serverNow, "tried": ["ECOHE"], "airlines": [], "total": 0, "results": [], "estimated": [], "inferred": [${unheard()}]}""", serverNow + 400L)!!
+        val found = reply.inferred.single()
+        assertEquals(listOf("3480c3", "3480c3-1798547203158", "LPA"), listOf(found.craft.hex, found.craft.flightId, found.craft.airport?.label))
+        // On the phone's clock, as every other time of a search is.
+        assertEquals(serverNow - 90 * 60_000L, found.craft.sinceMs)
+        val hit = searchHits("EC-OHE", reply, emptyList(), emptyList(), serverNow) { _, _ -> null }.single() as AircraftHit.Landed
+        assertEquals("IBB81VJ", hit.title)
+        assertEquals("E295 · EC-OHE · last seen landing at LPA 1 h 30 min ago, not heard on the ground", hit.line)
+        // A row that does not say it is inferred is never taken for one, and an older backend sends no list.
+        assertEquals(emptyList<LandedResult>(), parseSearch("""{"results": [], "inferred": [${unheard().replace("\"inferred\": true,", "")}]}""", serverNow)!!.inferred)
+        assertEquals(emptyList<LandedResult>(), parseSearch(body, serverNow)!!.inferred)
+    }
+
+    /** `backend/README.md`: the three lists are merged by match, then as typed before by flight number, then field, the heard first. */
+    @Test
+    fun anExactMatchComesFirstWhicheverListHoldsIt() {
+        fun heard(hex: String, callsign: String, match: String, state: String = "live") = """{"icao": "$hex", "callsign": "$callsign", "state": "$state",
+            "lat": 28.0, "lon": -15.0, "alt_ft": 9000, "ground": false, "gs_kt": 250.0, "track": 10.0, "age_s": 2.0, "match": "$match", "field": "callsign"}"""
+        val estimated = """{"icao": "eeeeee", "callsign": "IBB8", "estimated": true, "lat": 30.0, "lon": -20.0, "alt_ft": 38000, "gs_kt": 440.0,
+            "track": 10.0, "last": {"fix_ms": ${serverNow - 20 * 60_000L}, "lat": 29.0, "lon": -20.0}, "match": "exact", "field": "callsign"}"""
+        val eight = (1..8).map { heard("aaaaa$it", "IBB8$it", "prefix") }
+        val reply = parseSearch(
+            """{"now_ms": $serverNow, "tried": ["IBB8"], "airlines": [], "total": 9, "results": [${(eight.dropLast(1) + heard("3480c3", "IBB8", "exact", "quiet")).joinToString()}],
+                "estimated": [$estimated], "inferred": [${unheard(callsign = "IBB8", field = "callsign")}, ${unheard(hex = "cccccc", match = "contains")}]}""",
+            serverNow,
+        )!!
+        val hits = searchHits("IBB8", reply, emptyList(), emptyList(), serverNow) { _, _ -> null }
+        fun hex(hit: AircraftHit) = when (hit) {
+            is AircraftHit.Found -> hit.result.row.hex
+            is AircraftHit.Landed -> hit.craft.hex
+            else -> hit.toString()
+        }
+        // The one that landed unheard is a quiet result too for its first half hour: it is listed once, as landed.
+        assertEquals(listOf("eeeeee", "3480c3", "aaaaa1", "aaaaa2", "aaaaa3", "aaaaa4", "aaaaa5", "aaaaa6"), hits.take(8).map(::hex))
+        // Left out: the seventh of those heard, the one the reply cut off, and the last of those landed unheard.
+        assertEquals(AircraftHit.More(3), hits[8])
+    }
+
     @Test
     fun theListPutsTheBackendFirstThenLocalMatchesAndSaysHowManyMore() {
         val reply = parseSearch(body, serverNow)!!

@@ -19,6 +19,11 @@ data class FeedBody(
      * [parseInferredAirports]. Never among [rows] or in [ground], which are measured. Empty from an older backend.
      */
     val inferred: List<InferredAirport> = emptyList(),
+    /**
+     * The aircraft last seen landing at an airport and not heard on its ground, which a lookup by address lists
+     * apart: see [parseInferredCraft]. Not one of them has a measured position. Empty from an older backend.
+     */
+    val landed: List<InferredCraft> = emptyList(),
 )
 
 /**
@@ -173,7 +178,17 @@ fun parseFeed(json: String, receivedAt: Long = System.currentTimeMillis()): Feed
     }
     val heard = rows.mapTo(HashSet(rows.size * 2)) { it.hex }
     val estimated = parseEstimated(body, receivedAt, serverNow, transitMs).filter { it.hex !in heard }
-    return FeedBody(src = SOURCE_NAME, stale = false, retryAfterMs = 0L, rows = rows, ground = parseGroundAirports(body), estimated = estimated, inferred = parseInferredAirports(body))
+    val clockMs = if (serverNow > 0L) receivedAt - transitMs - serverNow else 0L
+    return FeedBody(
+        src = SOURCE_NAME,
+        stale = false,
+        retryAfterMs = 0L,
+        rows = rows,
+        ground = parseGroundAirports(body),
+        estimated = estimated,
+        inferred = parseInferredAirports(body),
+        landed = parseInferredRows(body, clockMs).map { it.first },
+    )
 }
 
 /**

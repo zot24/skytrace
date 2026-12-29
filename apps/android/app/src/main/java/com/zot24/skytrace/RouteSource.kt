@@ -229,7 +229,8 @@ fun publishedLeg(stops: List<String>, from: String?, to: String?): List<String>?
  *    `/v1/routes/{callsign}` gives it: see [RouteSource].
  *    It is shown when it fits what was observed, with progress and an arrival estimate from the aircraft's position.
  *    Of a route with stops, only the leg the flight is on is shown, see [publishedLeg], and the line under it
- *    names the whole route: "Scheduled route, one leg of ADD → FCO → IAD".
+ *    names the whole route: "Scheduled route, one leg of ADD → FCO → IAD". Where nobody heard it leave, any leg may
+ *    be the one, so the card shows the whole route's ends and the line names the stops between them.
  * 4. **Published.** The backend's prediction from the same VRS data (source STANDING) says nothing the schedule
  *    does not, so it is used only when there is no schedule that fits: the lookup found none or did not answer, or
  *    the flight left from somewhere else.
@@ -268,7 +269,8 @@ fun flightRoute(
     val predicted = leg?.predicted?.takeIf { same && leg.status == LegStatus.AIRBORNE && to == null && !onGround }
     val fits = stops.size >= 2
     // A flight number with stops flies one leg at a time: the card shows that leg, and says what it is a leg of.
-    val whole = if (fits && listed.size > stops.size) ", one leg of ${listed.joinToString(" → ") { code -> airports[code]?.iata?.ifBlank { null } ?: code }}" else ""
+    fun codes(route: List<String>) = route.joinToString(" → ") { code -> airports[code]?.iata?.ifBlank { null } ?: code }
+    val whole = if (fits && listed.size > stops.size) ", one leg of ${codes(listed)}" else ""
     val agrees = predicted != null && fits && predicted.destination.icao == stops.last()
     // What the flight number was heard to do lately wins over a schedule that names another airport.
     val learnedElsewhere = predicted != null && predicted.source == PredictedSource.LEARNED && !agrees
@@ -276,7 +278,9 @@ fun flightRoute(
     val usual = if (agrees && predicted?.source == PredictedSource.LEARNED) (if (predicted.few) " · ${flownBefore(predicted)}" else " · usually flown, ${confidenceLabel(predicted)}") else ""
     if (from == null && to == null) {
         if (fitted == null) return null
-        return describeRoute(fitted, airports, plane, onGround, now).copy(basis = ("Scheduled route$usual").takeIf { stops.size >= 2 }, stops = stops)
+        // Nobody heard which leg this is, so the card's two ends are the whole route's, and the stops between are named here.
+        val named = if (stops.size > 2) " ${codes(stops)}, flown one leg at a time" else ""
+        return describeRoute(fitted, airports, plane, onGround, now).copy(basis = "Scheduled route$named$usual".takeIf { stops.size >= 2 }, stops = stops)
     }
     if (fitted != null && fits) {
         val seen = when {
@@ -291,7 +295,7 @@ fun flightRoute(
         from != null -> "Observed departure"
         else -> if (unheard) "Inferred landing" else "Observed arrival"
     }
-    val schedule = if (planned.size >= 2) " · scheduled ${planned.joinToString(" → ") { code -> airports[code]?.iata?.ifBlank { null } ?: code }}" else ""
+    val schedule = if (planned.size >= 2) " · scheduled ${codes(planned)}" else ""
     fun end(airport: LegAirport) = airports[airport.icao]?.let(::routeEnd) ?: RouteEnd(airport.code, airport.name)
     return FlightRoute(
         label = "${from?.code ?: "?"} → ${to?.code ?: "?"}",

@@ -333,12 +333,17 @@ fun lastFlightLine(leg: FlightLeg, nowMs: Long): String {
 fun lastFlightHit(leg: FlightLeg, nowMs: Long): AircraftHit.LastFlight =
     AircraftHit.LastFlight(leg, leg.callsign.ifBlank { leg.reg.ifBlank { leg.hex.uppercase(Locale.US) } }, lastFlightLine(leg, nowMs))
 
+/** The search row of an aircraft the backend lists as last seen landing somewhere unheard. See [landedLine]. */
+fun landedHit(craft: InferredCraft, nowMs: Long): AircraftHit.Landed =
+    AircraftHit.Landed(craft, craft.callsign.ifBlank { craft.reg.ifBlank { craft.hex.uppercase(Locale.US) } }, landedLine(craft, nowMs))
+
 /**
  * The address a search may be for, when the backend's search found no aircraft under it: six hex digits. The
- * aircraft's flights are then asked for, since one that landed unheard is in no list of aircraft. Null otherwise.
+ * aircraft's flights are then asked for, since one that is lost, or that an older backend has as landed unheard, is
+ * in no list of aircraft. Null otherwise.
  */
 fun hexForLastFlight(query: String, reply: SearchReply): String? {
-    if (reply.results.isNotEmpty() || reply.estimated.isNotEmpty()) return null
+    if (reply.results.isNotEmpty() || reply.estimated.isNotEmpty() || reply.inferred.isNotEmpty()) return null
     val compact = compactQuery(query).lowercase(Locale.US)
     return compact.takeIf { FLIGHT_HEX.matches(it) }
 }

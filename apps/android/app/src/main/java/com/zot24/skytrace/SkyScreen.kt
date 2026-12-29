@@ -56,6 +56,8 @@ import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
@@ -228,11 +230,15 @@ fun SkyScreen(
                     }
                 }
                 vm.styleLoading?.let { loading ->
+                    // The switch beside it shows which. One short line, and beside the emergencies there is room for a sign only.
+                    val what = "Loading the ${loading.label.lowercase()} map"
                     Text(
-                        "Loading ${loading.label.lowercase()}…",
+                        if (vm.emergencies.isEmpty()) "Loading…" else "…",
                         color = Muted,
-                        fontSize = 12.sp,
-                        modifier = Modifier.padding(start = 10.dp).clip(Pill).background(Panel).padding(horizontal = 10.dp, vertical = 5.dp),
+                        fontSize = 11.sp,
+                        maxLines = 1,
+                        softWrap = false,
+                        modifier = Modifier.semantics { contentDescription = what }.padding(start = 6.dp).clip(Pill).background(Panel).padding(horizontal = 6.dp, vertical = 5.dp),
                     )
                 }
             }
@@ -386,7 +392,7 @@ fun SkyScreen(
                 detail != null -> FlightSheet(vm, detail, favAircraft.contains(detail.hex), sheet)
             }
             Spacer(Modifier.height(8.dp))
-            Credits(mapStyle, feedCredit(vm.source), FEED_LICENCES, FEED_LINKS, radarOn, sheet) { about = true }
+            Credits(vm.styleShown ?: mapStyle, feedCredit(vm.source), FEED_LICENCES, FEED_LINKS, radarOn, sheet) { about = true }
         }
 
         // Bottom right, where a thumb reaches, just above whatever the bottom column shows. They stay out of
@@ -462,6 +468,7 @@ private fun AircraftHitRow(vm: SkyViewModel, hit: AircraftHit, dismissSearch: ()
         is AircraftHit.Unknown -> AircraftRow(hit.query.uppercase(Locale.US), "not live right now, and this phone hasn't seen it") {}
         is AircraftHit.Found -> AircraftRow(hit.title, hit.line) { vm.openResult(hit.result); dismissSearch() }
         is AircraftHit.LastFlight -> AircraftRow(hit.title, hit.line) { vm.openReplay(hit.leg); dismissSearch() }
+        is AircraftHit.Landed -> AircraftRow(hit.title, hit.line) { vm.openLanded(hit.craft); dismissSearch() }
         is AircraftHit.NotFound -> NoteRow(hit.title, hit.hint)
         is AircraftHit.More -> NoteRow(null, moreLine(hit.count))
     }

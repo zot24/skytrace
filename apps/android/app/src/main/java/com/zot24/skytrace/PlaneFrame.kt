@@ -225,14 +225,17 @@ fun trailSignature(trails: List<List<TrailPoint>>): Int {
     return signature
 }
 
-/** [labels] are the airborne aircraft whose callsign the map draws; see [placeLabels]. */
+/**
+ * The aircraft as the map's icons need them. Their names are in [appendNameJson], a source of their own: the map
+ * shows nothing of a source's tile until the fonts of every label in it have arrived, so one callsign beside its
+ * aircraft kept the aircraft themselves off the map for as long as the tile host did not answer.
+ */
 fun appendPlaneJson(
     out: StringBuilder,
     planes: List<VisiblePlane>,
     selected: String?,
     held: Set<String>,
     favourites: Set<String>,
-    labels: Set<String> = emptySet(),
 ) {
     out.setLength(0)
     out.append("{\"type\":\"FeatureCollection\",\"features\":[")
@@ -262,12 +265,34 @@ fun appendPlaneJson(
         out.append(isGrounded(plane))
         out.append(",\"pk\":")
         out.append(isParked(plane))
-        out.append(",\"lbl\":")
-        out.append(plane.hex in labels)
-        out.append(",\"cs\":\"")
-        appendJsonString(out, plane.callsign.ifBlank { plane.reg })
-        out.append('"')
         out.append("},\"geometry\":{\"type\":\"Point\",\"coordinates\":[")
+        out.append(plane.lon)
+        out.append(',')
+        out.append(plane.lat)
+        out.append("]}}")
+    }
+    out.append("]}")
+}
+
+/**
+ * The names beside the aircraft at [zoom]: of those in the air the [labels] that [placeLabels] chose, and from
+ * [GROUND_ZOOM] in everyone on the ground, whom the map's own collision check thins out.
+ */
+fun appendNameJson(out: StringBuilder, planes: List<VisiblePlane>, labels: Set<String>, zoom: Double) {
+    out.setLength(0)
+    out.append("{\"type\":\"FeatureCollection\",\"features\":[")
+    var written = 0
+    for (plane in planes) {
+        val grounded = isGrounded(plane)
+        val name = plane.callsign.ifBlank { plane.reg }
+        if (name.isEmpty() || (plane.hex !in labels && !(grounded && zoom >= GROUND_ZOOM))) continue
+        if (written > 0) out.append(',')
+        written += 1
+        out.append("{\"type\":\"Feature\",\"properties\":{\"gnd\":")
+        out.append(grounded)
+        out.append(",\"cs\":\"")
+        appendJsonString(out, name)
+        out.append("\"},\"geometry\":{\"type\":\"Point\",\"coordinates\":[")
         out.append(plane.lon)
         out.append(',')
         out.append(plane.lat)

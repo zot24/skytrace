@@ -91,6 +91,9 @@ class InferredLandingTest {
         assertNull(hexForLastFlight("44cc4", nothing))
         val row = PlaneRow("44cc41", "BEL7QJ", 28.0, -16.5, 0.0, 0.0, 0.0, "A20N", "OO-SBA", "A3", t0)
         assertNull(hexForLastFlight("44cc41", nothing.copy(total = 1, results = listOf(SearchResult(row, ResultState.PARKED, null)))))
+        // One the search lists as landed unheard has its flight in the reply already.
+        val craft = InferredCraft("44cc41", "BEL7QJ", "OO-SBA", "A20N", "A3", LandingBasis.DESCENT, t0, 5_350, 21.6, null, tfs, "44cc41-$t0")
+        assertNull(hexForLastFlight("44cc41", nothing.copy(inferred = listOf(LandedResult(craft, null)))))
     }
 
     @Test
@@ -132,12 +135,16 @@ class InferredLandingTest {
         assertEquals("FCO → IAD", route.label)
         assertEquals(listOf("LIRF", "KIAD"), route.stops)
         assertEquals("Scheduled route, one leg of ADD → FCO → IAD · departure observed", route.basis)
-        // Before anything is observed the whole route is the card, and there is nothing to add.
+        // Nobody heard where it left: the card's two ends are those of the whole route, so the line under them names every stop.
         val unseen = flightRoute(listed, null, fields, plane, false, t0)!!
         assertEquals("ADD → FCO → IAD", unseen.label)
-        assertEquals("Scheduled route", unseen.basis)
+        assertEquals("ADD" to "IAD", unseen.from?.code to unseen.to?.code)
+        assertEquals("Scheduled route ADD → FCO → IAD, flown one leg at a time", unseen.basis)
+        // The same for a leg the backend holds whose take-off nobody heard.
+        assertEquals(unseen.basis, flightRoute(listed, leg.copy(origin = null), fields, plane, false, t0)!!.basis)
         // A route of one leg says nothing about legs.
         val direct = flightRoute(RouteResult(listOf("LIRF", "KIAD"), RouteCredit.VRS), leg, fields, plane, false, t0 + 600 * minute)!!
         assertEquals("Scheduled route · departure observed", direct.basis)
+        assertEquals("Scheduled route", flightRoute(RouteResult(listOf("LIRF", "KIAD"), RouteCredit.VRS), null, fields, plane, false, t0)!!.basis)
     }
 }

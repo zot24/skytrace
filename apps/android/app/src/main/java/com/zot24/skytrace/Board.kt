@@ -46,6 +46,10 @@ data class InferredCraft(
     val lastAltFt: Int?,
     val lastKm: Double?,
     val flight: FlightLeg?,
+    /** Where it is taken to stand. Null only from a reply that does not say. */
+    val airport: LegAirport? = null,
+    /** The leg that came down there, for [flightUrl]. Blank when the backend does not say. */
+    val flightId: String = "",
 )
 
 /**
@@ -152,7 +156,21 @@ internal fun parseInferredCraft(o: JSONObject?): InferredCraft? {
         lastAltFt = last?.takeIf { !it.isNull("alt_ft") }?.optInt("alt_ft"),
         lastKm = last?.optDouble("km")?.takeIf { it.isFinite() && it >= 0.0 },
         flight = parseLeg(o.optJSONObject("flight")),
+        airport = parseLegAirport(o.optJSONObject("airport")),
+        flightId = text(o, "flight_id"),
     )
+}
+
+/**
+ * The `inferred` of a lookup by address, of a search or of an area reply, each with its row. [clockMs] is what to
+ * add to the backend's times to have them on the phone's clock.
+ */
+internal fun parseInferredRows(body: JSONObject, clockMs: Long): List<Pair<InferredCraft, JSONObject>> {
+    val list = body.optJSONArray("inferred") ?: return emptyList()
+    return (0 until list.length()).mapNotNull { i ->
+        val row = list.optJSONObject(i)
+        parseInferredCraft(row)?.let { (if (it.sinceMs > 0L) it.copy(sinceMs = it.sinceMs + clockMs) else it) to row }
+    }
 }
 
 private val BOARD_CODE = Regex("^[A-Z0-9-]{2,8}$")
