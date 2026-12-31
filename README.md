@@ -23,6 +23,7 @@ It reads `https://skytrace.skylog.lat` unless told otherwise:
 - **Live map.** Aircraft are drawn by kind (wide-body, narrow-body, regional, business jet, turboprop, light, helicopter, glider, balloon) from the type code or, without one, the ADS-B emitter category. They are coloured by altitude, turned to their track, and moved along it between replies. A position over 30 s old is faded. Parked aircraft are grey. Zoomed out, aircraft on the ground and aircraft in a crowd become dots.
 - **Aircraft panel.** Callsign, registration, type, altitude, speed, heading, the track flown since take-off coloured by altitude, an altitude and speed profile, and "parked since" for a parked aircraft. The airports and the take-off time come from the backend's own flight when it has one; otherwise the times are read from the track. The vertical rate, the squawk and a declared emergency are shown when the row carries them. Only without a reported rate is one worked out from the last two points of the track, and marked "est.".
 - **Recent flights and replay.** The panel lists the aircraft's last flights. Picking one draws that flight alone, with its two airports, times, distance and profile, and replays it: play and pause, a scrubber, three speeds, and a ghost aircraft on the map labelled with the time, altitude and speed at that moment. Between two recorded fixes the ghost moves in a straight line. Across a silence of over 10 minutes it says "not heard here".
+- **Playback.** The clock button opens the map as it was at a past moment: a date and a time in the reader's own time zone, or an hour, a day or a week ago. A bar shows the time large, with play and pause, a scrubber over that day, the day before and after, and four speeds, 1×, 15×, 60× and 240×. While it is open the map has an amber frame, the status line counts the aircraft of that moment, and nothing live is asked for or shown: no emergencies, no statistics, no counts at airports. Clicking an aircraft shows its height, speed and heading then, its track, and leads to its flight. An aircraft nobody heard for over 10 minutes is not drawn. A wide view shows one aircraft in 2, 4, 8 or 16 and says so. "Back to live" ends it. See [Playback in the backend's README](backend/README.md#playback).
 - **Flight numbers.** A callsign or flight number such as `BA117` lists the flights heard under it over the last 30 days, grouped by day. It is offered in the search box, on the aircraft panel and on a flight.
 - **Search.** Flights, registrations, hex codes and airports, with the keyboard or a pointer. `/` focuses the box.
 - **Airports.** Click one for its board: the flights heard landing and leaving in the last 12 hours and the aircraft on the ground, as the backend recorded them. The backend has no schedules and cannot say where a flight in the air is going, so "likely on approach" is read from position, height and heading, and the panel says so.
@@ -51,6 +52,8 @@ The flight routes are read only for what is open. `archive=1` asks for the fligh
 | `/v1/callsign/{callsign}/flights?limit=40&archive=1` | when a flight number is opened | the panel closes, and flight numbers are no longer offered |
 | `/v1/airports/{code}/board?limit=50` | when an airport is opened, then once a minute | that airport shows the lists read from positions, as before. It is not asked at all once `/v1/emergencies` has answered 404 |
 | `/v1/stats` | when the statistics are opened, then once a minute | the panel closes and the button is hidden |
+| `/v1/playback` | at start, then every 5 minutes while the past is played | the playback button is not shown |
+| `/v1/playback/{from_ms}?bbox=` | in a playback: the quarter of an hour on the map, and the next one to three while it plays | the map is empty for that quarter of an hour |
 
 The backend deployed today is older than these routes, so each of them answers 404 there. The statistics button and the flight number entries are shown only once one of the routes has answered, so on that backend they never appear. A reply that is not the expected JSON counts as a 404.
 
@@ -59,10 +62,10 @@ The backend deployed today is older than these routes, so each of them answers 4
 The whole state of a link is in the URL fragment. Nothing in it is sent to any server by the page load.
 
 ```
-#[{zoom}/{lat}/{lon}][/{what}]
+#[{zoom}/{lat}/{lon}][/at/{time}][/{what}]
 ```
 
-Both parts are optional, and the position always comes first. `{zoom}` is 0 to 22, `{lat}` is -90 to 90 and `{lon}` is -180 to 180, as decimal numbers. The app writes them with 2 and 4 decimals. `{what}` is one of:
+Every part is optional, and the position always comes first. `{zoom}` is 0 to 22, `{lat}` is -90 to 90 and `{lon}` is -180 to 180, as decimal numbers. The app writes them with 2 and 4 decimals. `{time}` is the moment the map is played back at, in UTC, such as `2026-12-17T14:05Z` or `2026-12-17T14:05:30Z`; without it the map is live. `{what}` is one of:
 
 | `{what}` | Opens | Value |
 |---|---|---|
@@ -82,12 +85,15 @@ https://example.org/#10.00/41.2971/2.0785/apt/LEBL
 https://example.org/#/cs/BA117
 https://example.org/#/stats
 https://example.org/#3.50/47.0000/8.0000/alerts
+https://example.org/#5.00/50.0000/8.0000/at/2026-12-17T14:05Z
+https://example.org/#/at/2026-12-17T14:05Z/ac/4ca7b5
 ```
 
 - Case does not matter on the way in. The app writes hex digits in lower case and airport codes and callsigns in upper case.
 - Everything but letters and digits is dropped from a callsign, so `cs/ba%20117` opens `BA117`.
 - The slash after `#` is optional: `#ac/3420cc` and `#/ac/3420cc` are the same link.
 - With a position, the map opens there and stays there. Without one, the map moves to what the link names: to the aircraft, to the airport, or to show the whole track of a flight. A callsign, the statistics and the emergencies do not move the map.
+- A moment opens the map as it was then, stopped. After it only an aircraft, as it was at that moment, and a flight are opened. A moment nothing is recorded of opens at the nearest one that is, and the page says so. One that is no time, such as the 30th of February, is dropped with everything after it: what it names was not of now.
 - One thing is open at a time. Only the first `{what}` is read, and anything after it is ignored.
 - A value that does not fit is ignored, and the map opens alone: at the position when the link has a valid one, otherwise at the start view. A position out of range is dropped with everything after it.
 - A link to an aircraft that is not heard now and not parked, to a flight the backend no longer keeps, or to something the backend has no route for, opens the map and says so in a message.
