@@ -1217,14 +1217,22 @@ try {
   await second.close();
   await favs.click('#fv-switch');
   must((await favs.evaluate(() => localStorage.getItem('skytrace.favourites.seen'))) === '{"v":1,"checkedAt":0,"aircraft":{}}', 'switching off kept what the alerts knew');
+  // Counted in the page, as each request starts: the one the switch sends just before can arrive here just after.
   await favs.evaluate(() => {
+    window.__askedHidden = [];
+    const real = window.fetch;
+    window.fetch = (...args) => {
+      const url = String(args[0]?.url ?? args[0]);
+      if (document.hidden && url.includes('/v2/hex/')) window.__askedHidden.push(url);
+      return real(...args);
+    };
     Object.defineProperty(document, 'hidden', { configurable: true, get: () => true });
     document.dispatchEvent(new Event('visibilitychange'));
     window.dispatchEvent(new Event('online'));
   });
-  const whenHidden = starCalls().length;
   await favs.waitForTimeout(2500);
-  must(starCalls().length === whenHidden, 'a hidden tab with alerts off asked about the favourites');
+  const askedHidden = await favs.evaluate(() => window.__askedHidden);
+  must(!askedHidden.length, `a hidden tab with alerts off asked about the favourites: ${askedHidden}`);
   await mine.close();
 
   // Notifications blocked: the event is shown inside the page, with the reason.
