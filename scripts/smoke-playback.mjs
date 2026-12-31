@@ -100,7 +100,7 @@ export async function checkPlayback({ open, shot, must, ok, calls, clickPlane, b
   // Five minutes in, one of the two is in its silence: it is neither drawn nor counted.
   await count(page, 1);
   await says(page, '#stat', /^1 aircraft at /);
-  const live = await page.evaluate(() => ['#alert', '#b-stats'].filter((id) => document.querySelector(id).getClientRects().length));
+  const live = await page.evaluate(() => ['#alert', '#b-stats', '#b-favs'].filter((id) => document.querySelector(id).getClientRects().length));
   must(!live.length, `what is only true now is shown in a playback: ${live}`);
   must(await page.evaluate(() => document.activeElement?.id === 'past-play'), 'the focus is not on the bar once it opens');
   must(/playback/i.test(await page.title()), 'the title does not say it is a playback');
@@ -170,6 +170,11 @@ export async function checkPlayback({ open, shot, must, ok, calls, clickPlane, b
   await page.waitForFunction(() => window.__skytrace.count >= 9 && !document.querySelector('#past-bar').getClientRects().length, null, { timeout: 15_000 });
   must(since(n, /^\/v2\/point\//).length >= 1, 'back in the present nothing live was asked for');
   must(!(await page.evaluate(() => location.hash)).includes('/at/') && !/playback/i.test(await page.title()), 'the address or the title still names the past');
+  // An alert of a favourite is about now: opened in a playback, it leads back to live and not to that aircraft then.
+  await jump(start);
+  await page.waitForFunction(() => document.body.classList.contains('past'), null, { timeout: 15_000 });
+  await page.evaluate(() => navigator.serviceWorker.dispatchEvent(new MessageEvent('message', { data: { type: 'open-aircraft', hex: '344099' } })));
+  await page.waitForFunction(() => !document.body.classList.contains('past') && !document.querySelector('#v-aircraft').hidden && /\/ac\/344099$/.test(location.hash) && !location.hash.includes('/at/'), null, { timeout: 15_000 });
   await page.close();
   ok('an aircraft is shown as it was, a hole and a sample are said to be what they are, and live comes back');
 
