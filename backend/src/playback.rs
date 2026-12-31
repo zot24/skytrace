@@ -73,10 +73,11 @@ const CODEC: u8 = 1;
 
 /// The bytes of replies kept in memory.
 const CACHE_BYTES: usize = 8 << 20;
-/// How many replies may be made, not found in the cache: so many at once, and so many a
-/// second after that.
-const BURST: f64 = 16.0;
-const PER_SECOND: f64 = 5.0;
+/// A reply that is not in the cache is made at its turn. The turns are this far apart, so two are
+/// never made back to back: a live request or a feed's answer that waits gets in between.
+const TURN_MS: i64 = 150;
+/// The longest a request waits for its turn. One that would wait longer is told to ask again.
+const LONGEST_WAIT_MS: i64 = 1_200;
 
 /// A value of a row or of a statement.
 #[derive(Clone, PartialEq, Debug)]
@@ -402,6 +403,15 @@ struct Built {
     tracks: i64,
 }
 
+/// What a request asks for: the tracks flown in `boxes` in the step that begins at `from_ms`, of one
+/// aircraft in `one_in`.
+#[derive(Clone, Copy)]
+pub struct Look<'a> {
+    pub from_ms: i64,
+    pub boxes: &'a [Bbox],
+    pub one_in: u32,
+}
+
 /// What a request is answered with.
 #[derive(Clone, PartialEq, Debug)]
 pub enum Answer {
@@ -410,7 +420,9 @@ pub enum Answer {
     Tracks { body: Rc<str>, settled: bool, own: bool },
     /// Nothing is held of that time.
     NotHeld,
-    /// Too many replies were asked for at once.
+    /// The reply is not made yet. It is this request's turn in so many milliseconds.
+    Wait(i64),
+    /// Too many are waiting for their turn.
     Busy,
 }
 
@@ -428,8 +440,8 @@ pub struct Playback {
     caught_up: bool,
     cache: VecDeque<(Asked, Rc<str>)>,
     cached_bytes: usize,
-    /// Replies that may be made now, and when that was reckoned.
-    allowance: Option<(f64, i64)>,
+    /// When the next turn to make a reply is.
+    next_turn_ms: i64,
 }
 
 /// Every leg heard in a step that ended before `withheld_ms` began before it.
@@ -631,15 +643,14 @@ impl Playback {
         Ok(body)
     }
 
-    /// `/v1/playback/{from_ms}`: the tracks flown in `boxes` in the step that begins then.
+    /// `/v1/playback/{from_ms}`. `waited` is for a request that was told to wait and did.
     pub fn tracks(
         &mut self,
         db: &impl Sql,
         t: &Tracker,
-        from_ms: i64,
-        boxes: &[Bbox],
-        one_in: u32,
+        Look { from_ms, boxes, one_in }: Look,
         now_ms: i64,
+        waited: bool,
     ) -> Result<Answer, String> {
         let step = step_of(from_ms);
         let boxes: Vec<[i16; 4]> = boxes.iter().map(whole_degrees).collect();
@@ -661,8 +672,15 @@ impl Playback {
             self.cache.push_back(hit.clone());
             return Ok(Answer::Tracks { body: hit.1, settled, own });
         }
-        if !self.allowed(now_ms) {
-            return Ok(Answer::Busy);
+        if !waited {
+            let wait = (self.next_turn_ms - now_ms).max(0);
+            if wait > LONGEST_WAIT_MS {
+                return Ok(Answer::Busy);
+            }
+            self.next_turn_ms = now_ms + wait + TURN_MS;
+            if wait > 0 {
+                return Ok(Answer::Wait(wait));
+            }
         }
         let body: Rc<str> = read_reply(db, t, step, &sources, &asked.1, one_in)?.into();
         self.cached_bytes += body.len();
@@ -681,14 +699,6 @@ impl Playback {
         let built = self.built(db)?;
         let own = !may_serve(Source::Own, step, withheld) || built.contains_key(&(step, Source::Own));
         Ok(own && (!imported || built.contains_key(&(step, Source::Archive))))
-    }
-
-    fn allowed(&mut self, now_ms: i64) -> bool {
-        let (left, at) = self.allowance.unwrap_or((BURST, now_ms));
-        let left = (left + (now_ms - at).max(0) as f64 / 1000.0 * PER_SECOND).min(BURST);
-        let ok = left >= 1.0;
-        self.allowance = Some((if ok { left - 1.0 } else { left }, now_ms));
-        ok
     }
 }
 
@@ -1289,8 +1299,12 @@ pub(crate) mod tests {
 
     const EVERYWHERE: [Bbox; 1] = [[-180.0, -90.0, 180.0, 90.0]];
 
+    fn look(from_ms: i64, boxes: &[Bbox], one_in: u32) -> Look<'_> {
+        Look { from_ms, boxes, one_in }
+    }
+
     fn ask(p: &mut Playback, db: &Connection, t: &Tracker, from_ms: i64, boxes: &[Bbox], now_ms: i64) -> Json {
-        match p.tracks(db, t, from_ms, boxes, 1, now_ms).unwrap() {
+        match p.tracks(db, t, look(from_ms, boxes, 1), now_ms, true).unwrap() {
             Answer::Tracks { body, .. } => serde_json::from_str(&body).unwrap(),
             other => panic!("{other:?}"),
         }
@@ -1456,7 +1470,7 @@ pub(crate) mod tests {
         let now = DAY_26 + 9 * 3_600_000;
         let mut p = Playback::default();
         assert_eq!(p.period(&db, &t, now).unwrap()["from_ms"], Json::Null);
-        assert_eq!(p.tracks(&db, &t, noon, &EVERYWHERE, 1, now).unwrap(), Answer::NotHeld);
+        assert_eq!(p.tracks(&db, &t, look(noon, &EVERYWHERE, 1), now, true).unwrap(), Answer::NotHeld);
         make_all(&mut p, &db, &t, now);
 
         let period = p.period(&db, &t, now).unwrap();
@@ -1490,7 +1504,7 @@ pub(crate) mod tests {
         let reply = ask(&mut p, &db, &t, noon + STEP_MS, &[[102.4, 19.5, 104.5, 20.5]], now);
         assert_eq!(flights(&reply).len(), 1);
         assert_eq!(reply["bbox"], json!([102, 19, 105, 21]));
-        assert_eq!(p.tracks(&db, &t, noon - STEP_MS, &EVERYWHERE, 1, now).unwrap(), Answer::NotHeld);
+        assert_eq!(p.tracks(&db, &t, look(noon - STEP_MS, &EVERYWHERE, 1), now, true).unwrap(), Answer::NotHeld);
     }
 
     #[test]
@@ -1524,7 +1538,7 @@ pub(crate) mod tests {
         let t = withholding(withheld, now);
         assert_eq!(flights(&ask(&mut p, &db, &t, at, &EVERYWHERE, now)), [own(2, 2)]);
         let first = DAY_26 + 3_600_000;
-        assert_eq!(p.tracks(&db, &t, first - STEP_MS, &EVERYWHERE, 1, now).unwrap(), Answer::NotHeld);
+        assert_eq!(p.tracks(&db, &t, look(first - STEP_MS, &EVERYWHERE, 1), now, true).unwrap(), Answer::NotHeld);
     }
 
     /// The archive has no leg that was still in the air when its last day ended, and the
@@ -1649,7 +1663,7 @@ pub(crate) mod tests {
             db.execute(delete, [DAY_25 / DAY_MS]).unwrap();
         }
         make_all(&mut p, &db, &t, now);
-        assert_eq!(p.tracks(&db, &t, noon, &EVERYWHERE, 1, now).unwrap(), Answer::NotHeld);
+        assert_eq!(p.tracks(&db, &t, look(noon, &EVERYWHERE, 1), now, true).unwrap(), Answer::NotHeld);
         assert_eq!((tiles("archive_tiles").unwrap(), tiles("playback_tiles").unwrap() > 0), (0, true));
 
         // 30 days on, the tiles go with the tracks they were made from.
@@ -1707,7 +1721,9 @@ pub(crate) mod tests {
         let small = [[10.0, 10.0, 20.0, 20.0]];
         let all = flights(&ask(&mut p, &db, &t, noon, &small, now));
         assert!(all.len() > 100);
-        let Answer::Tracks { body: sample, .. } = p.tracks(&db, &t, noon, &small, 4, now).unwrap() else { panic!() };
+        let Answer::Tracks { body: sample, .. } = p.tracks(&db, &t, look(noon, &small, 4), now, true).unwrap() else {
+            panic!()
+        };
         let sample = flights(&serde_json::from_str(&sample).unwrap());
         assert!(sample.len() < all.len() / 2 && sample.iter().all(|f| all.contains(f)));
     }
@@ -1734,7 +1750,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn replies_are_kept_and_making_them_is_rationed() {
+    fn replies_are_kept_and_made_one_at_a_time() {
         let db = testing::open();
         let t = Tracker::new();
         let noon = DAY_25 + 12 * 3_600_000;
@@ -1742,15 +1758,21 @@ pub(crate) mod tests {
         store_archive(&db, DAY_25, &[(leg(1, noon, noon + 900_000, Some("A")), eastwards(noon, 15, 50.0, 0.0))]);
         let mut p = Playback::default();
         make_all(&mut p, &db, &t, now);
-        let mut get =
-            |west: i32, now_ms: i64| p.tracks(&db, &t, noon, &[[f64::from(west), 40.0, 10.0, 60.0]], 1, now_ms);
-        for west in 0..BURST as i32 {
-            assert!(matches!(get(-west, now).unwrap(), Answer::Tracks { settled: true, .. }));
+        let mut get = |west: i32, now_ms: i64, waited: bool| {
+            p.tracks(&db, &t, look(noon, &[[f64::from(west), 40.0, 10.0, 60.0]], 1), now_ms, waited).unwrap()
+        };
+        assert!(matches!(get(-1, now, false), Answer::Tracks { settled: true, .. }));
+        for n in 1..=LONGEST_WAIT_MS / TURN_MS {
+            assert_eq!(get(-2, now, false), Answer::Wait(n * TURN_MS), "each has a turn of its own");
         }
-        assert_eq!(get(-99, now).unwrap(), Answer::Busy);
-        assert!(matches!(get(-3, now).unwrap(), Answer::Tracks { .. }), "kept, so it costs nothing");
-        assert!(matches!(get(-99, now + 200).unwrap(), Answer::Tracks { .. }), "one more a fifth of a second later");
-        assert_eq!(get(-98, now + 200).unwrap(), Answer::Busy);
+        assert_eq!(get(-2, now, false), Answer::Busy);
+        assert!(matches!(get(-1, now, false), Answer::Tracks { .. }), "kept, so it waits for nothing");
+        assert!(matches!(get(-2, now + TURN_MS, true), Answer::Tracks { .. }), "its turn came");
+        assert!(matches!(get(-2, now + TURN_MS, false), Answer::Tracks { .. }), "made for the one before it");
+        // One turn has passed, so there is room for one more to wait.
+        assert_eq!(get(-3, now + TURN_MS, false), Answer::Wait(LONGEST_WAIT_MS));
+        assert_eq!(get(-3, now + TURN_MS, false), Answer::Busy);
+        assert!(matches!(get(-3, now + 60_000, false), Answer::Tracks { .. }), "nobody waits any longer");
     }
 
     #[test]
@@ -1762,12 +1784,19 @@ pub(crate) mod tests {
         store_own(&db, &leg(1, noon, noon + 1_800_000, Some("A")), &eastwards(noon, 30, 50.0, 0.0));
         let mut p = Playback::default();
         make_all(&mut p, &db, &t, now);
-        assert!(matches!(p.tracks(&db, &t, noon, &EVERYWHERE, 1, now).unwrap(), Answer::Tracks { settled: true, .. }));
+        assert!(matches!(
+            p.tracks(&db, &t, look(noon, &EVERYWHERE, 1), now, true).unwrap(),
+            Answer::Tracks { settled: true, .. }
+        ));
         // The day is imported, and its tiles are not made yet.
         store_archive(&db, DAY_26, &[(leg(2, noon, noon + 1_800_000, Some("A")), eastwards(noon, 30, 50.0, 0.0))]);
-        assert!(matches!(p.tracks(&db, &t, noon, &EVERYWHERE, 1, now).unwrap(), Answer::Tracks { settled: false, .. }));
+        assert!(matches!(
+            p.tracks(&db, &t, look(noon, &EVERYWHERE, 1), now, true).unwrap(),
+            Answer::Tracks { settled: false, .. }
+        ));
         make_all(&mut p, &db, &t, now);
-        let Answer::Tracks { body, settled: true, own: true } = p.tracks(&db, &t, noon, &EVERYWHERE, 1, now).unwrap()
+        let Answer::Tracks { body, settled: true, own: true } =
+            p.tracks(&db, &t, look(noon, &EVERYWHERE, 1), now, true).unwrap()
         else {
             panic!()
         };

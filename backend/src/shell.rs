@@ -21,7 +21,7 @@ use crate::feeds::{
 };
 use crate::flight::{self, FlightRow};
 use crate::model::{Icao, Report, SourceId};
-use crate::playback::{self, Answer, Playback};
+use crate::playback::{self, Answer, Look, Playback};
 use crate::routes::{self, RouteRow};
 use crate::score::{self, MissRow, ScoreRow};
 use crate::store::{self, FLIGHT_RETAIN_MS, HOUR_COLUMNS, SEGMENT_RETAIN_MS, STAY_COLUMNS, STAY_RETAIN_MS};
@@ -525,10 +525,19 @@ impl DurableObject for Hub {
                 respond(200, &period.map_err(Error::RustError)?)
             }
             Route::PlaybackStep { from_ms, boxes, one_in } => {
-                let sql = self.state.storage().sql();
-                let mut playback = self.playback.borrow_mut();
-                let answer = playback.tracks(&sql, &self.tracker.borrow(), from_ms, &boxes, one_in, now);
-                match answer.map_err(Error::RustError)? {
+                let look = Look { from_ms, boxes: &boxes, one_in };
+                let ask = |now: i64, waited: bool| {
+                    let sql = self.state.storage().sql();
+                    let mut playback = self.playback.borrow_mut();
+                    let answer = playback.tracks(&sql, &self.tracker.borrow(), look, now, waited);
+                    answer.map_err(Error::RustError)
+                };
+                let mut answer = ask(now, false)?;
+                if let Answer::Wait(ms) = answer {
+                    Delay::from(Duration::from_millis(ms as u64)).await;
+                    answer = ask(now_ms(), true)?;
+                }
+                match answer {
                     Answer::Tracks { body, settled, own } => {
                         let keep_s = if own { KEEP_OWN_S } else { KEEP_ARCHIVE_S };
                         respond_text(&body, settled.then_some(keep_s))
@@ -537,7 +546,7 @@ impl DurableObject for Hub {
                         let error = "nothing is held of that time: /v1/playback says what is";
                         respond(404, &json!({ "error": error }))
                     }
-                    Answer::Busy => {
+                    Answer::Wait(_) | Answer::Busy => {
                         let mut resp = respond(429, &json!({ "error": "too many playback requests: try again" }))?;
                         resp.headers_mut().set("retry-after", "1")?;
                         Ok(resp)
