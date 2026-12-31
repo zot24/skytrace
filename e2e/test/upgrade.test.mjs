@@ -156,7 +156,7 @@ describe('the deployed backend, this build on its database, and back again', () 
     assert.deepEqual([ezy.status, ezy.origin.icao, ezy.destination.icao, ezy.landed_ms], ['landed', 'EGKK', 'EGSS', at(62)]);
 
     await current.stop();
-    assert.deepEqual(tables(current), ['archive_days', 'archive_flights', 'archive_flights_callsign', 'archive_tracks', 'feed_last', 'flights', 'flights_callsign', 'habit_scores', 'inferred_stands', 'prediction_misses', 'prediction_scores', 'replay_clock', 'routes', 'segments', 'source_hours', 'stays']);
+    assert.deepEqual(tables(current), ['archive_days', 'archive_flights', 'archive_flights_callsign', 'archive_tiles', 'archive_tracks', 'feed_last', 'flights', 'flights_callsign', 'habit_scores', 'inferred_stands', 'playback_steps', 'playback_tiles', 'prediction_misses', 'prediction_scores', 'replay_clock', 'routes', 'segments', 'source_hours', 'stays']);
     // The landing at Stansted was heard and scored: a flight nothing predicted.
     seen.scores = sql(current, 'SELECT source, bucket, checkpoint, n, ok FROM prediction_scores ORDER BY source, checkpoint');
     assert.deepEqual(seen.scores, [['none', 0, 'first', 1, 0]]);
