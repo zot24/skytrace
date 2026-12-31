@@ -112,7 +112,7 @@ Favourites are sent nowhere but in the paths of these requests, and only while t
 |---|---|
 | `/v2/hex/{address,address,…}`, all starred aircraft in one | once a minute. In a hidden tab every 3 minutes, only with alerts on and notifications allowed, and from one tab only |
 | `/v1/aircraft/{icao}/flights?limit=3`, `/v1/callsign/{callsign}/flights?limit=1`, `/v1/airports/{code}/board?limit=1` | only while the list is open, one after the other, each at most every 5 minutes. No route answers these for several at once: they say where a flying aircraft is going, when a silent one was last heard, and what a flight number and an airport are doing |
-| `/v1/aircraft/{icao}/flights?limit=3` | with alerts on, when an aircraft's row changed between flying and on the ground, or it is heard again after 10 minutes |
+| `/v1/aircraft/{icao}/flights?limit=3` | with alerts on, when an aircraft's row changed between flying and on the ground, or it is heard again after 10 minutes. While its flights do not yet agree with the row it is asked again, after 1 minute at first and every 5 in the end |
 
 With alerts on that is 60 requests an hour beside the 720 of a map in view, and 20 an hour in a hidden tab. An open list adds at most 12 an hour per favourite. The waits after an error and `Retry-After` are those of the map.
 
