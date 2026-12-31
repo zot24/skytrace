@@ -307,6 +307,8 @@ function answer(url) {
 const blankStyle = (background) => JSON.stringify({ version: 8, glyphs: 'https://tiles.openfreemap.org/fonts/{fontstack}/{range}.pbf', sources: {}, layers: [{ id: 'bg', type: 'background', paint: { 'background-color': background } }] });
 
 let slowLeg = null;
+/** While set, the request for several favourites waits for it. */
+let heldBatch = null;
 const steps = [];
 function ok(name, detail = '') {
   steps.push(name);
@@ -328,6 +330,7 @@ try {
       calls.push({ at: Date.now(), origin: url.origin, path: url.pathname + url.search });
       // One leg loads slowly, so what its panel shows meanwhile can be read.
       if (slowLeg && url.pathname === `/v1/flights/${slowLeg}`) return void setTimeout(() => void route.fulfill(answer(url)).catch(() => {}), 2500);
+      if (heldBatch && /^\/v2\/hex\/.*,/.test(url.pathname)) return void heldBatch.then(() => route.fulfill(answer(url))).catch(() => {});
       return route.fulfill(answer(url));
     }
     if (url.href === 'https://tiles.openfreemap.org/styles/dark') return route.fulfill({ contentType: 'application/json', headers: { 'access-control-allow-origin': '*' }, body: blankStyle('#0b1016') });
@@ -1112,12 +1115,19 @@ try {
   const second = await open(`${STARS}#11.00/41.3000/2.0800/ac/3420cc`, DESK, mine);
   await second.waitForSelector('#star:not([hidden])', { timeout: 15_000 });
   await second.click('#star');
+  await rowSays(favs, 'aircraft/3420cc', ['EC-IZR', 'On the ground at BCN · Barcelona', 'parked since', '4 h 0 min']);
+  // The second is starred while the page waits for an answer about the others: it is asked about next, not in a minute.
+  let release;
+  heldBatch = new Promise((resolve) => (release = resolve));
+  await nextCheck(favs);
   await second.evaluate(() => {
     const kept = JSON.parse(localStorage.getItem('skytrace.favourites'));
     kept.stars.push({ kind: 'aircraft', id: '4ca6fb', name: 'EI-DYX', at: Date.now() });
     localStorage.setItem('skytrace.favourites', JSON.stringify(kept));
   });
-  await rowSays(favs, 'aircraft/3420cc', ['EC-IZR', 'On the ground at BCN · Barcelona', 'parked since', '4 h 0 min']);
+  await favRow(favs, 'aircraft/4ca6fb').waitFor({ timeout: 5000 });
+  release();
+  heldBatch = null;
   await rowSays(favs, 'aircraft/4ca6fb', ['EI-DYX', 'Contact lost', 'last heard']);
   must(starCalls().some((c) => c.path === '/v2/hex/344099,3420cc,4ca6fb'), `the starred aircraft were not asked about in one request: ${starCalls().map((c) => c.path)}`);
   await shot(favs, 'favourites');

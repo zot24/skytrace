@@ -204,23 +204,35 @@ export class Favourites {
     window.clearTimeout(this.timer);
     this.timer = 0;
     if (!this.wanted()) return;
+    // The answer on its way sets the next one, which is at once when this asks for that.
+    if (this.asking) {
+      this.askAgain ||= ms === 0;
+      return;
+    }
     this.timer = window.setTimeout(() => void this.poll(), waitBefore(ms, Date.now(), this.requestAt, this.failures, this.host.held()));
   }
 
   /** Someone looks at it again: ask now, unless the answer is a few seconds old. */
   private refresh() {
-    this.schedule(Math.max(0, this.lastOk + FRESH_MS - Date.now()));
+    if (!this.asking) this.schedule(Math.max(0, this.lastOk + FRESH_MS - Date.now()));
   }
 
   private async poll() {
     this.timer = 0;
     if (!this.wanted()) return;
-    if (this.asking) {
-      this.askAgain = true;
-      return;
-    }
-    // Several tabs in the background: one of them asking is enough for the alerts.
-    if (document.hidden && Date.now() - this.readBook().checkedAt < HIDDEN_EVERY_MS - 15_000) return this.schedule(HIDDEN_EVERY_MS);
+    if (!document.hidden) return this.askAll();
+    // Several tabs in the background: one of them asking is enough for the alerts. Browsers wake them in the same
+    // moment, so the one that gets the lock asks and the others wait for their next turn.
+    const turn = async (mine: boolean) => {
+      if (mine && Date.now() - this.readBook().checkedAt > HIDDEN_EVERY_MS - FRESH_MS) await this.askAll();
+      else this.schedule(HIDDEN_EVERY_MS);
+    };
+    if (navigator.locks) await navigator.locks.request(`${LOCK}.ask`, { ifAvailable: true }, (lock) => turn(lock !== null));
+    else await turn(true);
+  }
+
+  private async askAll() {
+    if (this.asking) return;
     const hexes = this.addresses();
     this.asking = true;
     this.requestAt = Date.now();
@@ -244,8 +256,9 @@ export class Favourites {
     this.paint();
     void this.readDetails();
     const every = document.hidden ? HIDDEN_EVERY_MS : EVERY_MS;
-    this.schedule(this.askAgain ? 0 : this.failures && !document.hidden ? nextDelay(this.failures, every) : every);
+    const again = this.askAgain;
     this.askAgain = false;
+    this.schedule(again ? 0 : this.failures && !document.hidden ? nextDelay(this.failures, every) : every);
   }
 
   // ---------- what that request cannot answer
