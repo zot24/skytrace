@@ -1,5 +1,11 @@
 package com.zot24.skytrace
 
+import java.time.Instant
+import java.time.OffsetDateTime
+import java.time.ZoneOffset
+import java.time.format.DateTimeFormatter
+import java.time.format.DateTimeParseException
+import java.time.format.ResolverStyle
 import java.util.Locale
 
 /**
@@ -11,6 +17,8 @@ sealed interface AppLink {
     data class AirportLink(val icao: String) : AppLink
     /** [flightId] is the flight a web link names, `flight/{id}`: null for a link to the aircraft itself. */
     data class AircraftLink(val hex: String, val flightId: String? = null) : AppLink
+    /** A past moment, `at/{time}`, with the aircraft or the flight that was open then and the [place] the map showed. */
+    data class PastLink(val atMs: Long, val hex: String? = null, val flightId: String? = null, val place: CameraJump? = null) : AppLink
 }
 
 /** Where the web app is served. Its links carry what is open after the `#`, so the server never sees it. */
@@ -44,7 +52,7 @@ private fun airportLink(code: String): AppLink? = code.uppercase(Locale.US).take
 
 /**
  * The web app's scheme, from its `src/link.ts`: an optional `zoom/lat/lon`, then the one thing that is open.
- * `ac/{hex}` and `apt/{code}` open here as they do there. `flight/{id}` opens the aircraft that flew it, or the
+ * `at/{time}` before it opens the map at that past moment. `ac/{hex}` and `apt/{code}` open here as they do there. `flight/{id}` opens the aircraft that flew it, or the
  * flight itself, as a replay, when that aircraft is neither heard nor parked anywhere. The map
  * position and the web app's other views (`cs/`, `stats`, `alerts`) have no counterpart: see [linkForBrowser].
  * Only the web app's own host is taken, whatever the path: the intent filter hands over nothing else.
@@ -52,6 +60,7 @@ private fun airportLink(code: String): AppLink? = code.uppercase(Locale.US).take
 private fun parseWebLink(text: String): AppLink? {
     val parts = webLinkParts(text) ?: return null
     val at = if (isPosition(parts)) 3 else 0
+    if (parts.getOrNull(at) == "at") return pastLink(parts, at)
     val value = parts.getOrNull(at + 1).orEmpty()
     return when (parts.getOrNull(at)) {
         "ac" -> value.lowercase(Locale.US).takeIf { LINK_HEX.matches(it) }?.let { AppLink.AircraftLink(it) }
@@ -59,6 +68,38 @@ private fun parseWebLink(text: String): AppLink? {
         "flight" -> LINK_LEG.matchEntire(value.lowercase(Locale.US))?.let { AppLink.AircraftLink(it.groupValues[1], it.value) }
         else -> null
     }
+}
+
+/** UTC, so a link names the same moment wherever it is opened. Strict: the 30th of February is no moment. */
+private val LINK_MOMENT = DateTimeFormatter.ofPattern("uuuu-MM-dd'T'HH:mm[:ss]X", Locale.US).withResolverStyle(ResolverStyle.STRICT)
+private val LINK_MOMENT_SHAPE = Regex("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}(:[0-9]{2})?Z$")
+
+/** `at/{time}`, at [at] of [parts], and what was open then. */
+private fun pastLink(parts: List<String>, at: Int): AppLink? {
+    // A browser, or an app the link went through, may have escaped its colons.
+    val time = parts.getOrNull(at + 1).orEmpty().replace("%3A", ":", ignoreCase = true).uppercase(Locale.US)
+    if (!LINK_MOMENT_SHAPE.matches(time)) return null
+    val moment = try {
+        OffsetDateTime.parse(time, LINK_MOMENT).toInstant().toEpochMilli()
+    } catch (_: DateTimeParseException) {
+        return null
+    }
+    val value = parts.getOrNull(at + 3).orEmpty().lowercase(Locale.US)
+    return AppLink.PastLink(
+        moment,
+        hex = value.takeIf { parts.getOrNull(at + 2) == "ac" && LINK_HEX.matches(it) },
+        flightId = value.takeIf { parts.getOrNull(at + 2) == "flight" && LINK_LEG.matches(it) },
+        place = if (at == 3) CameraJump(parts[1].toDouble(), parts[2].toDouble(), parts[0].toDouble()) else null,
+    )
+}
+
+/** The link to a past moment, as the web app writes it: what the map showed, the moment to the second, and the aircraft open then. */
+fun momentWebLink(atMs: Long, view: CameraJump?, hex: String?): String {
+    val time = Instant.ofEpochSecond(Math.floorDiv(atMs, 1_000L)).atOffset(ZoneOffset.UTC)
+    val place = view?.let { "%.2f/%.4f/%.4f".format(Locale.US, it.zoom, it.lat, it.lon) }.orEmpty()
+    val moment = time.format(DateTimeFormatter.ofPattern(if (time.second == 0) "uuuu-MM-dd'T'HH:mm'Z'" else "uuuu-MM-dd'T'HH:mm:ss'Z'", Locale.US))
+    val open = hex?.trim()?.lowercase(Locale.US)?.takeIf { LINK_HEX.matches(it) }?.let { "/ac/$it" }.orEmpty()
+    return "https://$WEB_HOST/#$place/at/$moment$open"
 }
 
 /** The parts after the `#` of a link to the web app's host. Null for any other text, empty for a link without any. */

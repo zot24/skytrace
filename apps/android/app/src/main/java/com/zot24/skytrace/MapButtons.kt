@@ -54,8 +54,8 @@ import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.sin
 
-/** Room the map buttons need between the header and the bottom sheet, margins included. */
-val MAP_BUTTONS_HEIGHT: Dp = 48.dp + 10.dp + 48.dp + 16.dp
+/** Room [buttons] of the map's buttons need between the header and the bottom sheet, margins included. */
+fun mapButtonsHeight(buttons: Int): Dp = 48.dp * buttons + 10.dp * (buttons - 1) + 16.dp
 
 /** How long a failure note stays up. The button keeps its gold ring until a reply comes. */
 private const val NOTE_MS = 5_000L
@@ -70,18 +70,23 @@ fun refreshNote(state: RefreshState, nowMs: Long): String? = when (state) {
     else -> null
 }
 
-/** Round buttons over the map, bottom right, above whatever sheet is open. The location button is nearest the thumb. */
+/**
+ * Round buttons over the map, bottom right, above whatever sheet is open. The location button is nearest the thumb.
+ * [onRefresh] and [onPast] are null where there is nothing live to refresh, or no past to play back.
+ */
 @Composable
 fun MapButtons(
     refresh: RefreshState,
-    onRefresh: () -> Unit,
+    onRefresh: (() -> Unit)?,
+    onPast: (() -> Unit)?,
     locate: LocateState,
     onLocate: () -> Unit,
     onLocateSettings: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     Column(modifier, horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        RefreshRow(refresh, onRefresh)
+        if (onPast != null) ButtonRow(null, null, null) { RoundButton("Playback", null, SheetLine, onPast) { pastGlyph(SheetPaper) } }
+        if (onRefresh != null) RefreshRow(refresh, onRefresh)
         LocateRow(locate, onLocate, onLocateSettings)
     }
 }
@@ -246,6 +251,19 @@ private fun DrawScope.locateGlyph(tint: Color, filled: Boolean) {
         drawLine(tint, Offset(center.x + dx * inner, center.y + dy * inner), Offset(center.x + dx * outer, center.y + dy * outer), stroke, StrokeCap.Round)
     }
     if (filled) drawCircle(tint, radius = 3.dp.toPx(), center = center)
+}
+
+/** A clock whose rim runs backwards: the arrow is at its left end. */
+private fun DrawScope.pastGlyph(tint: Color) {
+    val r = 8.dp.toPx()
+    val stroke = Stroke(2.dp.toPx(), cap = StrokeCap.Round)
+    drawArc(tint, startAngle = 200f, sweepAngle = 310f, useCenter = false, topLeft = Offset(center.x - r, center.y - r), size = androidx.compose.ui.geometry.Size(2 * r, 2 * r), style = stroke)
+    val tip = Offset(center.x + r * cos(Math.toRadians(200.0)).toFloat(), center.y + r * sin(Math.toRadians(200.0)).toFloat())
+    val head = 4.dp.toPx()
+    drawLine(tint, tip, Offset(tip.x - head * 0.5f, tip.y - head), 2.dp.toPx(), StrokeCap.Round)
+    drawLine(tint, tip, Offset(tip.x + head, tip.y - head * 0.35f), 2.dp.toPx(), StrokeCap.Round)
+    drawLine(tint, center, Offset(center.x, center.y - 4.5.dp.toPx()), 2.dp.toPx(), StrokeCap.Round)
+    drawLine(tint, center, Offset(center.x + 3.5.dp.toPx(), center.y + 1.5.dp.toPx()), 2.dp.toPx(), StrokeCap.Round)
 }
 
 /** A circular arrow, open at the top right. */

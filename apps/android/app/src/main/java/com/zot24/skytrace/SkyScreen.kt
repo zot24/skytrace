@@ -100,6 +100,9 @@ fun SkyScreen(
     /** The header's bottom edge in pixels with none of its lists open. */
     var headerRest by remember { mutableIntStateOf(0) }
     var emergenciesOpen by remember { mutableStateOf(false) }
+    /** Choosing the moment a playback begins at. */
+    var choosingPast by remember { mutableStateOf(false) }
+    val inPast = vm.past.active
     var fpsLine by remember { mutableStateOf<String?>(null) }
     val hits = if (query.isBlank()) emptyList() else searchAirports(vm.airports, query)
     val showFavs = focused && query.isBlank()
@@ -123,10 +126,11 @@ fun SkyScreen(
     // Any path that opens a sheet (search pick, favourite, widget link) closes the search dropdown first.
     val lifecycle = androidx.lifecycle.compose.LocalLifecycleOwner.current.lifecycle
     LaunchedEffect(vm, lifecycle) { vm.poll(lifecycle) }
-    LaunchedEffect(vm.airportSheet?.icao, vm.detail?.hex) {
-        if (vm.airportSheet != null || vm.detail != null) hideResults()
+    LaunchedEffect(vm.airportSheet?.icao, vm.detail?.hex, inPast) {
+        if (vm.airportSheet != null || vm.detail != null || inPast) hideResults()
+        if (vm.airportSheet != null || vm.detail != null || inPast) choosingPast = false
     }
-    LaunchedEffect(query) {
+    LaunchedEffect(query, inPast) {
         if (query.isBlank()) {
             vm.aircraftHits = emptyList()
             vm.clearTypeFocus()
@@ -141,18 +145,22 @@ fun SkyScreen(
     val radarOn by vm.radarOn.collectAsState()
     val showOverlay = BuildConfig.DEBUG && SyntheticTraffic.overlay
     val listOpen = resultsOpen || (focused && query.isBlank())
-    val emergencyList = emergenciesOpen && vm.emergencies.isNotEmpty()
-    BackHandler(enabled = about || emergencyList || layersOpen || filterOpen || searchOpen || vm.detail != null || vm.picker.isNotEmpty() || vm.airportSheet != null || vm.replay != null) {
+    // Who declares an emergency now is nothing of the past.
+    val emergencies = if (inPast) emptyList() else vm.emergencies
+    val emergencyList = emergenciesOpen && emergencies.isNotEmpty()
+    BackHandler(enabled = about || emergencyList || layersOpen || filterOpen || searchOpen || vm.detail != null || vm.picker.isNotEmpty() || vm.airportSheet != null || vm.replay != null || choosingPast || inPast) {
         when {
             about -> about = false
             emergencyList -> emergenciesOpen = false
             layersOpen -> layersOpen = false
             filterOpen -> filterOpen = false
             listOpen -> clearQuery()
+            choosingPast -> choosingPast = false
             vm.picker.isNotEmpty() -> vm.closePicker()
             vm.airportSheet != null -> vm.closeAirport()
             vm.replay != null -> vm.closeReplay()
             vm.detail != null -> if (vm.detailHidden) vm.closeDetail() else vm.hideDetail()
+            inPast && query.isBlank() -> if (vm.past.hex != null) vm.past.pick(null) else vm.leavePast()
             else -> clearQuery()
         }
     }
@@ -167,6 +175,8 @@ fun SkyScreen(
                 contentScale = androidx.compose.ui.layout.ContentScale.FillBounds,
             )
         }
+        // Round the whole screen, so no look at the map takes it for the live one.
+        if (inPast) Box(Modifier.fillMaxSize().border(3.dp, Gold))
         // A list dropped from the header: the layers, the emergencies, the aircraft filter, the search results.
         val dropOpen = layersOpen || emergencyList || filterOpen || showFavs || resultsOpen
         Column(
@@ -197,8 +207,12 @@ fun SkyScreen(
                     letterSpacing = 1.6.sp,
                 )
                 Text(
-                    headerLine(vm.shown, vm.source, vm.updating, vm.replay?.leg?.let { it.callsign.ifBlank { it.reg } }),
-                    color = Muted,
+                    if (inPast && vm.replay == null) {
+                        pastHeader(vm.past.count, vm.past.tMs, vm.past.shown?.oneIn ?: 1)
+                    } else {
+                        headerLine(vm.shown, vm.source, vm.updating && !inPast, vm.replay?.leg?.let { it.callsign.ifBlank { it.reg } })
+                    },
+                    color = if (inPast) Gold else Muted,
                     fontSize = 12.sp,
                 )
                 if (showOverlay) {
@@ -219,9 +233,9 @@ fun SkyScreen(
                     }
                 }
                 // Shown only while a Skytrace backend lists at least one aircraft declaring an emergency.
-                if (vm.emergencies.isNotEmpty()) {
+                if (emergencies.isNotEmpty()) {
                     Spacer(Modifier.width(8.dp))
-                    EmergencyPill(vm.emergencies.size, emergenciesOpen) {
+                    EmergencyPill(emergencies.size, emergenciesOpen) {
                         emergenciesOpen = !emergenciesOpen
                         if (emergenciesOpen) {
                             hideResults()
@@ -233,7 +247,7 @@ fun SkyScreen(
                     // The switch beside it shows which. One short line, and beside the emergencies there is room for a sign only.
                     val what = "Loading the ${loading.label.lowercase()} map"
                     Text(
-                        if (vm.emergencies.isEmpty()) "Loading…" else "…",
+                        if (emergencies.isEmpty()) "Loading…" else "…",
                         color = Muted,
                         fontSize = 11.sp,
                         maxLines = 1,
@@ -244,14 +258,15 @@ fun SkyScreen(
             }
             if (layersOpen) {
                 LayersPanel(
-                    listOf(
+                    listOfNotNull(
                         LayerChoice("Callsign labels", "Under aircraft in the air, once zoomed in", labelsOn, vm::setLabels),
-                        LayerChoice("Weather radar", "Rain and snow from RainViewer, updated every 10 minutes", radarOn, vm::setRadar),
+                        // Today's rain over another day's aircraft would be read as that day's.
+                        LayerChoice("Weather radar", "Rain and snow from RainViewer, updated every 10 minutes", radarOn, vm::setRadar).takeIf { !inPast },
                     ),
                 )
             }
             if (emergencyList) {
-                EmergencyPanel(vm.emergencies) { picked ->
+                EmergencyPanel(emergencies) { picked ->
                     emergenciesOpen = false
                     vm.openEmergency(picked.row)
                 }
@@ -349,7 +364,7 @@ fun SkyScreen(
                         .verticalScroll(rememberScrollState()),
                 ) {
                     if (showFavs) {
-                        FavouriteBlock(vm, favAirports, favAircraft) { hideResults() }
+                        FavouriteBlock(vm, favAirports, if (inPast) emptySet() else favAircraft) { hideResults() }
                     }
                     // A picked result is done with: the field empties, or the text would stay over the sheet it opened.
                     aircraftHits.forEach { hit -> AircraftHitRow(vm, hit, clearQuery) }
@@ -383,16 +398,19 @@ fun SkyScreen(
             val detail = vm.detail
             val airport = vm.airportSheet
             val replay = vm.replay
+            val period = vm.past.period
             val sheet = Modifier.weight(1f, fill = false)
             when {
                 vm.picker.isNotEmpty() -> PickerSheet(vm, sheet)
                 airport != null -> AirportSheet(vm, airport, favAirports.contains(airport.icao), sheet)
                 replay != null -> ReplaySheet(vm, replay, sheet)
+                inPast -> PastSheet(vm, sheet)
+                choosingPast && period != null -> PastChooser(period, remember { System.currentTimeMillis() }, { vm.enterPast(it, play = true) }, { choosingPast = false }, sheet)
                 detail != null && vm.detailHidden -> SelectedPill(detail.title, vm::showDetail, vm::closeDetail)
                 detail != null -> FlightSheet(vm, detail, favAircraft.contains(detail.hex), sheet)
             }
             Spacer(Modifier.height(8.dp))
-            Credits(vm.styleShown ?: mapStyle, feedCredit(vm.source), FEED_LICENCES, FEED_LINKS, radarOn, sheet) { about = true }
+            Credits(vm.styleShown ?: mapStyle, feedCredit(vm.source), FEED_LICENCES, FEED_LINKS, radarOn && !inPast, sheet) { about = true }
         }
 
         // Bottom right, where a thumb reaches, just above whatever the bottom column shows. They stay out of
@@ -407,10 +425,18 @@ fun SkyScreen(
         BoxWithConstraints(Modifier.fillMaxSize()) {
             val top = with(density) { vm.mapInsets.top.toDp() }
             val bottom = with(density) { vm.mapInsets.bottom.toDp() }
-            if (maxHeight - top - bottom >= MAP_BUTTONS_HEIGHT) {
+            val room = maxHeight - top - bottom
+            val offered = vm.past.period != null && !inPast && !choosingPast
+            if (room >= mapButtonsHeight(if (inPast) 1 else 2)) {
                 MapButtons(
                     refresh,
-                    onRefresh = vm::refresh,
+                    // The past does not change: there is nothing to refresh.
+                    onRefresh = if (inPast) null else vm::refresh,
+                    onPast = {
+                        hideResults()
+                        vm.closeSheets()
+                        choosingPast = true
+                    }.takeIf { offered && room >= mapButtonsHeight(3) },
                     locate = vm.locate,
                     onLocate = {
                         if (hasLocationPermission(context)) vm.locateMe() else askLocation.launch(Manifest.permission.ACCESS_COARSE_LOCATION)

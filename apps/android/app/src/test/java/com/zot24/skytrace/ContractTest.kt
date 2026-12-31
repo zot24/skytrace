@@ -516,9 +516,31 @@ class ContractTest {
             routesUrl(base, "baw 117")!!,
             emergenciesUrl(base),
             statsUrl(base),
+            playbackUrl(base),
+            playbackStepUrl(base, 1_797_519_600_000L, PastBox(-10, 45, 10, 55), 1),
             healthUrl(base),
         )
         assertEquals((0 until listed.length()).map { "https://backend.test" + listed.getString(it) }, built)
+    }
+
+    @Test
+    fun aPlaybackReplyAndOneStepOfItAreRead() {
+        val period = parsePeriod(fixture("v1_playback"))!!
+        assertEquals(PastPeriod(1_798_243_200_000L, 1_798_247_700_000L, 900_000L, emptyList(), complete = true, archived = true), period)
+        val step = parsePastStep(fixture("v1_playback_step"))!!
+        assertEquals(listOf(1_798_244_100_000L, 1, true), listOf(step.fromMs, step.oneIn, step.archived))
+        val (archived, own) = step.tracks
+        assertEquals(listOf("4d20f6", "4d20f6-1798242037000", "VJT861", "", "GLEX", ARCHIVE_NAME), listOf(archived.hex, archived.flight, archived.callsign, archived.reg, archived.type, archived.source))
+        assertEquals(listOf("4ca7b5", "", "G-5023669", "skytrace"), listOf(own.hex, own.callsign, own.reg, own.source))
+        // Its flight is one the app can open.
+        assertEquals("https://b.test/v1/flights/4d20f6-1798242037000", flightUrl("https://b.test", archived.flight))
+        val planes = planesAt(step, step.fromMs + 179_000L)
+        assertEquals(listOf("4d20f6", "4ca7b5"), planes.map { it.hex })
+        assertEquals(listOf(36.6527, -113.2519, 41_000.0, 596.0, 70.0), planes[0].let { listOf(it.lat, it.lon, it.altFt, it.gsKt, it.trackDeg) })
+        // An older backend answers with something else, and so does one that holds nothing yet.
+        assertNull(parsePeriod("""{"error":"not found"}"""))
+        assertNull(parsePeriod("""{"now_ms":1,"step_ms":900000,"from_ms":null,"to_ms":null,"holes":[],"sources":[]}"""))
+        assertNull(parsePastStep("<html>"))
     }
 
     private val helipad = LegAirport("GB-0343", null, 51.5179, -0.0583, "The Royal London Hospital Helipad", "heliport")

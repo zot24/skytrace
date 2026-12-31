@@ -37,6 +37,7 @@ import org.maplibre.android.style.layers.Property
 import org.maplibre.android.style.layers.PropertyFactory
 import org.maplibre.android.style.layers.RasterLayer
 import org.maplibre.android.style.layers.SymbolLayer
+import org.maplibre.android.style.layers.TransitionOptions
 import org.maplibre.android.style.sources.GeoJsonSource
 import org.maplibre.android.style.sources.RasterSource
 import org.maplibre.android.style.sources.TileSet
@@ -55,6 +56,8 @@ import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
 import kotlin.math.pow
 
+/** How long the map takes over a change of paint, its own default. */
+private const val FADE_MS = 300L
 private const val EMPTY = """{"type":"FeatureCollection","features":[]}"""
 private const val FPS_TAG = "skytrace-fps"
 private const val STYLE_TAG = "skytrace-style"
@@ -276,6 +279,12 @@ fun SkyMap(
                                 Choreographer.getInstance().postFrameCallback(this)
                                 return
                             }
+                            // The map knows a symbol again by its place. An aircraft of a playback is too far on at every
+                            // push for that, so it would fade in anew each time and hardly be seen.
+                            if (holder.fades == vm.past.active) {
+                                holder.fades = !vm.past.active
+                                style.transition = TransitionOptions(FADE_MS, 0L, holder.fades)
+                            }
                             if (!holder.airportsSent && vm.airports.isNotEmpty()) {
                                 style.getSourceAs<GeoJsonSource>("airports")?.setGeoJson(airportsJson(vm.airports))
                                 style.getSourceAs<GeoJsonSource>(AIRPORT_NAMES)?.setGeoJson(airportsJson(vm.airports.filter { it.kind == "L" }))
@@ -289,7 +298,7 @@ fun SkyMap(
                                 }
                             }
                             val picture = vm.prepareFrame(System.currentTimeMillis(), view, zoom)
-                            val selected = vm.selected
+                            val selected = vm.marked
                             val favourites = vm.favouriteAircraft.value
                             val held = HashSet<String>(2)
                             selected?.let { held += it }
@@ -532,6 +541,8 @@ private class MapHolder {
     var gapSource: GeoJsonSource? = null
     var parkedSource: GeoJsonSource? = null
     var parkedCountsSource: GeoJsonSource? = null
+    /** Whether symbols fade in and out, which each new style does. */
+    var fades = true
     /** The markers last sent to [parkedSource], so an unchanged apron is not sent again. */
     var parkedSent: List<ParkedMarker>? = null
     var inferredSource: GeoJsonSource? = null
@@ -650,6 +661,7 @@ private fun applyStyle(map: MapLibreMap, holder: MapHolder, vm: SkyViewModel, ma
         holder.trailClear = false
         holder.routeClear = false
         holder.gapClear = false
+        holder.fades = true
         holder.drawn.reset()
         // The aircraft are owed to the new style now, not a push interval from now.
         holder.lastPushMs = 0L

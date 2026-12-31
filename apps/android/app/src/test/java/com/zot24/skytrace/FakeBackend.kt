@@ -36,6 +36,9 @@ class FakeBackend(private val photoPng: ByteArray, private val now: () -> Long =
     /** When set, the search and the lookup by address list the aircraft last seen landing somewhere, as a backend since 28 December 2026 does. */
     @Volatile
     var landedListed = false
+    /** When false, the backend is one from before playback. */
+    @Volatile
+    var playback = true
     /** When set, no flight's track is kept any more: `/v1/flights/{id}` answers 404. */
     var lostTracks = false
 
@@ -58,6 +61,9 @@ class FakeBackend(private val photoPng: ByteArray, private val now: () -> Long =
             path.startsWith("/v1/routes/") -> json(routes(path.substringAfterLast('/')))
             path == "/v1/emergencies" -> json(emergencies())
             path == "/v1/stats" -> json(stats())
+            path.startsWith("/v1/playback") && !playback -> notFound()
+            path == "/v1/playback" -> json(playable())
+            path.startsWith("/v1/playback/") -> json(playedStep(path.substringAfterLast('/').toLong()))
             path == "/v1/search" -> json(search(url.queryParameter("q").orEmpty()))
             path.endsWith("/history") -> if (HERO in path) json(history()) else json(JSONObject().put("stays", JSONArray()).put("segments", JSONArray()))
             path.startsWith("/v1/aircraft/") && path.endsWith("/flights") -> json(flightsOf(path.split('/')[3]))
@@ -269,6 +275,30 @@ class FakeBackend(private val photoPng: ByteArray, private val now: () -> Long =
     }
 
     /** Any flight id replays the Dublin to Heathrow leg of earlier today. */
+    /** `/v1/playback`: three days up to the last quarter of an hour, with two hours of yesterday missing. */
+    private fun playable(): JSONObject {
+        val to = now() / STEP * STEP
+        val hole = JSONObject().put("from_ms", to - 100 * STEP).put("to_ms", to - 92 * STEP)
+        return JSONObject().put("now_ms", now()).put("step_ms", STEP).put("from_ms", to - 288 * STEP).put("to_ms", to)
+            .put("holes", JSONArray().put(hole)).put("complete", true).put("sources", JSONArray()).put("archive", JSONObject().put("source", ARCHIVE_NAME))
+    }
+
+    /** `/v1/playback/{from_ms}`: the flying of [AIRCRAFT], each on a straight line through where the live map has it, the first from the archive. */
+    private fun playedStep(from: Long): JSONObject {
+        val tracks = JSONArray()
+        for (c in AIRCRAFT.filter { it.altFt != null }) {
+            val points = JSONArray()
+            for (s in 0..900 step 300) {
+                val (lat, lon) = project(c.lat, c.lon, c.gsKt, c.track, s - 450.0)
+                points.put(JSONArray().put(s).put(lat).put(lon).put(c.altFt).put(c.gsKt).put(c.track))
+            }
+            tracks.put(JSONObject().put("icao", c.hex).put("flight", "${c.hex}-${from}").put("callsign", c.callsign).put("reg", c.reg).put("type", c.type)
+                .put("source", if (c.hex == HERO) ARCHIVE_NAME else "skytrace").put("points", points))
+        }
+        return JSONObject().put("from_ms", from).put("to_ms", from + STEP).put("one_in", 1).put("count", tracks.length()).put("tracks", tracks)
+            .put("archive", JSONObject().put("source", ARCHIVE_NAME))
+    }
+
     private fun flightTrack(id: String): JSONObject {
         val flown = (heroLegs() + unheardLeg()).firstOrNull { it.getString("id") == id } ?: heroLegs()[2]
         val start = flown.getLong("first_seen_ms")
@@ -523,6 +553,9 @@ class FakeBackend(private val photoPng: ByteArray, private val now: () -> Long =
         )
 
         const val BACKEND_HOST = "skytrace.skylog.lat"
+
+        /** One step of a playback. */
+        const val STEP = 900_000L
 
         /** What VRS standing data lists for the callsigns of [AIRCRAFT], as of its snapshot of 24 October 2026. */
         private val PUBLISHED = mapOf(
