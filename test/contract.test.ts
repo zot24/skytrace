@@ -15,6 +15,7 @@ import {
 import { airportRouteMap, callsignRouteMap, expectFacts, progress, publishedOnly } from '../src/expect.ts';
 import { estimateLine, trailLines } from '../src/trail.ts';
 import { replayAt } from '../src/replay.ts';
+import { PERIOD_PATH, playbackPath } from '../src/playback.ts';
 import { formatLink, parseLink, type Link } from '../src/link.ts';
 import { dewpointText, parseWeather, pressureText, reportAge, weatherPath, windText } from '../src/weather.ts';
 
@@ -412,6 +413,8 @@ test('contract: the paths the app builds are the ones the backend routes', () =>
     weatherPath('lebl'),
     EMERGENCIES_PATH,
     STATS_PATH,
+    PERIOD_PATH,
+    playbackPath(1_797_519_600_000, { west: -10, south: 45, east: 10, north: 55 }, 2),
   ];
   assert.deepEqual(built, listed);
 });
