@@ -43,6 +43,7 @@ export type Host = {
 const EVERY_MS = 60_000;
 /** In a background tab, and only with alerts on. */
 const HIDDEN_EVERY_MS = 3 * 60_000;
+const FRESH_MS = 15_000;
 /** What one request cannot answer for all is read per favourite, while the list is open. */
 const DETAIL_EVERY_MS = 5 * 60_000;
 const DETAIL_GAP_MS = 250;
@@ -78,6 +79,8 @@ export class Favourites {
   private boards = new Map<string, AirportBoard | null>();
   private readings = new Map<string, Reading>();
   private reading = false;
+  private detailFailures = 0;
+  private detailsFrom = 0;
 
   private timer = 0;
   private asking = false;
@@ -87,7 +90,7 @@ export class Favourites {
   private lastOk = 0;
 
   private book: Book = NO_BOOK;
-  /** An aircraft whose flights did not bear out what its row shows is looked at again later and later. */
+  /** An aircraft whose flights did not bear out what its row shows is asked about again, a minute later each time up to five. */
   private doubts = new Map<string, { tries: number; at: number }>();
   private cards = new Map<string, HTMLElement>();
 
@@ -104,7 +107,7 @@ export class Favourites {
     $('#b-favs').addEventListener('click', () => this.host.toggle());
     $('#fv-switch').addEventListener('click', () => this.switchAlerts());
     window.addEventListener('storage', (event) => event.storageArea === storageOrNull() && this.stars.stored(event.key));
-    document.addEventListener('visibilitychange', () => this.schedule(document.hidden ? HIDDEN_EVERY_MS : 0));
+    document.addEventListener('visibilitychange', () => (document.hidden ? this.schedule(HIDDEN_EVERY_MS) : this.refresh()));
     window.addEventListener('online', () => {
       this.failures = 0;
       this.schedule(0);
@@ -132,8 +135,7 @@ export class Favourites {
     this.gone.clear();
     if (!list) return;
     this.paint();
-    // Asked a moment ago: that answer stands until its minute is over.
-    this.schedule(Math.max(0, this.lastOk + 15_000 - Date.now()));
+    this.refresh();
     void this.readDetails();
   }
 
@@ -205,6 +207,11 @@ export class Favourites {
     this.timer = window.setTimeout(() => void this.poll(), waitBefore(ms, Date.now(), this.requestAt, this.failures, this.host.held()));
   }
 
+  /** Someone looks at it again: ask now, unless the answer is a few seconds old. */
+  private refresh() {
+    this.schedule(Math.max(0, this.lastOk + FRESH_MS - Date.now()));
+  }
+
   private async poll() {
     this.timer = 0;
     if (!this.wanted()) return;
@@ -237,7 +244,7 @@ export class Favourites {
     this.paint();
     void this.readDetails();
     const every = document.hidden ? HIDDEN_EVERY_MS : EVERY_MS;
-    this.schedule(this.askAgain ? 0 : this.failures ? nextDelay(this.failures, every) : every);
+    this.schedule(this.askAgain ? 0 : this.failures && !document.hidden ? nextDelay(this.failures, every) : every);
     this.askAgain = false;
   }
 
@@ -251,7 +258,7 @@ export class Favourites {
   private async readDetails() {
     if (this.reading) return;
     this.reading = true;
-    while (this.listOpen && !document.hidden && !this.host.idle && Date.now() >= this.host.held()) {
+    while (this.listOpen && !document.hidden && !this.host.idle && Date.now() >= Math.max(this.host.held(), this.detailsFrom)) {
       const star = this.stars.list().find((one) => this.due(one));
       if (!star) break;
       const key = keyOf(star);
@@ -263,8 +270,12 @@ export class Favourites {
           if (found) this.legs.set(key, found.legs[0] ?? null);
         }
         else this.boards.set(key, await this.host.ask(boardPath(star.id, 1), parseBoard));
+        this.detailFailures = 0;
       } catch {
         reading.fails = (this.readings.get(key)?.fails ?? 0) + 1;
+        // A server in trouble is not asked about the next one at once.
+        this.detailFailures++;
+        this.detailsFrom = Date.now() + nextDelay(this.detailFailures, 0);
       }
       this.readings.set(key, reading);
       this.paint();
@@ -276,7 +287,8 @@ export class Favourites {
   }
 
   private phase(star: Star): string {
-    const craft = star.kind === 'aircraft' ? this.crafts.get(star.id) : null;
+    const leg = this.legs.get(keyOf(star));
+    const craft = this.crafts.get(star.kind === 'flight' && leg?.status === 'airborne' ? leg.hex : star.id);
     return craft ? (craft.ground ? 'ground' : 'air') : 'quiet';
   }
 
@@ -286,7 +298,10 @@ export class Favourites {
     if (!last) return true;
     const age = Date.now() - last.at;
     if (last.fails) return age > Math.min(DETAIL_EVERY_MS, 30_000 * 2 ** (last.fails - 1));
-    return age > DETAIL_EVERY_MS || (last.phase !== this.phase(star) && age > 30_000);
+    const phase = this.phase(star);
+    // It took off or landed since. A flight number's aircraft is only known by the reading itself, so there only a landing is.
+    const changed = last.phase !== phase && (star.kind === 'aircraft' || phase === 'ground');
+    return age > DETAIL_EVERY_MS || (changed && age > 30_000);
   }
 
   /** The newest flights of an aircraft. Null when this backend keeps none. */
@@ -306,7 +321,8 @@ export class Favourites {
     this.stars.setAlerts(on);
     // The one place that asks for the permission: a click on the switch.
     if (on && permission() === 'default') {
-      void Notification.requestPermission().catch(() => undefined).then(() => this.paint());
+      // An older Safari gives no promise.
+      void Promise.resolve(Notification.requestPermission()).catch(() => undefined).then(() => this.paint());
     }
     this.schedule(0);
   }
@@ -330,11 +346,12 @@ export class Favourites {
         let step = checkAircraft(known, sight, undefined, now);
         const doubt = this.doubts.get(hex);
         if (step.ask && Date.now() >= (doubt?.at ?? 0)) {
-          step = checkAircraft(known, sight, await this.newest(hex).catch(() => null), now);
+          const legs = await this.newest(hex).catch(() => null);
+          step = checkAircraft(known, sight, legs, now);
           const tries = (doubt?.tries ?? 0) + 1;
-          if (step.memory === known) this.doubts.set(hex, { tries, at: Date.now() + Math.min(30, 2 ** (tries - 1)) * 60_000 - 5_000 });
+          if (legs && step.memory === known) this.doubts.set(hex, { tries, at: Date.now() + Math.min(5, tries) * 60_000 - 5_000 });
           else this.doubts.delete(hex);
-        }
+        } else if (!step.ask) this.doubts.delete(hex);
         aircraft[hex] = step.memory;
         if (step.event) events.push(step.event);
       }
