@@ -14,6 +14,8 @@
     "/v1/routes/BAW117",
     "/v1/emergencies",
     "/v1/stats",
+    "/v1/playback",
+    "/v1/playback/1797519600000?bbox=-10,45,10,55",
     "/health"
   ],
   "web": [
@@ -33,6 +35,8 @@
     "/v1/airports/LEBL/routes?limit=60",
     "/v1/airports/LEBL/weather",
     "/v1/emergencies",
-    "/v1/stats"
+    "/v1/stats",
+    "/v1/playback",
+    "/v1/playback/1797519600000?bbox=-10,45,10,55&one_in=2"
   ]
 }

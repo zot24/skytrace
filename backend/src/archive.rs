@@ -487,7 +487,7 @@ pub fn unheard(carry: Carry, day_start_ms: i64) -> (Vec<Leg>, Option<Carry>) {
 /// The first byte of a packed track.
 const CODEC: u8 = 1;
 
-fn put_varint(out: &mut Vec<u8>, mut v: u64) {
+pub(crate) fn put_varint(out: &mut Vec<u8>, mut v: u64) {
     while v >= 0x80 {
         out.push((v as u8 & 0x7f) | 0x80);
         v >>= 7;
@@ -495,11 +495,11 @@ fn put_varint(out: &mut Vec<u8>, mut v: u64) {
     out.push(v as u8);
 }
 
-fn put_signed(out: &mut Vec<u8>, v: i64) {
+pub(crate) fn put_signed(out: &mut Vec<u8>, v: i64) {
     put_varint(out, ((v << 1) ^ (v >> 63)) as u64);
 }
 
-fn get_varint(bytes: &[u8], at: &mut usize) -> Option<u64> {
+pub(crate) fn get_varint(bytes: &[u8], at: &mut usize) -> Option<u64> {
     let mut v = 0u64;
     for shift in (0..64).step_by(7) {
         let b = *bytes.get(*at)?;
@@ -512,7 +512,7 @@ fn get_varint(bytes: &[u8], at: &mut usize) -> Option<u64> {
     None
 }
 
-fn get_signed(bytes: &[u8], at: &mut usize) -> Option<i64> {
+pub(crate) fn get_signed(bytes: &[u8], at: &mut usize) -> Option<i64> {
     let v = get_varint(bytes, at)?;
     Some((v >> 1) as i64 ^ -((v & 1) as i64))
 }

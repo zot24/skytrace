@@ -21,6 +21,7 @@ use crate::feeds::{
 };
 use crate::flight::{self, FlightRow};
 use crate::model::{Icao, Report, SourceId};
+use crate::playback::{self, Answer, Playback};
 use crate::routes::{self, RouteRow};
 use crate::score::{self, MissRow, ScoreRow};
 use crate::store::{self, FLIGHT_RETAIN_MS, HOUR_COLUMNS, SEGMENT_RETAIN_MS, STAY_COLUMNS, STAY_RETAIN_MS};
@@ -37,6 +38,17 @@ const DAY_MS: i64 = 24 * 3_600_000;
 /// What a start put back: open stays, source hours, the columns added to each table, legs,
 /// legs landed where their aircraft parked, routes and prediction tallies.
 type Restored = (usize, usize, [usize; 3], usize, (usize, usize, usize), usize, usize);
+/// How long the cron makes tiles for, before the next minute's does.
+const TILES_BUDGET_MS: i64 = 55_000;
+/// The least time between two pieces of that work.
+const TILES_PAUSE_MS: i64 = 40;
+/// The pause is this many times as long as the piece before it took, so the work takes a
+/// tenth of the time at most, and less when requests hold it up.
+const TILES_REST: i64 = 9;
+/// How long a client may keep a step whose tracks are all made. Tracks of this backend's own
+/// may be withheld later, when a feed is switched off, so those are kept for a day.
+const KEEP_ARCHIVE_S: u32 = 30 * 86_400;
+const KEEP_OWN_S: u32 = 86_400;
 /// No call starts later than this into a tick. A call may take `FETCH_TIMEOUT_MS` more.
 const TICK_BUDGET_MS: i64 = 53_000;
 /// Before a tick takes in a feed's fixes it stores that the feed may give fixes for this
@@ -145,14 +157,19 @@ async fn scheduled(_event: ScheduledEvent, env: Env, _ctx: ScheduleContext) {
     if cfg!(feature = "replay") {
         return;
     }
-    let result = match hub(&env) {
-        Ok(stub) => stub.fetch_with_str("https://hub/tick").await.map(|r| r.status_code()),
+    // The tiles are made while the tick waits between its calls.
+    futures_util::join!(ask_hub(&env, "tick"), ask_hub(&env, "tiles"));
+}
+
+async fn ask_hub(env: &Env, what: &str) {
+    let result = match hub(env) {
+        Ok(stub) => stub.fetch_with_str(&format!("https://hub/{what}")).await.map(|r| r.status_code()),
         Err(e) => Err(e),
     };
     match result {
         Ok(200) => {}
-        Ok(status) => console_log!("{}", json!({ "cron": "tick", "status": status })),
-        Err(e) => console_error!("{}", json!({ "cron": "tick", "error": e.to_string() })),
+        Ok(status) => console_log!("{}", json!({ "cron": what, "status": status })),
+        Err(e) => console_error!("{}", json!({ "cron": what, "error": e.to_string() })),
     }
 }
 
@@ -164,7 +181,20 @@ fn respond(status: u16, body: &impl serde::Serialize) -> Result<Response> {
     Ok(resp)
 }
 
-/// Resets the tick flag however the tick ends.
+/// A reply that is JSON already, for a client to keep for `keep_s` seconds.
+fn respond_text(body: &str, keep_s: Option<u32>) -> Result<Response> {
+    let mut resp = Response::from_bytes(body.as_bytes().to_vec())?;
+    let headers = resp.headers_mut();
+    headers.set("content-type", "application/json")?;
+    headers.set("access-control-allow-origin", "*")?;
+    match keep_s {
+        Some(s) => headers.set("cache-control", &format!("public, max-age={s}"))?,
+        None => headers.set("cache-control", "no-store")?,
+    }
+    Ok(resp)
+}
+
+/// Resets the flag of a tick, or of the making of tiles, however it ends.
 struct Ticking<'a>(&'a Cell<bool>);
 
 impl Drop for Ticking<'_> {
@@ -187,6 +217,9 @@ pub struct Hub {
     /// What this tick's `429` replies carried: the feed and its rate-limit headers.
     refusals: RefCell<Vec<Value>>,
     weather: RefCell<weather::Cache>,
+    playback: RefCell<Playback>,
+    /// True while tiles are being made.
+    tiling: Cell<bool>,
     #[cfg(feature = "replay")]
     replay: RefCell<replay::Feeds>,
 }
@@ -378,6 +411,8 @@ impl DurableObject for Hub {
             answered_ms: Cell::new(None),
             refusals: RefCell::new(Vec::new()),
             weather: RefCell::default(),
+            playback: RefCell::default(),
+            tiling: Cell::new(false),
             #[cfg(feature = "replay")]
             replay: RefCell::default(),
         }
@@ -406,6 +441,7 @@ impl DurableObject for Hub {
         }
         match route {
             Route::Tick => self.tick().await,
+            Route::MakeTiles => self.make_tiles().await,
             Route::Health => {
                 let t = self.tracker.borrow();
                 respond(200, &api::health(&t, self.ticking.get(), &self.last_tick.borrow(), now))
@@ -482,6 +518,31 @@ impl DurableObject for Hub {
                     None => Vec::new(),
                 };
                 respond(200, &api::aircraft_flights_with_archive(&self.tracker.borrow(), icao, page, overlapping, now))
+            }
+            Route::Playback => {
+                let sql = self.state.storage().sql();
+                let period = self.playback.borrow_mut().period(&sql, &self.tracker.borrow(), now);
+                respond(200, &period.map_err(Error::RustError)?)
+            }
+            Route::PlaybackStep { from_ms, boxes, one_in } => {
+                let sql = self.state.storage().sql();
+                let mut playback = self.playback.borrow_mut();
+                let answer = playback.tracks(&sql, &self.tracker.borrow(), from_ms, &boxes, one_in, now);
+                match answer.map_err(Error::RustError)? {
+                    Answer::Tracks { body, settled, own } => {
+                        let keep_s = if own { KEEP_OWN_S } else { KEEP_ARCHIVE_S };
+                        respond_text(&body, settled.then_some(keep_s))
+                    }
+                    Answer::NotHeld => {
+                        let error = "nothing is held of that time: /v1/playback says what is";
+                        respond(404, &json!({ "error": error }))
+                    }
+                    Answer::Busy => {
+                        let mut resp = respond(429, &json!({ "error": "too many playback requests: try again" }))?;
+                        resp.headers_mut().set("retry-after", "1")?;
+                        Ok(resp)
+                    }
+                }
             }
             Route::Archive => {
                 let days: Vec<api::ArchiveDayRow> =
@@ -705,6 +766,41 @@ impl Hub {
             disabled: self.switches().off,
             adsblol_daily: self.text("ADSBLOL_DAILY").and_then(|s| s.trim().parse().ok()).filter(|n| *n > 0),
         }
+    }
+
+    /// Makes tiles until the next minute's cron does, or until all are made. A piece of the
+    /// work holds everything else up for a few milliseconds, and between two the others run.
+    async fn make_tiles(&self) -> Result<Response> {
+        if self.tiling.replace(true) {
+            return respond(409, &json!({ "error": "tiles are already being made" }));
+        }
+        let _guard = Ticking(&self.tiling);
+        let start = now_ms();
+        let (mut pieces, mut busy_ms) = (0, 0);
+        loop {
+            let began = now_ms();
+            if began - start >= TILES_BUDGET_MS || !self.make_piece()? {
+                break;
+            }
+            pieces += 1;
+            // The clock stands still while code runs, so a short wait measures the piece.
+            Delay::from(Duration::from_millis(1)).await;
+            let took = now_ms() - began;
+            busy_ms += took;
+            Delay::from(Duration::from_millis((took * TILES_REST).max(TILES_PAUSE_MS) as u64)).await;
+        }
+        let log = json!({ "tiles": { "pieces": pieces, "busy_ms": busy_ms, "took_ms": now_ms() - start } });
+        if pieces > 0 {
+            console_log!("{}", log);
+        }
+        respond(200, &log)
+    }
+
+    /// Does one piece of the work. `false` when nothing is left to do.
+    fn make_piece(&self) -> Result<bool> {
+        let sql = self.state.storage().sql();
+        let piece = self.playback.borrow_mut().work(&sql, &self.tracker.borrow(), now_ms());
+        piece.map_err(Error::RustError)
     }
 
     async fn tick(&self) -> Result<Response> {
@@ -1251,6 +1347,29 @@ fn stay_in_memory() {
     let _ = set_timeout.call2(&global, &noop, &HOLD_MS.into());
 }
 
+impl playback::Sql for SqlStorage {
+    fn run(&self, query: &str, binds: Vec<playback::Value>) -> std::result::Result<Vec<Vec<playback::Value>>, String> {
+        use playback::Value;
+        let binds = binds.into_iter().map(|v| match v {
+            Value::Null => SqlStorageValue::Null,
+            Value::Int(v) => SqlStorageValue::Integer(v),
+            Value::Real(v) => SqlStorageValue::Float(v),
+            Value::Text(v) => SqlStorageValue::String(v),
+            Value::Blob(v) => SqlStorageValue::Blob(v),
+        });
+        let read = |v: SqlStorageValue| match v {
+            SqlStorageValue::Null => Value::Null,
+            SqlStorageValue::Boolean(v) => Value::Int(v.into()),
+            SqlStorageValue::Integer(v) => Value::Int(v),
+            SqlStorageValue::Float(v) => Value::Real(v),
+            SqlStorageValue::String(v) => Value::Text(v),
+            SqlStorageValue::Blob(v) => Value::Blob(v),
+        };
+        let rows = self.exec(query, binds.collect::<Vec<_>>()).map_err(|e| e.to_string())?;
+        rows.raw().map(|row| Ok(row.map_err(|e| e.to_string())?.into_iter().map(read).collect())).collect()
+    }
+}
+
 fn key(icao: Icao) -> SqlStorageValue {
     i64::from(icao.0).into()
 }
@@ -1352,6 +1471,14 @@ mod replay {
         feeds: BTreeMap<String, String>,
     }
 
+    /// `POST /replay/tiles`.
+    #[derive(Default, serde::Deserialize)]
+    #[serde(default)]
+    struct Tiles {
+        pieces: u32,
+        paced: bool,
+    }
+
     /// Sets the clock before the start reads the database: back where the last tick before a
     /// restart left it, or, in a database no tick has run on, at `SKYTRACE_REPLAY_START_MS`.
     /// So the replayed time never runs backwards, as the real one does not.
@@ -1419,6 +1546,19 @@ mod replay {
                     let after = crate::mem::heap();
                     LAST_TICK_HEAP.with(|c| c.set([before, after.peak_bytes, after.live_bytes]));
                     reply
+                }
+                // The cron makes no tiles here either: so many pieces of the work at once, or,
+                // with `paced`, as the deployed cron does them.
+                (Method::Post, "/replay/tiles") => {
+                    let asked: Tiles = serde_json::from_str(&req.text().await?).unwrap_or_default();
+                    if asked.paced {
+                        return self.make_tiles().await;
+                    }
+                    let mut pieces = 0;
+                    while pieces < asked.pieces && self.make_piece()? {
+                        pieces += 1;
+                    }
+                    respond(200, &json!({ "pieces": pieces, "more": pieces == asked.pieces }))
                 }
                 // What no public route reports: the size of the Worker's memory and database.
                 (Method::Get, "/replay/stats") => {

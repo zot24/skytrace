@@ -1,0 +1,27 @@
+{
+  "now_ms": 1798315200000,
+  "step_ms": 900000,
+  "from_ms": 1798243200000,
+  "to_ms": 1798247700000,
+  "holes": [],
+  "complete": true,
+  "sources": [
+    {
+      "source": "adsb.lol archive",
+      "from_ms": 1798243200000,
+      "to_ms": 1798247700000
+    },
+    {
+      "source": "skytrace",
+      "from_ms": 1798243200000,
+      "to_ms": 1798246800000
+    }
+  ],
+  "archive": {
+    "source": "adsb.lol archive",
+    "licence": "ODbL-1.0",
+    "licence_url": "https://opendatacommons.org/licenses/odbl/1-0/",
+    "url": "https://github.com/adsblol",
+    "notice": "Contains information from adsb.lol globe_history, which is made available here under the Open Database License (ODbL)."
+  }
+}
