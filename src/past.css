@@ -25,6 +25,7 @@ body.past::after {
 /* What is only true now has no place on a map of the past. */
 body.past #alert,
 body.past #b-stats,
+body.past #b-favs,
 body.past #c-live,
 body.past #g-replay-h,
 body.past .replay {

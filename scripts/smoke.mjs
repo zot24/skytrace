@@ -16,6 +16,8 @@ const OLD_API = 'http://old-backend.test'; // answers 404 for /v1/search and the
 const NEW_API = 'http://new-backend.test';
 // The backend deployed before predictions: it has the flight routes, but no `predicted`, `inbound`, `bridged` or route lists.
 const MID_API = 'http://mid-backend.test';
+// The newer backend with a sky the favourites' step changes as it goes.
+const STAR_API = 'http://star-backend.test';
 const shots = process.env.SKYTRACE_SMOKE_SHOTS || join(tmpdir(), 'skytrace-smoke');
 
 const server = spawn(process.execPath, ['node_modules/vite/bin/vite.js', 'preview', '--host', '127.0.0.1', '--port', String(port), '--strictPort'], {
@@ -229,6 +231,31 @@ function flightRoutes(url) {
   return undefined;
 }
 
+// ---------- the sky over the favourites: what each aircraft does now, and its flights
+
+const lastAir = {};
+const inTheAir = (row) => (now) => {
+  lastAir[row.hex] = now - 2500;
+  return { ac: { seen_pos: 2.5, ...row } };
+};
+const sky = {
+  344099: inTheAir({ ...LIVE[1], alt_baro: 24000, gs: 431.6 }),
+  '3420cc': (now) => ({ ac: { ...PARKED, lastPosition: { lat: 41.2898, lon: 2.0692, seen_pos: 14_400 }, parked_since: now - 4 * 3_600_000, parked_at: { ...place.LEBL, kind: 'airport' } } }),
+};
+const skyLegs = { 344099: LEGS, '3420cc': [IBE], '4ca6fb': [leg({ ...RYR, status: 'lost', landed_ms: null, landing_observed: false, destination: null })] };
+
+function starRoutes(url) {
+  const now = Date.now();
+  let m;
+  if ((m = url.pathname.match(/^\/v2\/hex\/(.+)$/))) {
+    const found = m[1].split(',').map((hex) => sky[hex]?.(now) ?? {});
+    const all = (key) => found.map((x) => x[key]).filter(Boolean);
+    return { now, msg: 'No error', total: all('ac').length, ac: all('ac'), estimated: all('estimated'), inferred: all('inferred') };
+  }
+  if ((m = url.pathname.match(/^\/v1\/aircraft\/([0-9a-f]{6})\/flights$/))) return { icao: m[1], now_ms: now, count: 1, next_before_ms: null, flights: skyLegs[m[1]] ?? [] };
+  return flightRoutes(url);
+}
+
 const calls = [];
 let failPoint = false;
 
@@ -257,6 +284,10 @@ function answer(url) {
     }
     return json(200, { now_ms: now, q, tried: [q], airlines: [], total: results.length, results });
   }
+  if (url.origin === STAR_API) {
+    const body = starRoutes(url);
+    if (body) return json(200, body);
+  }
   if ((m = path.match(/^\/v2\/(callsign|reg|hex)\/(.+)$/))) {
     const want = decodeURIComponent(m[2]).toUpperCase();
     const key = m[1] === 'callsign' ? 'flight' : m[1] === 'reg' ? 'r' : 'hex';
@@ -284,6 +315,8 @@ function answer(url) {
 const blankStyle = (background) => JSON.stringify({ version: 8, glyphs: 'https://tiles.openfreemap.org/fonts/{fontstack}/{range}.pbf', sources: {}, layers: [{ id: 'bg', type: 'background', paint: { 'background-color': background } }] });
 
 let slowLeg = null;
+/** While set, the request for several favourites waits for it. */
+let heldBatch = null;
 const steps = [];
 function ok(name, detail = '') {
   steps.push(name);
@@ -298,13 +331,14 @@ try {
   const browser = await launch();
   const context = await browser.newContext({ viewport: { width: 1280, height: 800 }, deviceScaleFactor: 1 });
   const outside = [];
-  await context.route('**/*', (route) => {
+  const serve = (route) => {
     const url = new URL(route.request().url());
     if (url.origin === base) return route.continue();
-    if (url.origin === OLD_API || url.origin === NEW_API || url.origin === MID_API) {
+    if (url.origin === OLD_API || url.origin === NEW_API || url.origin === MID_API || url.origin === STAR_API) {
       calls.push({ at: Date.now(), origin: url.origin, path: url.pathname + url.search });
       // One leg loads slowly, so what its panel shows meanwhile can be read.
       if (slowLeg && url.pathname === `/v1/flights/${slowLeg}`) return void setTimeout(() => void route.fulfill(answer(url)).catch(() => {}), 2500);
+      if (heldBatch && /^\/v2\/hex\/.*,/.test(url.pathname)) return void heldBatch.then(() => route.fulfill(answer(url))).catch(() => {});
       return route.fulfill(answer(url));
     }
     if (url.href === 'https://tiles.openfreemap.org/styles/dark') return route.fulfill({ contentType: 'application/json', headers: { 'access-control-allow-origin': '*' }, body: blankStyle('#0b1016') });
@@ -312,10 +346,11 @@ try {
     if (url.hostname === 'tiles.openfreemap.org' || url.hostname === 'tiles.maps.eox.at') return route.abort();
     outside.push(url.href);
     return route.abort();
-  });
+  };
+  await context.route('**/*', serve);
   const errors = [];
-  const open = async (path, viewport) => {
-    const page = await context.newPage();
+  const open = async (path, viewport, from = context) => {
+    const page = await from.newPage();
     if (viewport) await page.setViewportSize(viewport);
     page.on('pageerror', (error) => errors.push(String(error)));
     await page.goto(base + path, { waitUntil: 'domcontentloaded', timeout: 60_000 });
@@ -1014,6 +1049,238 @@ try {
   await context.unroute('https://tiles.openfreemap.org/styles/dark');
   await bare.close();
   ok('aircraft are drawn before the basemap answers, and stay when it does');
+
+  // --- 20c. Favourites: a star on each panel, one list with what each is doing, and alerts
+  /** Waits for something outside the page, as a request that arrived. */
+  const until = async (what, test) => {
+    for (const end = Date.now() + 15_000; ; await new Promise((resolve) => setTimeout(resolve, 50))) {
+      const got = await test();
+      if (got) return got;
+      must(Date.now() < end, `waited 15 s for ${what}`);
+    }
+  };
+  const starCalls = () => calls.filter((c) => c.origin === STAR_API && /^\/v2\/hex\/.*/.test(c.path));
+  const own = async (permission, setup) => {
+    const made = await browser.newContext({ viewport: DESK, deviceScaleFactor: 1, reducedMotion: 'reduce' });
+    await made.route('**/*', serve);
+    // A browser's notifications, kept in a list. The real ones would go to a desktop this machine may not have.
+    await made.addInitScript((start) => {
+      window.__asked = 0;
+      window.__told = [];
+      if (start === 'none') return void delete window.Notification;
+      window.Notification = class {
+        static permission = start;
+        static async requestPermission() {
+          window.__asked++;
+          return (window.Notification.permission = 'granted');
+        }
+        constructor(title, options) {
+          window.__told.push(`${title} | ${options.body} | ${options.tag}`);
+        }
+        close() {}
+      };
+    }, permission);
+    if (setup) await made.addInitScript(setup);
+    return made;
+  };
+  /** The next check, now instead of in a minute: the page asks at once when it comes back online. */
+  const nextCheck = async (p) => {
+    const before = starCalls().length;
+    await p.evaluate(() => window.dispatchEvent(new Event('online')));
+    await until('the next check', () => starCalls().length > before);
+  };
+  const STARS = `/?api=${encodeURIComponent(STAR_API)}`;
+  const favRow = (p, key) => p.locator(`#fv-rows li[data-key="${key}"]`);
+  const rowSays = (p, key, wants) => p.waitForFunction(([k, all]) => {
+    const said = document.querySelector(`#fv-rows li[data-key="${k}"]`)?.textContent || '';
+    return all.every((want) => said.includes(want));
+  }, [key, wants], { timeout: 15_000 }).catch(async () => {
+    throw new Error(`the favourite ${key} says "${await favRow(p, key).textContent().catch(() => 'nothing')}", not ${wants}`);
+  });
+
+  const mine = await own('default');
+  const favs = await open(`${STARS}#11.00/41.3000/2.0800/ac/344099`, DESK, mine);
+  await favs.waitForSelector('#v-aircraft:not([hidden])', { timeout: 15_000 });
+  must((await favs.getAttribute('#star', 'aria-pressed')) === 'false', 'the star is pressed before anything was starred');
+  await favs.click('#star');
+  must((await favs.getAttribute('#star', 'aria-pressed')) === 'true' && (await favs.getAttribute('#star', 'aria-label')) === 'Favourite: EC-LLJ', 'the star did not take the aircraft');
+  has((await favs.textContent('#toast')) || '', ['EC-LLJ added to favourites'], 'the message after starring');
+  await favs.evaluate(() => (location.hash = '#11.00/41.3000/2.0800/apt/LEBL'));
+  await favs.waitForSelector('#v-airport:not([hidden])', { timeout: 10_000 });
+  must((await favs.getAttribute('#star', 'aria-pressed')) === 'false', 'the star of the aircraft is on the airport');
+  await favs.focus('#star');
+  await favs.keyboard.press('Enter');
+  await favs.evaluate(() => (location.hash = '#11.00/41.3000/2.0800/cs/VLG1075'));
+  await favs.waitForSelector('#v-callsign:not([hidden])', { timeout: 10_000 });
+  await favs.click('#star');
+  must(starCalls().filter((c) => c.path.includes(',')).length === 0, 'all favourites were asked about with the list closed and no alerts');
+  await favs.click('#b-favs');
+  await favs.waitForSelector('#v-favourites:not([hidden])', { timeout: 5000 });
+  await rowSays(favs, 'aircraft/344099', ['EC-LLJ', 'A320', 'In the air as VLG1075', '24,000 ft', '432 kt', 'from MAD', 'expected BCN, 86%']);
+  await rowSays(favs, 'flight/VLG1075', ['VLG1075', 'In the air', 'from MAD', 'expected BCN, 86%', '24,000 ft']);
+  await rowSays(favs, 'airport/LEBL', ['BCN · Barcelona', 'LEBL', '2 on the ground', '53 landed and 2 left in the last 12 hours']);
+  has(await panelText(favs), ['Kept in this browser only', 'no accounts', 'Off. Switch on to be told when', 'while Skytrace is open in a tab', 'every 3 minutes in a background tab, and never when it is closed'], 'the list of favourites');
+  must((await favs.evaluate(() => window.__asked)) === 0, 'the page asked for notifications by itself');
+
+  // Another tab of the same browser stars two more: a parked aircraft, and one nobody hears.
+  const second = await open(`${STARS}#11.00/41.3000/2.0800/ac/3420cc`, DESK, mine);
+  await second.waitForSelector('#star:not([hidden])', { timeout: 15_000 });
+  await second.click('#star');
+  await rowSays(favs, 'aircraft/3420cc', ['EC-IZR', 'On the ground at BCN · Barcelona', 'parked since', '4 h 0 min']);
+  // The second is starred while the page waits for an answer about the others: it is asked about next, not in a minute.
+  let release;
+  heldBatch = new Promise((resolve) => (release = resolve));
+  await nextCheck(favs);
+  await second.evaluate(() => {
+    const kept = JSON.parse(localStorage.getItem('skytrace.favourites'));
+    kept.stars.push({ kind: 'aircraft', id: '4ca6fb', name: 'EI-DYX', at: Date.now() });
+    localStorage.setItem('skytrace.favourites', JSON.stringify(kept));
+  });
+  await favRow(favs, 'aircraft/4ca6fb').waitFor({ timeout: 5000 });
+  release();
+  heldBatch = null;
+  await rowSays(favs, 'aircraft/4ca6fb', ['EI-DYX', 'Contact lost', 'last heard']);
+  must(starCalls().some((c) => c.path === '/v2/hex/344099,3420cc,4ca6fb'), `the starred aircraft were not asked about in one request: ${starCalls().map((c) => c.path)}`);
+  await shot(favs, 'favourites');
+  ok('aircraft, airports and flight numbers are starred on their panels and listed with what they do now, in every tab');
+
+  // A favourite carries a star on the map, up and to the right of the aircraft.
+  await favs.click('#close');
+  await favs.evaluate(() => window.__map.jumpTo({ center: [2.08, 41.3], zoom: 11 }));
+  await favs.waitForFunction(() => !!window.__samplePlane('344099') && !!window.__samplePlane('aaa001'), null, { timeout: 10_000 });
+  const goldAt = async (hex) => {
+    const at = await favs.evaluate((x) => window.__samplePlane(x), hex);
+    const img = decodePng(await shot(favs, 'favourites-map'));
+    let n = 0;
+    for (let y = Math.round(at.y) - 20; y < at.y; y++) for (let x = Math.round(at.x); x < at.x + 20; x++) {
+      const i = (y * img.width + x) * 4;
+      if (img.rgba[i] > 230 && img.rgba[i + 1] > 180 && img.rgba[i + 1] < 230 && img.rgba[i + 2] < 130) n++;
+    }
+    return n;
+  };
+  const [marked, plain] = [await goldAt('344099'), await goldAt('aaa001')];
+  must(marked >= 20 && plain === 0, `the star covers ${marked} pixels at a favourite and ${plain} at another aircraft`);
+  ok('a favourite carries a star on the map', `${marked} pixels`);
+
+  // Removing leaves a way back in its place, by keyboard too, and a click opens the favourite.
+  await favs.click('#b-favs');
+  await favs.focus('#fv-rows li[data-key="airport/LEBL"] .fav-drop');
+  await favs.keyboard.press('Enter');
+  must((await favs.evaluate(() => document.activeElement?.textContent)) === 'Undo', 'the focus is not on Undo after a removal');
+  must(!(await favs.evaluate(() => localStorage.getItem('skytrace.favourites').includes('LEBL'))), 'the removed airport is still stored');
+  await favs.keyboard.press('Enter');
+  await favs.waitForFunction(() => document.activeElement?.closest('li')?.dataset.key === 'airport/LEBL' && localStorage.getItem('skytrace.favourites').includes('LEBL'), null, { timeout: 5000 });
+  await favs.click('#fv-rows li[data-key="airport/LEBL"] .fav-open');
+  await favs.waitForSelector('#v-airport:not([hidden])', { timeout: 5000 });
+  must((await favs.getAttribute('#star', 'aria-pressed')) === 'true', 'the star of a favourite airport is not pressed');
+  await favs.click('#b-favs');
+  await favs.click('#fv-rows li[data-key="aircraft/4ca6fb"] .fav-open');
+  await favs.waitForSelector('#v-leg:not([hidden])', { timeout: 10_000 });
+  ok('a favourite opens on a click, a silent aircraft on its last flight, and a removal can be undone');
+
+  // Alerts: off until switched on, then each event once, whatever the number of tabs.
+  await favs.click('#b-favs');
+  await favs.click('#fv-switch');
+  must((await favs.evaluate(() => window.__asked)) === 1 && (await favs.getAttribute('#fv-switch', 'aria-checked')) === 'true', 'switching alerts on did not ask for the permission once');
+  await favs.waitForFunction(() => (document.querySelector('#fv-alerts-note')?.textContent || '').startsWith('On, as notifications of this browser'), null, { timeout: 5000 });
+  await second.evaluate(() => (window.Notification.permission = 'granted'));
+  const seenBy = (p) => p.evaluate(() => Object.keys(JSON.parse(localStorage.getItem('skytrace.favourites.seen') || '{}').aircraft || {}).length);
+  await until('the first check to be kept', async () => (await seenBy(favs)) === 3);
+  const told = async () => [...(await favs.evaluate(() => window.__told)), ...(await second.evaluate(() => window.__told))];
+  must((await told()).length === 0, `something was announced at the switch: ${await told()}`);
+  // The parked one takes off, and nobody hears the flying one any more.
+  sky['3420cc'] = inTheAir({ hex: '3420cc', flight: 'IBE05FR', r: 'EC-IZR', t: 'A320', category: 'A3', alt_baro: 3000, gs: 210, track: 70, lat: 41.32, lon: 2.2 });
+  skyLegs['3420cc'] = [leg({ icao: '3420cc', callsign: 'IBE05FR', reg: 'EC-IZR', type: 'A320', first_seen_ms: Date.now() - 90_000, takeoff_ms: Date.now() - 60_000, status: 'airborne', landed_ms: null, landing_observed: false, last_seen_ms: Date.now(), origin: place.LEBL }), IBE];
+  const flown = sky[344099];
+  delete sky[344099];
+  await Promise.all([nextCheck(favs), nextCheck(second)]);
+  await until('the take-off to be told', async () => (await told()).length > 0);
+  await nextCheck(favs);
+  await rowSays(favs, 'aircraft/3420cc', ['In the air as IBE05FR', '3,000 ft', 'from BCN']);
+  await rowSays(favs, 'aircraft/344099', ['Not heard now']);
+  // The silent one is taken to have landed.
+  sky[344099] = () => ({ inferred: { icao: '344099', callsign: 'VLG1075', reg: 'EC-LLJ', type: 'A320', category: 'A3', inferred: true, basis: 'approach', airport: place.LEBL, lat: 41.2971, lon: 2.0785, position: 'airport', since_ms: lastAir[344099], last_heard: { lat: 41.31, lon: 2.1, alt_ft: 600, km: 2.1 }, flight_id: LEGS[0].id } });
+  skyLegs[344099] = [{ ...LEGS[0], status: 'landed', landing: 'inferred', landing_basis: 'approach', last_seen_ms: lastAir[344099], destination: place.LEBL, predicted: null }, ...LEGS.slice(1)];
+  await Promise.all([nextCheck(favs), nextCheck(second)]);
+  await until('the landing to be told', async () => (await told()).length > 1);
+  await nextCheck(second);
+  await nextCheck(favs);
+  await rowSays(favs, 'aircraft/344099', ['Last seen landing at BCN · Barcelona, not heard on the ground']);
+  const said = await told();
+  must(said.length === 2, `${said.length} alerts for two events: ${said.join(' / ')}`);
+  must(/^IBE05FR \(EC-IZR\) took off \| From Barcelona \(BCN\) at \d\d:\d\d \| skytrace-3420cc$/.test(said[0]), `the take-off reads "${said[0]}"`);
+  must(/^VLG1075 \(EC-LLJ\) is on the ground \| At Barcelona \(BCN\)\. The landing itself was not heard; last heard in the air at \d\d:\d\d\. \| skytrace-344099$/.test(said[1]), `the landing reads "${said[1]}"`);
+  ok('alerts ask for the permission at the switch only, and tell a take-off and a landing once across two tabs', said[0]);
+  sky[344099] = flown;
+  skyLegs[344099] = LEGS;
+  // In the background without alerts nothing is asked, not even by a page that comes back online.
+  await second.close();
+  await favs.click('#fv-switch');
+  must((await favs.evaluate(() => localStorage.getItem('skytrace.favourites.seen'))) === '{"v":1,"checkedAt":0,"aircraft":{}}', 'switching off kept what the alerts knew');
+  await favs.evaluate(() => {
+    Object.defineProperty(document, 'hidden', { configurable: true, get: () => true });
+    document.dispatchEvent(new Event('visibilitychange'));
+    window.dispatchEvent(new Event('online'));
+  });
+  const whenHidden = starCalls().length;
+  await favs.waitForTimeout(2500);
+  must(starCalls().length === whenHidden, 'a hidden tab with alerts off asked about the favourites');
+  await mine.close();
+
+  // Notifications blocked: the event is shown inside the page, with the reason.
+  const blocked = await own('denied');
+  const inPage = await open(`${STARS}#11.00/41.3000/2.0800/ac/344099`, DESK, blocked);
+  await inPage.waitForSelector('#star:not([hidden])', { timeout: 15_000 });
+  await inPage.click('#star');
+  await inPage.click('#b-favs');
+  await inPage.click('#fv-switch');
+  has((await inPage.textContent('#fv-alerts-note')) || '', ['shown only inside this page', 'blocked for this site in the browser'], 'the switch with notifications blocked');
+  await until('the first check to be kept', async () => (await seenBy(inPage)) === 1);
+  const down = Date.now();
+  sky[344099] = () => ({ ac: { ...LIVE[1], alt_baro: 'ground', gs: 9, seen_pos: 0 } });
+  skyLegs[344099] = [{ ...LEGS[0], status: 'landed', landing: 'observed', landed_ms: down, last_seen_ms: down, destination: place.LEBL, predicted: null }, ...LEGS.slice(1)];
+  await nextCheck(inPage);
+  await inPage.waitForSelector('.star-card', { timeout: 10_000 });
+  must(/^VLG1075 \(EC-LLJ\) landedAt Barcelona \(BCN\) at \d\d:\d\d from Madrid \(MAD\) · flew \d+ minShown here because notifications are blocked for this site in the browser\./.test((await inPage.textContent('.star-card')) || ''), `the alert in the page reads "${await inPage.textContent('.star-card')}"`);
+  await rowSays(inPage, 'aircraft/344099', ['Taxiing at BCN · Barcelona', 'landed ']);
+  await shot(inPage, 'favourites-card');
+  await inPage.click('.star-card .dismiss');
+  must((await inPage.locator('.star-card').count()) === 0, 'an alert in the page cannot be dismissed');
+  sky[344099] = flown;
+  skyLegs[344099] = LEGS;
+  await blocked.close();
+  ok('with notifications blocked an alert is shown inside the page and says why');
+
+  // Damaged data, storage that is blocked, and a phone.
+  const damaged = await own('none', () => localStorage.setItem('skytrace.favourites', '{"v":1,"stars":[{"kind"'));
+  const torn = await open(`${STARS}#11.00/41.3000/2.0800`, PHONE, damaged);
+  await torn.click('#b-favs');
+  has(await panelText(torn), ['No favourites yet', 'press the star at the top right'], 'the empty list');
+  must(!(await torn.isVisible('#fv-switch')), 'an empty list offers alerts');
+  await shot(torn, 'favourites-empty');
+  await damaged.close();
+  const noStore = await own('none', () => Object.defineProperty(window, 'localStorage', { get() { throw new DOMException('blocked', 'SecurityError'); } }));
+  const small = await open(`${STARS}#11.00/41.3000/2.0800/ac/344099`, PHONE, noStore);
+  await small.waitForSelector('#star:not([hidden])', { timeout: 15_000 });
+  await small.click('#star');
+  has((await small.textContent('#toast')) || '', ['until this page is closed'], 'the message with storage blocked');
+  await small.evaluate(() => (location.hash = '#11.00/41.3000/2.0800/ac/3420cc'));
+  await small.waitForFunction(() => document.querySelector('#star').getAttribute('aria-label') === 'Favourite: EC-IZR', null, { timeout: 10_000 });
+  await small.click('#star');
+  await small.click('#b-favs');
+  await rowSays(small, 'aircraft/344099', ['In the air as VLG1075']);
+  await small.click('#fv-switch');
+  has(await panelText(small), ['lets the page store nothing', 'no notifications for web pages'], 'the list with storage blocked');
+  await small.click('#grip');
+  const fit = await small.evaluate(() => {
+    const cut = [...document.querySelectorAll('#v-favourites *, #b-favs')].filter((e) => e.scrollWidth > e.clientWidth + 1 && e.clientWidth > 0 && getComputedStyle(e).display !== 'inline');
+    const small = [...document.querySelectorAll('#star, #b-favs, .fav-drop, #fv-switch')].filter((e) => !e.hidden && Math.min(e.getBoundingClientRect().width, e.getBoundingClientRect().height) < 40);
+    return [...cut, ...small].map((e) => `${e.tagName}#${e.id}.${e.className}`);
+  });
+  must(!fit.length && (await sideways(small)) <= 0, `cut or too small on a phone: ${fit}`);
+  await shot(small, 'phone-favourites');
+  await noStore.close();
+  ok('damaged data is an empty list, blocked storage is said, and the list fits a phone');
 
   // --- 21. Speed with 10,000 simulated aircraft
   const perf = await open('/?synthetic=10000#1.80/24.0000/12.0000');

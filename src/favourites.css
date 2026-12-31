@@ -1,0 +1,350 @@
+/* The star on a panel, the list of favourites, and the alerts shown inside the page. */
+
+/* Under the close button, in the column the strip leaves free for it. */
+#star {
+  position: absolute;
+  top: 42px;
+  right: 0;
+  width: 44px;
+  height: 44px;
+  display: grid;
+  place-items: center;
+  color: var(--muted);
+}
+
+#star:hover {
+  color: var(--paper);
+}
+
+#star[aria-pressed="true"] {
+  color: var(--gold);
+}
+
+#star svg,
+.star-icon {
+  width: 22px;
+  height: 22px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.7;
+  stroke-linejoin: round;
+}
+
+/* Filled or hollow: the state does not rest on the colour. */
+#star[aria-pressed="true"] svg {
+  fill: currentColor;
+}
+
+#panel.can-star .strip {
+  min-height: 92px;
+}
+
+/* ---------- the switch */
+
+#fv-alerts {
+  padding-bottom: 14px;
+  border-bottom: 1px solid var(--line);
+}
+
+#fv-switch {
+  width: 100%;
+  min-height: 44px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 10px 16px 4px 22px;
+  background: transparent;
+  border: 0;
+  font-weight: 600;
+  text-align: left;
+}
+
+#fv-switch:focus-visible {
+  outline-offset: -3px;
+}
+
+#fv-switch i {
+  position: relative;
+  flex: none;
+  width: 40px;
+  height: 22px;
+  border: 1.5px solid var(--muted);
+  border-radius: 11px;
+}
+
+#fv-switch i::after {
+  content: "";
+  position: absolute;
+  top: 3px;
+  left: 3px;
+  width: 13px;
+  height: 13px;
+  border-radius: 50%;
+  background: var(--muted);
+}
+
+#fv-switch[aria-checked="true"] i {
+  background: var(--gold);
+  border-color: var(--gold);
+}
+
+#fv-switch[aria-checked="true"] i::after {
+  left: auto;
+  right: 3px;
+  background: var(--ink);
+}
+
+#panel #fv-note,
+#panel #fv-pace {
+  margin-top: 14px;
+}
+
+/* ---------- the rows */
+
+.favs li {
+  display: flex;
+  align-items: stretch;
+  border-top: 1px solid var(--line);
+}
+
+.fav-open {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  padding: 9px 4px 10px 42px;
+  background: transparent;
+  border: 0;
+  text-align: left;
+}
+
+.fav-open:hover,
+.fav-drop:hover {
+  background: var(--ink-2);
+}
+
+.fav-open:focus-visible,
+.fav-drop:focus-visible,
+.fav-undo:focus-visible {
+  outline-offset: -2px;
+}
+
+/* Solid while it is heard, hollow while it is not. The words beside it say which. */
+.fav-mark {
+  position: absolute;
+  top: 15px;
+  left: 23px;
+  width: 9px;
+  height: 9px;
+  border: 1.5px solid var(--muted);
+  border-radius: 50%;
+}
+
+/* An airport is neither in the air nor on the ground. */
+[data-key^="airport/"] .fav-mark {
+  display: none;
+}
+
+[data-state="air"] > .fav-open .fav-mark {
+  background: #7cf29a;
+  border-color: #7cf29a;
+}
+
+[data-state="ground"] > .fav-open .fav-mark {
+  background: var(--muted);
+}
+
+.fav-name {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0 10px;
+}
+
+.fav-name b {
+  font: 600 15px var(--mono);
+  overflow-wrap: anywhere;
+}
+
+.fav-type {
+  color: var(--muted);
+  font: 12px var(--mono);
+}
+
+.fav-now {
+  display: block;
+  margin-top: 2px;
+  color: #cfd8e3;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
+[data-state="wait"] > .fav-open .fav-now {
+  color: var(--muted);
+}
+
+.fav-drop {
+  flex: none;
+  width: 44px;
+  min-height: 44px;
+  display: grid;
+  place-items: center;
+  background: transparent;
+  border: 0;
+  color: var(--muted);
+}
+
+.fav-drop:hover {
+  color: var(--paper);
+}
+
+.fav-drop svg {
+  width: 18px;
+  height: 18px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.7;
+  stroke-linecap: round;
+}
+
+.favs .gone {
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding-left: 42px;
+  color: var(--muted);
+}
+
+.fav-undo {
+  min-width: 72px;
+  min-height: 44px;
+  padding: 0 16px;
+  background: transparent;
+  border: 0;
+  color: var(--gold);
+  font-weight: 600;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.fv-empty {
+  padding: 26px 22px 12px;
+}
+
+.fv-empty .star-icon {
+  width: 30px;
+  height: 30px;
+  color: var(--gold);
+}
+
+.fv-empty p {
+  margin-top: 8px;
+  color: #cfd8e3;
+}
+
+/* ---------- an alert inside the page */
+
+#star-cards {
+  position: absolute;
+  z-index: 5;
+  top: 68px;
+  left: 12px;
+  width: 340px;
+  max-height: calc(100% - var(--foot) - 160px);
+  display: grid;
+  gap: 8px;
+  overflow: auto;
+}
+
+.star-card {
+  padding: 12px 14px;
+  background: var(--ink-1);
+  border: 1px solid var(--gold);
+  border-radius: 3px;
+}
+
+.star-card h2 {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  font-size: 15px;
+  line-height: 1.35;
+}
+
+.star-card h2 .star-icon {
+  flex: none;
+  width: 18px;
+  height: 18px;
+  margin-top: 1px;
+  color: var(--gold);
+  fill: currentColor;
+}
+
+.star-card p {
+  margin-top: 4px;
+}
+
+.star-card .why {
+  color: var(--muted);
+  font-size: 12.5px;
+}
+
+.star-card-actions {
+  display: flex;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.star-card-actions button {
+  min-height: 36px;
+  padding: 0 14px;
+  background: transparent;
+  border: 1px solid var(--line-2);
+  border-radius: 3px;
+}
+
+.star-card-actions button:hover {
+  border-color: var(--gold);
+  color: var(--gold);
+}
+
+@media (max-width: 720px) {
+  #star-cards {
+    top: 62px;
+    right: 62px;
+    left: 8px;
+    width: auto;
+    /* Above the bottom sheet, whichever panel is open. */
+    max-height: calc(58dvh - 80px);
+  }
+
+  .star-card-actions button {
+    min-height: 44px;
+  }
+}
+
+/* A phone on its side: eight controls in one column would run off the map. */
+@media (max-height: 460px) {
+  .rail {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+  }
+
+  .rail .gap {
+    display: none;
+  }
+
+  .pop {
+    right: 116px;
+  }
+
+  .panel-open .pop {
+    right: calc(var(--panel-w) + 128px);
+  }
+}
+
+@media (forced-colors: active) {
+  #fv-switch[aria-checked="true"] i::after {
+    background: Highlight;
+  }
+}

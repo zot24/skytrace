@@ -10,6 +10,7 @@ import { apiBase } from './config.ts';
 import { $, h, s } from './dom.ts';
 import { emergencyLabel, isDistress } from './emergency.ts';
 import { accuracyText, airportRouteMap, callsignRouteMap, distanceText, etaClock, expectFacts, expectShort, inboundBasis, kmBetween, NO_ROUTES, progress, publishedOnly, routeBounds, routeDetail, tallyText, type RouteMap } from './expect.ts';
+import { Favourites, type Subject } from './favourites.ts';
 import { climbRate, flightFacts, latestFlight, localClock, localDay, parkedFact, parseHistory, span, type Flight, type TimedPoint } from './flight.ts';
 import { ageText, altText, headingText, rateText, silentFor, speedText, title } from './format.ts';
 import {
@@ -53,6 +54,7 @@ type Open =
   | { kind: 'callsign'; callsign: string }
   | { kind: 'stats' }
   | { kind: 'alerts' }
+  | { kind: 'favourites' }
   | null;
 type BoardTab = 'arrivals' | 'departures' | 'ground' | 'routes';
 
@@ -169,10 +171,10 @@ const el = {
   tip: $('#tip'),
   toast: $('#toast'),
   announce: $('#announce'),
-  views: { aircraft: $('#v-aircraft'), past: $('#v-past'), airport: $('#v-airport'), list: $('#v-list'), leg: $('#v-leg'), callsign: $('#v-callsign'), stats: $('#v-stats'), alerts: $('#v-alerts') },
+  views: { aircraft: $('#v-aircraft'), past: $('#v-past'), airport: $('#v-airport'), list: $('#v-list'), leg: $('#v-leg'), callsign: $('#v-callsign'), stats: $('#v-stats'), alerts: $('#v-alerts'), favourites: $('#v-favourites') },
 };
 
-/** The map at a past moment. While it is active nothing live is asked for or drawn. */
+/** The map at a past moment. While it is active nothing live is drawn, and only the alerts of favourites ask for it. */
 const past = new Past({
   api,
   reduced,
@@ -225,6 +227,34 @@ const search = new SearchBox(api, () => airports, {
   airport: (airport) => selectAirport(airport, true),
   callsign: (callsign) => void openCallsign(callsign),
 }, () => routes && !gone.callsign);
+const favourites = new Favourites({
+  idle: syntheticCount > 0,
+  ask,
+  held: () => holdUntil,
+  place: placeName,
+  airport: (icao) => airportByIcao.get(icao),
+  toast,
+  announce,
+  toggle: () => {
+    if (open?.kind === 'favourites') return show(null);
+    closePops();
+    show(null);
+    show({ kind: 'favourites' });
+    $('#fv-title').focus({ preventScroll: true });
+  },
+  openAircraft: openNow,
+  openLeg: (id) => void openLeg(id, true),
+  openFlight: (callsign) => void openCallsign(callsign),
+  openAirport: (icao) => {
+    const airport = airportByIcao.get(icao);
+    if (airport) selectAirport(airport, true);
+    else toast('The airport list has not loaded.');
+  },
+  starred: (hexes) => {
+    layer.starred = hexes;
+    map?.triggerRepaint();
+  },
+});
 void loadAirports();
 void boot();
 if (import.meta.env.PROD && 'serviceWorker' in navigator && !syntheticCount) void registerWorker();
@@ -525,6 +555,7 @@ function show(next: Open) {
     callsignLegs = null;
     csRoutes = null;
   }
+  favourites.shown(kind === 'favourites', starSubject(next));
   paintRouteMap();
   if (next?.kind !== 'leg') {
     stopReplay();
@@ -548,6 +579,15 @@ function show(next: Open) {
   }
   map?.triggerRepaint();
   writeLink();
+}
+
+/** What the star on the open panel is about. An aircraft goes by its registration: its callsign is the flight's. */
+function starSubject(next: Open): Subject | null {
+  if (next?.kind === 'aircraft') return { kind: 'aircraft', id: next.hex, name: () => store.get(next.hex)?.reg ?? '' };
+  if (next?.kind === 'callsign') return { kind: 'flight', id: next.callsign, name: () => next.callsign };
+  if (next?.kind !== 'airport') return null;
+  const { icao, iata, lat, lon } = next.airport;
+  return { kind: 'airport', id: icao, name: () => placeName({ icao, iata, lat, lon }) };
 }
 
 function selectAircraft(hex: string, fly: boolean) {
@@ -582,6 +622,12 @@ function selectPast(hex: string, fly: boolean) {
   const [bar, panel] = [$('#past-bar'), el.panel].map((box) => box.getBoundingClientRect()) as [DOMRect, DOMRect];
   const covered = [bar, panel].some((box) => x > box.left - 20 && x < box.right + 20 && y > box.top - 20 && y < box.bottom);
   if (fly || covered) flyTo(craft.lat, craft.lon, fly ? Math.max(map.getZoom(), 8) : map.getZoom());
+}
+
+/** Opens an aircraft as it is now, for what is only about now: a favourite and its alerts. */
+function openNow(hex: string) {
+  if (past.active) past.leave();
+  void openLinkedAircraft(hex, true);
 }
 
 async function openLinkedAircraft(hex: string, fly: boolean) {
@@ -2113,6 +2159,7 @@ function setupControls() {
     [glyph('narrow', '#93a0b2', 0.8), 'Parked, transponder off'],
     [glyph('narrow', altitudeCss(30_000), 0.35), 'Position over 30 s old'],
     [glyph('narrow', '#ffb020'), 'Selected'],
+    [glyph('star', '#ffd25a'), 'One of your favourites'],
     [glyph('dot', altitudeCss(30_000)), 'Zoomed out: on the ground, or one of a crowd'],
     [s('svg', { viewBox: '-14 -14 28 28', width: 22, height: 22, 'aria-hidden': 'true' }, s('circle', { r: 8, fill: 'none', stroke: '#93a0b2', 'stroke-width': 1.6 })), 'Ring and "+n?" at an airport: last seen landing there, not heard on the ground'],
   ];
@@ -2168,7 +2215,7 @@ function setupControls() {
   $('#c-earlier').addEventListener('click', () => void loadEarlierCallsign());
   $('#c-live').addEventListener('click', () => {
     const hex = $('#c-live').dataset.hex;
-    if (hex) void openLinkedAircraft(hex, true);
+    if (hex) openNow(hex);
   });
   for (const input of document.querySelectorAll<HTMLInputElement>('input[name="ap-tab"]')) {
     input.addEventListener('change', () => {

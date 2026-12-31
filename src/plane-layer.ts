@@ -45,9 +45,13 @@ const GROUPS = 4; // parked and dots, live on the ground, in the air, selected: 
 const GROUND_ICONS_FROM = 9.5;
 const DOT = SHAPES.indexOf('dot');
 const RING = SHAPES.indexOf('ring');
+const STAR = SHAPES.indexOf('star');
+/** Where the star of a favourite sits: up and to the right of its aircraft, in units of the icon. */
+const STAR_AT = 10;
 const SHAPE_OF = Object.fromEntries(SHAPES.map((shape, i) => [shape, i])) as Record<Shape, number>;
 const PARKED_RGB: [number, number, number] = [0x93, 0xa0, 0xb2];
 const SELECTED_RGB: [number, number, number] = [0xff, 0xb0, 0x20];
+const STAR_RGB: [number, number, number] = [0xff, 0xd2, 0x5a];
 
 /** One visible aircraft of the last frame, for picking and labels. */
 export type Drawn = { craft: Craft; lat: number; lon: number; icon: boolean };
@@ -58,6 +62,8 @@ export class PlaneLayer implements CustomLayerInterface {
   type = 'custom' as const;
   renderingMode = '2d' as const;
   selected: string | null = null;
+  /** The addresses of the favourites. Each keeps its icon, is drawn over the others and carries a star. */
+  starred: ReadonlySet<string> = new Set();
   filters: Filters | null = null;
   /** False under prefers-reduced-motion: aircraft sit on their fix and the map repaints only on change. */
   animate = true;
@@ -233,7 +239,7 @@ export class PlaneLayer implements CustomLayerInterface {
     const drawn: Drawn[] = [];
     this.drawn = drawn;
     if (!crafts.length || !this.instances) return 0;
-    this.ensure(gl, crafts.length + 1);
+    this.ensure(gl, crafts.length + 1 + Math.min(crafts.length, this.starred.size));
     const zoom = this.map.getZoom();
     const bounds = this.map.getBounds();
     const pad = (40 * 360) / (512 * 2 ** zoom);
@@ -275,7 +281,7 @@ export class PlaneLayer implements CustomLayerInterface {
 
     const base = Math.max(13, Math.min(28, 10 + zoom * 1.7)) / 24;
     // An apron in view: its aircraft are drawn smaller, and one that would lie on another is a dot. The
-    // selected aircraft keeps its icon, then those taxiing, then those standing, then the parked; the
+    // selected aircraft keeps its icon, then the favourites, then those taxiing, then those standing, then the parked; the
     // address settles the rest, so the same ones stay from frame to frame.
     const apron = zoom >= GROUND_ICONS_FROM && zoom < GROUND_FULL_ZOOM;
     const small = apron ? groundScale(zoom) : 1;
@@ -286,7 +292,7 @@ export class PlaneLayer implements CustomLayerInterface {
         const craft = drawn[i]!.craft;
         if (craft.parked || craft.ground) order.push(i);
       }
-      const rank = (craft: Craft) => (craft.hex === this.selected ? 0 : craft.parked ? 3 : craft.gs >= 3 ? 1 : 2);
+      const rank = (craft: Craft) => (craft.hex === this.selected ? 0 : this.starred.has(craft.hex) ? 0.5 : craft.parked ? 3 : craft.gs >= 3 ? 1 : 2);
       order.sort((a, b) => {
         const [x, y] = [drawn[a]!.craft, drawn[b]!.craft];
         return rank(x) - rank(y) || (x.hex < y.hex ? -1 : x.hex > y.hex ? 1 : 0);
@@ -305,10 +311,13 @@ export class PlaneLayer implements CustomLayerInterface {
     counts.fill(0);
     let n = 0;
     let ringAt: Drawn | null = null;
+    const stars: Drawn[] = [];
     for (let i = 0; i < drawn.length; i++) {
       const d = drawn[i]!;
       const craft = d.craft;
       const picked = craft.hex === this.selected;
+      const starred = this.starred.has(craft.hex);
+      if (starred) stars.push(d);
       let alpha: number;
       let rgb: [number, number, number];
       let scale = base * kindScale(craft.kind);
@@ -332,6 +341,10 @@ export class PlaneLayer implements CustomLayerInterface {
         scale = base * kindScale(craft.kind) * 1.2;
         group = 3;
         ringAt = d;
+      } else if (starred) {
+        // At full size also on an apron, where the others are drawn smaller: the star is seen to be this one's.
+        scale = base * kindScale(craft.kind);
+        group = 3;
       } else if ((cell > 0 && this.flags[i] === 0) || (grounded && (zoom < GROUND_ICONS_FROM || (apron && this.crowded[i] === 1)))) {
         d.icon = false;
         shape = DOT;
@@ -366,6 +379,25 @@ export class PlaneLayer implements CustomLayerInterface {
       tmp[j + 5] = SELECTED_RGB[1] / 255;
       tmp[j + 6] = SELECTED_RGB[2] / 255;
       tmp[j + 7] = 0.9;
+      n++;
+    }
+    // A star keeps its size where the icons shrink: it is what a favourite is found by.
+    const size = Math.max(0.95, base);
+    const away = stars.length ? STAR_AT * size * mercPerCssPixel(this.map) : 0;
+    for (const at of stars) {
+      const b = 3 * SHAPES.length + STAR;
+      this.bucket[n] = b;
+      counts[b + 1]!++;
+      const j = n * STRIDE;
+      tmp[j] = (at.lon + 180) / 360 + away;
+      tmp[j + 1] = mercY(at.lat) - away;
+      tmp[j + 2] = 0;
+      tmp[j + 3] = size;
+      // As bright on a light map, where the fills of the aircraft are darkened.
+      tmp[j + 4] = STAR_RGB[0] / 255 / this.shade;
+      tmp[j + 5] = STAR_RGB[1] / 255 / this.shade;
+      tmp[j + 6] = STAR_RGB[2] / 255 / this.shade;
+      tmp[j + 7] = 1;
       n++;
     }
     if (!n) return 0;

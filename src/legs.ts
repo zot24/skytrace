@@ -723,6 +723,9 @@ const before = (ms: number | null) => (ms === null ? '' : `&before_ms=${ms}`);
 export const flightsPath = (hex: string, limit = 8, beforeMs: number | null = null) => `/v1/aircraft/${hex}/flights?limit=${limit}&archive=1${before(beforeMs)}`;
 export const legPath = (id: string) => `/v1/flights/${encodeURIComponent(id)}`;
 export const callsignPath = (callsign: string, limit = 40, beforeMs: number | null = null) => `/v1/callsign/${key(callsign)}/flights?limit=${limit}&archive=1${before(beforeMs)}`;
+/** The newest flights the backend heard itself, for a favourite: no flight of an archive is ever news. */
+export const newestLegsPath = (hex: string) => `/v1/aircraft/${hex}/flights?limit=3`;
+export const newestFlightPath = (callsign: string) => `/v1/callsign/${key(callsign)}/flights?limit=1`;
 export const boardPath = (code: string, limit = 50) => `/v1/airports/${encodeURIComponent(code.toUpperCase())}/board?limit=${limit}`;
 
 export const callsignRoutesPath = (callsign: string) => `/v1/routes/${key(callsign)}`;
