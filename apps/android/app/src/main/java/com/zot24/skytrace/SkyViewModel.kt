@@ -9,6 +9,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.core.stringSetPreferencesKey
@@ -124,7 +125,18 @@ data class TrafficRow(val hex: String, val callsign: String, val type: String, v
 
 data class AirportTraffic(val departures: List<TrafficRow>, val arrivals: List<TrafficRow>, val ground: List<TrafficRow>)
 
-class SkyViewModel(app: Application) : AndroidViewModel(app) {
+/**
+ * Every request of this screen goes through [http], and [saved] is where the settings are read at the start. Both are
+ * there before anything runs: the settings may be read before the constructor is done, and the first request with them.
+ */
+class SkyViewModel internal constructor(
+    app: Application,
+    internal val http: OkHttpClient,
+    private val saved: Flow<Preferences>,
+) : AndroidViewModel(app) {
+    /** What the screen makes. */
+    constructor(app: Application) : this(app, OkHttpClient.Builder().callTimeout(20, TimeUnit.SECONDS).build(), app.skyStore.data)
+
     val fleet = Fleet()
     var source by mutableStateOf("connecting")
     var count by mutableIntStateOf(0)
@@ -307,19 +319,20 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
     private var lastTrail = 0L
     private var lastSavedCamera: String? = null
     private var cameraWritable = false
-    /** Every request of this screen goes through this client. The screenshot tests put one in that answers from memory. */
-    internal var http = OkHttpClient.Builder().callTimeout(20, TimeUnit.SECONDS).build()
-
     /** The time an open sheet counts ages from. The phone's clock; a test moves it on. */
     internal var wallClock: () -> Long = System::currentTimeMillis
     /** The open aircraft's photo and whose it is. Asked for only once the sheet is expanded. See [AircraftPhoto] for the terms. */
     var photo by mutableStateOf<AircraftPhoto?>(null)
     var photoHex by mutableStateOf<String?>(null)
     private val photoCache = PhotoCache()
+    /** When the open aircraft was last looked up on its own; see [fetchFavourites]. */
+    private var selectedLookupMs = 0L
+    private val prefsLoaded = kotlinx.coroutines.CompletableDeferred<Unit>()
 
+    /** Can run to its end before the constructor does, so every property it uses is declared above it. */
     init {
         viewModelScope.launch {
-            val prefs = getApplication<Application>().skyStore.data.first()
+            val prefs = saved.first()
             applyPrefs(prefs[keyUrl], prefs[keyServerVerdict], prefs[keyAircraft], prefs[keyAirports], prefs[keyAlerts])
             mapStyle.value = prefs[keyStyle]?.let { name -> MapStyle.entries.firstOrNull { it.name == name } } ?: MapStyle.DARK
             setChips(prefs[keyChips].orEmpty().mapNotNull { name -> TypeChip.entries.firstOrNull { it.name == name } }.toSet(), save = false)
@@ -329,13 +342,13 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
                 getApplication<Application>().skyStore.edit { it[keyDebugSynthetic] = SyntheticTraffic.planes }
             }
             WidgetSync.schedule(getApplication())
-            val saved = parseCamera(SyntheticTraffic.camera.takeIf { BuildConfig.DEBUG } ?: prefs[keyCamera])
-            val cam = saved ?: BUSY_OPENING
-            lastSavedCamera = if (saved != null) formatCamera(cam) else null
+            val left = parseCamera(SyntheticTraffic.camera.takeIf { BuildConfig.DEBUG } ?: prefs[keyCamera])
+            val cam = left ?: BUSY_OPENING
+            lastSavedCamera = if (left != null) formatCamera(cam) else null
             cameraWritable = true
             opening.value = cam
             launch {
-                getApplication<Application>().skyStore.data.collect { next ->
+                saved.collect { next ->
                     applyPrefs(next[keyUrl], next[keyServerVerdict], next[keyAircraft], next[keyAirports], next[keyAlerts])
                     lastSeen.value = next.asMap().mapNotNull { (key, value) ->
                         val hex = key.name.removePrefix(SIGHTING_PREFIX)
@@ -931,11 +944,6 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
             }
         }
     }
-
-    private val prefsLoaded = kotlinx.coroutines.CompletableDeferred<Unit>()
-
-    /** When the open aircraft was last looked up on its own; see [fetchFavourites]. */
-    private var selectedLookupMs = 0L
 
     /** Called from the screen, so planes and the in-app widget refresh run only while it is visible. */
     suspend fun poll(lifecycle: androidx.lifecycle.Lifecycle) = kotlinx.coroutines.coroutineScope {

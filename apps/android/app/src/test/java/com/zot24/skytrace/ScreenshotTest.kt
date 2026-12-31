@@ -92,8 +92,13 @@ class ScreenshotTest {
         TimeZone.setDefault(TimeZone.getTimeZone("UTC"))
         WorkManagerTestInitHelper.initializeTestWorkManager(RuntimeEnvironment.getApplication())
         backend = FakeBackend(placeholderPhoto())
-        vm = SkyViewModel(RuntimeEnvironment.getApplication())
-        vm.http = OkHttpClient.Builder().addInterceptor(backend).build()
+        vm = freshModel()
+    }
+
+    /** The app as it starts, with the fake network in place before it asks for anything. */
+    private fun freshModel(): SkyViewModel {
+        val app = RuntimeEnvironment.getApplication()
+        return SkyViewModel(app, OkHttpClient.Builder().addInterceptor(backend).build(), app.skyStore.data)
     }
 
     @After
@@ -838,8 +843,7 @@ class ScreenshotTest {
             shadowOf(android.os.Looper.getMainLooper()).idle()
             Thread.sleep(1L)
         }
-        vm = SkyViewModel(app)
-        vm.http = OkHttpClient.Builder().addInterceptor(backend).build()
+        vm = freshModel()
     }
 
     /**
@@ -879,8 +883,7 @@ class ScreenshotTest {
     /** The app started again with its settings as they are. */
     private fun startAgainWithSavedVerdictKept() {
         vm.viewModelScope.cancel()
-        vm = SkyViewModel(RuntimeEnvironment.getApplication())
-        vm.http = OkHttpClient.Builder().addInterceptor(backend).build()
+        vm = freshModel()
     }
 
     /** A self-hosted backend an earlier release saved is asked its `/health` once at the start, and used from then on. */
