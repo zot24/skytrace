@@ -14,7 +14,7 @@ pub const FLIGHT_RETAIN_MS: i64 = SEGMENT_RETAIN_MS;
 
 /// Creates the tables of a new database. An existing table keeps the columns it was made
 /// with, and `migrations` adds the rest.
-pub const SCHEMA: [&str; 11] = [
+pub const SCHEMA: [&str; 13] = [
     "CREATE TABLE IF NOT EXISTS stays (
         icao INTEGER NOT NULL, started_ms INTEGER NOT NULL, lat REAL NOT NULL, lon REAL NOT NULL,
         ground INTEGER NOT NULL, last_seen_ms INTEGER NOT NULL, ended_ms INTEGER, callsign TEXT,
@@ -79,6 +79,14 @@ pub const SCHEMA: [&str; 11] = [
         icao INTEGER PRIMARY KEY, since_ms INTEGER NOT NULL, started_ms INTEGER NOT NULL, airport TEXT NOT NULL,
         how INTEGER NOT NULL, last_lat REAL NOT NULL, last_lon REAL NOT NULL, last_alt_ft INTEGER,
         callsign TEXT, reg TEXT, type_code TEXT, category TEXT) WITHOUT ROWID",
+    // The tracks of `segments` once more, by time and place: see `playback`. An ordinary rowid
+    // table, as `archive_tracks` is and for the same reason. Code from before it never reads
+    // it, and what that code writes meanwhile is made into tiles after the next upgrade.
+    "CREATE TABLE IF NOT EXISTS playback_tiles (id INTEGER PRIMARY KEY, tile BLOB NOT NULL)",
+    // The steps whose tiles are written, of both sources: 96 rows a day each.
+    "CREATE TABLE IF NOT EXISTS playback_steps (
+        source INTEGER NOT NULL, step INTEGER NOT NULL, stamp INTEGER NOT NULL, tracks INTEGER NOT NULL,
+        bytes INTEGER NOT NULL, PRIMARY KEY (source, step)) WITHOUT ROWID",
 ];
 
 /// The tables of adsb.lol's archive, apart from what this backend heard itself: the licence of
@@ -91,7 +99,7 @@ pub const SCHEMA: [&str; 11] = [
 /// ROWID moves a blob of a few hundred bytes to overflow pages and wastes most of each, which
 /// on a sample of a real day cost 900 bytes a leg where this costs 672. `archive_days` has a
 /// row for each day whose import was finished.
-pub const ARCHIVE_SCHEMA: [&str; 4] = [
+pub const ARCHIVE_SCHEMA: [&str; 5] = [
     "CREATE TABLE IF NOT EXISTS archive_flights (
         icao INTEGER NOT NULL, started_ms INTEGER NOT NULL, callsign TEXT, reg TEXT, type_code TEXT,
         takeoff_ms INTEGER, landed_ms INTEGER, status INTEGER NOT NULL, origin TEXT, dest TEXT,
@@ -108,7 +116,77 @@ pub const ARCHIVE_SCHEMA: [&str; 4] = [
         day INTEGER NOT NULL PRIMARY KEY, release TEXT NOT NULL, aircraft INTEGER NOT NULL,
         flights INTEGER NOT NULL, points INTEGER NOT NULL, track_bytes INTEGER NOT NULL,
         imported_ms INTEGER NOT NULL) WITHOUT ROWID",
+    // The archive's tracks by time and place, as `playback_tiles` holds the backend's own.
+    "CREATE TABLE IF NOT EXISTS archive_tiles (id INTEGER PRIMARY KEY, tile BLOB NOT NULL)",
 ];
+
+/// The statements on a table of tiles, whose ids `playback` gives out.
+#[derive(Clone, Copy, Debug)]
+pub struct Tiles {
+    /// Binds the id and the bytes.
+    pub put: &'static str,
+    /// Deletes a step's tiles. Binds its first id and its last.
+    pub clear: &'static str,
+    /// Binds the first id, the last, and which of a cell's two tiles: 0 or 1.
+    pub read: &'static str,
+}
+
+pub const PLAYBACK_TILES: Tiles = Tiles {
+    put: "INSERT OR REPLACE INTO playback_tiles (id, tile) VALUES (?, ?)",
+    clear: "DELETE FROM playback_tiles WHERE id BETWEEN ? AND ?",
+    read: "SELECT tile FROM playback_tiles WHERE id BETWEEN ? AND ? AND id % 2 = ?",
+};
+pub const ARCHIVE_TILES: Tiles = Tiles {
+    put: "INSERT OR REPLACE INTO archive_tiles (id, tile) VALUES (?, ?)",
+    clear: "DELETE FROM archive_tiles WHERE id BETWEEN ? AND ?",
+    read: "SELECT tile FROM archive_tiles WHERE id BETWEEN ? AND ? AND id % 2 = ?",
+};
+
+/// The steps that are made.
+pub const PLAYBACK_STEPS: &str = "SELECT source, step, stamp, tracks FROM playback_steps";
+/// Marks a step as made. Binds the source, the step, what it was made from, and the legs and
+/// the bytes of its tiles.
+pub const PLAYBACK_STEP_MADE: &str =
+    "INSERT OR REPLACE INTO playback_steps (source, step, stamp, tracks, bytes) VALUES (?, ?, ?, ?, ?)";
+/// Binds the source and the step.
+pub const FORGET_PLAYBACK_STEP: &str = "DELETE FROM playback_steps WHERE source = ? AND step = ?";
+
+/// When each day of the archive was imported.
+pub const ARCHIVE_IMPORTS: &str = "SELECT day, imported_ms FROM archive_days";
+/// A row when the day is imported. Binds the day since 1970.
+pub const ARCHIVE_IMPORTED: &str = "SELECT day FROM archive_days WHERE day = ?";
+
+// Both tables of legs are read by their key a page at a time, because neither has an index by
+// time: making one on 4.6 million rows holds up everything else for 2 to 10 seconds. A fence
+// is the key that ends a page.
+/// Binds the key before the page, and the rows of a page less one.
+pub const ARCHIVE_LEGS_FENCE: &str = "SELECT icao, started_ms FROM archive_flights \
+    WHERE (icao, started_ms) > (?, ?) ORDER BY icao, started_ms LIMIT 1 OFFSET ?";
+/// The legs of a page in the air between two times. Binds the key before the page, its last
+/// key, the later time and the earlier.
+pub const ARCHIVE_LEGS_IN_PAGE: &str = "SELECT icao, started_ms FROM archive_flights \
+    WHERE (icao, started_ms) > (?, ?) AND (icao, started_ms) <= (?, ?) AND started_ms < ? AND last_ms > ?";
+pub const LEGS_FENCE: &str = "SELECT icao, started_ms FROM flights \
+    WHERE (icao, started_ms) > (?, ?) ORDER BY icao, started_ms LIMIT 1 OFFSET ?";
+/// The row of a leg in the air is as old as its take-off, so its `last_ms` says nothing.
+pub const LEGS_IN_PAGE: &str = "SELECT icao, started_ms FROM flights \
+    WHERE (icao, started_ms) > (?, ?) AND (icao, started_ms) <= (?, ?) AND started_ms < ? \
+    AND (last_ms > ? OR status = 0)";
+/// An aircraft's legs that began before one leg and before a time and ended after another.
+/// Binds the address, when the leg began, and the two times.
+pub const LEGS_BEFORE: &str =
+    "SELECT started_ms FROM flights WHERE icao = ? AND started_ms < ? AND started_ms < ? AND last_ms > ?";
+/// An archive leg's names and packed track. Binds its key.
+pub const ARCHIVE_LEG_TRACK: &str = "SELECT f.callsign, f.reg, f.type_code, t.points FROM archive_flights f \
+    JOIN archive_tracks t ON t.icao = f.icao AND t.started_ms = f.started_ms WHERE f.icao = ? AND f.started_ms = ?";
+/// A leg's names and end. Binds its key.
+pub const LEG_NAMES: &str =
+    "SELECT callsign, reg, type_code, status, last_ms FROM flights WHERE icao = ? AND started_ms = ?";
+/// An aircraft's segments that began between two times and ended after a third. Unlike
+/// `SEGMENTS_BETWEEN` it does not read every older segment of the aircraft. Binds the address,
+/// the earliest beginning, the latest, and the time.
+pub const SEGMENTS_FROM: &str = "SELECT started_ms, points, simplifier FROM segments \
+    WHERE icao = ? AND started_ms >= ? AND started_ms < ? AND ended_ms >= ? ORDER BY started_ms";
 
 /// Writes an archive leg. Binds `FLIGHT_COLUMNS` in order, then the day since 1970 whose import
 /// brought it: the day it ended in, or the day after for a leg that day never heard again. A

@@ -348,7 +348,7 @@ impl Status {
     }
 
     /// The status and how the landing was inferred, of a stored row's `status`.
-    fn from_code(code: i64) -> Option<(Status, Option<Inferred>)> {
+    pub fn from_code(code: i64) -> Option<(Status, Option<Inferred>)> {
         if let Some(how) = Inferred::from_code(code) {
             return Some((Status::Landed, Some(how)));
         }

@@ -93,7 +93,16 @@ class ShareLinkTest {
             val link = o.getJSONObject("link")
             // The app has an aircraft and an airport to open. A flight opens the aircraft that flew it, and
             // the web app's other views open nothing here.
-            val expected = when {
+            // A past moment opens whatever else the link names, and with the place it names.
+            val moment = link.takeIf { it.has("at") }?.let { at ->
+                AppLink.PastLink(
+                    at.getLong("at"),
+                    hex = at.optString("aircraft").ifEmpty { null },
+                    flightId = at.optString("flight").ifEmpty { null },
+                    place = if (at.has("zoom")) CameraJump(at.getDouble("lat"), at.getDouble("lon"), at.getDouble("zoom")) else null,
+                )
+            }
+            val expected = moment ?: when {
                 link.has("aircraft") -> AppLink.AircraftLink(link.getString("aircraft"))
                 link.has("flight") -> link.getString("flight").let { AppLink.AircraftLink(it.substringBefore('-'), it) }
                 link.has("airport") -> AppLink.AirportLink(link.getString("airport"))
@@ -102,6 +111,15 @@ class ShareLinkTest {
             assertEquals(o.getString("hash"), expected, parseAppLink("https://$WEB_HOST/" + o.getString("hash")))
         }
         assertTrue(shared.length() >= 4 && opens.length() >= 20)
+    }
+
+    @Test
+    fun aMomentIsSharedAsTheWebAppWritesIt() {
+        val view = CameraJump(50.0, 8.0, 5.0)
+        assertEquals("https://$WEB_HOST/#5.00/50.0000/8.0000/at/2026-12-17T14:05Z", momentWebLink(1_797_516_300_000L, view, null))
+        assertEquals("https://$WEB_HOST/#5.00/50.0000/8.0000/at/2026-12-17T14:05:30Z/ac/4ca7b5", momentWebLink(1_797_516_330_400L, view, "4CA7B5"))
+        assertEquals("https://$WEB_HOST/#/at/2026-12-17T14:05Z", momentWebLink(1_797_516_300_000L, null, null))
+        assertEquals(AppLink.PastLink(1_797_516_330_000L, "4ca7b5", null, view), parseAppLink(momentWebLink(1_797_516_330_400L, view, "4ca7b5")))
     }
 
     /** The scheme of the web app's `src/link.ts`, with the examples of its README and its tests. */

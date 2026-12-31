@@ -18,6 +18,8 @@
 
 `v1_board_usual` is Heathrow's board at 10:00 UTC on a Tuesday with what usually leaves and arrives there: a flight not heard leaving, one due, one that goes on Tuesdays, one due to arrive, and among the departures heard one that left 14 minutes after its usual time. Every board but `kind=ground` has the key `usual`, with empty lists in the other fixtures, and every `/v1/stats` has `habits`. They are described in `backend/README.md` under "What usually leaves and arrives".
 
+`v1_playback` and `v1_playback_step` are what can be played back and one quarter of an hour of it, described in `backend/README.md` under "Playback". They hold one aircraft of the archive, from its real trace file, and one the backend heard, so both sources and the notice are in them. The web app sends `one_in` back and the Android app's listed request does not: both forms route.
+
 `urls.json` lists the requests each app makes. The backend test checks that every one routes, and the apps' tests check that their URL builders make them. Every path either app asks for is listed, the flight routes included.
 
 `links.json` is the link scheme the two apps share, written out in the root README under "Links". `shared` lists aircraft with the link the Android app's share sends, which is the link the web app writes for the same aircraft and place. `opens` lists links with what the web app's `parseLink` reads from each. `test/contract.test.ts` and `ShareLinkTest.kt` both read the file. The Android app opens the aircraft and airport links, and a flight link as its aircraft.

@@ -17,7 +17,7 @@ use std::collections::BTreeMap;
 use serde::de::{self, IgnoredAny, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 
-use crate::flight::{FlightRow, Flights, GroundRef, LOST_MS, RECENT_MS, TOUCH_AND_GO_MS, Who};
+use crate::flight::{FlightRow, Flights, GroundRef, LOST_MS, RECENT_MS, Status, TOUCH_AND_GO_MS, Who};
 use crate::model::{self, Class, Fix, FixKind, Icao, SourceId, Telemetry, Text};
 use crate::track::{self, Point};
 use crate::tracker::Write;
@@ -487,7 +487,7 @@ pub fn unheard(carry: Carry, day_start_ms: i64) -> (Vec<Leg>, Option<Carry>) {
 /// The first byte of a packed track.
 const CODEC: u8 = 1;
 
-fn put_varint(out: &mut Vec<u8>, mut v: u64) {
+pub(crate) fn put_varint(out: &mut Vec<u8>, mut v: u64) {
     while v >= 0x80 {
         out.push((v as u8 & 0x7f) | 0x80);
         v >>= 7;
@@ -495,11 +495,11 @@ fn put_varint(out: &mut Vec<u8>, mut v: u64) {
     out.push(v as u8);
 }
 
-fn put_signed(out: &mut Vec<u8>, v: i64) {
+pub(crate) fn put_signed(out: &mut Vec<u8>, v: i64) {
     put_varint(out, ((v << 1) ^ (v >> 63)) as u64);
 }
 
-fn get_varint(bytes: &[u8], at: &mut usize) -> Option<u64> {
+pub(crate) fn get_varint(bytes: &[u8], at: &mut usize) -> Option<u64> {
     let mut v = 0u64;
     for shift in (0..64).step_by(7) {
         let b = *bytes.get(*at)?;
@@ -512,7 +512,7 @@ fn get_varint(bytes: &[u8], at: &mut usize) -> Option<u64> {
     None
 }
 
-fn get_signed(bytes: &[u8], at: &mut usize) -> Option<i64> {
+pub(crate) fn get_signed(bytes: &[u8], at: &mut usize) -> Option<i64> {
     let v = get_varint(bytes, at)?;
     Some((v >> 1) as i64 ^ -((v & 1) as i64))
 }
@@ -661,7 +661,7 @@ pub fn read_batch(body: &str) -> Result<(i64, String, Vec<Stored>, Option<Manife
         if !(0..=0xff_ffff).contains(&leg.row.icao) || leg.row.started_ms < 0 || leg.row.last_ms < leg.row.started_ms {
             return Err(format!("leg {id} has no address or no time"));
         }
-        if !matches!(leg.row.status, 1 | 2) {
+        if Status::from_code(leg.row.status).is_none_or(|(status, _)| status == Status::Airborne) {
             return Err(format!("leg {id} has not ended"));
         }
         let track = from_hex(&leg.track).filter(|t| t.is_empty() || decode(t).is_some());
@@ -964,6 +964,13 @@ pub mod tests {
         bare[1].track.clear();
         assert_eq!(read_batch(&batch("2026-12-26", bare, None)).unwrap().2[1].track, Vec::<u8>::new());
         assert!(with(&|l| l.row.status = 0).contains("has not ended"));
+        assert!(with(&|l| l.row.status = 6).contains("has not ended"));
+        // A landing nobody heard is an end too: the importer infers it as the backend does.
+        for status in 1..=5 {
+            let mut ended = legs.clone();
+            ended[1].row.status = status;
+            assert_eq!(read_batch(&batch("2026-12-26", ended, None)).unwrap().2[1].row.status, status);
+        }
         assert!(with(&|l| l.track.push_str("00")).contains("does not unpack"));
         assert!(with(&|l| l.row.icao = 1 << 24).contains("no address"));
         assert!(read_batch(&batch("26 December", legs, None)).unwrap_err().contains("2026-12-26"));

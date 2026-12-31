@@ -14,14 +14,14 @@ export class ApiError extends Error {
 
 const TIMEOUT_MS = 12_000;
 
-/** One GET of JSON from the backend. Never cached: positions are only good for seconds. */
-export async function getJson(base: string, path: string, signal?: AbortSignal): Promise<unknown> {
+/** One GET of JSON from the backend. Not cached, for positions are only good for seconds, unless it is of the past, whose replies say how long they keep. */
+export async function getJson(base: string, path: string, signal?: AbortSignal, ofThePast = false): Promise<unknown> {
   const control = new AbortController();
   const stop = () => control.abort();
   const timer = setTimeout(stop, TIMEOUT_MS);
   signal?.addEventListener('abort', stop, { once: true });
   try {
-    const res = await fetch(base + path, { signal: control.signal, cache: 'no-store', credentials: 'omit', headers: { accept: 'application/json' } });
+    const res = await fetch(base + path, { signal: control.signal, cache: ofThePast ? 'default' : 'no-store', credentials: 'omit', headers: { accept: 'application/json' } });
     if (!res.ok) throw new ApiError(res.status, retryAfterSeconds(res.headers.get('retry-after')));
     return await res.json();
   } catch (error) {

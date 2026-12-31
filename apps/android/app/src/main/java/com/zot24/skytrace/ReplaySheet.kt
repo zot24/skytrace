@@ -133,7 +133,7 @@ fun ReplaySheet(vm: SkyViewModel, replay: Replay, modifier: Modifier = Modifier)
 }
 
 @Composable
-private fun ReplayNumber(modifier: Modifier, label: String, value: String, align: TextAlign) {
+internal fun ReplayNumber(modifier: Modifier, label: String, value: String, align: TextAlign) {
     val side = when (align) {
         TextAlign.End -> Alignment.End
         TextAlign.Center -> Alignment.CenterHorizontally

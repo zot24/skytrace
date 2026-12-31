@@ -32,6 +32,21 @@ self.addEventListener('message', (event) => {
   event.waitUntil(caches.open(CACHE).then((cache) => Promise.all(urls.map((url) => cache.match(url).then((hit) => hit || cache.add(url).catch(() => undefined))))));
 });
 
+// An alert about a starred aircraft, shown by the page where the browser lets only a worker show one, as on
+// Android. A click brings the page forward, or opens it, at that aircraft.
+self.addEventListener('notificationclick', (event) => {
+  event.notification.close();
+  const hex = event.notification.data && event.notification.data.hex;
+  if (typeof hex !== 'string' || !/^[0-9a-f]{6}$/.test(hex)) return;
+  event.waitUntil(
+    self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((tabs) => {
+      const tab = tabs.find((t) => isPage(new URL(t.url)));
+      if (!tab) return self.clients.openWindow(`${ROOT.href}#/ac/${hex}`);
+      return tab.focus().then(() => tab.postMessage({ type: 'open-aircraft', hex }));
+    }),
+  );
+});
+
 function inApp(url) {
   return url.origin === ROOT.origin && url.pathname.startsWith(ROOT.pathname);
 }

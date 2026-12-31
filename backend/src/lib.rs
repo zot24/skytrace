@@ -18,6 +18,7 @@ pub mod mem;
 pub mod model;
 pub mod motion;
 pub mod places;
+pub mod playback;
 pub mod routes;
 pub mod score;
 pub mod search;

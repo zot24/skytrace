@@ -9,12 +9,13 @@ import { kindFor } from '../src/kinds.ts';
 import { hitsFromSearch, searchPath } from '../src/search.ts';
 import { latestFlight, parseHistory, splitAtGaps } from '../src/flight.ts';
 import {
-  airportRoutesPath, boardPath, callsignPath, callsignRoutesPath, EMERGENCIES_PATH, flightsPath, historyPath, joinLegs, legFacts, legPath, parseAircraftLegs, landingText, unheardNote, parseAirportRoutes, parseArchive, parseBoard, parseCallsignLegs, parseInferred,
+  airportRoutesPath, boardPath, callsignPath, callsignRoutesPath, EMERGENCIES_PATH, flightsPath, historyPath, joinLegs, legFacts, legPath, newestFlightPath, newestLegsPath, parseAircraftLegs, landingText, unheardNote, parseAirportRoutes, parseArchive, parseBoard, parseCallsignLegs, parseInferred,
   parseCallsignRoutes, parseEmergencies, parseLegs, parseLegTrack, parsePredicted, parseStats, routeText, STATS_PATH,
 } from '../src/legs.ts';
 import { airportRouteMap, callsignRouteMap, expectFacts, progress, publishedOnly } from '../src/expect.ts';
 import { estimateLine, trailLines } from '../src/trail.ts';
 import { replayAt } from '../src/replay.ts';
+import { PERIOD_PATH, playbackPath } from '../src/playback.ts';
 import { formatLink, parseLink, type Link } from '../src/link.ts';
 import { dewpointText, parseWeather, pressureText, reportAge, weatherPath, windText } from '../src/weather.ts';
 
@@ -398,20 +399,27 @@ test('contract: the paths the app builds are the ones the backend routes', () =>
     queryPath({ kind: 'bbox', bbox: [-12.3, 35.1, 30.5, 60.2] }),
     queryPath({ kind: 'bbox', bbox: null }),
     lookupPath('4ca6fb'),
+    // All starred aircraft in one request.
+    lookupPath(['4ca6fb', '40649f']),
     searchPath('fr 922'),
     historyPath('4ca6fb'),
     flightsPath('4ca6fb'),
     flightsPath('4ca6fb', 20, 1_800_000_000_000),
+    newestLegsPath('4ca6fb'),
     legPath('4ca6fb-1800000000000'),
     // Case and spaces are the backend's to ignore, and the app drops them too.
     callsignPath('ba 117'),
     callsignPath('ba 117', 40, 1_800_000_000_000),
+    newestFlightPath('ba 117'),
     boardPath('lebl'),
+    boardPath('lebl', 1),
     callsignRoutesPath('ba 117'),
     airportRoutesPath('lebl'),
     weatherPath('lebl'),
     EMERGENCIES_PATH,
     STATS_PATH,
+    PERIOD_PATH,
+    playbackPath(1_797_519_600_000, { west: -10, south: 45, east: 10, north: 55 }, 2),
   ];
   assert.deepEqual(built, listed);
 });

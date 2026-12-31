@@ -26,6 +26,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.isActive
@@ -118,6 +119,20 @@ class Replay(
     val silhouette: Silhouette,
     val stamp: Int,
 )
+
+/** [track] ready to be drawn. [source] is what the list the flight was tapped in said of where it is from. */
+fun replayOf(track: LegTrack, source: String, silhouette: Silhouette): Replay {
+    val split = splitAtGaps(track.points)
+    return Replay(
+        // A backend whose flight reply does not name the archive still sent it in the list the row came from.
+        leg = if (track.leg.source.isEmpty() && source.isNotEmpty() && source != SOURCE_NAME) track.leg.copy(source = source) else track.leg,
+        points = track.points,
+        runs = split.runs.flatMap { run -> splitAntimeridian(run.map { TrailPoint(it.lon, it.lat, it.altFt) }) },
+        gaps = split.gaps.flatMap { (a, b) -> routeLine(listOf(a.lat to a.lon, b.lat to b.lon)) },
+        silhouette = silhouette,
+        stamp = track.points.size * 31 + track.leg.id.hashCode(),
+    )
+}
 
 data class PickerRow(val hex: String, val callsign: String, val type: String, val altitude: String)
 
@@ -217,6 +232,10 @@ class SkyViewModel internal constructor(
     var replay by mutableStateOf<Replay?>(null)
     /** Where the open replay stands. Changes every frame while it plays. */
     var playback by mutableStateOf<Playback?>(null)
+    /** The map at a past moment. While it is active nothing live is asked for or drawn. */
+    val past = PastPlayer(viewModelScope, ::getText) { baseUrl }
+    /** The aircraft the map marks: the open one, or in the past the one picked there. */
+    val marked: String? get() = if (past.active) past.hex else selected
     /** The id of the flight whose track is being fetched for a replay. */
     var replayLoading by mutableStateOf<String?>(null)
     /** Why the last flight tapped for a replay did not open. */
@@ -420,6 +439,12 @@ class SkyViewModel internal constructor(
     }
 
     fun focusAircraft(hex: String, zoom: Double = 7.0) {
+        if (past.active) {
+            val then = past.planes().firstOrNull { it.hex == hex } ?: return
+            past.pick(hex)
+            jump(CameraJump(then.lat, then.lon, maxOf(boxZoom ?: zoom, zoom)))
+            return
+        }
         val plane = fleet.one(hex, System.currentTimeMillis()) ?: return
         detailExpanded = false
         detailHidden = false
@@ -463,7 +488,7 @@ class SkyViewModel internal constructor(
     }
 
     fun onPlaneHit(hexes: List<String>, now: Long) {
-        val planes = hexes.mapNotNull { fleet.one(it, now) }
+        val planes = if (past.active) past.planes().filter { it.hex in hexes } else hexes.mapNotNull { fleet.one(it, now) }
         if (planes.isEmpty()) return
         airportSheet = null
         if (planes.size == 1) {
@@ -482,6 +507,12 @@ class SkyViewModel internal constructor(
     }
 
     fun pick(hex: String) {
+        if (past.active) {
+            picker = emptyList()
+            past.pick(hex)
+            past.plane()?.let(::bringOut)
+            return
+        }
         val plane = fleet.one(hex, System.currentTimeMillis()) ?: return
         picker = emptyList()
         airportSheet = null
@@ -490,6 +521,51 @@ class SkyViewModel internal constructor(
         detailHidden = false
         selected = hex
         detail = toDetail(plane)
+    }
+
+    /** Moves the map when [plane] is in the lower part of it, which the sheet of a picked aircraft covers. */
+    private fun bringOut(plane: VisiblePlane) {
+        val view = box ?: return
+        if ((plane.lat - view.south) / (view.north - view.south) < 0.55) boxZoom?.let { moves.trySend(CameraJump(plane.lat, plane.lon, it)) }
+    }
+
+    /** Puts away what is open about the present, as before the moment of a playback is chosen. */
+    fun closeSheets() {
+        picker = emptyList()
+        airportSheet = null
+        closeDetail()
+    }
+
+    /** Shows the map as it was at [at]. False when the backend has nothing to play back. */
+    fun enterPast(at: Long, play: Boolean, hex: String? = null, place: CameraJump? = null): Boolean {
+        val around = place?.let { viewForJump(box, boxZoom, it) } ?: box ?: opening.value.let { boxAround(it.lat, it.lon) }
+        if (!past.enter(at, around, play, hex)) return false
+        closeSheets()
+        aircraftHits = emptyList()
+        place?.let(::jump)
+        return true
+    }
+
+    /** Back to the aircraft of now, which are asked for at once. */
+    fun leavePast() {
+        closeReplay()
+        picker = emptyList()
+        aircraftHits = emptyList()
+        past.leave()
+    }
+
+    /** The replay of a flight from the past, from the moment the map stands at. The clock of the map waits meanwhile. */
+    fun openPastFlight(leg: FlightLeg, source: String) {
+        past.pause()
+        openReplay(if (leg.source.isEmpty() && source != SOURCE_NAME) leg.copy(source = source) else leg)
+    }
+
+    /** The link to what the map shows now of the past. */
+    fun momentLink(): String {
+        val view = box
+        val zoom = boxZoom
+        val at = if (view == null || zoom == null) null else CameraJump((view.south + view.north) / 2.0, wrapLon(view.west + lonSpan(view) / 2.0), zoom)
+        return momentWebLink(past.tMs, at, past.hex)
     }
 
     fun closePicker() {
@@ -506,6 +582,8 @@ class SkyViewModel internal constructor(
     }
 
     fun openAirport(icao: String) {
+        // An airport's board and weather are of now.
+        if (past.active) return
         val airport = airports.firstOrNull { it.icao == icao } ?: return
         picker = emptyList()
         selected = null
@@ -630,7 +708,23 @@ class SkyViewModel internal constructor(
      */
     private fun applyPendingLink() {
         when (val link = pendingLink ?: return) {
+            is AppLink.PastLink -> {
+                pendingLink = null
+                val web = pendingWebLink
+                viewModelScope.launch {
+                    prefsLoaded.await()
+                    if (past.period == null) past.offer()
+                    if (pendingLink != null) return@launch
+                    if (!enterPast(link.atMs, play = false, link.hex, link.place)) {
+                        // This server has nothing to play back. The web app's own may.
+                        browserLink = web
+                        return@launch
+                    }
+                    link.flightId?.let { openFlight(it, it.substringBefore('-'), "", fromBoard = false, null) }
+                }
+            }
             is AppLink.AirportLink -> {
+                past.leave()
                 // A web link may name the airport by its IATA code.
                 if (airports.isEmpty()) return
                 val airport = airports.firstOrNull { it.icao == link.icao } ?: airports.firstOrNull { it.iata == link.icao }
@@ -643,6 +737,7 @@ class SkyViewModel internal constructor(
                 focusAirport(airport)
             }
             is AppLink.AircraftLink -> {
+                past.leave()
                 if (fleet.one(link.hex, System.currentTimeMillis()) != null) {
                     pendingLink = null
                     showLinkedAircraft()
@@ -825,6 +920,7 @@ class SkyViewModel internal constructor(
     fun prepareFrame(now: Long, view: ViewBox, zoom: Double): FramePicture {
         box = view
         boxZoom = zoom
+        if (past.active) return pastFrame(view, zoom)
         area.viewDrawn(view)
         val hex = selected
         val padded = padView(view)
@@ -880,6 +976,38 @@ class SkyViewModel internal constructor(
             trackStamp = past?.stamp ?: track?.stamp ?: 0,
             parked = ground.markers,
             inferred = inferredGround,
+        )
+    }
+
+    /** What the map draws at a past moment: its aircraft and the flight of the picked one, or one flight's replay alone. */
+    private fun pastFrame(view: ViewBox, zoom: Double): FramePicture {
+        past.viewDrawn(view, SystemClock.elapsedRealtime())
+        val open = replay
+        val ghost = open?.let { replayFrame() }
+        if (open != null && ghost != null) {
+            // The other aircraft stand at the moment of the map's own clock, and would be wrong beside this one.
+            val plane = VisiblePlane(GHOST_HEX, "", "", "", ghost.altFt, ghost.gsKt, ghost.headingDeg, ghost.lat, ghost.lon, 0.85f, open.silhouette)
+            return FramePicture(listOf(plane), open.runs, 1, gaps = open.gaps, trackStamp = open.stamp)
+        }
+        val padded = padView(view)
+        val held = setOfNotNull(past.hex)
+        val pins = favouriteAircraft.value + held
+        val all = past.planes()
+        val chips = typeChips.value
+        val near = planesForFrame(all.filter { inView(padded, it.lat, it.lon) }, chips, typeFocus, held, favouriteAircraft.value)
+        if (past.shown != null) past.count = near.count { inView(view, it.lat, it.lon) }
+        val showGround = typeFocus == null && TypeChip.GROUND in chips
+        val drawn = spreadGround(thinCrowd(hideStrayGround(near, zoom, pins, airportGrid, showGround), padded, zoom, pins), zoom)
+        val flight = past.flight
+        return FramePicture(
+            drawn,
+            flight?.runs.orEmpty(),
+            all.size,
+            inView = near.size,
+            pinsInView = near.count { it.hex in pins },
+            pinsDrawn = drawn.count { it.hex in pins },
+            gaps = flight?.gaps.orEmpty(),
+            trackStamp = flight?.stamp ?: 0,
         )
     }
 
@@ -945,13 +1073,27 @@ class SkyViewModel internal constructor(
         }
     }
 
+    /** Runs [block] while the map is live, and stops it for as long as the map shows the past. */
+    private suspend fun whileLive(block: suspend () -> Unit) = snapshotFlow { past.active }.collectLatest { if (!it) block() }
+
     /** Called from the screen, so planes and the in-app widget refresh run only while it is visible. */
     suspend fun poll(lifecycle: androidx.lifecycle.Lifecycle) = kotlinx.coroutines.coroutineScope {
         prefsLoaded.await()
         launch {
-            lifecycle.repeatOnLifecycle(androidx.lifecycle.Lifecycle.State.STARTED) {
-                // Before the map reports its view, load the place the app opens on: the last one used.
-                area.run({ opening.value.let { boxAround(it.lat, it.lon) } }, ::fetchArea)
+            whileLive {
+                lifecycle.repeatOnLifecycle(androidx.lifecycle.Lifecycle.State.STARTED) {
+                    // Before the map reports its view, load the place the app opens on: the last one used.
+                    area.run({ opening.value.let { boxAround(it.lat, it.lon) } }, ::fetchArea)
+                }
+            }
+        }
+        launch {
+            // Asked again from scratch when the server address changes, as the emergencies are.
+            var asked: String? = null
+            snapshotFlow { baseUrl }.collectLatest { address ->
+                if (asked != null) past.forget()
+                asked = address
+                pollWhileStarted(lifecycle) { if (onSkytrace()) past.offer() else Long.MAX_VALUE }
             }
         }
         launch {
@@ -963,9 +1105,9 @@ class SkyViewModel internal constructor(
                 }
             }
         }
-        launch { pollWhileStarted(lifecycle) { fetchFavourites() } }
+        launch { whileLive { pollWhileStarted(lifecycle) { fetchFavourites() } } }
         launch {
-            radarOn.collectLatest { on ->
+            combine(radarOn, snapshotFlow { past.active }) { on, then -> on && !then }.collectLatest { on ->
                 if (on) pollWhileStarted(lifecycle) { fetchRadar() } else radarFrame = null
             }
         }
@@ -995,7 +1137,7 @@ class SkyViewModel internal constructor(
             // Asked again from scratch when the server address changes: an older backend may not have the route.
             snapshotFlow { baseUrl }.collectLatest {
                 emergencies = emptyList()
-                pollWhileStarted(lifecycle) { fetchEmergencies() }
+                whileLive { pollWhileStarted(lifecycle) { fetchEmergencies() } }
             }
         }
         launch {
@@ -1362,18 +1504,10 @@ class SkyViewModel internal constructor(
             }
             airportSheet = null
             picker = emptyList()
-            val split = splitAtGaps(track.points)
             followHex = null
-            replay = Replay(
-                // A backend whose flight reply does not name the archive still sent it in the list the row came from.
-                leg = if (track.leg.source.isEmpty() && source.isNotEmpty()) track.leg.copy(source = source) else track.leg,
-                points = track.points,
-                runs = split.runs.flatMap { run -> splitAntimeridian(run.map { TrailPoint(it.lon, it.lat, it.altFt) }) },
-                gaps = split.gaps.flatMap { (a, b) -> routeLine(listOf(a.lat to a.lon, b.lat to b.lon)) },
-                silhouette = fleet.one(hex, System.currentTimeMillis())?.silhouette ?: silhouetteFor(track.leg.type, ""),
-                stamp = track.points.size * 31 + track.leg.id.hashCode(),
-            )
-            playback = start
+            replay = replayOf(track, source, fleet.one(hex, System.currentTimeMillis())?.silhouette ?: silhouetteFor(track.leg.type, ""))
+            // From the past it goes on from the moment the map stands at.
+            playback = if (past.active) start.copy(positionMs = past.tMs.coerceIn(start.startMs, start.endMs)) else start
             jumpToFit(track.points.map { it.lat to it.lon }, box, boxZoom)?.let { jump(it) }
         }
     }
@@ -1430,6 +1564,7 @@ class SkyViewModel internal constructor(
      * before there is one.
      */
     private fun recount(now: Long) {
+        if (past.active) return
         count = fleet.freshCount(now)
         val view = box
         val held = setOfNotNull(selected, followHex)
@@ -1695,6 +1830,14 @@ class SkyViewModel internal constructor(
         }
         val match = typeMatch(needle)
         focusType(match)
+        if (past.active) {
+            // Only the aircraft of the moment: the backend's search knows where they are now.
+            aircraftHits = searchPlanes(past.planes(), needle).map { plane ->
+                val facts = listOf(plane.typeCode, plane.reg, "at ${pastClock(past.tMs)}, ${pastDay(past.tMs)}")
+                AircraftHit.Live(plane.hex, plane.callsign.ifBlank { plane.hex.uppercase(Locale.US) }, facts.filter { it.isNotBlank() }.joinToString(" · "))
+            }
+            return
+        }
         if (match == null && onSkytrace() && backendSearchable(needle)) {
             val reply = fetchSearch(needle)
             if (reply != null) {

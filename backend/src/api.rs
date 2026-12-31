@@ -16,6 +16,7 @@ use crate::habits::{self, Habit};
 use crate::model::{Bbox, Class, EARTH_RADIUS_M, Fix, Icao, SourceId, Squawk, Telemetry, distance_m, great_circle_m};
 use crate::motion::Motion;
 use crate::places::{self, Lands, PlaceId, Stop};
+use crate::playback;
 use crate::routes::{self, Callsign};
 use crate::score::{self, Checkpoint, Entry, Scores, Source, Tally};
 use crate::search::{self, Found, Key, Query};
@@ -141,6 +142,17 @@ pub enum Route {
     },
     /// The days of adsb.lol's archive that were imported, and its licence.
     Archive,
+    /// The time the map can be played back over. See `playback`.
+    Playback,
+    /// The tracks flown in `boxes` in the step that begins at `from_ms`, of one aircraft in
+    /// `one_in` at least.
+    PlaybackStep {
+        from_ms: i64,
+        boxes: Vec<Bbox>,
+        one_in: u32,
+    },
+    /// Not a public route: makes the tiles of `playback` for a minute, beside a tick.
+    MakeTiles,
     /// The learned and the published routes of the callsign asked for and of those its
     /// flight number stands for.
     CallsignRoutes {
@@ -189,6 +201,7 @@ pub fn route(method: &str, path: &str, query: &[(String, String)], now_ms: i64) 
     let parts: Vec<&str> = path.trim_end_matches('/').split('/').skip(1).collect();
     let route = match parts.as_slice() {
         ["tick"] => return Ok(Route::Tick),
+        ["tiles"] => return Ok(Route::MakeTiles),
         ["health"] => Route::Health,
         ["v1", "aircraft"] => Route::Aircraft { boxes: parse_bbox(param("bbox"))? },
         ["v1", "stationary"] => {
@@ -222,6 +235,22 @@ pub fn route(method: &str, path: &str, query: &[(String, String)], now_ms: i64) 
             before_ms: parse_ms("before_ms", param("before_ms"))?,
         },
         ["v1", "archive"] => Route::Archive,
+        ["v1", "playback"] => Route::Playback,
+        ["v1", "playback", from] => {
+            let from_ms = parse_ms("the start of a step", Some(from))?.unwrap_or(0);
+            if from_ms % playback::STEP_MS != 0 {
+                return Err(bad(format!("a step begins at a multiple of {} ms", playback::STEP_MS)));
+            }
+            let one_in = match param("one_in") {
+                None => 1,
+                Some(v) => v
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|n| n.is_power_of_two() && *n <= playback::MAX_ONE_IN)
+                    .ok_or_else(|| bad("one_in must be 1, 2, 4, 8 or 16"))?,
+            };
+            Route::PlaybackStep { from_ms, boxes: parse_bbox(param("bbox"))?, one_in }
+        }
         ["v1", "flights", id] => {
             let key = id.split_once('-').and_then(|(icao, started)| {
                 Some((Icao::parse(icao)?, started.parse::<i64>().ok().filter(|ms| *ms >= 0)?))
@@ -1789,7 +1818,7 @@ pub fn callsign_flights(t: &Tracker, callsigns: &[String], rows: Vec<FlightRow>,
 
 /// What a reply that holds legs of adsb.lol's archive says about them, under `archive`: the
 /// source every such leg names, and the notice its licence asks for.
-fn archive_notice() -> Map<String, Value> {
+pub(crate) fn archive_notice() -> Map<String, Value> {
     let Value::Object(notice) = json!({
         "source": archive::SOURCE,
         "licence": archive::LICENCE,
@@ -5439,7 +5468,7 @@ mod contract {
                 seen += 1;
             }
         }
-        assert_eq!(seen, 32);
+        assert_eq!(seen, 40);
         // The decoded query is what the route holds.
         let (path, query) = split("/v1/search?q=fr+922&limit=8");
         let expected = Route::Search { query: Query::parse("fr 922").unwrap(), limit: 8, vehicles: false };
@@ -5511,6 +5540,19 @@ mod archived {
             Ok(Route::CallsignFlights { callsigns: vec!["VJT861".into()], limit: 20, archive: true, before_ms: None })
         );
         assert_eq!(get("/v1/archive", &[]), Ok(Route::Archive));
+        assert_eq!(get("/v1/playback", &[]), Ok(Route::Playback));
+        let step = |boxes: Vec<Bbox>, one_in| Ok(Route::PlaybackStep { from_ms: 1_797_519_600_000, boxes, one_in });
+        let at = "/v1/playback/1797519600000";
+        assert_eq!(get(at, &[]), step(vec![WORLD], 1));
+        assert_eq!(get(at, &[("bbox", "0,45,10,55"), ("one_in", "4")]), step(vec![[0.0, 45.0, 10.0, 55.0]], 4));
+        // Nobody's playback moves what the feeds are asked for.
+        assert_eq!(get(at, &[]).unwrap().view(), None);
+        let message = |path: &str, pairs: &[(&str, &str)]| get(path, pairs).unwrap_err().message;
+        assert_eq!(message("/v1/playback/1797519600001", &[]), "a step begins at a multiple of 900000 ms");
+        assert_eq!(message("/v1/playback/noon", &[]), "the start of a step must be a unix time in milliseconds");
+        for thin in ["0", "3", "32", "all"] {
+            assert_eq!(message(at, &[("one_in", thin)]), "one_in must be 1, 2, 4, 8 or 16");
+        }
         let refused = get("/v1/aircraft/4d20f6/flights", &[("archive", "yes")]).unwrap_err();
         assert_eq!((refused.status, refused.message.as_str()), (400, "archive must be 0 or 1"));
         // The import is not a route of the API: the shell answers it before this, by its key.
@@ -5726,5 +5768,13 @@ mod archived {
             imported_ms: NOW - 60_000,
         };
         fixture("v1_archive", &archive_days(&[day], NOW));
+    }
+
+    /// The same leg played back beside one this backend heard.
+    #[test]
+    fn playback_replies_are_the_stored_contract_fixtures() {
+        let (period, step) = crate::playback::tests::beside_the_archive();
+        fixture("v1_playback", &period);
+        fixture("v1_playback_step", &step);
     }
 }

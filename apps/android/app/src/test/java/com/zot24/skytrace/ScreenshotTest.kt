@@ -3,6 +3,7 @@ package com.zot24.skytrace
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Paint
+import android.os.SystemClock
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.runtime.collectAsState
@@ -915,5 +916,101 @@ class ScreenshotTest {
             "The saved address api.adsb.lol is an ADS-B feed. Skytrace no longer reads feeds itself, so it uses skytrace.skylog.lat.",
             vm.serverNote,
         )
+    }
+
+    /** Draws what the map would: the real one cannot run here, and it is the map that asks for each frame. */
+    private fun frame(zoom: Double = 7.0): FramePicture =
+        compose.runOnIdle { vm.prepareFrame(System.currentTimeMillis(), ViewBox(50.0, 54.0, -6.0, 3.0), zoom) }
+
+    private fun live(url: String) = Regex("/v2/|/v1/(emergencies|stats|search|airports|aircraft)").containsMatchIn(url)
+
+    /** From the button on the map to a past afternoon and back. */
+    @Test
+    fun aPlaybackShowsThePastAndNothingLive() {
+        start()
+        await("what can be played") { vm.past.period != null && vm.emergencies.isNotEmpty() }
+        frame()
+        compose.onNode(hasContentDescription("Playback")).performClick()
+        compose.onNodeWithText("Recorded from", substring = true).assertIsDisplayed()
+        shot("past_chooser")
+        assertSheetFits()
+        // While it plays the screen never comes to rest: its clock is moved by hand.
+        compose.mainClock.autoAdvance = false
+        compose.onNodeWithText("Yesterday").performClick()
+        await("the clock to run") { vm.past.active && vm.past.shown != null && vm.past.count == null && vm.past.playing }
+        val began = vm.past.tMs
+        await("ten minutes of it") { vm.past.tMs > began + 600_000L }
+        compose.onNodeWithText("Pause").performClick()
+        await("the pause") { !vm.past.playing && !vm.past.waiting }
+        compose.mainClock.autoAdvance = true
+        val asked = backend.asked.size
+        val drawn = frame()
+        assertEquals(setOf(FakeBackend.HERO, "4ca4e5", "3c6593", "406b2a", "43bf95"), drawn.planes.map { it.hex }.toSet())
+        assertTrue(drawn.parked.isEmpty() && drawn.inferred.isEmpty())
+        compose.onNodeWithText("Playback · 5 aircraft at", substring = true).assertIsDisplayed()
+        compose.onNodeWithText("Back to live").assertIsDisplayed()
+        compose.onNodeWithText(ARCHIVE_NOTICE).assertIsDisplayed()
+        // What is of now is gone: the emergencies, the refresh button and the way in.
+        compose.onAllNodes(hasContentDescription("Refresh aircraft")).assertCountEquals(0)
+        compose.onAllNodes(hasContentDescription("Playback")).assertCountEquals(0)
+        compose.onAllNodes(hasContentDescription("emergenc", substring = true)).assertCountEquals(0)
+        shot("past_playing")
+        assertSheetFits()
+
+        // One of its aircraft, and the flight it was on.
+        compose.runOnIdle { vm.onPlaneHit(listOf(FakeBackend.HERO), System.currentTimeMillis()) }
+        await("its flight") { vm.past.flight != null }
+        assertEquals(FakeBackend.HERO, vm.marked)
+        compose.onNodeWithText("EIN154").assertIsDisplayed()
+        compose.onNodeWithText("14,200 ft").assertIsDisplayed()
+        assertTrue(frame().trails.isNotEmpty())
+        shot("past_aircraft")
+        assertSheetFits()
+        compose.onNodeWithText("Its flight ▶").performClick()
+        await("the replay") { vm.replay != null }
+        // Its replay stands alone: the others are at another moment.
+        assertEquals(listOf(GHOST_HEX), frame().planes.map { it.hex })
+        shot("past_flight")
+        compose.runOnIdle { vm.closeReplay() }
+        compose.onNodeWithText("Back to live").assertIsDisplayed()
+
+        // A minute and a half of it asked for nothing that is of now.
+        val until = SystemClock.elapsedRealtime() + 90_000L
+        await("a minute and a half") { SystemClock.elapsedRealtime() >= until }
+        assertEquals(emptyList<String>(), backend.asked.drop(asked).filter(::live))
+
+        compose.onNodeWithText("Back to live").performClick()
+        await("live aircraft again") { backend.asked.drop(asked).any { "/v2/point/" in it } && vm.emergencies.isNotEmpty() }
+        compose.onAllNodes(hasText("Back to live")).assertCountEquals(0)
+        compose.onNodeWithText("flying", substring = true).assertIsDisplayed()
+    }
+
+    /** A shared moment opens at once, and a server without playback hands a web link on to the browser. */
+    @Test
+    fun aLinkToAPastMomentOpensIt() {
+        start()
+        val at = System.currentTimeMillis() - 30 * 3_600_000L
+        val link = momentWebLink(at, CameraJump(52.0, -2.0, 7.0), FakeBackend.HERO)
+        compose.runOnIdle { vm.openLink(link) }
+        await("the moment") { vm.past.active && vm.past.plane() != null }
+        assertEquals(at / 1000, vm.past.tMs / 1000)
+        assertEquals(false, vm.past.playing)
+        compose.onNodeWithText("EIN154").assertIsDisplayed()
+        // A link to an airport of now leaves the past.
+        compose.runOnIdle { vm.openLink("https://$WEB_HOST/#/apt/LHR") }
+        await("the airport") { vm.airportSheet?.icao == "EGLL" }
+        assertEquals(false, vm.past.active)
+    }
+
+    @Test
+    fun aBackendWithoutPlaybackHasNoWayIn() {
+        backend.playback = false
+        start()
+        await("the question") { backend.asked.any { it.endsWith("/v1/playback") } }
+        compose.onAllNodes(hasContentDescription("Playback")).assertCountEquals(0)
+        val link = momentWebLink(1_797_516_300_000L, null, null)
+        compose.runOnIdle { vm.openLink(link) }
+        await("the browser") { vm.browserLink == link }
+        assertEquals(false, vm.past.active)
     }
 }

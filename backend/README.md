@@ -63,7 +63,7 @@ This repository does not deploy the backend.
 
 ## Endpoints
 
-Every response of the API is JSON with `access-control-allow-origin: *` and `cache-control: no-store`. The API is `/health` and everything under `/v1` and `/v2`, and an unknown path there gets a `404` with `{"error": "not found"}`. Every other path belongs to [the web app](#the-web-app-on-the-same-origin). Bad input gets a `400` with `{"error": "<one line>"}`. A `bbox` is `minLon,minLat,maxLon,maxLat`. When `minLon` is greater than `maxLon`, the box crosses the antimeridian. Without a `bbox`, an endpoint covers the whole world.
+Every response of the API is JSON with `access-control-allow-origin: *` and `cache-control: no-store`, except a step of [Playback](#playback) that is over, which a client may keep. The API is `/health` and everything under `/v1` and `/v2`, and an unknown path there gets a `404` with `{"error": "not found"}`. Every other path belongs to [the web app](#the-web-app-on-the-same-origin). Bad input gets a `400` with `{"error": "<one line>"}`. A `bbox` is `minLon,minLat,maxLon,maxLat`. When `minLon` is greater than `maxLon`, the box crosses the antimeridian. Without a `bbox`, an endpoint covers the whole world.
 
 | Route | Returns |
 |---|---|
@@ -84,6 +84,8 @@ Every response of the API is JSON with `access-control-allow-origin: *` and `cac
 | `GET /v1/stats/predictions` | How the predictions of the flights heard to land turned out: today, over 7 days and over the 90 days kept, by source and confidence, day by day, and the latest misses. See [How often the predictions are right](#how-often-the-predictions-are-right). |
 | `GET /v1/airports/{code}/weather` | The airport's latest METAR, decoded and whole, from the NOAA Aviation Weather Center, kept in memory for 5 minutes. See [Airport weather](#airport-weather). |
 | `GET /v1/archive` | The days of adsb.lol's archive this backend holds. The three flight routes above serve their flights with `archive=1`. See [Flights from adsb.lol's archive](#flights-from-adsblols-archive). |
+| `GET /v1/playback` | What can be played back: from when to when, with the holes, the sources and the archive's notice. See [Playback](#playback) for this and the next. |
+| `GET /v1/playback/{from_ms}?bbox=&one_in=` | The tracks flown in a box in one step of 15 minutes, for an app to draw every moment of it. The one route whose replies may be cached. |
 | `GET /v1/views` | `active_views`, how many places were requested in the last 30 s, and `cells`, the 100 most viewed 2° cells with their centre `lat` and `lon`, their view `weight`, and whether they are `active`, viewed in the last 30 s. It lists cells only, never the points requested, since a point can be where someone stands. |
 | `GET /health` | Aircraft counts and the last tick's log line: `ok`, `now_ms`, `tracked`, `live`, `stationary`, `ticking`, `last_tick`. The Android app takes a server address only when it answers this with `ok` as a boolean, `now_ms`, `tracked` and `live`, so keep those four. |
 
@@ -928,6 +930,100 @@ Unset `ARCHIVE_IMPORT_KEY` afterwards and both routes are gone again.
 - adsb.lol heard less in 2024 than now, so older days hold fewer flights. Only two days of December 2026 were looked at.
 - The predicted destinations of [Predicted destinations](#predicted-destinations) do not learn from archive legs. They would be under ODbL if they did.
 
+## Playback
+
+Both apps can show the map as it was at a past moment and play it on from there. The tracks for that are the ones already stored: those of [adsb.lol's archive](#flights-from-adsblols-archive) and those of the legs this backend heard. They are kept once more, cut by time and place, because the question is another one.
+
+### Why the tracks are kept twice
+
+A leg and its track are stored under the aircraft. "Every aircraft in this box between two times" would read a page here and there of a file of many gigabytes for each of thousands of legs. Measured on 30 December 2026 on a database of the live one's size, 4.88 million archive legs, 692,000 of the backend's own and 1.82 million segments, 6.9 GB:
+
+| Answering from the tables as they are | Cold | Warm |
+|---|---|---|
+| Finding the legs that overlap 10 minutes, no index: a scan of the archive's legs | 8.7 s | 285 ms |
+| `CREATE INDEX` on the legs' times, which holds the one thread the whole time | 10.5 s | 1.9 s |
+| `CREATE INDEX` on the segments' times | 20.9 s | not measured |
+| With the index: reading the tracks of the 11,736 archive legs of 10 minutes, worldwide | 1.4 s | 78 ms |
+| With the index: reading the backend's own segments of 10 minutes | 4.1 s | 64 ms to parse 9.8 MB of JSON |
+
+One request would have held every other request and every feed call for seconds. So the work is done before anyone asks, in pieces, and a request reads what is ready.
+
+### Tiles
+
+A tile is what was flown in one 10° cell of the map in one step of 15 minutes. Its tracks are cut at the step's two ends, with a point worked out there, unless a silence of over 10 minutes lies across the end. A track is in every cell it touches. Each cell has two tiles, one with the eighth of the aircraft that a thinned reply always shows and one with the rest, so a view of the world reads an eighth of the bytes. Points are packed to 0.0001°, 25 ft, 1 kt, 1° and whole seconds.
+
+The two sources stay apart in storage: `archive_tiles` holds the archive's and `playback_tiles` the backend's own. A day of the archive, 135,000 legs, is 96 steps and 111 MB of tiles. A day of the backend's own is about 80 MB. Other sizes were tried on one archive day: 10 minutes × 10° took 123 MB, 30 minutes × 10° 104 MB. Dropping more points saved 11 to 35% and was not worth the loss.
+
+**Making them.** Once a minute the cron asks the object for its tick and, beside it, for `/tiles`. That makes tiles for up to 55 s in small pieces: 40 archive tracks loaded, 12 of the backend's own, 4,000 rows scanned or 96 KB written, whichever the piece is. After each it rests for 9 times as long as the piece took, and at least 40 ms, so the work has the thread for a tenth of the time at most. The newest step goes first, and the backend's own before the archive's. A step of the backend's own is made 3 minutes after it ends. A step is served only once all its tiles are written, and `playback_steps` says so, so a restart in the middle goes on with that step from its start.
+
+**Making them again.** A step is made again when its archive day is imported again, and when a feed switched back on brings withheld rows back. Steps of the backend's own over 30 days old are deleted, as the segments are, and so are those of an archive day that was deleted.
+
+### The routes
+
+`GET /v1/playback` takes no parameters and says what can be played:
+
+```json
+{
+  "now_ms": 1798248600000, "step_ms": 900000,
+  "from_ms": 1798243200000, "to_ms": 1798247700000,
+  "holes": [], "complete": true,
+  "sources": [
+    {"source": "adsb.lol archive", "from_ms": 1798243200000, "to_ms": 1798245000000},
+    {"source": "skytrace", "from_ms": 1798244100000, "to_ms": 1798247700000}
+  ],
+  "archive": {"source": "adsb.lol archive", "licence": "...", "licence_url": "...", "url": "...", "notice": "..."}
+}
+```
+
+`from_ms` and `to_ms` are `null` when nothing is held. `holes` are the parts between them in which nothing is: days of the archive not imported, a time the backend was down, or the time from the archive's last day to the first row of its own that may be served. `complete` is `false` while tiles are still being made, so what is there can still grow. `archive` is there when a step of the archive is, and an app must show its `notice`: see [the licence](#the-licence-and-what-skytrace-must-show).
+
+`GET /v1/playback/{from_ms}?bbox=&one_in=` is one step. `from_ms` is a multiple of `step_ms`, or the answer is a `400`. `bbox` is widened to whole degrees, and without one the box is the world. The reply:
+
+| Field | Meaning |
+|---|---|
+| `from_ms`, `to_ms`, `bbox` | The step and the box, in whole degrees |
+| `one_in` | 1 when every aircraft is listed. 4 when one in four is: a box with more than about 3,000 tracks is thinned to one in 2, 4, 8 or 16. How many there are is judged from one aircraft in eight, so a reply can hold a few hundred more. The choice is made by a number worked out from the address, so the same aircraft are left in at every step. `one_in` in the request thins at least that much: an app sends back the last one it got, so that aircraft do not come and go between steps. |
+| `count` | How many tracks are listed |
+| `tracks` | Each with `icao`, `flight` (for `/v1/flights/{id}`), `callsign`, or `reg` when there is none, `type`, `source`, and `points`: `[seconds after from_ms, lat, lon, altitude in feet, knots, track]`. An altitude of 0 is on the ground. Fields that are not known are left out. |
+| `archive` | The notice, when a track of the archive is listed |
+
+Between two points an aircraft flew in a straight line, to within what [the simplifier](#simplified-or-silent) allows. Two points over 10 minutes apart are a silence: nobody heard the aircraft between them, and an app must not draw it there. An aircraft that both sources heard is listed once, from the one that heard it longer in that step, with `skytrace` first when they are equal.
+
+A step with every tile made carries `cache-control: public, max-age=2592000` when all of it is the archive's and `max-age=86400` when some of it is the backend's own, which a feed switched off can still take back. Any other reply is `no-store`. A step nothing is held of is a `404` with `{"error": "nothing is held of that time: /v1/playback says what is"}`.
+
+**What a caller cannot do.** One request is one step of 15 minutes and at most about 3,000 tracks, whatever its box. The last 8 MB of replies are kept in memory. A reply that is not among them is made at its turn, and turns are 150 ms apart, so two are never made back to back. A request waits at most 1.2 s for its turn; one that would wait longer gets a `429` with `Retry-After: 1`. The limit is shared by all callers: the object does not know who asks.
+
+**What is withheld stays withheld.** With `withheld_to_ms` set in `/health`, the backend's own tracks from before that time are neither put into tiles nor served from tiles made before a feed was switched off. The archive's are not affected.
+
+### What it costs
+
+Measured on 31 December 2026 in `workerd` on the development machine, on databases of the live one's size, with 20,000 aircraft, a tick a second with one feed call's 500 aircraft in it, and live requests all the while. Two runs of a minute each. Played flat out means six clients that ask for the next step the moment they have one, over boxes from 10° to the whole world: 406 replies a minute, 284 MB before compression.
+
+| | `/health`, p50 | p95 | p99 | slowest | `/v2/point`, p99 | Tick, median and longest | Memory of the process |
+|---|---|---|---|---|---|---|---|
+| The build before | 1.7, 1.7 ms | 5, 5 ms | 13, 14 ms | 24, 33 ms | 22, 20 ms | 13 and 16 ms | 357, 369 MB |
+| This build, nobody plays | 1.6, 1.7 ms | 5, 4 ms | 13, 12 ms | 41, 32 ms | 20, 21 ms | 12 and 15 ms | 368, 377 MB |
+| Played flat out | 1.7, 1.7 ms | 9, 7 ms | 18, 16 ms | 37, 536 ms | 32, 30 ms | 13 and 16 ms | 339, 337 MB |
+| Played flat out while tiles are made | 1.8, 1.9 ms | 11, 10 ms | 24, 21 ms | 55, 43 ms | 30, 41 ms | 13 and 25 ms | 359, 386 MB |
+
+The one 536 ms is not the playback's. Now and then a write waits 200 to 700 ms for the disk's journal, and the thread with it. It came with the build before too, about once in several minutes, and a sample of the thread during one showed it in the kernel's `jbd2_log_wait_commit`, using no processor time. One client that plays alone gets a reply in 7 ms at the median and 27 ms at most; six that never pause wait 0.9 s for theirs, which is the turns at work. The wasm memory grew by 3 MB.
+
+A step of Europe by day is 1.4 MB of JSON and one of the world, thinned, 0.9 to 1.3 MB. Compressed it is about a third of that, 0.5 MB for Europe, and that is what readers get where Cloudflare compresses it, as it does the live `/v2/point`. The backend does not: compressing 1.4 MB would hold the thread longer than making it. So on a home server the whole size goes up its line, once for each step a client plays: one every 15 seconds at 60×, about 90 KB a second.
+
+Disk is the real price. For the 30 archive days the live backend holds the tiles came to 3.1 GB, and for 30 days of its own they will come to about 2.4 GB, by the 80 MB a day measured over 5 days. The file grows by the first 3.1 GB while the archive's tiles are made and by the rest over a month. 223,546 pieces made it all in 293 s of work natively. At a tenth of the thread and with a slower disk that is a few hours on the live server: an estimate, not measured there.
+
+### Upgrade and rollback of the tiles
+
+The first start creates `archive_tiles`, `playback_tiles` and `playback_steps`, empty, and changes no table that was there. No index is added to `flights`, `segments` or the archive's tables. A build from before does not know the three and leaves them alone. It deletes nothing from them either, so after a rollback their size stays until a newer build runs again. That one then looks through what was imported or deleted meanwhile and makes the steps it lacks. `e2e/test/live.test.mjs` checks the turn against the live build.
+
+### Known limits of playback
+
+- Parked and taxiing aircraft are in it only as far as a leg's track goes: a stand is no leg, so an airport at night looks empty.
+- An open segment is lost at a restart, as in the rest of the backend, so the half hour before one can be thin.
+- While tiles of an archive day are being made the backend's own newest step can wait for the end of that day's: 10 to 20 minutes on the live server, by estimate.
+- An aircraft in a silence of over 10 minutes is not drawn and not counted, as over an ocean.
+- A step is made 3 minutes after it ends. A leg that is changed after that, by an inferred landing, keeps its track in the tile.
+
 ## The web app on the same origin
 
 The Worker serves the web app at `/`, so one origin has the site and the API, and a share link opens a real page. The self-hosted workerd this backend deploys to refuses a config with `[assets]` (its `workerd-deploy.mjs` host lists `assets` and `site` among the bindings it does not provide, and answers the deploy with a `400`). So the files are embedded instead: `build.rs` reads the folder named by `SKYTRACE_WEB_DIR`, which `scripts/build.sh` sets to the output of `vite build`, and compiles every file into the `.wasm` with a hash of its bytes as its entity tag. Without `SKYTRACE_WEB_DIR` nothing is embedded and every path outside the API is a JSON `404`, which is what `cargo test` and the lints build. A web build over 8 MiB is refused.
@@ -1008,7 +1104,7 @@ The 51.6 MB is more than a deployed Worker would reach: the replay route holds t
 
 What a rollback loses: the legs and the `reg`, `type` and `category` of the stays opened while the older code runs, and `flights` rows are not purged meanwhile. The same test covers the two tables of the prediction tallies, against the build of `087f3ac` it is pinned to: this build creates them on that build's database and scores a landing, the older build runs on beside them and leaves the row as it was, and this build reads it back. The test asserts what that first build did, so it cannot simply be pointed at a later commit.
 
-`e2e/test/live.test.mjs` does the same turn against the build that is live, `main` of 29 December 2026 (`11ca9d9`), which `e2e/run.mjs` builds from its commit with the replay feature. On one database: the live build hears a flight and learns its route, this build predicts the next day's flight from that route and scores the landing, the live build starts on the database, serves both legs and lands a third flight, and this build reads the tally back and adds to it. On the second day an aircraft's touchdown goes unheard under this build, so the database then holds a leg with `status` 3 and a row of `inferred_stands`. The live build does not know that status: it serves no such leg, starts and writes on, and leaves the leg and the stand as they were, and this build serves both again two days later. Between the builds the test reads the schema: this build adds the table `habit_scores` and the column `departures` to `routes`, and changes nothing else the live build made. The live build goes on writing `routes` without the column. This build then sees that the column does not end at the row's latest flight, and goes on from the latest two, which both builds write. So a rollback loses what usually leaves and arrives from view, and of a route flown meanwhile the departures before those two. `e2e/test/inferred.test.mjs` replays an unheard touchdown and a go-around through the release Worker. Move `LIVE_REF` in `run.mjs` at each deployment.
+`e2e/test/live.test.mjs` does the same turn against the build that is live, `main` of 30 December 2026 (`023fbdc`), which `e2e/run.mjs` builds from its commit with the replay feature. On one database: the live build hears a flight and learns its route, this build predicts the next day's flight from that route and scores the landing, the live build starts on the database, serves both legs and lands a third flight, and this build reads the tally back and adds to it. On the second day an aircraft's touchdown goes unheard under this build, so the database then holds a leg with `status` 3 and a row of `inferred_stands`. The live build serves both as this build left them, and this build serves them again two days later. Between the builds the test reads the schema: this build adds the three tables of [Playback](#playback) and changes nothing the live build made. The live build leaves the tiles as they were, and this build then makes those of the day the live build heard. So a rollback loses playback from view and nothing of what is stored. A rollback to a build from before the column `departures` of `routes` goes on writing that table without it: this build then sees that the column does not end at the row's latest flight, and goes on from the latest two, which both builds write. `e2e/test/inferred.test.mjs` replays an unheard touchdown and a go-around through the release Worker. Move `LIVE_REF` in `run.mjs` at each deployment.
 
 A start reads the tallies in a step of its own. When they cannot be read, the error is logged as `restore_scores_error`, the tallies start empty, and the stays, routes and legs are restored all the same. A tally that cannot be written is logged as `score_write_error` and the tick's other rows are written. `e2e/test/misses.test.mjs` replaces the table with one of another shape and checks both. The landings heard while the older code runs are not scored, and neither is a leg that code's stay ended: nobody heard it land. What the test cannot show: the live database's size. `ALTER TABLE … ADD COLUMN` with a default changes the schema and rewrites no row, so it does not depend on the row count, but it was run here on a table of 2 rows.
 
@@ -1136,6 +1232,13 @@ All state lives in memory in `Hub`. SQLite keeps only what must outlive the proc
 | `habit_scores` | `day_ms` | `listed`, `in_window`, `outside`, `unheard` | once an hour, when flights listed as due were judged. Rows of days over 90 days ago are deleted once per UTC day. See [What usually leaves and arrives](#what-usually-leaves-and-arrives). |
 | `inferred_stands` | `icao` | `since_ms`, `started_ms` (the leg), `airport`, `how` (3 or 4, as a leg's `status`), `last_lat`, `last_lon`, `last_alt_ft`, `callsign`, `reg`, `type_code`, `category` | once when a landing is inferred, and deleted at the aircraft's next fix or after 30 days, at most 500 a sweep together with the stays |
 | `prediction_misses` | `landed_ms, icao, checkpoint` | `started_ms`, `callsign`, `origin`, `predicted`, `actual`, `source`, `bucket`, `at_ms`, `eta_error_s` | once for each prediction that was wrong. All but the latest 200 are deleted once per UTC day. |
+
+Three more tables hold the tiles of [Playback](#playback). Two of them are plain rowid tables, since their rows are blobs of up to about 100 KB:
+
+| Table | Key | Columns | Written |
+|---|---|---|---|
+| `archive_tiles`, `playback_tiles` | `id`: step × 2,048 + cell × 2 + (0 for the eighth always shown, 1 for the rest) | `tile` (packed tracks) | when a step is made, 96 KB at a time. Deleted with the step. |
+| `playback_steps` | `source, step` | `stamp` (what the step was made from), `tracks`, `bytes` | once when all tiles of the step are written. A step without a row is not served. |
 
 `icao` is the 24-bit address as an integer. On start, `Hub` creates the tables, adds the columns an older `stays`, `segments` or `routes` table lacks, puts every open stay back in memory, puts back the learned routes of the last 30 days, then the flight legs in the air and those of the last 12 hours, and reloads the current hour's counters and when each feed last gave a fix.
 
@@ -1298,7 +1401,10 @@ These are estimates. They assume the Workers Paid plan, where Durable Object SQL
 | Learned routes: one row for each leg that lands with an airline's callsign and both airports | at most 70 a minute | at most 3 million |
 | Daily deletes of routes not flown for 30 days | under 1 a minute | under 0.05 million |
 | Prediction tallies: the `prediction_scores` rows a tick's landings changed, and a row for each miss | about 20 a minute, a guess | under 1 million |
-| Total | | about 59 million |
+| [Playback](#playback) tiles of the backend's own tracks, and their deletes after 30 days | 240 a step of 15 minutes, measured | 1.4 million |
+| Total | | about 60 million |
+
+The tiles of 30 archive days are 727,330 rows more, written once.
 
 The rates are guesses for a busy hour, not measurements. A 10-minute local run against the real feeds wrote 867 rows, most of them the 566 stays that opened as the tracker first saw parked aircraft. That run was too short for any segment to reach 30 minutes.
 

@@ -1,6 +1,7 @@
 import './style.css';
 import type { Map as MlMap, MapMouseEvent, Marker } from 'maplibre-gl';
 import { altitudeCss, BANDS } from './altitude.ts';
+import { Past } from './past.ts';
 import { ApiError, getJson } from './api.ts';
 import { GRACE_MS, loadStyle, plainStyle, wait } from './basemap.ts';
 import { airportBoard, ARRIVE_NM, type BoardRow } from './board.ts';
@@ -9,6 +10,7 @@ import { apiBase } from './config.ts';
 import { $, h, s } from './dom.ts';
 import { emergencyLabel, isDistress } from './emergency.ts';
 import { accuracyText, airportRouteMap, callsignRouteMap, distanceText, etaClock, expectFacts, expectShort, inboundBasis, kmBetween, NO_ROUTES, progress, publishedOnly, routeBounds, routeDetail, tallyText, type RouteMap } from './expect.ts';
+import { Favourites, type Subject } from './favourites.ts';
 import { climbRate, flightFacts, latestFlight, localClock, localDay, parkedFact, parseHistory, span, type Flight, type TimedPoint } from './flight.ts';
 import { ageText, altText, headingText, rateText, silentFor, speedText, title } from './format.ts';
 import {
@@ -44,12 +46,15 @@ declare global {
 
 type Open =
   | { kind: 'aircraft'; hex: string }
+  /** An aircraft at the moment that is played back. */
+  | { kind: 'past'; hex: string }
   | { kind: 'airport'; airport: Airport }
   | { kind: 'list' }
   | { kind: 'leg'; id: string }
   | { kind: 'callsign'; callsign: string }
   | { kind: 'stats' }
   | { kind: 'alerts' }
+  | { kind: 'favourites' }
   | null;
 type BoardTab = 'arrivals' | 'departures' | 'ground' | 'routes';
 
@@ -69,6 +74,8 @@ const ROUTES_EVERY_MS = 10 * 60_000;
 const SCRUB_STEPS = 1000;
 const GREY = '#93a0b2';
 const GREEN = '#7cf29a';
+/** Each rail button that opens a popover, and the popover. */
+const POPS = [['#b-map', '#pop-map'], ['#b-filter', '#pop-filter'], ['#b-past', '#pop-past']] as const;
 
 window.__skytrace = { ready: false, firstMapLoadMs: 0, fps: 0, count: 0, polls: 0, api, ground: 0 };
 
@@ -164,8 +171,50 @@ const el = {
   tip: $('#tip'),
   toast: $('#toast'),
   announce: $('#announce'),
-  views: { aircraft: $('#v-aircraft'), airport: $('#v-airport'), list: $('#v-list'), leg: $('#v-leg'), callsign: $('#v-callsign'), stats: $('#v-stats'), alerts: $('#v-alerts') },
+  views: { aircraft: $('#v-aircraft'), past: $('#v-past'), airport: $('#v-airport'), list: $('#v-list'), leg: $('#v-leg'), callsign: $('#v-callsign'), stats: $('#v-stats'), alerts: $('#v-alerts'), favourites: $('#v-favourites') },
 };
+
+/** The map at a past moment. While it is active nothing live is drawn, and only the alerts of favourites ask for it. */
+const past = new Past({
+  api,
+  reduced,
+  map: () => map,
+  entered: () => {
+    window.clearTimeout(timer);
+    inflight?.abort();
+    show(null);
+    layer.traffic = past.store;
+    layer.clock = () => past.t;
+    layer.animate = false;
+    paintGround(null, []);
+  },
+  left: () => {
+    show(null);
+    // What was live when the playback began is not any more.
+    store.show([]);
+    lastOk = 0;
+    layer.traffic = store;
+    layer.clock = Date.now;
+    layer.animate = !reduced.matches;
+    schedule(0);
+    paintStatus();
+  },
+  drew: () => map?.once('render', () => {
+    paintLabels();
+    paintStatus();
+    if (open?.kind === 'list') paintList();
+  }),
+  settled: () => writeLink(),
+  open: (hex) => {
+    show(hex ? { kind: 'past', hex } : null);
+    if (hex) $('#pp-title').focus({ preventScroll: true });
+  },
+  trail: (points) => setData(map, sources, 'trail', trailLines(points)),
+  placeName: (place) => placeName(place),
+  archiveNote: (host, notice, shown) => paintArchiveNote(host, notice, shown),
+  toast: (text) => toast(text),
+  announce: (text) => announce(text),
+});
 
 // ---------- boot
 
@@ -178,6 +227,34 @@ const search = new SearchBox(api, () => airports, {
   airport: (airport) => selectAirport(airport, true),
   callsign: (callsign) => void openCallsign(callsign),
 }, () => routes && !gone.callsign);
+const favourites = new Favourites({
+  idle: syntheticCount > 0,
+  ask,
+  held: () => holdUntil,
+  place: placeName,
+  airport: (icao) => airportByIcao.get(icao),
+  toast,
+  announce,
+  toggle: () => {
+    if (open?.kind === 'favourites') return show(null);
+    closePops();
+    show(null);
+    show({ kind: 'favourites' });
+    $('#fv-title').focus({ preventScroll: true });
+  },
+  openAircraft: openNow,
+  openLeg: (id) => void openLeg(id, true),
+  openFlight: (callsign) => void openCallsign(callsign),
+  openAirport: (icao) => {
+    const airport = airportByIcao.get(icao);
+    if (airport) selectAirport(airport, true);
+    else toast('The airport list has not loaded.');
+  },
+  starred: (hexes) => {
+    layer.starred = hexes;
+    map?.triggerRepaint();
+  },
+});
 void loadAirports();
 void boot();
 if (import.meta.env.PROD && 'serviceWorker' in navigator && !syntheticCount) void registerWorker();
@@ -248,8 +325,12 @@ function begin(link: Link) {
       }
     }, 30_000);
   } else {
-    void poll();
-    void loadAlerts();
+    // A link to a past moment never shows the live map first.
+    if (link.at === undefined) {
+      void poll();
+      void loadAlerts();
+    }
+    void past.offer();
     // Again now that the map's own files have loaded.
     if (import.meta.env.PROD && 'serviceWorker' in navigator) void handShell().catch(() => undefined);
   }
@@ -266,6 +347,13 @@ function begin(link: Link) {
 /** Opens what a link names. The map position, when the link has one, is already set. */
 function openLink(link: Link) {
   const fit = link.zoom === undefined;
+  if (link.at !== undefined && !syntheticCount) {
+    void past.enter(link.at, false, link.aircraft ?? null).then((ok) => {
+      if (ok && link.flight) void openLeg(link.flight, fit);
+    });
+    return;
+  }
+  past.leave();
   if (link.aircraft) {
     if (!(open?.kind === 'aircraft' && open.hex === link.aircraft)) void openLinkedAircraft(link.aircraft, fit);
   } else if (link.flight) {
@@ -341,21 +429,22 @@ function currentQuery(): ViewQuery | null {
 function onSettled() {
   writeLink();
   if (syntheticCount) return;
+  if (open?.kind === 'list') paintList();
+  if (past.active) return past.viewMoved();
   if (!sameQuery(currentQuery(), query)) schedule(0);
   if (open?.kind === 'airport') paintAirport();
-  if (open?.kind === 'list') paintList();
 }
 
 /** Asks again in `ms`, never sooner than a second after the last request, and never ahead of a backoff or a `Retry-After`. */
 function schedule(ms: number) {
   window.clearTimeout(timer);
-  if (document.hidden) return;
+  if (document.hidden || past.active) return;
   timer = window.setTimeout(() => void poll(), waitBefore(ms, Date.now(), requestAt, failures, holdUntil));
 }
 
 async function poll() {
   const q = currentQuery();
-  if (!q || document.hidden) return;
+  if (!q || document.hidden || past.active) return;
   inflight?.abort();
   const control = new AbortController();
   inflight = control;
@@ -393,7 +482,7 @@ document.addEventListener('visibilitychange', () => {
     window.clearTimeout(timer);
     inflight?.abort();
     inflight = null;
-  } else {
+  } else if (!past.active) {
     schedule(0);
     if (open?.kind === 'aircraft') void loadHistory(open.hex, true);
     if (Date.now() - alertsAt > SLOW_EVERY_MS) void loadAlerts();
@@ -452,7 +541,10 @@ function show(next: Open) {
   document.body.classList.toggle('panel-open', !!next);
   if (!next) el.panel.classList.remove('tall');
   const hex = next?.kind === 'aircraft' ? next.hex : null;
-  layer.selected = hex;
+  if (next?.kind !== 'past') past.dropped();
+  // The aircraft of a flight opened from a playback stays marked on the map.
+  layer.selected = next?.kind === 'past' ? next.hex : next?.kind === 'leg' && past.active ? next.id.split('-')[0]! : hex;
+  $('#g-aircraft').title = `Open the aircraft as it ${past.active ? 'was at this moment' : 'is now'}`;
   store.pin(hex);
   if (next?.kind !== 'airport') {
     board = null;
@@ -463,6 +555,7 @@ function show(next: Open) {
     callsignLegs = null;
     csRoutes = null;
   }
+  favourites.shown(kind === 'favourites', starSubject(next));
   paintRouteMap();
   if (next?.kind !== 'leg') {
     stopReplay();
@@ -488,7 +581,17 @@ function show(next: Open) {
   writeLink();
 }
 
+/** What the star on the open panel is about. An aircraft goes by its registration: its callsign is the flight's. */
+function starSubject(next: Open): Subject | null {
+  if (next?.kind === 'aircraft') return { kind: 'aircraft', id: next.hex, name: () => store.get(next.hex)?.reg ?? '' };
+  if (next?.kind === 'callsign') return { kind: 'flight', id: next.callsign, name: () => next.callsign };
+  if (next?.kind !== 'airport') return null;
+  const { icao, iata, lat, lon } = next.airport;
+  return { kind: 'airport', id: icao, name: () => placeName({ icao, iata, lat, lon }) };
+}
+
 function selectAircraft(hex: string, fly: boolean) {
+  if (past.active) return selectPast(hex, fly);
   const craft = store.get(hex);
   if (!craft) return;
   const changed = !(open?.kind === 'aircraft' && open.hex === hex);
@@ -508,7 +611,27 @@ function selectAircraft(hex: string, fly: boolean) {
   if (changed) $('#p-title').focus({ preventScroll: true });
 }
 
+/** In a playback an aircraft is opened as it was at that moment, if anyone heard it then. */
+function selectPast(hex: string, fly: boolean) {
+  const craft = past.craft(hex);
+  if (!craft) return toast(`${hex.toUpperCase()} was not heard at this moment.`);
+  past.pick(hex);
+  if (!map) return;
+  // The panel or the bar may lie over it now: then the map brings it out.
+  const { x, y } = map.project([craft.lon, craft.lat]);
+  const [bar, panel] = [$('#past-bar'), el.panel].map((box) => box.getBoundingClientRect()) as [DOMRect, DOMRect];
+  const covered = [bar, panel].some((box) => x > box.left - 20 && x < box.right + 20 && y > box.top - 20 && y < box.bottom);
+  if (fly || covered) flyTo(craft.lat, craft.lon, fly ? Math.max(map.getZoom(), 8) : map.getZoom());
+}
+
+/** Opens an aircraft as it is now, for what is only about now: a favourite and its alerts. */
+function openNow(hex: string) {
+  if (past.active) past.leave();
+  void openLinkedAircraft(hex, true);
+}
+
 async function openLinkedAircraft(hex: string, fly: boolean) {
+  if (past.active) return selectPast(hex, fly);
   const craft = store.get(hex) ?? (await lookup(hex)) ?? (await lookupParked(hex));
   if (!craft) {
     toast(failures > 0 ? `Aircraft ${hex.toUpperCase()} could not be looked up: the server is not answering.` : `No aircraft ${hex.toUpperCase()} is known to the server right now.`);
@@ -530,6 +653,8 @@ async function lookupParked(hex: string): Promise<Craft | null> {
 }
 
 function selectAirport(airport: Airport, fly: boolean) {
+  // An airport's page is of now: in a playback it is a place to look at.
+  if (past.active) return fly ? flyTo(airport.lat, airport.lon, Math.max(map?.getZoom() ?? 0, 10)) : undefined;
   show(null);
   show({ kind: 'airport', airport });
   // The routes are read after the board: until then the tab is not there to stay on.
@@ -547,7 +672,8 @@ function selectAirport(airport: Airport, fly: boolean) {
 /** Where the target should land on screen, from the map's middle: clear of the open panel. */
 function offset(): [number, number] {
   if (!open) return [0, 0];
-  return phone.matches ? [0, -Math.round(innerHeight * 0.16)] : [-206, 0];
+  // In a playback the bar stands on a phone's sheet, and leaves less of the map.
+  return phone.matches ? [0, -Math.round(innerHeight * (past.active ? 0.24 : 0.16))] : [-206, 0];
 }
 
 function flyTo(lat: number, lon: number, zoom: number) {
@@ -1019,6 +1145,8 @@ function fitTrack() {
 
 /** Puts the replay at `t`: the ghost aircraft on the map, the scrubber and the readout. */
 function setReplay(t: number) {
+  // The map is at a moment of its own: a second clock on it would be taken for the first.
+  if (past.active) return;
   const points = legTrack?.points ?? [];
   const fix = replayAt(points, t);
   if (!fix || !map || !mapLib || !legTrack) return;
@@ -1786,7 +1914,7 @@ function tick() {
     }
   }
   // What is open is read again once a minute, and the emergencies whatever is open.
-  if (!document.hidden && !syntheticCount && now >= holdUntil) {
+  if (!document.hidden && !syntheticCount && !past.active && now >= holdUntil) {
     if (open?.kind === 'airport' && now - boardAt > SLOW_EVERY_MS) void loadBoard(open.airport);
     if (open?.kind === 'airport') void loadWeather(open.airport);
     if (open?.kind === 'stats' && now - statsAt > SLOW_EVERY_MS) void loadStats();
@@ -1830,7 +1958,11 @@ function paintStatus() {
   window.__skytrace.count = shown;
   let text: string;
   let state = 'ok';
-  if (syntheticCount) text = `${shown.toLocaleString('en-US')} simulated aircraft · ${window.__skytrace.fps} fps`;
+  if (past.active) {
+    state = 'past';
+    text = past.statusText(shown);
+    if (filtersActive(filters)) text += ' · filtered';
+  } else if (syntheticCount) text = `${shown.toLocaleString('en-US')} simulated aircraft · ${window.__skytrace.fps} fps`;
   else if (failures > 0) {
     state = failures > 2 ? 'down' : 'late';
     text = `${lastError}. Trying again${lastOk ? ` · last update ${ageText(Date.now() - lastOk)}` : ''}`;
@@ -1879,7 +2011,7 @@ function onMapClick(event: MapMouseEvent) {
   if (airport) return selectAirport(airport, false);
   closePops();
   // A click on the empty map puts away what was picked on the map. A replay or a list stays.
-  if (open?.kind === 'aircraft' || open?.kind === 'airport') show(null);
+  if (open?.kind === 'aircraft' || open?.kind === 'past' || open?.kind === 'airport') show(null);
 }
 
 let hoverFrame = 0;
@@ -1890,7 +2022,7 @@ function onMapHover(event: MapMouseEvent) {
     if (!map) return;
     const craft = pick(event.point.x, event.point.y, 16);
     const airport = craft ? null : airportAt(event);
-    map.getCanvas().style.cursor = craft || airport ? 'pointer' : '';
+    map.getCanvas().style.cursor = craft || (airport && !past.active) ? 'pointer' : '';
     const text = craft ? [title(craft), craft.type, craft.parked ? 'parked' : craft.estimated ? 'estimated position' : altText(craft), !craft.parked && craft.emergency ? emergencyLabel(craft.emergency) : ''].filter(Boolean).join(' · ') : airport ? `${airport.iata || airport.icao} · ${airport.name}` : '';
     el.tip.hidden = !text;
     if (text) {
@@ -1960,7 +2092,7 @@ function setStyle(id: StyleId) {
 }
 
 function closePops(except?: string) {
-  for (const [button, pop] of [['#b-map', '#pop-map'], ['#b-filter', '#pop-filter']] as const) {
+  for (const [button, pop] of POPS) {
     if (pop === except) continue;
     $(pop).hidden = true;
     $(button).setAttribute('aria-expanded', 'false');
@@ -1971,12 +2103,13 @@ function setupControls() {
   nameBasemap(styleId);
   $('#cr-api').textContent = `Aircraft data is read from ${api}.`;
 
-  for (const [button, pop] of [['#b-map', '#pop-map'], ['#b-filter', '#pop-filter']] as const) {
+  for (const [button, pop] of POPS) {
     $(button).addEventListener('click', () => {
       const opening = $(pop).hidden;
       closePops();
       $(pop).hidden = !opening;
       $(button).setAttribute('aria-expanded', String(opening));
+      if (opening && pop === '#pop-past') past.opening();
       if (opening) $(pop).querySelector<HTMLElement>('input, button')?.focus();
     });
   }
@@ -2026,6 +2159,7 @@ function setupControls() {
     [glyph('narrow', '#93a0b2', 0.8), 'Parked, transponder off'],
     [glyph('narrow', altitudeCss(30_000), 0.35), 'Position over 30 s old'],
     [glyph('narrow', '#ffb020'), 'Selected'],
+    [glyph('star', '#ffd25a'), 'One of your favourites'],
     [glyph('dot', altitudeCss(30_000)), 'Zoomed out: on the ground, or one of a crowd'],
     [s('svg', { viewBox: '-14 -14 28 28', width: 22, height: 22, 'aria-hidden': 'true' }, s('circle', { r: 8, fill: 'none', stroke: '#93a0b2', 'stroke-width': 1.6 })), 'Ring and "+n?" at an airport: last seen landing there, not heard on the ground'],
   ];
@@ -2060,7 +2194,12 @@ function setupControls() {
   $('#ap-centre').addEventListener('click', () => {
     if (open?.kind === 'airport') flyTo(open.airport.lat, open.airport.lon, Math.max(map?.getZoom() ?? 0, 10));
   });
-  for (const id of ['#a-share', '#ap-share', '#g-share', '#c-share', '#e-share']) $(id).addEventListener('click', share);
+  for (const id of ['#a-share', '#ap-share', '#g-share', '#c-share', '#e-share', '#pp-share', '#past-share']) $(id).addEventListener('click', share);
+  $('#pp-flight').addEventListener('click', () => void openLeg($('#pp-flight').dataset.leg!, false));
+  $('#pp-centre').addEventListener('click', () => {
+    const craft = open?.kind === 'past' ? past.craft(open.hex) : undefined;
+    if (craft) flyTo(craft.lat, craft.lon, Math.max(map?.getZoom() ?? 0, 8));
+  });
   $('#b-stats').addEventListener('click', () => (open?.kind === 'stats' ? show(null) : void openStats()));
   $('#alert').addEventListener('click', () => void openAlerts());
   $('#a-history').addEventListener('click', () => {
@@ -2076,7 +2215,7 @@ function setupControls() {
   $('#c-earlier').addEventListener('click', () => void loadEarlierCallsign());
   $('#c-live').addEventListener('click', () => {
     const hex = $('#c-live').dataset.hex;
-    if (hex) void openLinkedAircraft(hex, true);
+    if (hex) openNow(hex);
   });
   for (const input of document.querySelectorAll<HTMLInputElement>('input[name="ap-tab"]')) {
     input.addEventListener('change', () => {
@@ -2118,12 +2257,12 @@ function setupControls() {
       event.preventDefault();
       $<HTMLInputElement>('#q').focus();
     } else if (event.key === 'Escape' && !dialog.open) {
-      if (!$('#pop-map').hidden || !$('#pop-filter').hidden) closePops();
+      if (POPS.some(([, pop]) => !$(pop).hidden)) closePops();
       else if (!typing && open) show(null);
     }
   });
   reduced.addEventListener('change', () => {
-    layer.animate = !reduced.matches;
+    layer.animate = !reduced.matches && !past.active;
     map?.triggerRepaint();
   });
   window.addEventListener('hashchange', () => {
@@ -2164,7 +2303,8 @@ function writeLink() {
     zoom: map.getZoom(),
     lat: c.lat,
     lon: c.lng,
-    aircraft: open?.kind === 'aircraft' ? open.hex : undefined,
+    at: past.active ? past.t : undefined,
+    aircraft: open?.kind === 'aircraft' || open?.kind === 'past' ? open.hex : undefined,
     airport: open?.kind === 'airport' ? open.airport.icao : undefined,
     flight: open?.kind === 'leg' ? open.id : undefined,
     callsign: open?.kind === 'callsign' ? open.callsign : undefined,
