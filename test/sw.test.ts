@@ -14,6 +14,8 @@ function worker(scriptUrl: string, stored: Record<string, string[]> = {}) {
   const boxes = new Map<string, Map<string, Res>>(Object.entries(stored).map(([name, urls]) => [name, new Map(urls.map((u) => [u, reply(u)]))]));
   const handlers: Record<string, Handler> = {};
   const fetched: string[] = [];
+  const tabs: string[] = [];
+  const did: string[] = [];
   const href = (r: string | { url: string }) => new URL(typeof r === 'string' ? r : r.url, scriptUrl).href;
   function reply(url: string): Res {
     const res: Res = { ok: true, type: 'basic', body: url, clone: () => res };
@@ -39,7 +41,11 @@ function worker(scriptUrl: string, stored: Record<string, string[]> = {}) {
     location: { href: scriptUrl },
     addEventListener: (type: string, fn: Handler) => (handlers[type] = fn),
     skipWaiting: async () => undefined,
-    clients: { claim: async () => undefined },
+    clients: {
+      claim: async () => undefined,
+      matchAll: async () => tabs.map((url) => ({ url, focus: async () => void did.push(`focus ${url}`), postMessage: (m: { type: string; hex: string }) => void did.push(`${m.type} ${m.hex}`) })),
+      openWindow: async (url: string) => void did.push(`new ${url}`),
+    },
   };
   const fetch = async (r: { url: string }) => {
     fetched.push(r.url);
@@ -58,7 +64,7 @@ function worker(scriptUrl: string, stored: Record<string, string[]> = {}) {
   }
   const get = (url: string, mode = 'no-cors') => send('fetch', { request: { method: 'GET', url, mode } });
   const kept = (name: string) => [...(boxes.get(name)?.keys() ?? [])].sort();
-  return { send, get, kept, names: () => [...boxes.keys()].sort(), fetched };
+  return { send, get, kept, names: () => [...boxes.keys()].sort(), fetched, tabs, did };
 }
 
 const SITE = 'https://site.example/sky/';
@@ -101,4 +107,19 @@ test('service worker: a new build drops the files of the one before', async () =
   const odd = worker(`${SITE}sw.js?v=../x`);
   await odd.send('install');
   assert.deepEqual(odd.names(), ['skytrace-shell-v1']);
+});
+
+test('service worker: a click on an alert opens its aircraft, in the tab that is there or a new one', async () => {
+  const sw = worker(`${SITE}sw.js?v=b2`);
+  let closed = 0;
+  const notification = { data: { hex: '3420cc' }, close: () => closed++ };
+  await sw.send('notificationclick', { notification });
+  assert.deepEqual(sw.did, [`new ${SITE}#/ac/3420cc`]);
+  sw.tabs.push('https://site.example/blog/', `${SITE}#11.00/41.3000/2.0800`);
+  await sw.send('notificationclick', { notification });
+  assert.deepEqual(sw.did.slice(1), [`focus ${SITE}#11.00/41.3000/2.0800`, 'open-aircraft 3420cc']);
+  assert.equal(closed, 2);
+  // A notification that is not one of ours opens nothing.
+  await sw.send('notificationclick', { notification: { data: null, close: () => closed++ } });
+  assert.equal(sw.did.length, 3);
 });

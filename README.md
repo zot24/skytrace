@@ -20,7 +20,7 @@ It reads `https://skytrace.skylog.lat` unless told otherwise:
 
 ### What it does
 
-- **Live map.** Aircraft are drawn by kind (wide-body, narrow-body, regional, business jet, turboprop, light, helicopter, glider, balloon) from the type code or, without one, the ADS-B emitter category. They are coloured by altitude, turned to their track, and moved along it between replies. A position over 30 s old is faded. Parked aircraft are grey. Zoomed out, aircraft on the ground and aircraft in a crowd become dots.
+- **Live map.** Aircraft are drawn by kind (wide-body, narrow-body, regional, business jet, turboprop, light, helicopter, glider, balloon) from the type code or, without one, the ADS-B emitter category. They are coloured by altitude, turned to their track, and moved along it between replies. A position over 30 s old is faded. Parked aircraft are grey. Zoomed out, aircraft on the ground and aircraft in a crowd become dots. A favourite never does, and carries a gold star.
 - **Aircraft panel.** Callsign, registration, type, altitude, speed, heading, the track flown since take-off coloured by altitude, an altitude and speed profile, and "parked since" for a parked aircraft. The airports and the take-off time come from the backend's own flight when it has one; otherwise the times are read from the track. The vertical rate, the squawk and a declared emergency are shown when the row carries them. Only without a reported rate is one worked out from the last two points of the track, and marked "est.".
 - **Recent flights and replay.** The panel lists the aircraft's last flights. Picking one draws that flight alone, with its two airports, times, distance and profile, and replays it: play and pause, a scrubber, three speeds, and a ghost aircraft on the map labelled with the time, altitude and speed at that moment. Between two recorded fixes the ghost moves in a straight line. Across a silence of over 10 minutes it says "not heard here".
 - **Flight numbers.** A callsign or flight number such as `BA117` lists the flights heard under it over the last 30 days, grouped by day. It is offered in the search box, on the aircraft panel and on a flight.
@@ -29,13 +29,14 @@ It reads `https://skytrace.skylog.lat` unless told otherwise:
 - **What usually leaves and arrives.** An airport also lists flight numbers that usually leave or arrive in the next 4 hours and were not heard leaving, as "Usually leaves" and "Usually arrives". The backend learns the times from the flights it heard on the days before. It is habit and not a schedule, and the panel says so on every list: about when, within how many minutes, and on how many of the last days. The statistics say how many of the flights listed did leave within the time given.
 - **Landings nobody heard.** Some airports are heard in the air and not on the ground. The backend then infers the landing from the last fixes, and the apps say so: an arrival reads "landing not heard: inferred from its approach", the ground tab lists such aircraft apart as "last seen landing here, not heard on the ground" with an outline icon of their kind, and the map draws a hollow ring with their count at the airport. Counts keep measured and inferred apart. A parked aircraft that has been silent for a day or more says "not heard for 12 days", up to the 30 days the backend keeps it. See [the backend's README](backend/README.md#landings-nobody-heard).
 - **Emergencies and statistics.** A mark appears on the map while any aircraft squawks 7500, 7600 or 7700 or sends an emergency status, and opens the list. The statistics view shows aircraft tracked now, flights today, each feed's health and the busiest airports of the last hour. Under the expected destinations it says how often they were right, as the backend measured it on the flights it heard land: "Destination predicted for 82% of 5,020 flights heard to land in the last 7 days, right for 83% of those · arrival time within 10 min for 61%, half an hour out".
+- **Favourites.** The star at the top right of an aircraft's, an airport's or a flight number's panel keeps it, up to 50 in all. The star in the map controls opens the list: what each is doing now, a click to open it, and removal with undo. They stay in this browser, as there are no accounts, and the list says so. See [Favourites and alerts](#favourites-and-alerts).
 - **Controls.** Dark, light and satellite maps, my location, filters by kind and altitude band, a legend, and a list of the aircraft in view for people who do not use a pointer.
 - **Links.** The address holds the map position and what is open, so a link reopens the same view. See [Links](#links).
 - **Install.** A manifest and a service worker make it installable. The worker keeps the page, its scripts, the icons and the airport list, and nothing else served from the same origin. It never stores aircraft data or map tiles. Each build has its own cache, and the one before is deleted when the new worker takes over.
 
 ### How it asks the backend
 
-A view that fits in a 250 nm circle asks `/v2/point/{lat}/{lon}/{nm}` every 5 s, which also lists parked aircraft. A wider view asks `/v1/aircraft?bbox=` every 30 s, without parked aircraft: that reply can hold thousands of aircraft, and the backend refreshes most of the world once a minute. A new place is asked for 350 ms after the map stops moving. After an error the wait doubles from 3 s up to 60 s, and `Retry-After` is honoured: until the time it names, moving the map asks for nothing, and neither do the once-a-minute track and the lookup of the selected aircraft. Nothing is asked while the tab is hidden. Selecting an aircraft reads `/v1/aircraft/{icao}/history` once a minute.
+A view that fits in a 250 nm circle asks `/v2/point/{lat}/{lon}/{nm}` every 5 s, which also lists parked aircraft. A wider view asks `/v1/aircraft?bbox=` every 30 s, without parked aircraft: that reply can hold thousands of aircraft, and the backend refreshes most of the world once a minute. A new place is asked for 350 ms after the map stops moving. After an error the wait doubles from 3 s up to 60 s, and `Retry-After` is honoured: until the time it names, moving the map asks for nothing, and neither do the once-a-minute track and the lookup of the selected aircraft. Nothing is asked while the tab is hidden, but for [favourite alerts](#favourites-and-alerts). Selecting an aircraft reads `/v1/aircraft/{icao}/history` once a minute.
 
 Search uses `/v1/search` and nothing else. A backend from before that route answers 404, and the box then finds airports only.
 
@@ -87,12 +88,43 @@ https://example.org/#3.50/47.0000/8.0000/alerts
 - Case does not matter on the way in. The app writes hex digits in lower case and airport codes and callsigns in upper case.
 - Everything but letters and digits is dropped from a callsign, so `cs/ba%20117` opens `BA117`.
 - The slash after `#` is optional: `#ac/3420cc` and `#/ac/3420cc` are the same link.
+- The list of favourites is not part of a link: it is this browser's own.
 - With a position, the map opens there and stays there. Without one, the map moves to what the link names: to the aircraft, to the airport, or to show the whole track of a flight. A callsign, the statistics and the emergencies do not move the map.
 - One thing is open at a time. Only the first `{what}` is read, and anything after it is ignored.
 - A value that does not fit is ignored, and the map opens alone: at the position when the link has a valid one, otherwise at the start view. A position out of range is dropped with everything after it.
 - A link to an aircraft that is not heard now and not parked, to a flight the backend no longer keeps, or to something the backend has no route for, opens the map and says so in a message.
 
 The app keeps the address current as the map moves and as things open and close, with `history.replaceState`, so it adds no history entries. "Copy link" on a panel copies it. `src/link.ts` parses and writes the fragment, and `test/basics.test.ts` holds the cases above.
+
+### Favourites and alerts
+
+`localStorage` holds the favourites under `skytrace.favourites`:
+
+```json
+{ "v": 1, "alerts": false, "stars": [{ "kind": "aircraft", "id": "3420cc", "name": "EC-IZR", "at": 1798662202674 }] }
+```
+
+`kind` is `aircraft`, `flight` or `airport`, and `id` an address, a callsign or an ICAO code. A damaged entry is left out and the others are kept. Damaged data, or a version the page does not know, reads as an empty list and is overwritten by the next change. Tabs of one browser keep one list. Where storage is blocked or full, the favourites last until the page is closed, and the list says so. An aircraft with an address that is not a 24-bit one (`~2a91c3`) has no star: the backend's lookup skips it.
+
+Favourites are sent nowhere but in the paths of these requests, and only while the list is open or alerts are on:
+
+| Request | When |
+|---|---|
+| `/v2/hex/{address,address,…}`, all starred aircraft in one | once a minute. In a hidden tab every 3 minutes, only with alerts on and notifications allowed, and from one tab only |
+| `/v1/aircraft/{icao}/flights?limit=3`, `/v1/callsign/{callsign}/flights?limit=1`, `/v1/airports/{code}/board?limit=1` | only while the list is open, one after the other, each at most every 5 minutes. No route answers these for several at once: they say where a flying aircraft is going, when a silent one was last heard, and what a flight number and an airport are doing |
+| `/v1/aircraft/{icao}/flights?limit=3` | with alerts on, when an aircraft's row changed between flying and on the ground, or it is heard again after 10 minutes |
+
+With alerts on that is 60 requests an hour beside the 720 of a map in view, and 20 an hour in a hidden tab. An open list adds at most 12 an hour per favourite. The waits after an error and `Retry-After` are those of the map.
+
+Alerts follow the Android app's rules and words. They are off until switched on in the list, and only that click asks the browser for its permission. The page does the checking, so they come while Skytrace is open in a tab and not when it is closed, and a phone or a computer that sleeps pauses them.
+
+- A take-off or landing is told when the aircraft's row changed and its flights bear that out. The first check after switching on, or after starring an aircraft, tells nothing, and neither does the first one after the page was closed for 10 minutes.
+- An aircraft that only went silent is never told. When the backend infers its landing, the alert reads "is on the ground … The landing itself was not heard".
+- A touch-and-go and an event older than 3 hours are not told. A tab that slept through a whole flight tells its landing.
+- Each is told once, whatever the number of tabs. `skytrace.favourites.seen` holds what the last check saw, and is emptied when alerts are switched off.
+- Without notifications (none in the browser, not allowed, or a page not opened over https) the alert is a card inside the page that says why.
+
+`src/stars.ts`, `src/starstate.ts` and `src/staralerts.ts` hold the storage, the words and the decision, and `src/favourites.ts` puts them on the page.
 
 ### Weather comes through the backend
 

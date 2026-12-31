@@ -35,7 +35,18 @@ function blade(cx: number, cy: number, angle: number, length: number, width: num
   ];
 }
 
-export type Shape = Kind | 'dot' | 'ring';
+/** Five points, one up: the mark of a favourite. */
+function star(r: number, inner: number): Outline {
+  const out: number[] = [];
+  for (let i = 0; i < 10; i++) {
+    const a = (i / 10) * Math.PI * 2;
+    const d = i % 2 ? inner : r;
+    out.push(Math.sin(a) * d, -Math.cos(a) * d);
+  }
+  return out;
+}
+
+export type Shape = Kind | 'dot' | 'ring' | 'star';
 
 /** Skytrace's own aircraft glyphs, drawn for this app. Each is one or more simple outlines. */
 export const OUTLINES: Record<Exclude<Shape, 'ring'>, Outline[]> = {
@@ -55,6 +66,7 @@ export const OUTLINES: Record<Exclude<Shape, 'ring'>, Outline[]> = {
   vehicle: [[-4.5, -6, 4.5, -6, 4.5, 6, -4.5, 6]],
   unknown: [mirrored([0, -11, 7.5, 9, 0, 5])],
   dot: [disc(0, 0, 3.2, 10)],
+  star: [star(7, 3)],
 };
 
 function area2(o: Outline): number {
@@ -121,7 +133,7 @@ function ring(inner: number, outer: number, sides: number): number[] {
   return out;
 }
 
-export const SHAPES: Shape[] = ['narrow', 'wide', 'regional', 'bizjet', 'turboprop', 'light', 'glider', 'heli', 'balloon', 'vehicle', 'unknown', 'dot', 'ring'];
+export const SHAPES: Shape[] = ['narrow', 'wide', 'regional', 'bizjet', 'turboprop', 'light', 'glider', 'heli', 'balloon', 'vehicle', 'unknown', 'dot', 'ring', 'star'];
 
 /** Triangles of one shape. */
 export function shapeTriangles(shape: Shape): number[] {

@@ -145,6 +145,12 @@ test('alerts: an aircraft not heard at the switch is told only what surely came 
   assert.equal(check(before, ground(T0 + 5 * MIN), [leg({ ...was, landed: null, lastSeen: T0 - 30 * MIN, landing: 'found' })], T0 + 5 * MIN).event, null);
 });
 
+test('alerts: a reply older than what another tab has seen changes nothing', () => {
+  // Another tab of this browser told of the take-off a moment ago; this tab's reply was still on its way.
+  const step = check(mem('air', T0 + 60_000), ground(T0), [], T0 + 61_000);
+  assert.deepEqual([step.asked, step.event, step.memory], [false, null, mem('air', T0 + 60_000)]);
+});
+
 test('alerts: a flight of an archive is never the news', () => {
   const old = leg({ firstSeen: T0 + 10_000, takeoff: T0 + 20_000, source: 'adsb.lol archive' });
   assert.equal(check(mem('ground', T0), air(T0 + MIN), [old], T0 + MIN).event, null);

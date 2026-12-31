@@ -41,12 +41,13 @@ export function sightOf(c: Craft, offset: number): Sight {
  *
  * - The first check of an aircraft tells nothing: whatever it is doing began before.
  * - An aircraft missing from the reply only went silent. That is never told, and what was known of it is kept.
+ * - A reply older than what is known changes nothing: another tab of this browser may be ahead.
  * - A change the flights do not bear out is not told, and is looked at again by the next check.
  */
 export function checkAircraft(before: Memory | undefined, sight: Sight | null, legs: Leg[] | null | undefined, now: number): Step {
   const quiet = (memory: Memory): Step => ({ memory, event: null, ask: false });
   if (!before) return quiet(sight ? { phase: sight.phase, at: sight.at } : { phase: null, at: now });
-  if (!sight) return quiet(before);
+  if (!sight || (before.phase !== null && sight.at < before.at - SLACK_MS)) return quiet(before);
   const seen: Memory = { phase: sight.phase, at: Math.max(before.at, sight.at) };
   const gap = sight.at - before.at;
   const sameStay = sight.phase === 'ground' && sight.since !== null && sight.since <= before.at;
@@ -66,9 +67,6 @@ export function checkAircraft(before: Memory | undefined, sight: Sight | null, l
   if (!happened || now - at > ALERT_MAX_AGE_MS) return quiet(seen);
   return { memory: seen, event: { kind: sight.phase === 'air' ? 'takeoff' : 'landing', leg }, ask: false };
 }
-
-/** The newest flights of an aircraft that the backend heard itself. Its archive is never news, so it is not asked for. */
-export const newestLegsPath = (hex: string): string => `/v1/aircraft/${hex}/flights?limit=3`;
 
 /** "VLG1075 (EC-LLJ)", as the Android app names an aircraft in an alert. */
 export function aircraftName(leg: Pick<Leg, 'callsign' | 'reg' | 'hex'>): string {
@@ -90,7 +88,10 @@ export function alertText(event: StarEvent, place: (p: Place) => string, clock: 
   return { title: `${name} landed`, body: `${leg.destination ? `At ${place(leg.destination)} at` : 'At'} ${clock(leg.landed)}${leg.origin ? ` from ${place(leg.origin)}` : ''}${flew}` };
 }
 
-/** What the last check saw, kept in this browser so that the tabs of one browser tell an event once. Backend time. */
+/**
+ * What the last check saw, kept in this browser so that its tabs tell an event once. `checkedAt` is by this
+ * device's clock, the times in `aircraft` by the backend's.
+ */
 export type Book = { checkedAt: number; aircraft: Record<string, Memory> };
 
 export const BOOK_KEY = 'skytrace.favourites.seen';
