@@ -84,7 +84,10 @@ export class PlaneLayer implements CustomLayerInterface {
   private starts = new Int32Array(GROUPS * SHAPES.length + 1);
   private wake = 0;
 
-  private traffic: Traffic;
+  /** What is drawn: the live traffic, or a playback's. */
+  traffic: Traffic;
+  /** The time the fixes are measured against: a playback has its own. */
+  clock: () => number = Date.now;
 
   constructor(traffic: Traffic) {
     this.traffic = traffic;
@@ -241,7 +244,7 @@ export class PlaneLayer implements CustomLayerInterface {
     const all = east - west >= 360;
     west = ((((west + 180) % 360) + 360) % 360) - 180;
     east = ((((east + 180) % 360) + 360) % 360) - 180;
-    const now = Date.now();
+    const now = this.clock();
     const wide = this.traffic.wide;
     const filters = this.filters;
     const world = 512 * 2 ** zoom;

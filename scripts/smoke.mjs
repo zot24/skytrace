@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { inflateSync } from 'node:zlib';
 import { launch } from './chromium.mjs';
+import { checkPlayback, playbackBackend } from './smoke-playback.mjs';
 
 // Another checkout's run can hold the usual port: SKYTRACE_SMOKE_PORT picks another.
 const port = Number(process.env.SKYTRACE_SMOKE_PORT) || 4173;
@@ -129,6 +130,8 @@ const INB = leg({ icao: 'ccc001', callsign: 'BAW478', reg: 'G-EUUA', type: 'A320
 // A track as the older code stored it: level stretches of 20 minutes kept as their two ends.
 const SPARSE = [[0, 0, 12], [1, 1500, 150], [10, 30000, 420], [20, 36000, 450], [40, 36000, 452], [60, 36000, 450], [68, 14000, 300], [74, 6000, 220], [78, 2000, 160], [80, 0, 120]];
 const IBE = leg({ icao: '3420cc', callsign: 'IBE04FR', reg: 'EC-IZR', type: 'A320', first_seen_ms: START - 5 * 60 * MIN, landed_ms: START - 250 * MIN, last_seen_ms: START - 250 * MIN, origin: place.LEMD, destination: place.LEBL });
+
+const PLAYBACK = playbackBackend(START, LEGS[2], ARCHIVE);
 
 function legBody(id) {
   const found = [...LEGS, RYR, DEP, IBE, INB].find((l) => l.id === id);
@@ -262,6 +265,11 @@ function answer(url) {
   }
   // One flight number's usual routes never load.
   if (url.origin === NEW_API && path === '/v1/routes/RYR922') return json(500, { error: 'failed' });
+  if (url.origin === NEW_API && path.startsWith('/v1/playback')) {
+    const body = PLAYBACK.answer(url);
+    if (body?.status === 429) return { ...json(429, { error: 'too many playback requests: try again' }), headers: { 'access-control-allow-origin': '*', 'retry-after': '1' } };
+    if (body) return json(200, body);
+  }
   if (url.origin === NEW_API) {
     const body = flightRoutes(url);
     if (body) return json(200, body);
@@ -990,6 +998,9 @@ try {
   must((await sideways(pBoard)) <= 0, 'the statistics scroll sideways on a phone');
   await pBoard.close();
   ok('on a phone the leg, the board, the routes, the expected box and the statistics fit the sheet');
+
+  // --- 20a. The map at a past moment
+  await checkPlayback({ open, shot, must, ok, calls, clickPlane, backend: PLAYBACK, old: OLD_API, api: NEW_API });
 
   // --- 20b. The basemap's server does not answer: the aircraft are drawn on a plain map, and the basemap joins them when it does
   const slowStyles = [];

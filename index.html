@@ -46,6 +46,10 @@
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 6h11M9 12h11M9 18h11" /><path d="M4.5 6h.01M4.5 12h.01M4.5 18h.01" stroke-width="2.6" /></svg>
         <span class="sr">Aircraft in view</span>
       </button>
+      <button id="b-past" type="button" aria-expanded="false" aria-controls="pop-past" title="Playback" hidden>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4.5 12a7.5 7.5 0 1 0 2.4-5.5" /><path d="M4.5 4.5v4h4M12 8v4.4l3 1.8" /></svg>
+        <span class="sr">Playback</span>
+      </button>
       <button id="b-stats" type="button" title="Statistics" hidden>
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 20V11M12 20V4M19 20v-6" stroke-width="2.4" /></svg>
         <span class="sr">Statistics</span>
@@ -93,6 +97,24 @@
       <button id="f-reset" type="button" class="plain">Clear filters</button>
     </section>
 
+    <section id="pop-past" class="pop" aria-labelledby="pop-past-h" hidden>
+      <h2 id="pop-past-h">Playback</h2>
+      <p class="note">See the map as it was at a past moment, and play it on from there.</p>
+      <form id="past-form">
+        <div class="past-fields">
+          <label><span>Date</span><input id="past-date" type="date" required /></label>
+          <label><span>Time</span><input id="past-time" type="time" required /></label>
+        </div>
+        <button type="submit" class="past-go">Play from here</button>
+      </form>
+      <div id="past-quick" class="past-quick" role="group" aria-label="A while ago">
+        <button type="button" data-hours="1">1 hour ago</button>
+        <button type="button" data-hours="24">Yesterday</button>
+        <button type="button" data-hours="168">A week ago</button>
+      </div>
+      <p id="past-range" class="note"></p>
+    </section>
+
     <aside id="panel" aria-labelledby="p-title" hidden>
       <div class="panel-top">
         <button id="grip" type="button" aria-expanded="false" aria-controls="panel-body"><span class="sr">Show more or less of this panel</span></button>
@@ -135,6 +157,29 @@
             <div class="actions" id="p-legs-more" hidden><button id="p-legs-earlier" type="button">Show earlier flights</button></div>
             <p class="note" id="p-legs-archive" hidden></p>
           </div>
+        </section>
+
+        <section id="v-past" hidden>
+          <div class="strip" id="pp-strip">
+            <p class="eyebrow"><span id="pp-badge" class="badge past-badge">Playback</span><span id="pp-when"></span></p>
+            <h2 id="pp-title" tabindex="-1"></h2>
+            <p id="pp-sub" class="sub"></p>
+          </div>
+          <dl class="cells">
+            <div><dt>Altitude</dt><dd id="pp-alt"></dd></div>
+            <div><dt>Ground speed</dt><dd id="pp-gs"></dd></div>
+            <div><dt>Heading</dt><dd id="pp-hdg"></dd></div>
+            <div><dt>Registration</dt><dd id="pp-reg"></dd></div>
+            <div><dt>ICAO address</dt><dd id="pp-hex"></dd></div>
+            <div><dt>Position</dt><dd id="pp-pos"></dd></div>
+          </dl>
+          <dl class="facts" id="pp-facts"></dl>
+          <div class="actions">
+            <button id="pp-flight" type="button">Open this flight</button>
+            <button id="pp-centre" type="button">Centre</button>
+            <button id="pp-share" type="button">Copy link</button>
+          </div>
+          <p class="note" id="pp-archive" hidden></p>
         </section>
 
         <section id="v-leg" hidden>
@@ -242,6 +287,26 @@
         </section>
       </div>
     </aside>
+
+    <section id="past-bar" aria-labelledby="past-h" hidden>
+      <div class="past-top">
+        <h2 id="past-h" class="past-badge">Playback</h2>
+        <p class="past-when"><b id="past-clock"></b><span id="past-day"></span></p>
+        <button id="past-live" type="button">Back to live</button>
+      </div>
+      <div class="past-row">
+        <button id="past-play" type="button">Play</button>
+        <button id="past-prev" type="button" title="The day before"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m14 6-6 6 6 6" /></svg><span class="sr">The day before</span></button>
+        <div class="past-track">
+          <input id="past-scrub" type="range" min="0" max="1439" step="1" value="0" aria-label="Time of the day" />
+          <p class="past-ticks" aria-hidden="true"><span>00</span><span>06</span><span>12</span><span>18</span><span>24</span></p>
+        </div>
+        <button id="past-next" type="button" title="The day after"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m10 6 6 6-6 6" /></svg><span class="sr">The day after</span></button>
+        <fieldset class="seg" id="past-speeds"><legend class="sr">Playback speed</legend></fieldset>
+        <button id="past-share" type="button">Copy link</button>
+      </div>
+      <p id="past-note" role="status"></p>
+    </section>
 
     <div id="tip" hidden aria-hidden="true"></div>
     <button id="alert" type="button" hidden></button>

@@ -1,0 +1,438 @@
+/* Playback: the bar under the map, its popover, and what tells the past from live. */
+
+/* An amber frame round the map for as long as it shows a past moment. */
+body.past::after {
+  content: "";
+  position: absolute;
+  z-index: 5;
+  inset: 0 0 var(--foot) 0;
+  border: 3px solid var(--amber);
+  pointer-events: none;
+}
+
+.past-badge,
+.badge.past-badge {
+  align-self: center;
+  padding: 2px 7px;
+  background: var(--amber);
+  border-radius: 2px;
+  color: var(--ink);
+  font: 700 11px var(--sans);
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+/* What is only true now has no place on a map of the past. */
+body.past #alert,
+body.past #b-stats,
+body.past #c-live,
+body.past #g-replay-h,
+body.past .replay {
+  display: none;
+}
+
+body.past #pulse,
+#status[data-state="past"] #pulse {
+  background: var(--amber);
+  animation: none;
+}
+
+#past-bar {
+  position: absolute;
+  z-index: 4;
+  left: 50%;
+  bottom: calc(var(--foot) + 14px);
+  width: min(860px, calc(100vw - 32px));
+  transform: translateX(-50%);
+  padding: 10px 14px 10px;
+  background: rgba(13, 17, 23, 0.95);
+  border: 1px solid var(--amber);
+  border-radius: 3px;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+}
+
+.past-top,
+.past-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.past-when {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: baseline;
+  gap: 12px;
+}
+
+#past-clock {
+  font: 600 30px/1.1 var(--mono);
+  font-variant-numeric: tabular-nums;
+}
+
+#past-day {
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.past-top button,
+.past-quick button,
+.past-go,
+#past-share,
+#past-play {
+  padding: 7px 12px;
+  background: transparent;
+  border: 1px solid var(--line-2);
+  border-radius: 3px;
+  font-size: 13px;
+  white-space: nowrap;
+}
+
+.past-top button:hover,
+.past-quick button:hover,
+#past-share:hover {
+  border-color: var(--gold);
+  color: var(--gold);
+}
+
+#past-live {
+  border-color: var(--amber);
+  font-weight: 600;
+}
+
+#past-play,
+.past-go {
+  background: var(--gold);
+  border-color: var(--gold);
+  color: var(--ink);
+  font-weight: 600;
+}
+
+#past-play {
+  flex: none;
+  min-width: 68px;
+}
+
+#past-play[data-playing="true"] {
+  background: transparent;
+  color: var(--gold);
+}
+
+.past-row {
+  margin-top: 8px;
+  gap: 6px;
+}
+
+#past-prev,
+#past-next {
+  flex: none;
+  width: 32px;
+  height: 36px;
+  display: grid;
+  place-items: center;
+  background: transparent;
+  border: 0;
+  color: var(--muted);
+}
+
+#past-prev:hover:enabled,
+#past-next:hover:enabled {
+  color: var(--gold);
+}
+
+#past-prev:disabled,
+#past-next:disabled {
+  opacity: 0.3;
+  cursor: default;
+}
+
+#past-bar svg {
+  width: 20px;
+  height: 20px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.past-track {
+  flex: 1;
+  min-width: 0;
+}
+
+/* The track is the day: lit where something was recorded, dark where nothing was. */
+#past-scrub {
+  --lit: var(--gold);
+  --dark: rgba(232, 238, 246, 0.16);
+  display: block;
+  width: 100%;
+  height: 26px;
+  margin: 0;
+  background: transparent;
+  cursor: pointer;
+  -webkit-appearance: none;
+  appearance: none;
+}
+
+#past-scrub::-webkit-slider-runnable-track {
+  height: 4px;
+  border-radius: 2px;
+  background: var(--day, var(--dark));
+}
+
+#past-scrub::-moz-range-track {
+  height: 4px;
+  border-radius: 2px;
+  background: var(--day, var(--dark));
+}
+
+#past-scrub::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  width: 18px;
+  height: 18px;
+  margin-top: -7px;
+  border: 2px solid var(--ink-1);
+  border-radius: 50%;
+  background: var(--paper);
+}
+
+#past-scrub::-moz-range-thumb {
+  width: 14px;
+  height: 14px;
+  border: 2px solid var(--ink-1);
+  border-radius: 50%;
+  background: var(--paper);
+}
+
+.past-ticks {
+  display: flex;
+  justify-content: space-between;
+  margin: -3px 3px 0;
+  color: var(--muted);
+  font: 10.5px var(--mono);
+}
+
+#past-speeds {
+  flex: none;
+  grid-template-columns: repeat(4, 46px);
+  margin-left: 8px;
+}
+
+#past-speeds span {
+  padding: 6px 2px;
+  font: 12.5px var(--mono);
+}
+
+#past-note {
+  margin-top: 6px;
+  color: var(--muted);
+  font-size: 12.5px;
+}
+
+#past-note:empty {
+  display: none;
+}
+
+/* The panel ends where the bar begins, and the bar keeps to what the panel leaves free. */
+body.past #panel {
+  bottom: calc(var(--foot) + 12px);
+}
+
+body.past.panel-open #past-bar {
+  left: calc((100vw - var(--panel-w) - 12px) / 2);
+  width: min(860px, calc(100vw - var(--panel-w) - 44px));
+}
+
+body.past #status {
+  bottom: calc(var(--foot) + var(--past, 120px) + 24px);
+}
+
+/* ---------- the way in */
+
+.past-fields {
+  display: grid;
+  grid-template-columns: 3fr 2fr;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.past-fields span {
+  display: block;
+  margin-bottom: 4px;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.past-fields input {
+  width: 100%;
+  min-width: 0;
+  height: 38px;
+  padding: 0 8px;
+  background: var(--ink-1);
+  border: 1px solid var(--line-2);
+  border-radius: 3px;
+  color-scheme: dark;
+}
+
+.past-go {
+  width: 100%;
+  height: 40px;
+  margin-top: 10px;
+}
+
+.past-quick {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 10px;
+}
+
+.past-quick button {
+  padding: 5px 9px;
+  font-size: 12.5px;
+}
+
+#pop-past .note {
+  color: var(--muted);
+  font-size: 12.5px;
+}
+
+#past-range {
+  margin-top: 12px;
+}
+
+@media (max-width: 1100px) {
+  .past-row {
+    flex-wrap: wrap;
+  }
+
+  .past-track {
+    flex: 1 1 120px;
+  }
+
+  /* Wide enough that the speeds and the link take a line of their own. */
+  #past-speeds {
+    flex: 1 1 260px;
+    grid-template-columns: repeat(4, 1fr);
+    margin: 2px 0 0;
+  }
+}
+
+@media (max-width: 720px) {
+  #past-bar,
+  body.past.panel-open #past-bar {
+    left: 0;
+    right: 0;
+    bottom: var(--foot);
+    width: auto;
+    transform: none;
+    padding: 8px 10px;
+    border-width: 2px 0 0;
+    border-radius: 0;
+  }
+
+  /* On a phone the bar and the bottom sheet share the foot of the screen: the bar rides on the sheet, without its speeds. */
+  body.past.panel-open #past-bar {
+    bottom: calc(var(--foot) + min(42dvh, var(--sheet, 42dvh)));
+    border-bottom: 1px solid var(--line);
+  }
+
+  body.past.panel-open #past-speeds,
+  body.past.panel-open .past-ticks,
+  body.past.panel-open #past-share {
+    display: none;
+  }
+
+  body.past.panel-open #panel.tall ~ #past-bar {
+    display: none;
+  }
+
+  .past-top {
+    gap: 10px;
+  }
+
+  #past-clock {
+    font-size: 26px;
+  }
+
+  #past-day {
+    font-size: 12px;
+  }
+
+  /* The badge stands over the day, and the clock beside both. */
+  .past-top {
+    display: grid;
+    grid-template-columns: auto 1fr auto;
+    grid-template-rows: auto auto;
+    gap: 2px 12px;
+  }
+
+  .past-when {
+    display: contents;
+  }
+
+  #past-clock {
+    grid-area: 1 / 1 / 3 / 2;
+    align-self: center;
+  }
+
+  #past-h {
+    grid-area: 1 / 2;
+    justify-self: start;
+  }
+
+  #past-day {
+    grid-area: 2 / 2;
+  }
+
+  #past-live {
+    grid-area: 1 / 3 / 3 / 4;
+  }
+
+  body.past #status {
+    bottom: calc(var(--foot) + var(--past, 120px) + 8px);
+  }
+}
+
+@media (pointer: coarse) {
+  .past-top button,
+  .past-quick button,
+  #past-share,
+  #past-play,
+  #past-prev,
+  #past-next {
+    min-height: 44px;
+  }
+
+  #past-prev,
+  #past-next {
+    width: 40px;
+  }
+
+  #past-speeds span {
+    padding: 12px 2px;
+  }
+
+  #past-scrub {
+    height: 34px;
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  #past-bar {
+    transition: left 0.18s ease-out, width 0.18s ease-out;
+  }
+}
+
+@media (forced-colors: active) {
+  body.past::after,
+  #past-bar {
+    border-color: Highlight;
+  }
+
+  .past-badge {
+    border: 1px solid CanvasText;
+  }
+}

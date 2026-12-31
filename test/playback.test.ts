@@ -56,12 +56,12 @@ test('playback: what the map draws at a moment is one craft an aircraft', () => 
     track([[300, 51, 0, 0, 5, 90], [900, 52, 0, 9_000, 300, 90]], { flight: '4ca7b5-2', callsign: 'RYR2' }),
     track([[600, 10, 10, 30_000, 450, 90], [900, 11, 10, 30_000, 450, 90]], { hex: '406b2c', flight: '406b2c-1', callsign: '', reg: 'G-ABCD' }),
   ] };
-  const at = (s: number) => pastCrafts(step, NOON + s * 1000, 1_000).map((c) => [c.hex, c.callsign || c.reg, c.alt, c.ground, c.legId]);
+  const at = (s: number) => pastCrafts(step, NOON + s * 1000).map((c) => [c.hex, c.callsign || c.reg, c.alt, c.ground, c.legId]);
   assert.deepEqual(at(0), [['4ca7b5', 'RYR1', 10_000, false, '4ca7b5-1']]);
   assert.deepEqual(at(300), [['4ca7b5', 'RYR2', 0, true, '4ca7b5-2']]);
   assert.deepEqual(at(900).map((c) => c[0]), ['4ca7b5', '406b2c']);
-  // Drawn where it was, not carried on from there by its speed.
-  assert.equal(pastCrafts(step, NOON, 1_000)[0]!.fixAt, 1_000);
+  // Measured at the moment itself, so nothing carries it on from there.
+  assert.equal(pastCrafts(step, NOON)[0]!.fixAt, NOON);
 });
 
 test('playback: a moment outside what is held becomes the nearest one that is', () => {

@@ -423,6 +423,12 @@ export class Traffic {
     return merged;
   }
 
+  /** Holds these and no others, as they are: the moments of a playback, which nothing carries on from. */
+  show(rows: Craft[]) {
+    this.byHex = new Map(rows.map((craft) => [craft.hex, craft]));
+    this.list = rows;
+  }
+
   /** Takes an area reply as the whole truth for the view, except a pinned aircraft it leaves out. */
   replace(rows: Craft[], now: number, wide: boolean, reckon = true) {
     this.wide = wide;

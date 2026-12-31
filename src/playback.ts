@@ -112,8 +112,8 @@ export function placeAt(track: PastTrack, s: number): PastPlace | null {
 /** An aircraft as the map draws it, with the leg it was on and who heard it. */
 export type PastCraft = Craft & { legId: string; source: string };
 
-/** Every aircraft heard at `t`, once. `now` is this device's clock: the map takes the place as measured then. */
-export function pastCrafts(step: Step, t: number, now: number): PastCraft[] {
+/** Every aircraft heard at `t`, once, where it was then. */
+export function pastCrafts(step: Step, t: number): PastCraft[] {
   const s = (t - step.from) / 1000;
   const out = new Map<string, PastCraft>();
   for (const track of step.tracks) {
@@ -122,8 +122,8 @@ export function pastCrafts(step: Step, t: number, now: number): PastCraft[] {
     // A later leg of the same aircraft begins where the one before it ended: the later is the one it is on.
     out.set(track.hex, {
       hex: track.hex, callsign: track.callsign, reg: track.reg, type: track.type, category: '', kind: track.kind,
-      lat: p.lat, lon: p.lon, alt: Math.round(p.alt), ground: p.alt <= 0, gs: Math.round(p.gs), track: p.track, vrate: null,
-      fixAt: now, parked: false, parkedSince: null, legId: track.flight, source: track.source,
+      lat: p.lat, lon: p.lon, alt: Math.round(p.alt / 25) * 25, ground: p.alt <= 0, gs: Math.round(p.gs), track: p.track, vrate: null,
+      fixAt: t, parked: false, parkedSince: null, legId: track.flight, source: track.source,
     });
   }
   return Array.from(out.values());
