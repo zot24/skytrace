@@ -11,9 +11,9 @@
 //   day 3   this build  must find the tally with what the live build added, and the inferred
 //                       aircraft still standing
 //
-// This build adds the three tables of the tiles that playback reads, and changes nothing else. The
-// live build leaves them as it finds them, and this build then makes the tiles of the day that the
-// live build heard. What this build does to stored legs at a start is in `start.test.mjs`.
+// This build changes no table. The tiles that playback reads are made on request here, so the live
+// build leaves them as it finds them, and this build then makes those of the day that the live
+// build heard. What this build does to stored legs at a start is in `start.test.mjs`.
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -90,7 +90,7 @@ async function played(backend) {
 const legs = async (backend) => (await backend.get(`/v1/aircraft/${HEX}/flights`)).flights.map((l) => [l.status, l.origin?.icao, l.destination?.icao, l.landing_observed]);
 const route = async (backend) => (await backend.get('/v1/routes/EZY81RP')).routes.map((r) => [r.origin.icao, r.destination.icao, r.observations]);
 // The tables this build adds to the live schema.
-const NEW = ['archive_tiles', 'playback_steps', 'playback_tiles'];
+const NEW = [];
 const TILES = 'SELECT s.source, s.step, s.tracks, (SELECT count(*) FROM playback_tiles) FROM playback_steps s ORDER BY s.step';
 /** The days whose flight of EZY81RP has a stored track, as the time each begins. */
 const TRACKS = `SELECT DISTINCT started_ms / ${DAY * MIN} * ${DAY * MIN} + ${T0 % (DAY * MIN)} FROM segments WHERE icao = ${parseInt(HEX, 16)} ORDER BY 1`;
@@ -123,7 +123,7 @@ describe('the live backend, this build on its database, and back again', () => {
     assert.ok('inferred_stands' in seen.schema, 'the live build keeps the aircraft it infers on the ground');
   });
 
-  it('this build adds its tables, plays back what the live build heard, predicts from its route and scores the landing', async () => {
+  it('this build plays back what the live build heard, predicts from its route and scores the landing', async () => {
     await current.start();
     assert.deepEqual(await legs(current), [['landed', 'EGKK', 'EGBB', true]], 'the leg the live build stored');
     await run(current, 1, 0, 12);
