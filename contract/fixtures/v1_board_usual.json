@@ -1,0 +1,202 @@
+{
+  "now_ms": 1800957600000,
+  "airport": {
+    "icao": "EGLL",
+    "iata": "LHR",
+    "lat": 51.4707,
+    "lon": -0.4599
+  },
+  "window_ms": 43200000,
+  "counts": {
+    "arrivals": 0,
+    "arrivals_found": 0,
+    "arrivals_inferred": 0,
+    "inbound": 0,
+    "departures": 1,
+    "ground": 0,
+    "ground_inferred": 0
+  },
+  "arrivals": [],
+  "inbound": [],
+  "departures": [
+    {
+      "id": "4ca6fb-1800956320000",
+      "icao": "4ca6fb",
+      "callsign": "BAW117",
+      "reg": "G-EUYK",
+      "type": "A320",
+      "status": "airborne",
+      "first_seen_ms": 1800956320000,
+      "takeoff_ms": 1800956340000,
+      "takeoff_observed": true,
+      "landed_ms": null,
+      "landing_observed": false,
+      "landing": null,
+      "landing_basis": null,
+      "last_seen_ms": 1800957595000,
+      "origin": {
+        "icao": "EGLL",
+        "iata": "LHR",
+        "lat": 51.4707,
+        "lon": -0.4599
+      },
+      "destination": null,
+      "predicted": null,
+      "max_alt_ft": 31000,
+      "distance_km": 210.4,
+      "touch_and_goes": 0,
+      "last": {
+        "lat": 49.9,
+        "lon": 0.4,
+        "alt_ft": 31000
+      },
+      "habit": {
+        "usual_ms": 1800955500000,
+        "off_min": 14,
+        "window_min": 25
+      }
+    }
+  ],
+  "ground": [],
+  "ground_inferred": [],
+  "usual": {
+    "basis": "habit",
+    "ahead_ms": 14400000,
+    "counts": {
+      "departures": 3,
+      "arrivals": 1
+    },
+    "departures_heard": true,
+    "arrivals_heard": true,
+    "departures": [
+      {
+        "callsign": "BAW283",
+        "origin": {
+          "icao": "EGLL",
+          "iata": "LHR",
+          "lat": 51.4707,
+          "lon": -0.4599
+        },
+        "destination": {
+          "icao": "KJFK",
+          "iata": "JFK",
+          "lat": 40.6394,
+          "lon": -73.7793
+        },
+        "usual_ms": 1800954600000,
+        "window_min": 25,
+        "basis": "habit",
+        "state": "late",
+        "seen": 7,
+        "of": 7,
+        "weekday": null,
+        "days_utc": [
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7
+        ],
+        "last_left_ms": 1800868260000
+      },
+      {
+        "callsign": "RYR922",
+        "origin": {
+          "icao": "EGLL",
+          "iata": "LHR",
+          "lat": 51.4707,
+          "lon": -0.4599
+        },
+        "destination": {
+          "icao": "LEBL",
+          "iata": "BCN",
+          "lat": 41.2971,
+          "lon": 2.0785
+        },
+        "usual_ms": 1800961500000,
+        "window_min": 25,
+        "basis": "habit",
+        "state": "due",
+        "seen": 7,
+        "of": 7,
+        "weekday": null,
+        "days_utc": [
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7
+        ],
+        "last_left_ms": 1800875160000
+      },
+      {
+        "callsign": "TOM9CB",
+        "origin": {
+          "icao": "EGLL",
+          "iata": "LHR",
+          "lat": 51.4707,
+          "lon": -0.4599
+        },
+        "destination": {
+          "icao": "LEGE",
+          "iata": "GRO",
+          "lat": 41.9046,
+          "lon": 2.7618
+        },
+        "usual_ms": 1800968400000,
+        "window_min": 25,
+        "basis": "habit",
+        "state": "due",
+        "seen": 1,
+        "of": 7,
+        "weekday": {
+          "seen": 2,
+          "of": 2
+        },
+        "days_utc": [
+          2
+        ],
+        "last_left_ms": 1800363660000
+      }
+    ],
+    "arrivals": [
+      {
+        "callsign": "BAW2773",
+        "origin": {
+          "icao": "LEBL",
+          "iata": "BCN",
+          "lat": 41.2971,
+          "lon": 2.0785
+        },
+        "destination": {
+          "icao": "EGLL",
+          "iata": "LHR",
+          "lat": 51.4707,
+          "lon": -0.4599
+        },
+        "usual_ms": 1800967200000,
+        "window_min": 25,
+        "basis": "habit",
+        "state": "due",
+        "seen": 7,
+        "of": 7,
+        "weekday": null,
+        "days_utc": [
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7
+        ],
+        "last_left_ms": 1800873660000,
+        "usual_departure_ms": 1800960000000
+      }
+    ]
+  }
+}

@@ -95,6 +95,8 @@ When another map style is picked, the old one stays, with its aircraft moving, u
 
 The airport sheet's Arrivals list starts with the flights expected there, soonest first, under "Expected · predictions, not a schedule", each with its basis and a time written "~08:31". A departure still in the air says "expected BCN · 90%". An older backend sends none of this, and nothing is then called expected.
 
+The sheet also lists flight numbers that usually leave or arrive in the next 4 hours and were not heard leaving: "Usually leaves" first under Departures, "Usually arrives" between Expected and Landed under Arrivals. The backend learns them from the flights it heard (see "What usually leaves and arrives" in `backend/README.md`), and the app only words what it returns, in the web app's words (`Usual.kt`): "about 08:05", then "usually to BCN · within 25 min of that time · seen on 4 of the last 5 days". It is habit and not a schedule, and the list says so. One whose time is over reads "not heard leaving, 50 min past its usual time". Six rows are shown, then "Show N more". A row opens nothing: there is no aircraft yet, and the app has no page for a flight number. A departure that was heard says how far it left from its usual time when its habit is tight enough to compare with. About says how many of the flights listed did leave within the time given. An older backend sends none of this, and the sheet is then as it was.
+
 A long step in a track that the backend marks as simplified (`bridged`) is drawn solid in the trail, the replay and the profile, and does not split a flight. Unmarked steps of over 10 minutes stay dashed silences.
 
 

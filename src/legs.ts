@@ -33,6 +33,8 @@ export type Leg = {
   destination: Place | null;
   /** Where it is expected to land, while it is in the air and the backend predicts it. Never an observation. */
   predicted: Predicted | null;
+  /** Set on a board's departures only, and only when the flight number keeps to a time well enough to compare with. */
+  habit: Habit | null;
   maxAlt: number | null;
   distanceKm: number;
   touchAndGoes: number;
@@ -77,6 +79,42 @@ export type Predicted = {
   eta: number | null;
 };
 
+/** How far a leg left from the time its flight number usually leaves at. `off` is in minutes, above 0 when later. */
+export type Habit = { usual: number; off: number; window: number };
+
+/**
+ * A flight number that usually leaves or arrives about now, by the days before, and was not heard
+ * leaving. Not a schedule: the backend has none.
+ */
+export type UsualRow = {
+  callsign: string;
+  origin: Place;
+  /** Null when its flights went to more than one place. */
+  destination: Place | null;
+  /** The usual time today: of the take-off among the departures, of the landing among the arrivals. */
+  usual: number;
+  /** The usual take-off. */
+  leaves: number;
+  /** It usually leaves within this many minutes of that. */
+  window: number;
+  /** Its usual time and window are over, and nobody heard it leave. */
+  late: boolean;
+  /** On how many of the last days it left around that time. */
+  seen: number;
+  of: number;
+  /** The same for this day of the week, when it keeps to some days of the week. */
+  weekday: { seen: number; of: number } | null;
+};
+export type Usual = {
+  aheadMs: number;
+  counts: { departures: number; arrivals: number };
+  /** False when the flights that leave here, or leave for here, are not heard well enough to tell that one has not left. */
+  departuresHeard: boolean;
+  arrivalsHeard: boolean;
+  departures: UsualRow[];
+  arrivals: UsualRow[];
+};
+
 export type Landing = 'observed' | 'found' | 'inferred';
 /**
  * `approach`: last heard on an approach to the airport, then silent. `descent`: last heard descending
@@ -97,6 +135,50 @@ export function parsePredicted(v: unknown): Predicted | null {
   const remainingKm = num(p?.distance_remaining_km);
   if (!p || !destination || remainingKm === null || (p.source !== 'learned' && p.source !== 'standing')) return null;
   return { destination, source: p.source, confidence: p.source === 'learned' ? num(p.confidence) : null, few: p.source === 'learned' && p.few_observations === true, observations: num(p.observations) ?? 0, remainingKm, eta: num(p.eta_ms) };
+}
+
+function parseHabit(v: unknown): Habit | null {
+  const h = obj(v);
+  const usual = num(h?.usual_ms);
+  const off = num(h?.off_min);
+  return h && usual !== null && off !== null ? { usual, off, window: num(h.window_min) ?? 0 } : null;
+}
+
+/** A board's `usual`. Null when it is missing, as from an older backend. */
+function parseUsual(v: unknown): Usual | null {
+  const u = obj(v);
+  if (!u || !Array.isArray(u.departures) || !Array.isArray(u.arrivals)) return null;
+  const list = (rows: unknown[]): UsualRow[] => rows.flatMap((row) => {
+    const r = obj(row);
+    const callsign = cleanCallsign(r?.callsign);
+    const origin = parsePlace(r?.origin);
+    const usual = num(r?.usual_ms);
+    if (!r || !callsign || !origin || usual === null) return [];
+    const week = obj(r.weekday);
+    return [{
+      callsign,
+      origin,
+      destination: parsePlace(r.destination),
+      usual,
+      leaves: num(r.usual_departure_ms) ?? usual,
+      window: num(r.window_min) ?? 60,
+      late: r.state === 'late',
+      seen: num(r.seen) ?? 0,
+      of: num(r.of) ?? 0,
+      weekday: week ? { seen: num(week.seen) ?? 0, of: num(week.of) ?? 0 } : null,
+    }];
+  });
+  const departures = list(u.departures);
+  const arrivals = list(u.arrivals);
+  const counts = obj(u.counts);
+  return {
+    aheadMs: num(u.ahead_ms) ?? 4 * 3_600_000,
+    counts: { departures: num(counts?.departures) ?? departures.length, arrivals: num(counts?.arrivals) ?? arrivals.length },
+    departuresHeard: u.departures_heard !== false,
+    arrivalsHeard: u.arrivals_heard !== false,
+    departures,
+    arrivals,
+  };
 }
 
 export function parseLeg(v: unknown): Leg | null {
@@ -120,6 +202,7 @@ export function parseLeg(v: unknown): Leg | null {
     destination: parsePlace(r.destination),
     // Only a leg in the air has somewhere it is expected: a landed one has where it landed.
     predicted: r.status === 'airborne' ? parsePredicted(r.predicted) : null,
+    habit: parseHabit(r.habit),
     maxAlt: num(r.max_alt_ft),
     distanceKm: num(r.distance_km) ?? 0,
     touchAndGoes: num(r.touch_and_goes) ?? 0,
@@ -363,6 +446,8 @@ export type AirportBoard = {
   ground: GroundRow[];
   /** Aircraft last seen landing here and not heard on the ground, newest first. Empty from an older backend. */
   groundInferred: InferredRow[];
+  /** What usually leaves and arrives, in none of the lists and counts above. Null from an older backend. */
+  usual: Usual | null;
 };
 
 /** `/v1/airports/{code}/board` without `kind`: all four lists. */
@@ -416,6 +501,7 @@ export function parseBoard(body: unknown): AirportBoard | null {
     departures,
     ground,
     groundInferred,
+    usual: parseUsual(b.usual),
   };
 }
 
@@ -442,6 +528,9 @@ export type PredictionStats = {
   accuracy: Accuracy | null;
 };
 
+/** How the flights listed as usually leaving turned out over the last 7 days. */
+export type HabitTally = { listed: number; inWindow: number; outside: number; unheard: number };
+
 export type Stats = {
   serverNow: number;
   tracked: number;
@@ -456,6 +545,8 @@ export type Stats = {
   busiest: BusyAirport[];
   /** Null from a backend that predicts nothing. */
   predictions: PredictionStats | null;
+  /** Null from a backend that lists none. */
+  habits: HabitTally | null;
 };
 
 /** `/v1/stats`. */
@@ -507,7 +598,9 @@ export function parseStats(body: unknown): Stats | null {
   const accuracy: Accuracy | null = scored && first
     ? { fromMs: num(scored.from_ms) ?? 0, flights: num(first.flights) ?? 0, right: num(first.right) ?? 0, etaFlights: num(eta?.flights) ?? 0, etaWithin10: num(eta?.within_10_min) ?? 0, landed: num(scored.flights), predictedShare: num(scored.predicted_share) }
     : null;
+  const habits = obj(b.habits);
   return {
+    habits: habits ? { listed: num(habits.listed) ?? 0, inWindow: num(habits.in_window) ?? 0, outside: num(habits.outside) ?? 0, unheard: num(habits.unheard) ?? 0 } : null,
     predictions: pred && flying
       ? { routes: num(pred.routes) ?? 0, airborne: { learned: num(flying.learned) ?? 0, standing: num(flying.standing) ?? 0, none: num(flying.none) ?? 0 }, learned: tally(since?.learned), standing: tally(since?.standing), accuracy }
       : null,

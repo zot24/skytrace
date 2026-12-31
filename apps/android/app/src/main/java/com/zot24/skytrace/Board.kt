@@ -75,6 +75,8 @@ data class AirportBoard(
     val groundInferredCount: Int = 0,
     /** How many of [arrivalCount] are landings nobody heard. */
     val arrivalInferredCount: Int = 0,
+    /** What usually leaves and arrives, by the days before. In none of the lists and counts above. Null from an older backend. */
+    val usual: Usual? = null,
 ) {
     /** The landings a feed heard, or found the aircraft on the ground after. */
     val arrivalMeasuredCount: Int get() = (arrivalCount - arrivalInferredCount).coerceAtLeast(0)
@@ -136,6 +138,7 @@ fun parseBoard(json: String, icao: String): AirportBoard? {
         groundInferred = unheard,
         groundInferredCount = maxOf(unheard.size, counts.optInt("ground_inferred", 0)),
         arrivalInferredCount = counts.optInt("arrivals_inferred", arrivals.count { it.landingInferred }),
+        usual = parseUsual(body.optJSONObject("usual")),
     )
 }
 
@@ -267,7 +270,7 @@ fun departureRow(leg: FlightLeg, zone: TimeZone = TimeZone.getDefault()): BoardR
             LegStatus.AIRBORNE -> leg.predicted?.let { "expected ${it.destination.label} · ${confidenceLabel(it)}" } ?: "in the air"
             LegStatus.LANDED -> leg.destination?.let { "landed ${it.label}" } ?: "landed"
             LegStatus.LOST -> "lost contact"
-        },
+        } + leg.habit?.let { " · ${offWords(it)}" }.orEmpty(),
         time = if (took != null) "Left ${clock(zone).format(Date(took))}" else "Heard ${clock(zone).format(Date(leg.firstSeenMs))}",
         leg = leg,
     )

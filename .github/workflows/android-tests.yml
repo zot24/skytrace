@@ -47,3 +47,8 @@ jobs:
       - name: Run unit tests
         working-directory: apps/android
         run: ./gradlew testDebugUnitTest --stacktrace --no-daemon
+
+      # The published app is a release build, and its start skips a step the debug build has.
+      - name: Check the start of a release build
+        working-directory: apps/android
+        run: ./gradlew testReleaseUnitTest --tests '*StartOrderTest' --stacktrace --no-daemon

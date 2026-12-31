@@ -37,6 +37,8 @@ data class BackendStats(
     val feeds: List<FeedHealth>,
     /** Null from a backend that does not score its predictions. */
     val accuracy: PredictionAccuracy? = null,
+    /** Null from a backend that lists no usual flights. */
+    val habits: HabitTally? = null,
 )
 
 fun statsUrl(base: String): String = "${base.trimEnd('/')}/v1/stats"
@@ -72,6 +74,7 @@ fun parseStats(json: String): BackendStats? {
     }
     return BackendStats(
         accuracy = accuracy,
+        habits = body.optJSONObject("habits")?.let { HabitTally(it.optInt("listed", 0), it.optInt("in_window", 0), it.optInt("outside", 0), it.optInt("unheard", 0)) },
         nowMs = body.optLong("now_ms", 0L),
         tracked = body.optInt("tracked", 0),
         live = body.optInt("live", 0),

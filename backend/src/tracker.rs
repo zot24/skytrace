@@ -10,6 +10,7 @@ use crate::airports::{self, AirportId};
 use crate::feeds::{self, Call, Config, Coverage, PollOutcome, Scheduler, SourceSchedule};
 use crate::flight::{self, FlightRow, Flights, GroundRef, Inferred, Who};
 use crate::fuse::{self, Decision, fuse};
+use crate::habits::HabitRow;
 use crate::model::{self, Bbox, Class, Fix, Icao, Latest, Report, SourceId, Telemetry, Text};
 use crate::motion::{self, Motion, StayEvent};
 use crate::routes::RouteRow;
@@ -108,6 +109,11 @@ pub enum Write {
     /// One day's tally of how the predictions turned out, as it is now. See `score`.
     UpsertScore {
         row: Box<ScoreRow>,
+    },
+    /// One day's count of how the flights listed as due by their habit turned out, as it is
+    /// now. See `habits::Watch`.
+    UpsertHabitScore {
+        row: HabitRow,
     },
     /// A prediction that was wrong, kept to look at.
     InsertMiss {

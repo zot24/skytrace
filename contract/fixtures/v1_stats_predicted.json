@@ -65,6 +65,14 @@
       }
     }
   },
+  "habits": {
+    "from_ms": 1799625600000,
+    "listed": 1,
+    "in_window": 1,
+    "outside": 0,
+    "unheard": 0,
+    "share": 1.0
+  },
   "feeds": [
     {
       "src": "opensky",

@@ -921,6 +921,22 @@ button.expect-to:hover {
   white-space: normal;
 }
 
+/* A usual flight's line is a sentence: it gets the width under the flight number and the time. */
+.rows button.usual {
+  grid-template-columns: 10px 1fr auto;
+  row-gap: 2px;
+}
+
+.rows button.usual > span {
+  grid-column: 2 / -1;
+  grid-row: 2;
+}
+
+/* What a list is, said between its heading and its rows. */
+#panel .note.over {
+  margin-bottom: 8px;
+}
+
 /* An outline in place of the dot: an aircraft taken to be here that nobody hears on the ground. */
 .rows .outline {
   color: var(--muted);

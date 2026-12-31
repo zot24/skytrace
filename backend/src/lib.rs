@@ -12,6 +12,7 @@ pub mod feeds;
 mod feeds_value;
 pub mod flight;
 pub mod fuse;
+pub mod habits;
 #[cfg(any(test, feature = "replay"))]
 pub mod mem;
 pub mod model;

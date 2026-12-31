@@ -113,5 +113,17 @@
         }
       }
     }
-  ]
+  ],
+  "usual": {
+    "basis": "habit",
+    "ahead_ms": 14400000,
+    "counts": {
+      "departures": 0,
+      "arrivals": 0
+    },
+    "departures_heard": true,
+    "arrivals_heard": true,
+    "departures": [],
+    "arrivals": []
+  }
 }

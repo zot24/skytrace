@@ -193,7 +193,7 @@ try {
       has(row, ['BEL7PC', 'OO-SBA', 'BHX', 'inferred'], 'the search row');
       await shot(page, `${kind}-2-search-inferred`);
       await page.keyboard.press('Enter');
-      let text = await panel(page, ['BEL7PC', 'not heard on the ground']);
+      let text = await panel(page, ['BEL7PC', 'not heard on the ground', 'Recent flights', 'LGW']);
       has(text, ['BEL7PC', 'OO-SBA', 'Inferred', 'not heard on the ground', 'BHX', 'Recent flights', 'LGW'], 'the aircraft');
       lacks(text, ['undefined', 'NaN', 'Invalid Date'], 'the aircraft');
       assert.ok(page.url().endsWith(`/ac/${INFERRED}`), page.url());

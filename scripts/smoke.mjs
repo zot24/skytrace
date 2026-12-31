@@ -582,11 +582,14 @@ try {
   const moving = await open(`/?api=${encodeURIComponent(OLD_API)}#11.00/41.3000/2.0800`);
   await moving.waitForFunction(() => window.__skytrace.count >= 9, null, { timeout: 15_000 });
   const c = await moving.evaluate(() => window.__samplePlane('aaa002'));
-  await moving.waitForTimeout(3000);
-  const d = await moving.evaluate(() => window.__samplePlane('aaa002'));
-  must(Math.hypot(d.x - c.x, d.y - c.y) > 3, 'aircraft did not move between polls');
+  // Every reply here puts it back at the same fix, so where it is after a set time depends on when the last one came.
+  // Only the glide can take it away from where it was, and does within one poll.
+  const glided = await moving
+    .waitForFunction((from) => { const p = window.__samplePlane('aaa002'); const px = p ? Math.hypot(p.x - from.x, p.y - from.y) : 0; return px > 3 && px; }, c, { timeout: 15_000 })
+    .then((h) => h.jsonValue(), () => 0);
+  must(glided > 3, 'aircraft did not move between polls');
   await moving.close();
-  ok('aircraft glide between polls, and hold still under prefers-reduced-motion', `${Math.hypot(d.x - c.x, d.y - c.y).toFixed(1)} px in 3 s`);
+  ok('aircraft glide between polls, and hold still under prefers-reduced-motion', `${glided.toFixed(1)} px`);
 
   // --- 15. A backend with the flight routes: emergencies and statistics
   const NEW = `/?api=${encodeURIComponent(NEW_API)}`;

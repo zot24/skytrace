@@ -91,6 +91,8 @@ data class FlightLeg(
     val landing: Landing? = null,
     /** What an [Landing.INFERRED] landing rests on. Null otherwise. */
     val landingBasis: LandingBasis? = null,
+    /** How far it left from its flight number's usual time. Only on a board's departures, and only when there is a usual time to compare with. */
+    val habit: Habit? = null,
 ) {
     /** True when nobody heard the aircraft on the ground where the backend says it landed. */
     val landingInferred: Boolean get() = landing == Landing.INFERRED
@@ -228,6 +230,7 @@ fun parseLeg(o: JSONObject?): FlightLeg? {
             else -> null
         },
         landingBasis = if (text(o, "landing") == "inferred") parseLandingBasis(text(o, "landing_basis")) else null,
+        habit = parseHabit(o.optJSONObject("habit")),
     )
 }
 

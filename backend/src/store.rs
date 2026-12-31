@@ -14,7 +14,7 @@ pub const FLIGHT_RETAIN_MS: i64 = SEGMENT_RETAIN_MS;
 
 /// Creates the tables of a new database. An existing table keeps the columns it was made
 /// with, and `migrations` adds the rest.
-pub const SCHEMA: [&str; 10] = [
+pub const SCHEMA: [&str; 11] = [
     "CREATE TABLE IF NOT EXISTS stays (
         icao INTEGER NOT NULL, started_ms INTEGER NOT NULL, lat REAL NOT NULL, lon REAL NOT NULL,
         ground INTEGER NOT NULL, last_seen_ms INTEGER NOT NULL, ended_ms INTEGER, callsign TEXT,
@@ -45,7 +45,7 @@ pub const SCHEMA: [&str; 10] = [
     "CREATE TABLE IF NOT EXISTS routes (
         callsign TEXT NOT NULL, origin TEXT NOT NULL, dest TEXT NOT NULL, seen INTEGER NOT NULL,
         weight REAL NOT NULL, last_ms INTEGER NOT NULL, prev_ms INTEGER, dur_s REAL,
-        dur_n INTEGER NOT NULL DEFAULT 0, dep_min REAL NOT NULL, days INTEGER NOT NULL,
+        dur_n INTEGER NOT NULL DEFAULT 0, dep_min REAL NOT NULL, days INTEGER NOT NULL, departures TEXT,
         PRIMARY KEY (callsign, origin, dest)) WITHOUT ROWID",
     // When each feed last gave a fix, to the tick: one row a feed. See `tracker::FeedMark`.
     // Code from before it never reads or writes it, and the row says which `source_hours`
@@ -68,6 +68,11 @@ pub const SCHEMA: [&str; 10] = [
         callsign TEXT, origin TEXT, predicted TEXT NOT NULL, actual TEXT, source TEXT NOT NULL,
         bucket INTEGER NOT NULL, at_ms INTEGER NOT NULL, eta_error_s INTEGER,
         PRIMARY KEY (landed_ms, icao, checkpoint)) WITHOUT ROWID",
+    // How the flights listed as due by their habit turned out: one row per UTC day of their
+    // usual time. See `habits`. A build from before this table never reads it.
+    "CREATE TABLE IF NOT EXISTS habit_scores (
+        day_ms INTEGER NOT NULL PRIMARY KEY, listed INTEGER NOT NULL, in_window INTEGER NOT NULL,
+        outside INTEGER NOT NULL, unheard INTEGER NOT NULL) WITHOUT ROWID",
     // The aircraft taken to stand where their landing was inferred, one row each. See
     // `tracker::InferredStand`. A build from before this table never reads it.
     "CREATE TABLE IF NOT EXISTS inferred_stands (
@@ -170,15 +175,17 @@ pub fn archive_flights_of_callsigns(callsigns: usize) -> String {
 pub enum Table {
     Stays,
     Segments,
+    Routes,
 }
 
 impl Table {
-    pub const ALL: [Table; 2] = [Table::Stays, Table::Segments];
+    pub const ALL: [Table; 3] = [Table::Stays, Table::Segments, Table::Routes];
 
     pub fn name(self) -> &'static str {
         match self {
             Table::Stays => "stays",
             Table::Segments => "segments",
+            Table::Routes => "routes",
         }
     }
 
@@ -187,6 +194,7 @@ impl Table {
         match self {
             Table::Stays => "PRAGMA table_info(stays)",
             Table::Segments => "PRAGMA table_info(segments)",
+            Table::Routes => "PRAGMA table_info(routes)",
         }
     }
 
@@ -205,6 +213,8 @@ impl Table {
             // 0 in every row the code before the column wrote, then and after a rollback:
             // that code's simplifier is the first one. See `track::SIMPLIFIER`.
             Table::Segments => &[("simplifier", "INTEGER NOT NULL DEFAULT 0")],
+            // Null in every row until its route is flown again. See `routes::RouteRow`.
+            Table::Routes => &[("departures", "TEXT")],
         }
     }
 }
@@ -339,27 +349,29 @@ pub const LAND_WHERE_LEFT: &str =
 /// How many legs started at or after the time bound, under `n`. It reads the whole table.
 pub const COUNT_FLIGHTS_SINCE: &str = "SELECT count(*) AS n FROM flights WHERE started_ms >= ?";
 
-pub const ROUTE_COLUMNS: &str = "callsign, origin, dest, seen, weight, last_ms, prev_ms, dur_s, dur_n, dep_min, days";
+pub const ROUTE_COLUMNS: &str =
+    "callsign, origin, dest, seen, weight, last_ms, prev_ms, dur_s, dur_n, dep_min, days, departures";
 
 /// Writes a learned route as memory holds it. Binds `ROUTE_COLUMNS` in order.
 pub const UPSERT_ROUTE: &str = "INSERT INTO routes \
-    (callsign, origin, dest, seen, weight, last_ms, prev_ms, dur_s, dur_n, dep_min, days) \
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (callsign, origin, dest) DO UPDATE SET \
+    (callsign, origin, dest, seen, weight, last_ms, prev_ms, dur_s, dur_n, dep_min, days, departures) \
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (callsign, origin, dest) DO UPDATE SET \
     seen = excluded.seen, weight = excluded.weight, last_ms = excluded.last_ms, prev_ms = excluded.prev_ms, \
-    dur_s = excluded.dur_s, dur_n = excluded.dur_n, dep_min = excluded.dep_min, days = excluded.days";
+    dur_s = excluded.dur_s, dur_n = excluded.dur_n, dep_min = excluded.dep_min, days = excluded.days, \
+    departures = excluded.departures";
 
 /// Binds the callsign, the origin and the destination.
 pub const DELETE_ROUTE: &str = "DELETE FROM routes WHERE callsign = ? AND origin = ? AND dest = ?";
 
 /// How many routes a start reads at a time. A page is some 2 MB while it is held: a row is
-/// three strings and a JavaScript object before it becomes the 32 bytes memory keeps.
+/// four strings and a JavaScript object before it becomes the 56 bytes memory keeps.
 pub const ROUTES_PAGE: usize = 5_000;
 
 /// One page of the routes to put back in memory at a start, in key order. Binds the key of
 /// the last row of the page before, or three empty strings, then the time bound, now less
 /// `routes::EXPIRE_MS`, then `ROUTES_PAGE`. The pages together read the whole table once.
 pub const RESTORE_ROUTES_PAGE: &str = "SELECT callsign, origin, dest, seen, weight, last_ms, prev_ms, dur_s, dur_n, \
-    dep_min, days FROM routes WHERE (callsign, origin, dest) > (?, ?, ?) AND last_ms >= ? \
+    dep_min, days, departures FROM routes WHERE (callsign, origin, dest) > (?, ?, ?) AND last_ms >= ? \
     ORDER BY callsign, origin, dest LIMIT ?";
 
 /// Binds the time before which a route's last leg makes it old: now less `routes::EXPIRE_MS`.
@@ -426,6 +438,20 @@ pub const RESTORE_SCORES: &str = "SELECT day_ms, source, bucket, checkpoint, n, 
 
 /// Binds the day before which a tally is old: now less `score::RETAIN_MS`.
 pub const PURGE_SCORES: &str = "DELETE FROM prediction_scores WHERE day_ms < ?";
+
+pub const HABIT_COLUMNS: &str = "day_ms, listed, in_window, outside, unheard";
+
+/// Writes a day's count as memory holds it. Binds `HABIT_COLUMNS` in order.
+pub const UPSERT_HABIT_SCORE: &str = "INSERT INTO habit_scores (day_ms, listed, in_window, outside, unheard) \
+    VALUES (?, ?, ?, ?, ?) ON CONFLICT (day_ms) DO UPDATE SET listed = excluded.listed, \
+    in_window = excluded.in_window, outside = excluded.outside, unheard = excluded.unheard";
+
+/// The counts to put back in memory at a start. Binds the first day wanted.
+pub const RESTORE_HABIT_SCORES: &str =
+    "SELECT day_ms, listed, in_window, outside, unheard FROM habit_scores WHERE day_ms >= ? ORDER BY day_ms";
+
+/// Binds the day before which a count is old: now less `score::RETAIN_MS`.
+pub const PURGE_HABIT_SCORES: &str = "DELETE FROM habit_scores WHERE day_ms < ?";
 
 pub const MISS_COLUMNS: &str =
     "landed_ms, icao, checkpoint, started_ms, callsign, origin, predicted, actual, source, bucket, at_ms, eta_error_s";
@@ -628,11 +654,25 @@ pub mod testing {
                     db.execute(
                         UPSERT_ROUTE,
                         params![
-                            r.callsign, r.origin, r.dest, r.seen, r.weight, r.last_ms, r.prev_ms, r.dur_s, r.dur_n,
-                            r.dep_min, r.days
+                            r.callsign,
+                            r.origin,
+                            r.dest,
+                            r.seen,
+                            r.weight,
+                            r.last_ms,
+                            r.prev_ms,
+                            r.dur_s,
+                            r.dur_n,
+                            r.dep_min,
+                            r.days,
+                            r.departures
                         ],
                     )
                     .unwrap();
+                }
+                Write::UpsertHabitScore { row: r } => {
+                    db.execute(UPSERT_HABIT_SCORE, params![r.day_ms, r.listed, r.in_window, r.outside, r.unheard])
+                        .unwrap();
                 }
                 Write::DeleteRoute { callsign, origin, dest } => {
                     db.execute(DELETE_ROUTE, params![callsign, origin, dest]).unwrap();
@@ -803,6 +843,7 @@ pub mod testing {
                 dur_n: r.get("dur_n")?,
                 dep_min: r.get("dep_min")?,
                 days: r.get("days")?,
+                departures: r.get("departures")?,
             })
         };
         let mut pages: Vec<Vec<RouteRow>> = Vec::new();
@@ -957,7 +998,7 @@ mod tests {
         for ddl in SCHEMA {
             db.execute(ddl, []).unwrap();
         }
-        let mut added = [0, 0];
+        let mut added = [0; 3];
         for (i, table) in Table::ALL.into_iter().enumerate() {
             let steps = migrations(table, &columns(db, table));
             for step in &steps {
@@ -990,6 +1031,61 @@ mod tests {
         assert_eq!(simplifiers(&db), [(1_000, 0), (3_000, 1), (5_000, 0)]);
         db.execute(UPSERT_SEGMENT, params![0x4ca6fb, 5_000, 6_500, "[]"]).unwrap();
         assert_eq!(simplifiers(&db), [(1_000, 0), (3_000, 1), (5_000, 1)]);
+    }
+
+    /// The `routes` table as every database made before `departures` has it, and the write of
+    /// the code that made it, which a rollback runs again.
+    const FIRST_ROUTES: &str = "CREATE TABLE IF NOT EXISTS routes (
+        callsign TEXT NOT NULL, origin TEXT NOT NULL, dest TEXT NOT NULL, seen INTEGER NOT NULL,
+        weight REAL NOT NULL, last_ms INTEGER NOT NULL, prev_ms INTEGER, dur_s REAL,
+        dur_n INTEGER NOT NULL DEFAULT 0, dep_min REAL NOT NULL, days INTEGER NOT NULL,
+        PRIMARY KEY (callsign, origin, dest)) WITHOUT ROWID";
+    const FIRST_UPSERT_ROUTE: &str = "INSERT INTO routes \
+        (callsign, origin, dest, seen, weight, last_ms, prev_ms, dur_s, dur_n, dep_min, days) \
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (callsign, origin, dest) DO UPDATE SET \
+        seen = excluded.seen, weight = excluded.weight, last_ms = excluded.last_ms, prev_ms = excluded.prev_ms, \
+        dur_s = excluded.dur_s, dur_n = excluded.dur_n, dep_min = excluded.dep_min, days = excluded.days";
+
+    #[test]
+    fn a_route_gains_its_departures_and_one_an_older_build_wrote_since_reads_as_its_last_two() {
+        const MIN: i64 = 60_000;
+        const T0: i64 = 1_800_000_000_000;
+        let db = Connection::open_in_memory().unwrap();
+        db.execute(FIRST_ROUTES, []).unwrap();
+        let old = |seen: i64, last_ms: i64, prev_ms: Option<i64>| {
+            let write = params!["RYR922", "EGLL", "LEBL", seen, 1.0, last_ms, prev_ms, None::<f64>, 0, 480.0, 1];
+            db.execute(FIRST_UPSERT_ROUTE, write).unwrap();
+        };
+        old(5, T0 + 4 * DAY_MS, Some(T0 + 3 * DAY_MS));
+        open(&db);
+        assert_eq!(columns(&db, Table::Routes).join(", "), ROUTE_COLUMNS);
+        assert_eq!(migrations(Table::Routes, &columns(&db, Table::Routes)), [""; 0]);
+
+        let held = || {
+            let mut routes = crate::routes::Routes::default();
+            routes.restore(&testing::routes(&db, 0), T0 + 9 * DAY_MS);
+            routes
+        };
+        let left = |routes: &crate::routes::Routes| -> Vec<i64> {
+            routes.all()[0].departures().map(|m| (i64::from(m) * MIN - T0) / DAY_MS).collect()
+        };
+        let mut routes = held();
+        assert_eq!((left(&routes), routes.all()[0].flown_before_those()), (vec![4, 3], true));
+        // This build learns the next flight and writes all three.
+        let find = |code: &str| crate::airports::find(code).unwrap();
+        let row = routes.learn(&crate::routes::Observation {
+            callsign: crate::routes::Callsign::parse("RYR922").unwrap(),
+            origin: find("EGLL"),
+            dest: find("LEBL"),
+            left_ms: T0 + 5 * DAY_MS,
+            duration_s: None,
+        });
+        testing::apply(&db, &[crate::tracker::Write::UpsertRoute { row: Box::new(row) }]);
+        assert_eq!(left(&held()), [5, 4, 3]);
+        // A rollback writes two more and leaves the column as it was: what it says is old, and
+        // the days it does not name are not days without a flight.
+        old(8, T0 + 7 * DAY_MS, Some(T0 + 6 * DAY_MS));
+        assert_eq!((left(&held()), held().all()[0].flown_before_those()), (vec![7, 6], true));
     }
 
     type Stay = (i64, i64, Option<i64>, Option<String>, Option<String>, Option<String>, Option<String>, i64);
@@ -1235,7 +1331,7 @@ mod tests {
         let route = |callsign: &str, dest: &str, last_ms: i64| {
             db.execute(
                 UPSERT_ROUTE,
-                params![callsign, "EGLL", dest, 1, 1.0, last_ms, None::<i64>, None::<f64>, 0, 0.0, 1],
+                params![callsign, "EGLL", dest, 1, 1.0, last_ms, None::<i64>, None::<f64>, 0, 0.0, 1, None::<String>],
             )
             .unwrap();
         };

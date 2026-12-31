@@ -12,6 +12,7 @@ use crate::flight::{
     self, Basis, Flight, FlightRow, GROUND_AIRPORT_KM, GROUND_REACH, Inferred, Prediction, RECENT_MS, Status,
 };
 use crate::fuse;
+use crate::habits::{self, Habit};
 use crate::model::{Bbox, Class, EARTH_RADIUS_M, Fix, Icao, SourceId, Squawk, Telemetry, distance_m, great_circle_m};
 use crate::motion::Motion;
 use crate::places::{self, Lands, PlaceId, Stop};
@@ -2122,6 +2123,11 @@ fn ground_row(t: &Tracker, c: &Craft, now_ms: i64) -> Option<Value> {
 /// predictions, from what the same callsign flew before or from its published route, and a
 /// leg in it has no `destination`, only `predicted`.
 ///
+/// `usual` is neither: it lists the flight numbers that usually leave and arrive in the next
+/// hours and were not heard leaving, by what they did on the days before. See `habits`. A row
+/// of `departures` says as `habit` how far the flight left from its usual time, when its
+/// habit is tight enough to tell.
+///
 /// `counts` splits `arrivals` by how each landing is known, as the leg's own `landing`
 /// says it: `arrivals_found` were found on the ground there after a touchdown nobody heard,
 /// `arrivals_inferred` were never heard on the ground, and the rest were heard to touch down.
@@ -2185,10 +2191,17 @@ pub fn board(t: &Tracker, airport: AirportId, kind: Option<BoardKind>, limit: us
     body.insert("counts".into(), counts);
     let listed =
         |legs: Vec<&Flight>| json!(legs.into_iter().take(limit).map(|f| flight_json(f, now_ms)).collect::<Vec<_>>());
+    let with_habit = |f: &Flight| {
+        let mut row = flight_json(f, now_ms);
+        if let Some(off) = habits::off(&t.flights.routes, f) {
+            row["habit"] = json!({ "usual_ms": off.usual_ms, "off_min": off.off_min, "window_min": off.window_min });
+        }
+        row
+    };
     for k in BoardKind::ALL.into_iter().filter(|k| kind.is_none_or(|only| only == *k)) {
         let list = match k {
             BoardKind::Arrivals => listed(std::mem::take(&mut arrivals)),
-            BoardKind::Departures => listed(std::mem::take(&mut departures)),
+            BoardKind::Departures => json!(departures.iter().take(limit).map(|f| with_habit(f)).collect::<Vec<_>>()),
             BoardKind::Ground => json!(ground_rows(limit)),
         };
         body.insert(k.name().into(), list);
@@ -2199,7 +2212,50 @@ pub fn board(t: &Tracker, airport: AirportId, kind: Option<BoardKind>, limit: us
             body.insert("ground_inferred".into(), json!(unheard_rows(limit)));
         }
     }
+    if kind != Some(BoardKind::Ground) {
+        body.insert("usual".into(), usual_json(t, airport, kind, limit, now_ms));
+    }
     Value::Object(body)
+}
+
+/// The board's `usual`: what usually leaves and arrives in the next hours, soonest first. Its
+/// `counts` say how long each list is before `limit` cuts it.
+fn usual_json(t: &Tracker, airport: AirportId, kind: Option<BoardKind>, limit: usize, now_ms: i64) -> Value {
+    let usual = habits::usual(&t.flights.routes, t.legs(), airport, now_ms);
+    let row = |(h, state): &(Habit, habits::State), arriving: bool| {
+        let mut row = json!({
+            "callsign": h.callsign.text(),
+            "origin": airport_json(h.origin),
+            "destination": h.dest.map(airport_json),
+            "usual_ms": if arriving { h.arrival_ms() } else { Some(h.usual_ms()) },
+            "window_min": h.window_min,
+            "basis": "habit",
+            "state": state.name(),
+            "seen": h.days.seen,
+            "of": h.days.of,
+            "weekday": h.weekday.map(|w| json!({ "seen": w.seen, "of": w.of })),
+            "days_utc": h.days_utc(),
+            "last_left_ms": h.last_left_ms(),
+        });
+        if arriving {
+            row["usual_departure_ms"] = json!(h.usual_ms());
+        }
+        row
+    };
+    let mut body = json!({
+        "basis": "habit",
+        "ahead_ms": habits::AHEAD_MS,
+        "counts": { "departures": usual.departures.len(), "arrivals": usual.arrivals.len() },
+        "departures_heard": usual.departures_heard,
+        "arrivals_heard": usual.arrivals_heard,
+    });
+    for (k, rows) in [(BoardKind::Departures, &usual.departures), (BoardKind::Arrivals, &usual.arrivals)] {
+        if kind.is_none_or(|only| only == k) {
+            let arriving = k == BoardKind::Arrivals;
+            body[k.name()] = json!(rows.iter().take(limit).map(|r| row(r, arriving)).collect::<Vec<_>>());
+        }
+    }
+    body
 }
 
 fn km_between(a: AirportId, b: AirportId) -> f64 {
@@ -2413,9 +2469,26 @@ pub fn stats(t: &Tracker, now_ms: i64) -> Value {
             },
             "accuracy": accuracy_json(&t.flights.accuracy, week_start(now_ms), |_| true),
         },
+        "habits": habits_json(t, now_ms),
         "feeds": feeds,
         "busiest_window_ms": BUSIEST_WINDOW_MS,
         "busiest_airports": busiest,
+    })
+}
+
+/// How the flights turned out that were listed as due by their habit, by the days of
+/// `accuracy`. See `habits::Watch`.
+fn habits_json(t: &Tracker, now_ms: i64) -> Value {
+    let from_ms = week_start(now_ms);
+    let n = t.flights.watch.since(from_ms);
+    let count = |v: i64| u32::try_from(v).unwrap_or(0);
+    json!({
+        "from_ms": from_ms,
+        "listed": n.listed,
+        "in_window": n.in_window,
+        "outside": n.outside,
+        "unheard": n.unheard,
+        "share": share(count(n.in_window), count(n.listed)),
     })
 }
 
@@ -4161,7 +4234,8 @@ mod tests {
                 "inbound",
                 "departures",
                 "ground",
-                "ground_inferred"
+                "ground_inferred",
+                "usual"
             ]
         );
         assert_eq!(at_lebl["airport"], json!({ "icao": "LEBL", "iata": "BCN", "lat": 41.2971, "lon": 2.0785 }));
@@ -4639,7 +4713,7 @@ mod tests {
         assert_eq!(at_jfk["inbound"][0], leg);
         let arrivals = board(&sim.t, kjfk, Some(BoardKind::Arrivals), 50, now);
         let keys: Vec<&str> = arrivals.as_object().unwrap().keys().map(String::as_str).collect();
-        assert_eq!(keys, ["now_ms", "airport", "window_ms", "counts", "arrivals", "inbound"]);
+        assert_eq!(keys, ["now_ms", "airport", "window_ms", "counts", "arrivals", "inbound", "usual"]);
         // Heathrow's departures say where it is expected.
         let at_egll = board(&sim.t, egll, Some(BoardKind::Departures), 50, now);
         assert_eq!(at_egll["departures"][0]["predicted"]["destination"]["icao"], "KJFK");
@@ -4853,6 +4927,134 @@ mod tests {
         assert!(there.iter().all(|icao| !listed.contains(icao)));
     }
 
+    /// Heathrow at 10:00 UTC on a Tuesday, after eight days of departures: BAW283 usually
+    /// leaves at 09:10 and was not heard, BAW117 left 14 minutes after its usual time, RYR922
+    /// is due to leave, TOM9CB goes on Tuesdays, and BAW2773 is due to arrive.
+    pub(super) fn with_habits() -> (Tracker, i64) {
+        // Sunday 17 January 2027, 00:00 UTC.
+        let sunday = 20_835 * DAY_MS;
+        let mut t = Tracker::new();
+        let flights = [
+            ("BAW283", "EGLL", "KJFK", 9 * 60 + 10, 1),
+            ("BAW117", "EGLL", "LEBL", 9 * 60 + 25, 1),
+            ("RYR922", "EGLL", "LEBL", 11 * 60 + 5, 1),
+            ("TOM9CB", "EGLL", "LEGE", 13 * 60, 7),
+            ("BAW2773", "LEBL", "EGLL", 10 * 60 + 40, 1),
+        ];
+        for (callsign, origin, dest, minute, every) in flights {
+            for day in (0..8).filter(|d| (8 - d) % every == 0) {
+                let left_ms = sunday + (day + 1) * DAY_MS + (minute + day % 3) * MIN;
+                let find = |code| airports::find(code).unwrap();
+                t.flights.routes.learn(&routes::Observation {
+                    callsign: Callsign::parse(callsign).unwrap(),
+                    origin: find(origin),
+                    dest: find(dest),
+                    left_ms,
+                    duration_s: Some(7_200),
+                });
+            }
+        }
+        // The Tuesday flight went the week before too.
+        let tuesday = sunday + 9 * DAY_MS;
+        t.flights.routes.learn(&routes::Observation {
+            callsign: Callsign::parse("TOM9CB").unwrap(),
+            origin: airports::find("EGLL").unwrap(),
+            dest: airports::find("LEGE").unwrap(),
+            left_ms: tuesday - 14 * DAY_MS + 13 * 60 * MIN,
+            duration_s: Some(7_200),
+        });
+        let now = tuesday + 10 * 60 * MIN;
+        let left_ms = tuesday + (9 * 60 + 39) * MIN;
+        let row = FlightRow {
+            icao: i64::from(ICAO.0),
+            started_ms: left_ms - 20_000,
+            callsign: Some("BAW117".into()),
+            reg: Some("G-EUYK".into()),
+            type_code: Some("A320".into()),
+            takeoff_ms: Some(left_ms),
+            landed_ms: None,
+            status: 0,
+            origin: Some("EGLL".into()),
+            dest: None,
+            max_alt_ft: Some(31_000),
+            dist_km: 210.4,
+            last_ms: now - 5_000,
+            last_lat: 49.9,
+            last_lon: 0.4,
+            last_alt_ft: Some(31_000),
+            touch_and_goes: 0,
+        };
+        t.flights.restore(vec![row], 1, now);
+        t.flights.watch.restore(vec![habits::HabitRow {
+            day_ms: tuesday - DAY_MS,
+            listed: 40,
+            in_window: 33,
+            outside: 4,
+            unheard: 3,
+        }]);
+        (t, now)
+    }
+
+    #[test]
+    fn a_board_says_what_usually_leaves_and_arrives_apart_from_what_was_heard() {
+        let (t, now) = with_habits();
+        let egll = airports::find("EGLL").unwrap();
+        let body = board(&t, egll, None, 50, now);
+        let usual = &body["usual"];
+        let keys: Vec<&str> = usual.as_object().unwrap().keys().map(String::as_str).collect();
+        assert_eq!(
+            keys,
+            ["basis", "ahead_ms", "counts", "departures_heard", "arrivals_heard", "departures", "arrivals"]
+        );
+        assert_eq!(usual["counts"], json!({ "departures": 3, "arrivals": 1 }));
+        let said = |k: &str| -> Vec<(String, String, i64)> {
+            let rows = usual[k].as_array().unwrap().iter();
+            rows.map(|r| {
+                let text = |k: &str| r[k].as_str().unwrap().to_string();
+                (text("callsign"), text("state"), (r["usual_ms"].as_i64().unwrap() - now) / MIN)
+            })
+            .collect()
+        };
+        let row = |callsign: &str, state: &str, min: i64| (callsign.to_string(), state.to_string(), min);
+        assert_eq!(
+            said("departures"),
+            [row("BAW283", "late", -50), row("RYR922", "due", 65), row("TOM9CB", "due", 180)]
+        );
+        assert_eq!(said("arrivals"), [row("BAW2773", "due", 160)]);
+        let last = now - now.rem_euclid(DAY_MS) - DAY_MS + (11 * 60 + 5 + 1) * MIN;
+        assert_eq!(
+            usual["departures"][1],
+            json!({
+                "callsign": "RYR922", "origin": airport_json(egll),
+                "destination": airport_json(airports::find("LEBL").unwrap()),
+                "usual_ms": now + 65 * MIN, "window_min": 25, "basis": "habit", "state": "due",
+                "seen": 7, "of": 7, "weekday": null, "days_utc": [1, 2, 3, 4, 5, 6, 7], "last_left_ms": last,
+            })
+        );
+        assert_eq!(usual["departures"][2]["weekday"], json!({ "seen": 2, "of": 2 }));
+        let arrival = &usual["arrivals"][0];
+        assert_eq!(arrival["usual_departure_ms"], now + 40 * MIN);
+        assert_eq!((&arrival["origin"]["icao"], &arrival["destination"]["icao"]), (&json!("LEBL"), &json!("EGLL")));
+        // The flight that was heard is among the departures alone, with how far it left from
+        // its habit, which its other lists do not say.
+        assert_eq!(
+            body["departures"][0]["habit"],
+            json!({ "usual_ms": now - 35 * MIN, "off_min": 14, "window_min": 25 })
+        );
+        // One list and its count alone, cut to the limit.
+        let one = board(&t, egll, Some(BoardKind::Departures), 1, now);
+        assert_eq!((one["usual"]["departures"].as_array().unwrap().len(), one["usual"].get("arrivals")), (1, None));
+        assert_eq!(one["usual"]["counts"]["departures"], 3);
+        assert!(board(&t, egll, Some(BoardKind::Ground), 50, now).get("usual").is_none());
+        // An airport nothing was learned of has empty lists, not an absent key.
+        let none = board(&t, airports::find("VHHH").unwrap(), None, 50, now);
+        assert_eq!((&none["usual"]["departures"], &none["usual"]["arrivals"]), (&json!([]), &json!([])));
+        assert_eq!(
+            stats(&t, now)["habits"],
+            json!({ "from_ms": week_start(now), "listed": 40, "in_window": 33, "outside": 4, "unheard": 3, "share": 0.825 })
+        );
+    }
+
     #[test]
     fn stats_count_aircraft_legs_feeds_and_the_busiest_airports() {
         let (t, now) = london();
@@ -4870,6 +5072,7 @@ mod tests {
                 "estimated",
                 "flights",
                 "predictions",
+                "habits",
                 "feeds",
                 "busiest_window_ms",
                 "busiest_airports"
@@ -5140,6 +5343,8 @@ mod contract {
         fixture("v1_flights_predicted", &aircraft_flights(&ahead.t, ICAO, vec![row], at));
         fixture("v1_aircraft_predicted", &aircraft(&ahead.t, &[WORLD], at));
         fixture("v1_board_inbound", &board(&ahead.t, airports::find("KJFK").unwrap(), None, 20, at));
+        let (kept, tuesday) = super::tests::with_habits();
+        fixture("v1_board_usual", &board(&kept, airports::find("EGLL").unwrap(), None, 20, tuesday));
         let tried = ["BA117".to_string(), "BAW117".to_string(), "SHT117".to_string()];
         fixture("v1_routes", &callsign_routes(&ahead.t, &tried, at));
         fixture("v1_routes_stops", &callsign_routes(&ahead.t, &["AAL1008".to_string()], at));

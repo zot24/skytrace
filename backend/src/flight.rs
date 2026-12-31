@@ -11,6 +11,7 @@ use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 
 use crate::airports::{self, AirportId};
+use crate::habits::Watch;
 use crate::model::{
     EARTH_RADIUS_M, Fix, Icao, MPS_PER_KT, SourceId, Text, along_great_circle, bearing_deg, distance_m, great_circle_m,
 };
@@ -1199,6 +1200,8 @@ pub struct Flights {
     scores: [Score; 2],
     /// How the predictions of the legs heard to land turned out, by day. See `score`.
     pub accuracy: Scores,
+    /// How the flights listed as due by their habit turned out. See `habits`.
+    pub watch: Watch,
     /// The aircraft whose leg was closed as landed unheard since `take_unheard` was last
     /// called: each is taken to stand at its leg's destination until it is heard again.
     unheard: Vec<Icao>,
@@ -1502,6 +1505,11 @@ impl Flights {
         out.extend(misses.into_iter().map(|row| Write::InsertMiss { row: Box::new(row) }));
         self.current.retain(|_, f| f.status == Status::Airborne || now_ms - f.last_ms <= RECENT_MS);
         self.past.retain(|f| now_ms - f.last_ms <= RECENT_MS);
+        if self.watch.due(now_ms) {
+            let legs = self.current.values().map(|f| &**f).chain(&self.past);
+            let rows = self.watch.step(&self.routes, legs, now_ms);
+            out.extend(rows.into_iter().map(|row| Write::UpsertHabitScore { row }));
+        }
         // A leg estimated where no feed hears stays estimated when the estimate comes near
         // an airport again: it is still not heard.
         for f in self.current.values_mut().filter(|f| !f.left && now_ms - f.last_ms >= COAST_AFTER_MS) {

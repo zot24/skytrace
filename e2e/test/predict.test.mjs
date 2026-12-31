@@ -121,7 +121,7 @@ describe('a flight number flown once is predicted the next time, and each landin
     await backend.stop();
     const table = inspect(backend.databaseFile(), 'routes');
     assert.equal(table.rows, 1, 'one row for the route, written twice');
-    assert.deepEqual(table.columns, ['callsign', 'origin', 'dest', 'seen', 'weight', 'last_ms', 'prev_ms', 'dur_s', 'dur_n', 'dep_min', 'days']);
+    assert.deepEqual(table.columns, ['callsign', 'origin', 'dest', 'seen', 'weight', 'last_ms', 'prev_ms', 'dur_s', 'dur_n', 'dep_min', 'days', 'departures']);
     await backend.start();
     // And what it scored: the first day's flight with no prediction, the second day's right.
     assert.deepEqual(await scores(), before);
