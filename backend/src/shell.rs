@@ -1345,10 +1345,11 @@ fn unscored(e: &Error) {
 
 /// All state lives in memory, and an idle Durable Object with nothing pending is
 /// hibernated after about 10 s, which discards it. Ticks leave 10 to 15 s idle each
-/// minute. A pending timer makes the object non-hibernateable, and those are kept for
-/// 70 to 140 s of inactivity, which spans the gap to the next cron tick.
+/// minute. A tick of more than a minute also makes the host skip the next one, and then no
+/// request may come until 120 s after it began. A pending timer keeps the object, so it
+/// outlasts one skipped minute, and the 10 s, with some to spare.
 fn stay_in_memory() {
-    const HOLD_MS: i32 = 75_000;
+    const HOLD_MS: i32 = 150_000;
     let global = js_sys::global();
     let Ok(set_timeout) = js_sys::Reflect::get(&global, &"setTimeout".into()) else { return };
     let Ok(set_timeout) = set_timeout.dyn_into::<js_sys::Function>() else { return };

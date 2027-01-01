@@ -44,7 +44,7 @@ const DEPLOYED_REF = process.env.SKYTRACE_E2E_DEPLOYED_REF || '087f3acfd49d4a5e8
  * feature from its own `e2e/wrangler.replay.toml`. `test/live.test.mjs` runs it before and
  * after this branch's build on one database. Move the ref at each deployment.
  */
-const LIVE_REF = process.env.SKYTRACE_E2E_LIVE_REF || '023fbdc3ae3f52965ded1b954eeef2f1f6f5eb4f';
+const LIVE_REF = process.env.SKYTRACE_E2E_LIVE_REF || '87e98461cf61df5d3868f0c5d10461bde4be101c';
 
 /**
  * Bundles the backend of an older commit: `paths` of it are taken from git into
